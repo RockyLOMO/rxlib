@@ -59,8 +59,8 @@ public class ForkJoinTraceAgentTest {
         LoggingAgent.transform();
         assertTrue(AsyncTraceAgent.installCompletableFuture());
         assertTrue(AsyncTraceAgent.installForkJoin());
-        // ForkJoinPoolWrapper legacy entry point delegates idempotently
-        ForkJoinPoolWrapper.transform();
+        // Idempotent repeat install
+        assertTrue(AsyncTraceAgent.installForkJoin());
 
         assertEquals(AsyncTraceAgent.FLAG_CF_TRACE, Sys.transformedFlags & AsyncTraceAgent.FLAG_CF_TRACE);
         assertEquals(AsyncTraceAgent.FLAG_FJ_TRACE, Sys.transformedFlags & AsyncTraceAgent.FLAG_FJ_TRACE);

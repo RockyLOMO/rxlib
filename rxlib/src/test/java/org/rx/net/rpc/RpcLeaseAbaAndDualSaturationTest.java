@@ -47,7 +47,7 @@ import static org.mockito.Mockito.*;
 /**
  * V3 integration tests for:
  * <ul>
- *     <li>R4-OP-01: RPC {@link RpcTransportClientPool.ClientLease} cross-generation ABA safety (no identity map, no raw fallback).</li>
+ *     <li>R4-OP-01: RPC {@link org.rx.core.ObjectPool.Lease} cross-generation ABA safety (no identity map, no raw fallback).</li>
  *     <li>R4-OP-02: RPC factory borrow remaining-deadline enforcement.</li>
  *     <li>R4-TP-02: Net + Global dual-pool saturation guarantees termination of NTP timeout, PeerUdpPuncher deadline,
  *         Remoting COMPUTE_ARGS timeout, and AbstractTcpReconnectClient retry without blocking WheelTimer.</li>
@@ -69,8 +69,8 @@ public class RpcLeaseAbaAndDualSaturationTest {
         RpcTransportClientPoolImpl clientPool = new RpcTransportClientPoolImpl(cfg);
         try {
             // Generation 1: Borrower A borrows lease1
-            RpcTransportClientPool.ClientLease leaseA = clientPool.borrowLease();
-            TransportClient client1 = leaseA.client();
+            org.rx.core.ObjectPool.Lease<TransportClient> leaseA = clientPool.borrowLease();
+            TransportClient client1 = leaseA.get();
             assertNotNull(client1);
             assertTrue(client1.isConnected());
             assertEquals(1, clientPool.pool.borrowedSize());
@@ -81,8 +81,8 @@ public class RpcLeaseAbaAndDualSaturationTest {
             assertEquals(1, clientPool.pool.idleSize());
 
             // Generation 2: Borrower B borrows the SAME underlying TransportClient
-            RpcTransportClientPool.ClientLease leaseB = clientPool.borrowLease();
-            assertSame(client1, leaseB.client(), "expected pooled reuse of same underlying TransportClient");
+            org.rx.core.ObjectPool.Lease<TransportClient> leaseB = clientPool.borrowLease();
+            assertSame(client1, leaseB.get(), "expected pooled reuse of same underlying TransportClient");
             assertEquals(1, clientPool.pool.borrowedSize());
             assertEquals(0, clientPool.pool.idleSize());
 
@@ -91,13 +91,16 @@ public class RpcLeaseAbaAndDualSaturationTest {
             leaseA.discard();
             assertEquals(1, clientPool.pool.borrowedSize(), "late duplicate leaseA return/discard must not decrement B's borrow");
             assertEquals(0, clientPool.pool.idleSize());
-            assertTrue(leaseB.client().isConnected(), "B's underlying TransportClient must stay connected");
+            assertTrue(leaseB.get().isConnected(), "B's underlying TransportClient must stay connected");
 
             // Borrower B cleanly recycles -> returns to idle
             leaseB.recycle();
             assertEquals(0, clientPool.pool.borrowedSize());
             assertEquals(1, clientPool.pool.idleSize());
             assertTrue(client1.isConnected());
+            // Verify original connectTimeoutMillis is preserved on the pooled TransportClient
+            assertEquals(cfg.getTcpConfig().getConnectTimeoutMillis(),
+                    client1.getConfig().getTcpClientConfig().getConnectTimeoutMillis());
         } finally {
             clientPool.close();
             server.close();

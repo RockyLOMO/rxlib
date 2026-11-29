@@ -41,7 +41,6 @@ public interface Constants {
     String ADVICE_SHARE_KEY = "";
     int ADVICE_SHARE_LEN = 2;
     int ADVICE_SHARE_TIME_INDEX = 0;
-    int ADVICE_SHARE_FORK_JOIN_FUNC_INDEX = 1;
 
     String CACHE_REGION_ERROR_CODE = "ERR";
     String CACHE_REGION_BEAN_PROPERTIES = "PROP";

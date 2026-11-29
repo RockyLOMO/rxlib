@@ -37,20 +37,44 @@ public class ObjectPool<T> extends Disposable {
     static final int RETIRE_EXPIRED = 5;
     static final int RETIRE_OVER_CAPACITY = 6;
 
-    public static final class Lease<T> implements AutoCloseable {
+    public interface Lease<T> extends AutoCloseable {
+        T get();
+
+        boolean isReleased();
+
+        void recycle();
+
+        void discard();
+
+        @Override
+        default void close() {
+            recycle();
+        }
+
+        /**
+         * Wraps a non-pooled / shared resource in an idempotent {@link Lease} handle
+         * without adding a separate Lease type or forcing non-pooled ownership into pool state.
+         */
+        static <T> Lease<T> unpooled(T value, Runnable onRecycle, Runnable onDiscard) {
+            return new UnpooledLease<>(value, onRecycle, onDiscard);
+        }
+    }
+
+    static final class PoolLease<T> implements Lease<T> {
         private final ObjectPool<T> pool;
         private final ObjectConf<T> conf;
         private final long generation;
         private final T value;
         private final AtomicBoolean released = new AtomicBoolean();
 
-        Lease(ObjectPool<T> pool, ObjectConf<T> conf, long generation, T value) {
+        PoolLease(ObjectPool<T> pool, ObjectConf<T> conf, long generation, T value) {
             this.pool = pool;
             this.conf = conf;
             this.generation = generation;
             this.value = value;
         }
 
+        @Override
         public T get() {
             if (released.get()) {
                 throw new IllegalStateException("ObjectPool lease has already been released");
@@ -58,10 +82,12 @@ public class ObjectPool<T> extends Disposable {
             return value;
         }
 
+        @Override
         public boolean isReleased() {
             return released.get();
         }
 
+        @Override
         public void recycle() {
             if (!released.compareAndSet(false, true)) {
                 return;
@@ -69,16 +95,178 @@ public class ObjectPool<T> extends Disposable {
             pool.recycleLease(conf, generation);
         }
 
+        @Override
         public void discard() {
             if (!released.compareAndSet(false, true)) {
                 return;
             }
             pool.discardLease(conf, generation);
         }
+    }
+
+    static final class UnpooledLease<T> implements Lease<T> {
+        private final T value;
+        private final Runnable onRecycle;
+        private final Runnable onDiscard;
+        private final AtomicBoolean released = new AtomicBoolean();
+
+        UnpooledLease(T value, Runnable onRecycle, Runnable onDiscard) {
+            this.value = value;
+            this.onRecycle = onRecycle;
+            this.onDiscard = onDiscard;
+        }
 
         @Override
-        public void close() {
-            recycle();
+        public T get() {
+            if (released.get()) {
+                throw new IllegalStateException("ObjectPool lease has already been released");
+            }
+            return value;
+        }
+
+        @Override
+        public boolean isReleased() {
+            return released.get();
+        }
+
+        @Override
+        public void recycle() {
+            if (!released.compareAndSet(false, true)) {
+                return;
+            }
+            if (onRecycle != null) {
+                onRecycle.run();
+            }
+        }
+
+        @Override
+        public void discard() {
+            if (!released.compareAndSet(false, true)) {
+                return;
+            }
+            if (onDiscard != null) {
+                onDiscard.run();
+            } else if (onRecycle != null) {
+                onRecycle.run();
+            }
+        }
+    }
+
+    /**
+     * Lightweight one-shot configuration applied atomically BEFORE initial prewarm and periodic scheduling.
+     */
+    @Getter
+    public static final class Config<T> {
+        private int minIdleSize;
+        private int maxPoolSize = 10;
+        private long validationPeriod = 30000;
+        private long borrowTimeout = 10000;
+        private long idleTimeout = 600000;
+        private long maxLifetime = 0;
+        private long leakDetectionThreshold = 0;
+        private boolean closeObjectOnLeak = false;
+        private double demandFactor = 2.0;
+        private String name;
+        private ThreadPool maintainExecutor;
+        private Func<T> createHandler;
+        private PredicateFunc<T> validateHandler;
+        private BiAction<T> activateHandler;
+        private BiAction<T> passivateHandler;
+        private Consumer<T> destroyHandler;
+        private Consumer<Boolean> releaseObserver;
+
+        public static <T> Config<T> of(int minIdleSize, int maxPoolSize,
+                                       @NonNull Func<T> createHandler, @NonNull PredicateFunc<T> validateHandler) {
+            return new Config<T>()
+                    .minIdleSize(minIdleSize)
+                    .maxPoolSize(maxPoolSize)
+                    .createHandler(createHandler)
+                    .validateHandler(validateHandler);
+        }
+
+        public Config<T> minIdleSize(int minIdleSize) {
+            this.minIdleSize = minIdleSize;
+            return this;
+        }
+
+        public Config<T> maxPoolSize(int maxPoolSize) {
+            this.maxPoolSize = maxPoolSize;
+            return this;
+        }
+
+        public Config<T> validationPeriod(long validationPeriod) {
+            this.validationPeriod = validationPeriod;
+            return this;
+        }
+
+        public Config<T> borrowTimeout(long borrowTimeout) {
+            this.borrowTimeout = borrowTimeout;
+            return this;
+        }
+
+        public Config<T> idleTimeout(long idleTimeout) {
+            this.idleTimeout = idleTimeout;
+            return this;
+        }
+
+        public Config<T> maxLifetime(long maxLifetime) {
+            this.maxLifetime = maxLifetime;
+            return this;
+        }
+
+        public Config<T> leakDetectionThreshold(long leakDetectionThreshold) {
+            this.leakDetectionThreshold = leakDetectionThreshold;
+            return this;
+        }
+
+        public Config<T> closeObjectOnLeak(boolean closeObjectOnLeak) {
+            this.closeObjectOnLeak = closeObjectOnLeak;
+            return this;
+        }
+
+        public Config<T> demandFactor(double demandFactor) {
+            this.demandFactor = demandFactor;
+            return this;
+        }
+
+        public Config<T> name(String name) {
+            this.name = name;
+            return this;
+        }
+
+        public Config<T> maintainExecutor(ThreadPool maintainExecutor) {
+            this.maintainExecutor = maintainExecutor;
+            return this;
+        }
+
+        public Config<T> createHandler(@NonNull Func<T> createHandler) {
+            this.createHandler = createHandler;
+            return this;
+        }
+
+        public Config<T> validateHandler(@NonNull PredicateFunc<T> validateHandler) {
+            this.validateHandler = validateHandler;
+            return this;
+        }
+
+        public Config<T> activateHandler(BiAction<T> activateHandler) {
+            this.activateHandler = activateHandler;
+            return this;
+        }
+
+        public Config<T> passivateHandler(BiAction<T> passivateHandler) {
+            this.passivateHandler = passivateHandler;
+            return this;
+        }
+
+        public Config<T> destroyHandler(Consumer<T> destroyHandler) {
+            this.destroyHandler = destroyHandler;
+            return this;
+        }
+
+        public Config<T> releaseObserver(Consumer<Boolean> releaseObserver) {
+            this.releaseObserver = releaseObserver;
+            return this;
         }
     }
 
@@ -300,13 +488,23 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
+    static final class DeadlineSlot {
+        boolean active;
+        long deadlineNanos;
+    }
+
     static final FastThreadLocal<IdentityWrapper<Object>> lookupKey = new FastThreadLocal<IdentityWrapper<Object>>() {
         @Override
         protected IdentityWrapper<Object> initialValue() {
             return new IdentityWrapper<>();
         }
     };
-    private static final FastThreadLocal<Long> CURRENT_BORROW_DEADLINE_NANOS = new FastThreadLocal<>();
+    private static final FastThreadLocal<DeadlineSlot> CURRENT_BORROW_DEADLINE = new FastThreadLocal<DeadlineSlot>() {
+        @Override
+        protected DeadlineSlot initialValue() {
+            return new DeadlineSlot();
+        }
+    };
     private static final long LEAK_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30L);
     private static final int MIN_IDLE_MAX_RETRY_ATTEMPTS = 4;
 
@@ -319,13 +517,49 @@ public class ObjectPool<T> extends Disposable {
      * </ul>
      */
     public static long currentBorrowRemainingMillis() {
-        Long deadline = CURRENT_BORROW_DEADLINE_NANOS.getIfExists();
-        if (deadline == null) {
+        DeadlineSlot slot = CURRENT_BORROW_DEADLINE.getIfExists();
+        if (slot == null || !slot.active) {
             return -1L;
         }
-        long remainingNanos = deadline - System.nanoTime();
+        long remainingNanos = slot.deadlineNanos - System.nanoTime();
         if (remainingNanos <= 0L) {
             return 0L;
+        }
+        return (remainingNanos + 999_999L) / 1_000_000L;
+    }
+
+    /**
+     * Resolves an effective positive timeout (in milliseconds) combining the caller's configured timeout
+     * with any active thread-local borrow deadline.
+     * <ul>
+     *     <li>Non-positive {@code timeoutMillis} is rejected explicitly (never treated as infinite wait).</li>
+     *     <li>If no borrow deadline is active ({@code -1}), returns {@code timeoutMillis}.</li>
+     *     <li>If the borrow deadline is already exhausted ({@code 0}), immediately throws {@link TimeoutException}.</li>
+     *     <li>Otherwise returns {@code min(timeoutMillis, remainingMillis)} with ceiling rounding ({@code >= 1L}).</li>
+     * </ul>
+     */
+    public static long resolveBorrowTimeout(long timeoutMillis) throws TimeoutException {
+        if (timeoutMillis <= 0L) {
+            throw new IllegalArgumentException("timeoutMillis must be positive (infinite wait is not allowed): " + timeoutMillis);
+        }
+        long remaining = currentBorrowRemainingMillis();
+        if (remaining == 0L) {
+            throw new TimeoutException("ObjectPool borrow deadline exceeded");
+        }
+        if (remaining < 0L) {
+            return timeoutMillis;
+        }
+        return Math.min(timeoutMillis, remaining);
+    }
+
+    /**
+     * Computes remaining ceiling milliseconds against a monotonic {@code deadlineNanos},
+     * throwing {@link TimeoutException} immediately once exhausted.
+     */
+    public static long remainingMillis(long deadlineNanos) throws TimeoutException {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0L) {
+            throw new TimeoutException("Operation deadline exceeded");
         }
         return (remainingNanos + 999_999L) / 1_000_000L;
     }
@@ -333,6 +567,8 @@ public class ObjectPool<T> extends Disposable {
     final Func<T> createHandler;
     final PredicateFunc<T> validateHandler;
     final BiAction<T> activateHandler, passivateHandler;
+    final Consumer<T> destroyHandler;
+    final Consumer<Boolean> releaseObserver;
     final ConcurrentHashMap<IdentityWrapper<T>, ObjectConf<T>> conf = new ConcurrentHashMap<>();
     final AtomicInteger totalCount = new AtomicInteger();
     final AtomicInteger sharedIdleCount = new AtomicInteger();
@@ -340,6 +576,7 @@ public class ObjectPool<T> extends Disposable {
     final AtomicInteger waitingBorrowers = new AtomicInteger();
     final LongAdder createdCount = new LongAdder();
     final LongAdder retiredCount = new LongAdder();
+    final LongAdder leakedRetiredCount = new LongAdder();
     final LongAdder borrowTimeoutCount = new LongAdder();
     final LongAdder maintainRejectedCount = new LongAdder();
     final ReentrantLock idleLock = new ReentrantLock();
@@ -364,6 +601,8 @@ public class ObjectPool<T> extends Disposable {
     volatile long maxLifetime = 0;
     @Getter
     volatile long leakDetectionThreshold;
+    @Getter
+    volatile boolean closeObjectOnLeak;
     ObjectConf<T> idleHead, idleTail;
     volatile boolean disposing;
 
@@ -400,6 +639,30 @@ public class ObjectPool<T> extends Disposable {
 
     public int borrowedSize() {
         return borrowedCount.get();
+    }
+
+    public int waitingSize() {
+        return waitingBorrowers.get();
+    }
+
+    public long createdCount() {
+        return createdCount.sum();
+    }
+
+    public long retiredCount() {
+        return retiredCount.sum();
+    }
+
+    public long leakedRetiredCount() {
+        return leakedRetiredCount.sum();
+    }
+
+    public long borrowTimeoutCount() {
+        return borrowTimeoutCount.sum();
+    }
+
+    public long maintainRejectedCount() {
+        return maintainRejectedCount.sum();
     }
 
     public boolean anyMatch(@NonNull PredicateFunc<T> predicate) {
@@ -439,6 +702,17 @@ public class ObjectPool<T> extends Disposable {
 
     public void setLeakDetectionThreshold(long leakDetectionThreshold) {
         this.leakDetectionThreshold = leakDetectionThreshold == 0 ? 0 : Math.max(2000, leakDetectionThreshold);
+    }
+
+    /**
+     * Enables or disables force-closing borrowed objects when {@code leakDetectionThreshold} is exceeded.
+     * Default is {@code false} (observe + rate-limited warn only).
+     * <p>Warning: when enabled, legitimate long-running borrows exceeding {@code leakDetectionThreshold}
+     * will be retired and destroyed by the background scanner (using exact generation CAS so newer borrows
+     * are never affected). Long-lived sessions such as UDP leases should keep this {@code false}.</p>
+     */
+    public void setCloseObjectOnLeak(boolean closeObjectOnLeak) {
+        this.closeObjectOnLeak = closeObjectOnLeak;
     }
 
     public void setMinIdleSize(int minIdleSize) {
@@ -498,24 +772,78 @@ public class ObjectPool<T> extends Disposable {
                       @NonNull Func<T> createHandler, @NonNull PredicateFunc<T> validateHandler,
                       BiAction<T> activateHandler, BiAction<T> passivateHandler,
                       ThreadPool maintainExecutor) {
-        if (minIdleSize < 0) {
-            throw new InvalidException("MinIdleSize '{}' must greater than or equal to 0", minIdleSize);
-        }
-        if (maxPoolSize < 1) {
-            throw new InvalidException("MaxPoolSize '{}' must greater than or equal to 1", maxPoolSize);
-        }
-        this.maxPoolSize = Math.max(minIdleSize, maxPoolSize);
-        this.minIdleSize = Math.min(minIdleSize, this.maxPoolSize);
-        this.createHandler = createHandler;
-        this.validateHandler = validateHandler;
-        this.activateHandler = activateHandler;
-        this.passivateHandler = passivateHandler;
-        this.maintainExecutor = maintainExecutor != null ? maintainExecutor : Tasks.pool();
+        this(new Config<T>()
+                .minIdleSize(minIdleSize)
+                .maxPoolSize(maxPoolSize)
+                .createHandler(createHandler)
+                .validateHandler(validateHandler)
+                .activateHandler(activateHandler)
+                .passivateHandler(passivateHandler)
+                .maintainExecutor(maintainExecutor));
+    }
 
-        insureMinIdle();
-        this.future = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this, Constants.TIMER_PERIOD_FLAG, this.maintainExecutor);
-        if (needsMinIdleMaintain(idleSize(), size())) {
-            triggerMinIdleMaintain();
+    public ObjectPool(@NonNull Config<T> config) {
+        int minIdle = config.minIdleSize;
+        int maxPool = config.maxPoolSize;
+        if (minIdle < 0) {
+            throw new InvalidException("MinIdleSize '{}' must greater than or equal to 0", minIdle);
+        }
+        if (maxPool < 1) {
+            throw new InvalidException("MaxPoolSize '{}' must greater than or equal to 1", maxPool);
+        }
+        if (config.createHandler == null) {
+            throw new NullPointerException("createHandler is marked non-null but is null");
+        }
+        if (config.validateHandler == null) {
+            throw new NullPointerException("validateHandler is marked non-null but is null");
+        }
+
+        // Apply ALL configuration atomically BEFORE initial prewarm or timer scheduling.
+        this.maxPoolSize = Math.max(minIdle, maxPool);
+        this.minIdleSize = Math.min(minIdle, this.maxPoolSize);
+        this.createHandler = config.createHandler;
+        this.validateHandler = config.validateHandler;
+        this.activateHandler = config.activateHandler;
+        this.passivateHandler = config.passivateHandler;
+        this.destroyHandler = config.destroyHandler;
+        this.releaseObserver = config.releaseObserver;
+        this.maintainExecutor = config.maintainExecutor != null ? config.maintainExecutor : Tasks.pool();
+        this.validationPeriod = Math.max(250, config.validationPeriod);
+        this.borrowTimeout = Math.max(250, config.borrowTimeout);
+        this.idleTimeout = config.idleTimeout == 0 ? 0 : Math.max(10000, config.idleTimeout);
+        this.maxLifetime = config.maxLifetime == 0 ? 0 : Math.max(30000, config.maxLifetime);
+        this.leakDetectionThreshold = config.leakDetectionThreshold == 0 ? 0 : Math.max(2000, config.leakDetectionThreshold);
+        this.closeObjectOnLeak = config.closeObjectOnLeak;
+        this.demandFactor = Math.max(0, config.demandFactor);
+        this.name = config.name;
+
+        TimeoutFuture<?> scheduled = null;
+        try {
+            insureMinIdle();
+            scheduled = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this, Constants.TIMER_PERIOD_FLAG, this.maintainExecutor);
+            if (needsMinIdleMaintain(idleSize(), size())) {
+                triggerMinIdleMaintain();
+            }
+        } catch (Throwable e) {
+            rollbackFailedInit(scheduled);
+            throw e;
+        }
+        this.future = scheduled;
+    }
+
+    private void rollbackFailedInit(TimeoutFuture<?> scheduled) {
+        disposing = true;
+        TimeoutFuture<?> retry = minIdleRetryFuture;
+        if (retry != null) {
+            minIdleRetryFuture = null;
+            retry.cancel(false);
+        }
+        minIdleMaintaining.set(false);
+        if (scheduled != null) {
+            scheduled.cancel();
+        }
+        for (ObjectConf<T> c : new ArrayList<>(conf.values())) {
+            doRetire(c, RETIRE_CLOSE);
         }
     }
 
@@ -744,6 +1072,7 @@ public class ObjectPool<T> extends Disposable {
             }
             long localIdleTimeout = idleTimeout;
             long localLeakThreshold = leakDetectionThreshold;
+            boolean localCloseOnLeak = closeObjectOnLeak;
             long localMaxLifetime = maxLifetime;
             List<ObjectConf<T>> snapshot = new ArrayList<>(conf.values());
             for (ObjectConf<T> c : snapshot) {
@@ -763,6 +1092,15 @@ public class ObjectPool<T> extends Disposable {
                                     DiagnosticMetrics.record(Constants.MetricName.OBJECT_POOL_LEAK.name(), 1D, diagnosticTags());
                                 }
                                 warnLeakRateLimited(c, borrowedMs, localLeakThreshold);
+                                if (localCloseOnLeak && !disposing && !isClosed()
+                                        && conf.get(c.wrapper) == c
+                                        && c.getStateAndGen() == sg1) {
+                                    long expectedGen = ObjectConf.genOf(sg1);
+                                    if (c.casStateForGen(expectedGen, ObjectConf.BORROWED, ObjectConf.RETIRED, false)) {
+                                        onLeaveBorrowed();
+                                        doRetire(c, RETIRE_LEAKED);
+                                    }
+                                }
                             }
                         }
                     }
@@ -970,6 +1308,21 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
+    void destroyInstance(T instance) {
+        if (instance == null) {
+            return;
+        }
+        try {
+            if (destroyHandler != null) {
+                destroyHandler.accept(instance);
+            } else {
+                tryClose(instance);
+            }
+        } catch (Throwable e) {
+            log.warn("ObjectPool {} destroy error", name != null ? name : "unnamed", e);
+        }
+    }
+
     boolean doRetire(IdentityWrapper<T> wrapper, int action) {
         ObjectConf<T> c = conf.get(wrapper);
         return c != null && doRetire(c, action);
@@ -990,11 +1343,17 @@ public class ObjectPool<T> extends Disposable {
         totalCount.decrementAndGet();
         signalBorrowers();
 
-        tryClose(c.wrapper);
-        if (!disposing && !isClosed()) {
-            triggerMinIdleMaintain();
+        try {
+            destroyInstance(c.wrapper.instance);
+        } finally {
+            retiredCount.increment();
+            if (action == RETIRE_LEAKED) {
+                leakedRetiredCount.increment();
+            }
+            if (!disposing && !isClosed()) {
+                triggerMinIdleMaintain();
+            }
         }
-        retiredCount.increment();
         return true;
     }
 
@@ -1026,6 +1385,7 @@ public class ObjectPool<T> extends Disposable {
             return null;
         }
         IdentityWrapper<T> wrapper = null;
+        T createdInstance = null;
         ObjectConf<T> c = null;
         boolean registered = false;
         boolean duplicate = false;
@@ -1036,6 +1396,7 @@ public class ObjectPool<T> extends Disposable {
                 log.warn("doCreate returned null instance");
                 return null;
             }
+            createdInstance = instance;
             wrapper = new IdentityWrapper<>(instance);
             c = new ObjectConf<>();
             c.wrapper = wrapper;
@@ -1070,8 +1431,8 @@ public class ObjectPool<T> extends Disposable {
                 doRetire(c, RETIRE_CLOSE);
             } else {
                 releaseReservedSlot();
-                if (!duplicate && wrapper != null) {
-                    tryClose(wrapper);
+                if (!duplicate && createdInstance != null) {
+                    destroyInstance(createdInstance);
                 }
             }
             log.warn("doCreate error", e);
@@ -1084,6 +1445,7 @@ public class ObjectPool<T> extends Disposable {
             return null;
         }
         IdentityWrapper<T> wrapper = null;
+        T createdInstance = null;
         ObjectConf<T> c = null;
         boolean registered = false;
         boolean duplicate = false;
@@ -1095,6 +1457,7 @@ public class ObjectPool<T> extends Disposable {
                 log.warn("doCreateIdle returned null instance");
                 return null;
             }
+            createdInstance = instance;
             wrapper = new IdentityWrapper<>(instance);
             c = new ObjectConf<>();
             c.wrapper = wrapper;
@@ -1140,8 +1503,8 @@ public class ObjectPool<T> extends Disposable {
                 doRetire(c, RETIRE_CLOSE);
             } else {
                 releaseReservedSlot();
-                if (!duplicate && wrapper != null) {
-                    tryClose(wrapper);
+                if (!duplicate && createdInstance != null) {
+                    destroyInstance(createdInstance);
                 }
             }
             if (!disposing && !isClosed()) {
@@ -1205,21 +1568,32 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
+    /**
+     * Raw borrow API (zero {@link Lease} allocation).
+     * <p>Contract: raw {@link #borrow()} / {@link #recycle(Object)} cannot prevent cross-generation ABA
+     * if a caller returns the same raw reference twice after another borrower has acquired it.
+     * Prefer {@link #borrowLease()} for async, cross-thread, or network resource workflows.</p>
+     */
     public T borrow() throws TimeoutException {
         return borrowConf().wrapper.instance;
     }
 
     public Lease<T> borrowLease() throws TimeoutException {
         ObjectConf<T> c = borrowConf();
-        return new Lease<>(this, c, c.getGeneration(), c.wrapper.instance);
+        return new PoolLease<>(this, c, c.getGeneration(), c.wrapper.instance);
     }
 
     private ObjectConf<T> borrowConf() throws TimeoutException {
         checkBorrowable();
         Throwable lastError = null;
-        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(borrowTimeout);
-        Long prevDeadline = CURRENT_BORROW_DEADLINE_NANOS.getIfExists();
-        CURRENT_BORROW_DEADLINE_NANOS.set(deadlineNanos);
+        DeadlineSlot deadlineSlot = CURRENT_BORROW_DEADLINE.get();
+        boolean hadPrevDeadline = deadlineSlot.active;
+        long prevDeadlineNanos = deadlineSlot.deadlineNanos;
+        long ownDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(borrowTimeout);
+        long deadlineNanos = (hadPrevDeadline && prevDeadlineNanos - ownDeadlineNanos < 0L)
+                ? prevDeadlineNanos : ownDeadlineNanos;
+        deadlineSlot.active = true;
+        deadlineSlot.deadlineNanos = deadlineNanos;
         try {
             while (true) {
                 long remainingNanos = deadlineNanos - System.nanoTime();
@@ -1297,11 +1671,8 @@ public class ObjectPool<T> extends Disposable {
                 }
             }
         } finally {
-            if (prevDeadline == null) {
-                CURRENT_BORROW_DEADLINE_NANOS.remove();
-            } else {
-                CURRENT_BORROW_DEADLINE_NANOS.set(prevDeadline);
-            }
+            deadlineSlot.active = hadPrevDeadline;
+            deadlineSlot.deadlineNanos = prevDeadlineNanos;
         }
         String msg = "borrow timeout";
         if (lastError != null) {
@@ -1367,7 +1738,11 @@ public class ObjectPool<T> extends Disposable {
             return;
         }
         onLeaveBorrowed();
-        finishRecycleValidating(c, false);
+        try {
+            finishRecycleValidating(c, false);
+        } finally {
+            notifyReleaseObserver(false);
+        }
     }
 
     void discardLease(ObjectConf<T> c, long expectedGen) {
@@ -1378,7 +1753,22 @@ public class ObjectPool<T> extends Disposable {
             return;
         }
         onLeaveBorrowed();
-        doRetire(c, RETIRE_CLOSE);
+        try {
+            doRetire(c, RETIRE_CLOSE);
+        } finally {
+            notifyReleaseObserver(true);
+        }
+    }
+
+    private void notifyReleaseObserver(boolean discarded) {
+        Consumer<Boolean> observer = releaseObserver;
+        if (observer != null) {
+            try {
+                observer.accept(discarded ? Boolean.TRUE : Boolean.FALSE);
+            } catch (Throwable e) {
+                log.warn("ObjectPool {} releaseObserver error", name != null ? name : "unnamed", e);
+            }
+        }
     }
 
     private void finishRecycleValidating(ObjectConf<T> c, boolean throwIfAlreadyInPool) {
@@ -1459,6 +1849,7 @@ public class ObjectPool<T> extends Disposable {
         DiagnosticMetrics.record("rx.object_pool.target.total.count", targetSize, tags);
         DiagnosticMetrics.record("rx.object_pool.created.count", createdCount.sum(), tags);
         DiagnosticMetrics.record("rx.object_pool.retired.count", retiredCount.sum(), tags);
+        DiagnosticMetrics.record("rx.object_pool.retired.leaked.count", leakedRetiredCount.sum(), tags);
         DiagnosticMetrics.record("rx.object_pool.borrow.timeout.count", borrowTimeoutCount.sum(), tags);
         DiagnosticMetrics.record("rx.object_pool.maintain.rejected.count", maintainRejectedCount.sum(), tags);
     }

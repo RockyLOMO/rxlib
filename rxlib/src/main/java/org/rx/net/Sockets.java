@@ -612,6 +612,34 @@ public final class Sockets {
         return NetPoolHolder.SCHEDULER;
     }
 
+    /**
+     * Returns {@code true} if the current thread is one of the Netty EventLoop threads managed by {@link Sockets}.
+     * Fast path for non-FastThreadLocal / ThreadPool / WheelTimer threads is a single instanceof check (~1 ns).
+     */
+    public static boolean isEventLoopThread() {
+        Thread cur = Thread.currentThread();
+        if (!(cur instanceof io.netty.util.concurrent.FastThreadLocalThread)
+                || ThreadPool.isPoolWorkerThread()
+                || org.rx.core.WheelTimer.isTimerThread()) {
+            return false;
+        }
+        for (EventLoopGroup group : reactors.values()) {
+            for (io.netty.util.concurrent.EventExecutor exec : group) {
+                if (exec.inEventLoop(cur)) {
+                    return true;
+                }
+            }
+        }
+        for (EventLoopGroup group : localReactors.values()) {
+            for (io.netty.util.concurrent.EventExecutor exec : group) {
+                if (exec.inEventLoop(cur)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static ExecutorService executor() {
         return NetPoolHolder.EXECUTOR;
     }

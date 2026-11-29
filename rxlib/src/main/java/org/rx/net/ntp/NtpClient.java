@@ -46,17 +46,26 @@ public class NtpClient implements AutoCloseable {
         final CompletableFuture<NtpResult> future = new CompletableFuture<>();
         final long t1Millis;
         final InetSocketAddress server;
+        final Tasks.FinalizationPermit finalizationPermit;
         volatile TimeoutFuture<?> timeoutTask;
 
-        PendingRequest(long t1Millis, InetSocketAddress server) {
+        PendingRequest(long t1Millis, InetSocketAddress server, Tasks.FinalizationPermit finalizationPermit) {
             this.t1Millis = t1Millis;
             this.server = server;
+            this.finalizationPermit = finalizationPermit;
         }
 
         void cancelTimeout() {
             TimeoutFuture<?> timeout = timeoutTask;
             if (timeout != null) {
                 timeout.cancel(false);
+            }
+            releasePermit();
+        }
+
+        void releasePermit() {
+            if (finalizationPermit != null) {
+                finalizationPermit.release();
             }
         }
     }
@@ -206,12 +215,19 @@ public class NtpClient implements AutoCloseable {
         if (closed || !channel.isActive()) {
             throw new IllegalStateException("NtpClient is closed");
         }
+        if (Tasks.isFinalizerSaturated()) {
+            CompletableFuture<NtpResult> failed = new CompletableFuture<>();
+            failed.completeExceptionally(new java.util.concurrent.RejectedExecutionException(
+                    "Completion finalizer saturated; rejecting new NTP request to " + server));
+            return failed;
+        }
 
         // Snapshot time as close to the send as possible (t1)
         final long t1Millis    = System.currentTimeMillis();
         final long xmitNtp     = nextTransmitNtp(t1Millis);
+        final Tasks.FinalizationPermit permit = Tasks.tryReserveFinalization();
 
-        final PendingRequest req = new PendingRequest(t1Millis, server);
+        final PendingRequest req = new PendingRequest(t1Millis, server, permit);
         pendingRequests.put(xmitNtp, req);
 
         // Encode request directly into a pooled heap buffer — no byte[] involved
@@ -229,10 +245,11 @@ public class NtpClient implements AutoCloseable {
 
         // Dispatch timeout via Net control-reserve lane so blocking user continuations on req.future
         // never stall the shared WheelTimer thread; on dual-pool saturation, clean internal state O(1)
-        // and deliver user-visible TimeoutException via bounded off-timer finalizer.
+        // and deliver user-visible TimeoutException via pre-reserved bounded off-timer finalizer slot.
         final Runnable completeTimeout = () -> {
             PendingRequest removed = pendingRequests.remove(xmitNtp);
             if (removed != null) {
+                removed.releasePermit();
                 removed.future.completeExceptionally(
                         new TimeoutException("NTP request to " + server + " timed out after " + timeoutMillis + "ms"));
             }
@@ -240,12 +257,17 @@ public class NtpClient implements AutoCloseable {
         req.timeoutTask = Sockets.setPriorityTimeout(completeTimeout::run, timeoutMillis, null, null, err -> {
             final PendingRequest removed = pendingRequests.remove(xmitNtp);
             if (removed == null) {
+                if (permit != null) {
+                    permit.release();
+                }
                 return;
             }
             final Runnable deliver = () -> removed.future.completeExceptionally(
                     new TimeoutException("NTP request to " + server + " timed out after " + timeoutMillis + "ms"));
-            if (!Tasks.dispatchFinalization(deliver)) {
-                log.warn("NTP timeout finalization dropped for {} after {}ms: {}", server, timeoutMillis, err.toString());
+            boolean handedOff = Tasks.dispatchCriticalFinalization(permit, null, deliver, "ntp-timeout:" + server);
+            if (!handedOff) {
+                log.error("NTP timeout finalization exhausted for {} after {}ms (pending state cleaned): {}",
+                        server, timeoutMillis, err.toString());
             }
         });
 

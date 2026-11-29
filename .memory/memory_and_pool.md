@@ -470,3 +470,50 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 </details>
 
 ---
+
+<details>
+<summary><b>[2026-11-29] ObjectPool / NetObjectPool V4 分层收口、R5-01~04 加固、Phase 4 A/B 决策与旧传输清理</b></summary>
+
+> **设计文档**: `docs/objectpool-netobjectpool-v4-refactor-plan.md`
+> **落盘日期**: 2026-11-29
+> **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`，对比基线 `5703699b`）
+
+### 核心架构演进
+
+1. **`ObjectPool<T>` 通用能力完善（§4.1–4.5，零网络依赖）**：
+   - **可选泄漏强制回收（默认 `false`）**：恢复 `closeObjectOnLeak`、`setCloseObjectOnLeak(boolean)`、`leakedRetiredCount()` 与 `rx.object_pool.retired.leaked.count` 指标；`validNow()` 先用精确代次 CAS（`casStateForGen(expectedGen, BORROWED, RETIRED, false)`）取得独占态，再通过 `doRetire(c, RETIRE_LEAKED)` 经 `conf.remove(c.wrapper, c)` 唯一退休，杜绝误杀已归还并重借的新代次对象；长生命周期网络池（如 `UdpLeasePool`）显式保持关闭。
+   - **统一 `ObjectPool.Lease<T>` 接口与统计收敛**：`Lease<T>` 转为公共接口（池化路径返回轻量 `PoolLease<T>` 零额外包装，非池化路径提供 `Lease.unpooled(...)`）；`Config` 支持可选轻量 `releaseObserver`；暴露 `waitingSize()` / `createdCount()` / `retiredCount()` / `leakedRetiredCount()` / `borrowTimeoutCount()` / `maintainRejectedCount()`。
+   - **零分配截止时间与嵌套夹紧**：用可复用 `DeadlineSlot` 替换装箱 `FastThreadLocal<Long>`（raw 借还热路径分配由 `24.0 B/op` 降至 **`0.0 B/op`**），嵌套 `borrow()` 严格夹紧至 `min(parentDeadline, ownDeadline)`；提供统一 `resolveBorrowTimeout(long)`（拒绝 `<=0`，`0L` 抛 `TimeoutException`）与 `remainingMillis(long)`。
+   - **显式 `destroyHandler` 与原子 `Config<T>` 初始化（R5-04）**：`destroyInstance` 隔离销毁异常且绝不销毁重复存活实例；`new ObjectPool<>(Config<T>)` 先一次性应用全部配置再预热 `insureMinIdle()` 与启动 `Tasks.timer`，失败自动回滚取消定时器并销毁已建对象。
+2. **薄 `org.rx.net.NetObjectPool<T>` 与 RPC / SOCKS UDP 池收口（§5.1–5.3 & R5-01~03）**：
+   - 新增薄组合类 `NetObjectPool<T>`（默认 `maintainExecutor = Sockets.scheduler()`，不新增业务线程池），提供 `AsyncResourceOp<T>`、`asyncFactory`、`awaitAsync`（跨 `op.start()` 与 `future.get()` 强制单一单调纳秒截止时间、`WheelTimer` / `Sockets.isEventLoopThread()` 非阻塞守卫、`Managed Blocking`、超时/取消/迟到成功原子中止销毁）与 `channelDestroyer()`。
+   - **RPC 收口**：`RpcTransportClientPool` 精简为 `ObjectPool.Lease<TransportClient> borrowLease()`，删除 `ClientLease`、`borrowClient`/`returnClient` 与 `NonTransportClientPool`；`RpcTransportClientPoolImpl` 迁移至 `NetObjectPool<TransportClient>` + 原子 `Config`，保留原 `connectTimeoutMillis` 与会话+心跳健康校验；修复 `Remoting` 非池化共享连接并发竞态与 `initHandler` 失败的 `candidate.close()` 套接字泄漏。
+   - **SOCKS UDP 与 R5-01/R5-03**：`Socks5Client.udpAssociateLeaseAsync(timeoutMillis)` 修复握手超时/取消/迟到应答泄漏，并在 `ProxyHandler` 握手期中止路径改用直接 `ch.close()`（绕过 `Sockets.closeOnFlushed` 写 `EMPTY_BUFFER` 被 `ProxyHandler` 缓冲卡死的 Netty 陷阱）；`Socks5UpstreamPoolManager.UdpLeasePool` 迁移至 `NetObjectPool<Socks5UdpLease>`（删 `BorrowedLease`/`borrowedLeases`/裸方法），新增 `borrowGate` 防止空闲驱逐误关在用池、`DEFAULT_MAX_UDP_POOLS = 64` 上限与统一 `maintainPools()`。
+3. **Phase 4 TCP WarmPool 原型 A/B 与决策（§5.4 & R5-02）**：
+   - 经 JDK 8 稳态 64-key 原型 A/B 实测：**专用一次性 `TcpWarmPool` 队列**（`20.44M ops/s, 48.9 ns/op, 0.0 B/op`, `104,864 B` / **0 per-key timers**）显著优于 **`ObjectPool` 模拟单次交接**（`1.95M ops/s, 512.6 ns/op, 224.0 B/op`, `135,160 B` / **64 per-key timers**，差距 **10.5x**）。
+   - **决策**：保留专用 `TcpWarmPool` 一次性队列与跨 key 共享预算，但将 `createWarmChannel()` 收口复用 `NetObjectPool.awaitAsync(...)` + 直接 `ch.close()` 中止逻辑，并经 `Socks5WarmupHandler.markReady` 返回值校验、`queueLock`/`queueClosed` 与 `tcpRegistryLock` 确保精确单截止时间与全局预算（`64 pool / 64 ready / 8 in-flight`）。
+4. **Transport Core 收口与旧 TCP/KCP 清理（§8，破坏性变更）**：
+   - 删除 7 个旧传输文件：`TcpClient`、`DefaultTcpClient`、`TcpServer`、`TcpServerEventArgs`、`TcpChannelCodec`、`KcpClient`、`KcpClientConfig`，清理 `TcpClientConfig`/`TcpServerConfig` 的 `codec` 字段；保留共享配置、`AbstractTcpReconnectClient`、`ClientDisconnectedException`、`Cipher*`、`HandshakeMode` 及 `PingPacket`/`ErrorPacket`（Fury IDs 3001/3002）。
+   - 用 `TransportClient`/`TransportServer`/`TransportSession` + `TransportConfig.pureTcp*` 重写 `TcpTransportTest`（8/8 通过），同步发现并修复 `TransportClient.onReconnected` 因 `onConnectSuccess` 提前清空 `connectingEp` 导致重连事件缺失的真实缺陷。
+   - **外部兼容边界**：仓外外部消费者对已删公共类/方法的依赖与旧 wire 互通性未核实，升级方需同步迁移至 `TransportCore` / `ObjectPool.Lease<T>`。
+
+### JDK 8 实测验证与基准对比（OpenJDK `1.8.0_504` vs 基线 `5703699b`）
+
+- **全量编译**：`rxlib`（486 主源 + 200 测试源）与 `rxlib-x`（35 主源）在 JDK 8 下 `test-compile` 全部 `BUILD SUCCESS`。
+- **测试矩阵（35 类，0 failures, 0 errors）**：
+  - 核心/池/线程池/AsyncTrace（14 类，非 Agent JVM）：**199/199 通过**（含 `ObjectPoolTest` 35、`ObjectPoolHardeningTest` 18、`ObjectPoolRecycleOwnershipTest` 3、`ObjectPoolV4HardeningTest` 6、`ThreadPoolTest` 56、`AdaptiveThreadPoolV2Test` 28 等）。
+  - 独立 Agent JVM：`CompletableFutureTraceAgentTest` **7/7**、`ForkJoinTraceAgentTest` **4/4**。
+  - 网络/传输/RPC/SOCKS/Nameserver/DNS（19 类）：初跑 180/182 暴露 `Socks5Client` `ProxyHandler` 握手期 `closeOnFlushed` 陷阱与 `DnsServerIntegrationTest` 冷启竞争，修复直接 `ch.close()` 后 SOCKS/DNS 6 类复跑 **72 run（70 passed, 2 pre-existing skipped, 0 failed）**，全 19 类含 `TcpTransportTest` 8、`TransportCoreTest` 10、`TransportCoreCarrierTest` 8、`RemotingTest` 22、`NameserverImplTest` 19、`NetObjectPoolAndSocksV4Test` 5、`FinalizerSaturationV4Test` 1、`RpcLeaseAbaAndDualSaturationTest` 3、`SocksUdpLeasePoolAbaTest` 2、`DnsServerIntegrationTest` 10 等 **100% 通过**。
+- **对比基线 `5703699b`（`-Xms128m -Xmx256m`，WARN 日志）**：
+  - `ObjectPool raw`：`2.43M ops/s, 411.5 ns/op, 24.0 B/op` -> **`2.54M ops/s (+4.5%), 393.5 ns/op, 0.0 B/op`**。
+  - `ObjectPool lease`：`2.34M ops/s, 427.5 ns/op, 80.0 B/op` -> **`2.60M ops/s (+11.1%), 384.9 ns/op, 19.3 B/op (-75.9%)`**。
+  - `TransportCore TCP`（回环单连接 264B 往返）：`7,498 req/s, P50=119.8us, P95=216.1us, P99=296.1us, directMem=12,582,912 B` -> **`6,888 req/s, P50=135.0us, P95=218.2us, P99=298.8us, directMem=12,582,912 B`**（P95/P99 基本持平，堆外内存完全一致且零泄漏）。
+- **1 vCPU / 低堆实测（`-XX:ActiveProcessorCount=1 -Dapp.threadPool.effectiveCpuCores=1 -Xms64m -Xmx192m`）**：
+  - `NetObjectPool lease`：**`2.14M ops/s, 466.8 ns/op, 25.5 B/op`**（`created == destroyed`，零泄漏）。
+  - `Pure TCP TransportCore`：**`5,795 req/s, P50=162.1us, P95=244.7us, P99=303.1us, udpPort=0`**。
+  - 运行态资源：`heapUsed=12.8 MiB`, `heapCommitted=61.9 MiB`, `directMem=8,388,608 B`, `pooledUsedDirect=8,388,608 B`, `gcDelta=12 (67 ms)`, `liveThreads=12`, `globalPoolSize=1, netPoolSize=1, finalizerOccupied=0, finalizerDropped=0, finalizerExhausted=0`。
+- **核心监控建议**：联动观测 `rx.object_pool.*`（含新增 `retired.leaked.count`）、`socks.tcp.warm.*`、UDP 池数/活跃连接数、`rx.thread_pool.finalizer.*` 与 **JVM 堆外内存（`PlatformDependent.usedDirectMemory()`）及 Netty `PooledByteBufAllocator.DEFAULT.metric().usedDirectMemory()`**、线程栈 RSS、P95/P99 延迟与 ByteBuf 泄漏检测。
+
+</details>
+
+---

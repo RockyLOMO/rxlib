@@ -387,6 +387,10 @@ public class ObjectPoolHardeningTest {
 
     @Test
     void op03AndOp05ConstructorMaintainExecutorRoutesMaintenanceAndRecoversFromSaturation() throws Exception {
+        // Warm up Sys/Tasks before tight saturation timing so JVM cold class-init cannot outlast WheelTimer retries
+        Tasks.timer();
+        Sys.checkAdviceShare(false);
+
         ThreadPool customPool = ThreadPool.fixed("OP05-MAINT", 1, 1);
         CountDownLatch holdStarted = new CountDownLatch(1);
         CountDownLatch releaseHold = new CountDownLatch(1);

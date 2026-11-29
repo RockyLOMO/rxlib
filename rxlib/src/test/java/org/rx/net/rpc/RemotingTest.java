@@ -141,16 +141,11 @@ public class RemotingTest extends AbstractTester {
         }
 
         @Override
-        public TransportClient borrowClient() {
-            return client;
+        public org.rx.core.ObjectPool.Lease<TransportClient> borrowLease() {
+            return org.rx.core.ObjectPool.Lease.unpooled(client, returnCount::incrementAndGet, returnCount::incrementAndGet);
         }
 
         @Override
-        public TransportClient returnClient(TransportClient client) {
-            returnCount.incrementAndGet();
-            return null;
-        }
-
         public void close() {
             client.close();
         }
@@ -226,13 +221,13 @@ public class RemotingTest extends AbstractTester {
         facadeGroup.add(Remoting.createFacade(UserManager.class, RpcClientConfig.statefulMode(endpoint, 0)));
 
         rpcApiEvent(svcImpl, facadeGroup);
-        // 同一组 facade 依赖自动重连；Remoting onReconnected 在 EventLoop 上排队重发在途包 + TcpServer 关服后仍 flush 应答
+        // 同一组 facade 依赖自动重连；Remoting onReconnected 在 EventLoop 上排队重发在途包 + TransportServer 关服后仍 flush 应答
         restartServer(svcImpl, endpoint, startDelay);
         rpcApiEvent(svcImpl, facadeGroup);
     }
 
     /**
-     * 单 facade、同一端口连续重启两次，验证 clientBeans 仍绑定同一 DefaultTcpClient 且 RPC 可恢复。
+     * 单 facade、同一端口连续重启两次，验证 clientBeans 仍绑定同一 TransportClient 且 RPC 可恢复。
      */
     @Test
     @Order(5)

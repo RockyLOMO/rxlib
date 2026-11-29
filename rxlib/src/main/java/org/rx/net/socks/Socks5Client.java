@@ -232,11 +232,15 @@ public class Socks5Client extends Disposable {
     }
 
     public CompletableFuture<Socks5UdpLease> udpAssociateLeaseAsync(InetSocketAddress source) {
-        return udpAssociateLeaseAsync(source, null);
+        return udpAssociateLeaseAsync(source, null, 0L);
     }
 
     public CompletableFuture<Socks5UdpLease> udpAssociateLeaseAsync() {
-        return udpAssociateLeaseAsync(null, null);
+        return udpAssociateLeaseAsync(null, null, 0L);
+    }
+
+    public CompletableFuture<Socks5UdpLease> udpAssociateLeaseAsync(long timeoutMillis) {
+        return udpAssociateLeaseAsync(null, null, timeoutMillis);
     }
 
     /**
@@ -275,18 +279,35 @@ public class Socks5Client extends Disposable {
         checkNotClosed();
         InetSocketAddress srcAddress = udpChannel != null ? (InetSocketAddress) udpChannel.localAddress() : null;
         InetSocketAddress originRemoteAddress = udpChannel != null ? udpChannel.attr(UdpRelayAttributes.ATTR_CLIENT_ORIGIN_ADDR).get() : null;
-        CompletableFuture<Socks5UdpSession> result = new CompletableFuture<>();
-        udpAssociateLeaseAsync(srcAddress, originRemoteAddress).whenComplete((lease, error) -> {
+        CompletableFuture<Socks5UdpLease> leaseFuture = udpAssociateLeaseAsync(srcAddress, originRemoteAddress, 0L);
+        CompletableFuture<Socks5UdpSession> result = new CompletableFuture<Socks5UdpSession>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                boolean cancelled = super.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    leaseFuture.cancel(mayInterruptIfRunning);
+                }
+                return cancelled;
+            }
+        };
+        leaseFuture.whenComplete((lease, error) -> {
             if (error != null) {
                 result.completeExceptionally(error);
+                return;
+            }
+            if (result.isDone()) {
+                lease.close();
                 return;
             }
             try {
                 if (udpChannel != null) {
                     Socks5UdpSession session = new Socks5UdpSession(lease.getTcpControl(), udpChannel, lease.getRelayAddress(), false);
+                    if (!result.complete(session)) {
+                        session.close();
+                        return;
+                    }
                     udpChannel.attr(Socks5UdpSession.ATTR).set(session);
                     lease.getTcpControl().closeFuture().addListener(x -> session.close());
-                    result.complete(session);
                     return;
                 }
 
@@ -298,7 +319,16 @@ public class Socks5Client extends Disposable {
                                 return;
                             }
                             Channel newUdpRelay = f.channel();
+                            if (result.isDone()) {
+                                Sockets.closeOnFlushed(newUdpRelay);
+                                lease.close();
+                                return;
+                            }
                             Socks5UdpSession session = new Socks5UdpSession(lease.getTcpControl(), newUdpRelay, lease.getRelayAddress(), true);
+                            if (!result.complete(session)) {
+                                session.close();
+                                return;
+                            }
                             newUdpRelay.attr(Socks5UdpSession.ATTR).set(session);
                             lease.getTcpControl().closeFuture().addListener(x -> {
                                 if (newUdpRelay.isOpen()) {
@@ -310,7 +340,6 @@ public class Socks5Client extends Disposable {
                                     lease.getTcpControl().close();
                                 }
                             });
-                            result.complete(session);
                         });
             } catch (Throwable t) {
                 lease.close();
@@ -320,10 +349,46 @@ public class Socks5Client extends Disposable {
         return result;
     }
 
-    private CompletableFuture<Socks5UdpLease> udpAssociateLeaseAsync(InetSocketAddress srcAddress, InetSocketAddress originRemoteAddress) {
+    private CompletableFuture<Socks5UdpLease> udpAssociateLeaseAsync(InetSocketAddress srcAddress,
+                                                                     InetSocketAddress originRemoteAddress,
+                                                                     long timeoutMillis) {
         checkNotClosed();
-        CompletableFuture<Socks5UdpLease> result = new CompletableFuture<>();
+        final java.util.concurrent.atomic.AtomicReference<Channel> channelRef = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<ChannelFuture> connectFutureRef = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicBoolean aborted = new java.util.concurrent.atomic.AtomicBoolean();
+
+        final Runnable abortConnect = () -> {
+            if (aborted.compareAndSet(false, true)) {
+                ChannelFuture cf = connectFutureRef.get();
+                if (cf != null) {
+                    cf.cancel(false);
+                    Channel ch = cf.channel();
+                    if (ch != null && ch.isOpen()) {
+                        // Direct close(): ProxyHandler buffers writeAndFlush(EMPTY_BUFFER) during an in-flight handshake.
+                        ch.close();
+                    }
+                }
+                Channel ch = channelRef.get();
+                if (ch != null && ch.isOpen()) {
+                    ch.close();
+                }
+            }
+        };
+
+        final CompletableFuture<Socks5UdpLease> result = new CompletableFuture<Socks5UdpLease>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                boolean cancelled = super.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    abortConnect.run();
+                }
+                return cancelled;
+            }
+        };
         Socks5ClientHandler handler = createHandler(Socks5CommandType.UDP_ASSOCIATE);
+        if (timeoutMillis > 0L) {
+            handler.setConnectTimeoutMillis(timeoutMillis);
+        }
 
         // When a caller-supplied channel is provided, tell the handler the source address
         // (the channel's local address) so the proxy can register the correct client endpoint.
@@ -333,13 +398,29 @@ public class Socks5Client extends Disposable {
 
         // Set callback BEFORE connect() so there is no race with the handshake.
         handler.setHandshakeCallback(() -> {
+            Channel tcpControl = handler.getChannel();
+            if (tcpControl == null) {
+                tcpControl = channelRef.get();
+            }
             try {
-                Channel tcpControl = handler.getChannel();
+                if (aborted.get() || result.isDone()) {
+                    if (tcpControl != null && tcpControl.isOpen()) {
+                        tcpControl.close();
+                    }
+                    return;
+                }
                 InetSocketAddress bindAddr = handler.getBindAddress();
                 InetSocketAddress relayAddr = validateRelayAddress(resolveRelayAddress(bindAddr, tcpControl.remoteAddress()));
                 log.debug("socks5 UDP_ASSOCIATE relay address: {}", relayAddr);
-                result.complete(new Socks5UdpLease(tcpControl, relayAddr));
+                Socks5UdpLease lease = new Socks5UdpLease(tcpControl, relayAddr);
+                // Ownership boundary: if caller already timed out / cancelled, destroy the late lease immediately.
+                if (!result.complete(lease)) {
+                    lease.close();
+                }
             } catch (Throwable t) {
+                if (tcpControl != null && tcpControl.isOpen()) {
+                    tcpControl.close();
+                }
                 result.completeExceptionally(t);
             }
         });
@@ -348,7 +429,14 @@ public class Socks5Client extends Disposable {
         // sendCommand()).  We pass the proxy address as the bootstrap "destination" so
         // ProxyHandler connects to the right server; the destination value is ignored by
         // sendCommand() when commandType == UDP_ASSOCIATE.
-        Sockets.bootstrap(config, proxyServer.getConnectEndpoint(), ch -> {
+        ChannelFuture cf = Sockets.bootstrap(config, proxyServer.getConnectEndpoint(), ch -> {
+            channelRef.set(ch);
+            if (aborted.get() || result.isDone()) {
+                if (ch.isOpen()) {
+                    ch.close();
+                }
+                return;
+            }
             Sockets.addTcpClientHandler(ch, config, proxyServer.getInetEndpoint());
             String trafficUser = proxyServer.getParameters().get(SocksConnectionTagRegistry.PARAM_NAME);
             if (trafficUser != null) {
@@ -367,15 +455,35 @@ public class Socks5Client extends Disposable {
                 });
             }
             ch.pipeline().addLast(handler);
-        })
-                .connect(proxyServer.getConnectEndpoint())
-                .addListener((ChannelFutureListener) f -> {
-                    if (!f.isSuccess()) {
-                        result.completeExceptionally(f.cause());
-                    }
-                });
+        }).connect(proxyServer.getConnectEndpoint());
+        connectFutureRef.set(cf);
+        if (aborted.get() || result.isDone()) {
+            cf.cancel(false);
+            if (cf.channel() != null && cf.channel().isOpen()) {
+                cf.channel().close();
+            }
+        }
+        cf.addListener((ChannelFutureListener) f -> {
+            if (!f.isSuccess()) {
+                if (f.channel() != null && f.channel().isOpen()) {
+                    f.channel().close();
+                }
+                result.completeExceptionally(f.cause());
+            } else if (aborted.get() || result.isDone()) {
+                if (f.channel() != null && f.channel().isOpen()) {
+                    f.channel().close();
+                }
+            }
+        });
         handler.connectFuture().addListener(f -> {
             if (!f.isSuccess()) {
+                Channel ch = handler.getChannel();
+                if (ch == null) {
+                    ch = channelRef.get();
+                }
+                if (ch != null && ch.isOpen()) {
+                    ch.close();
+                }
                 result.completeExceptionally(f.cause());
             }
         });

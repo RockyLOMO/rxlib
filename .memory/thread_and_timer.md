@@ -1374,3 +1374,31 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 </details>
 
 ---
+
+<details>
+<summary><b>[2026-11-29] V4 有界终结器准入保障（R5-05）与 ForkJoinPoolWrapper / 遗留清理</b></summary>
+
+> **设计文档**: `docs/objectpool-netobjectpool-v4-refactor-plan.md`
+> **落盘日期**: 2026-11-29
+> **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`）
+
+### 核心演进
+
+1. **R5-05（有界离线终结器预留准入与关键终结防丢）**：
+   - 在严格保持 `CompletionFinalizerHolder` 固定容量 **`0..2` 懒加载守护线程 / 30s 空闲回收 / `1024` 有界总槽位**（不变式：`queueSize + activePermits <= occupiedSlots <= 1024`，不扩张为第三个业务池）的前提下，新增 `Tasks.FinalizationPermit`（`tryReserveFinalization()` / `dispatch()` / `release()`）、`Tasks.isFinalizerSaturated()` 与 `Tasks.dispatchCriticalFinalization(permit, internalCleanup, userDelivery, context)`。
+   - 新增 `WheelTimer.isTimerThread()`、`ThreadPool.isPoolWorkerThread()` 与只读观测方法（`finalizerOccupiedSlots` / `finalizerActivePermits` / `finalizerQueueSize` / `finalizerPendingRetries` / `finalizerDroppedCount` / `finalizerRetriedCount` / `finalizerExhaustedCount`）；无预留且瞬时队列满时通过 `WheelTimer` 执行有界非阻塞重投退避（`MAX_PENDING_RETRIES = 256`、`MAX_RETRY_ATTEMPTS = 25`），**绝不在 `WheelTimer` 线程执行用户同步回调**。
+   - 全量 5 处关键调用点（`ThreadPool` `SerialChain`、`NtpClient`、`PeerUdpPuncher`、`Remoting.dispatchPublishComputeAsync`、`AbstractTcpReconnectClient` 含 `pendingReconnectPermit` 生命周期管理）统一在接纳期预留许可、饱和时对新请求快速拒绝/降级、立即执行 O(1) 内部清理并消费布尔返回值。
+2. **Phase 6 遗留清理（破坏性变更）**：
+   - 删除 `org.rx.core.ForkJoinPoolWrapper`（迁移 `ThreadPoolTest`、`TestAgent`、`ForkJoinTraceAgentTest` 至 `AsyncTraceAgent.installForkJoin()`）。
+   - 删除 `Constants.ADVICE_SHARE_FORK_JOIN_FUNC_INDEX` 与 `Sys` 冗余 `Function` import；保留 `ADVICE_SHARE_LEN = 2` 与 `ADVICE_SHARE_TIME_INDEX = 0` 以兼容 `NtpClock.TimeAdvice` 固定槽位布局。
+   - 删除包内无效的 `ThreadPool.runSerialAsync(..., boolean reuse)` 重载（公共 `runSerial`/`runSerialAsync` 签名及 5 项便利 API `MultiTaskFuture`/`runAllAsync`/`runAnyAsync`/`newCompletionService`/`computeThreads` 全部保留）。
+
+### JDK 8 实测验证（OpenJDK `1.8.0_504`）
+
+- **三重饱和专项验证**：`FinalizerSaturationV4Test`（Global + Net + Finalizer 2 个 Worker 全阻塞且 1024 队列满，覆盖 SERIAL / NTP / UDP Punch / RPC `COMPUTE_ARGS` / TCP Reconnect）**1/1 通过**（预留任务 100% 清理与终结、新请求快速拒绝、`WheelTimer` 零阻塞、许可归零无泄漏）。
+- **核心与独立 Agent 回归**：Core 14 类 **199/199 通过**，独立 JVM `CompletableFutureTraceAgentTest` **7/7**、`ForkJoinTraceAgentTest` **4/4**，1-vCPU 低堆基线 `finalizerOccupied=0, finalizerDropped=0, finalizerExhausted=0, liveThreads=12`。
+- **核心监控建议**：持续联动观测 `rx.thread_pool.finalizer.*`（`occupiedSlots` / `activePermits` / `pendingRetries` / `dropped` / `exhausted`）、`rx.thread_pool.*`、`rx.wheel_timer.*` 与 **JVM 堆外内存（Direct Memory）及 Netty `PooledByteBufAllocator` 占用**。
+
+</details>
+
+---

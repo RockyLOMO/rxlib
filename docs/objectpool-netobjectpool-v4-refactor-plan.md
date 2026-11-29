@@ -215,21 +215,34 @@ Tasks.java L36–65、L144–173：独立 finalizer 最大 2 daemon、1024 有�
 
 ## 9. 实施顺序
 
-- [ ] Phase 0：全仓库静态引用、实际调用链、初始基准及测试矩阵；外部公共 API/wire 迁移风险记录。
-- [ ] Phase 1：修复 R5-01/02/05 关键资源及终结问题，不等待收口架构完成。
-- [ ] Phase 2：ObjectPool 恢复可选泄漏强制回收，统一销毁/deadline/Config/统计；补 generation 并发与初始化测试。
-- [ ] Phase 3：薄 NetObjectPool 与 RPC/UDP 迁移，去掉重复 Lease/统计/raw 接口；R5-03 有界池管理、R5-04 初始化收口。
-- [ ] Phase 4：TCP WarmPool 最小原型与 A/B；只有正确性/性能/净简化满足才迁移。
-- [ ] Phase 5：Transport Core 旧 TCP 迁移与清理，保留共享配置/重连基类/必要 wire 注册。
-- [ ] Phase 6：ForkJoinPoolWrapper 及其他遗留清理，保留五个便利 API，AsyncTrace JDK8 回归。
-- [ ] Phase 7：完整 JDK8 测试和低资源性能验收，实际验证后更新 docs/reference、.memory ADR；按分支规范再处理 rss-21。
+- [x] Phase 0：全仓库静态引用、实际调用链、初始基准及测试矩阵；外部公共 API/wire 迁移风险记录。
+- [x] Phase 1：修复 R5-01/02/05 关键资源及终结问题，不等待收口架构完成。
+- [x] Phase 2：ObjectPool 恢复可选泄漏强制回收，统一销毁/deadline/Config/统计；补 generation 并发与初始化测试。
+- [x] Phase 3：薄 NetObjectPool 与 RPC/UDP 迁移，去掉重复 Lease/统计/raw 接口；R5-03 有界池管理、R5-04 初始化收口。
+- [x] Phase 4：TCP WarmPool 最小原型与 A/B；实测专用一次性队列快 10.5x 且零 per-key 定时器、零每操作分配，决定保留专用 `TcpWarmPool` 并复用 `NetObjectPool.awaitAsync` / `channelDestroyer`。
+- [x] Phase 5：Transport Core 旧 TCP/KCP 迁移与清理（删除 7 个旧类），保留共享配置/重连基类/Fury 3001-3002 注册，重写 `TcpTransportTest` 并修复 `TransportClient.onReconnected`。
+- [x] Phase 6：ForkJoinPoolWrapper、旧 ForkJoin 共享索引常量及 `runSerialAsync` 无用 `reuse` 参数清理，保留五个便利 API，AsyncTrace JDK8 回归通过。
+- [x] Phase 7：完整 JDK8 编译测试、基准对比与 1 vCPU 低堆验收完成，已更新 `docs/reference/*` 与 `.memory/*` ADR；保持在 `master`，未改动 `rss-21`。
 
 每阶段小提交，优先删除已被替代的实现，而非新增多套状态机；若共用能力使代码更复杂、低资源开销更大，保留有明确语义差异的专用模块并说明理由。
 
-## 10. 验收与本次 Review 边界
+## 10. 验收与实测记录（2026-11-29，JDK `1.8.0_504`）
 
-实际 JDK8 编译测试需显式 -DskipTests=false -Dmaven.test.skip=false。核心 ObjectPoolHardeningTest、ObjectPoolRecycleOwnershipTest、ThreadPoolTest、AdaptiveThreadPoolV2Test、ThreadPoolRejectHandlerTest、ThreadPoolWheelTimerRegressionTest、AsyncTraceTest、CompletableFutureTraceAgentTest、ForkJoinTraceAgentTest（Agent 独立 JVM）。网络 RpcLeaseAbaAndDualSaturationTest、SocksUdpLeasePoolAbaTest、SOCKS UDP 超时迟到/route churn、TCP WarmPool connect/handshake/close、Transport Core/旧 TCP 迁移矩阵。
+### 10.1 编译与测试矩阵（全部显式 `-DskipTests=false -Dmaven.test.skip=false`）
+- **编译**：`rxlib`（486 主源 + 200 测试源）+ `rxlib-x`（35 主源）`test-compile` 全部 `BUILD SUCCESS`。
+- **Core / Pool / ThreadPool / AsyncTrace（14 类，非 Agent JVM）**：**199/199 通过**（0 failed, 0 errors, 0 skipped）。
+- **独立 Agent JVM**：`CompletableFutureTraceAgentTest` **7/7**、`ForkJoinTraceAgentTest` **4/4**。
+- **Network / Transport / RPC / SOCKS / Nameserver / DNS（19 类）**：全部通过（含 `TcpTransportTest` 8、`TransportCoreTest` 10、`TransportCoreCarrierTest` 8、`RemotingTest` 22、`RemotingTransportConfigTest` 4、`FuryRemotingCodecTest` 6、`RpcLeaseAbaAndDualSaturationTest` 3、`FinalizerSaturationV4Test` 1、`NetObjectPoolAndSocksV4Test` 5、`SocksUdpLeasePoolAbaTest` 2、`RssLightweightAndRpcOptimizationTest` 9、`Socks5SessionPoolTest` 6、`Socks5ClientIntegrationTest` 10、`SocksProxyServerIntegrationTest` 39（2 pre-existing skipped）、`RrpRawRelayTest` 5、`RendezvousAndPathSelectorTest` 11、`NameserverImplTest` 19、`DnsServerIntegrationTest` 10、`DnsTcpPortMuxHandlerTest` 4）。
 
-对比基准 5703699：borrow/recycle/Lease 吞吐、分配 bytes/op、容量/借用/销毁计数、池 key/timer 数、真实连接数与 in-flight、CPU/RSS/GC、网络吞吐和 P95/P99、拒绝与 finalizer overflow、timer/EventLoop 延迟、ByteBuf 泄漏。单核 768 MiB 整机实测必做；NetObjectPool 不额外增加线程池、热路径重复包装/计数或每次借用 timer。所有性能阈值以实际基准确认。
+### 10.2 对比基准 `5703699` 与低资源验收
+| 指标 | 基线 `5703699` (`-Xms128m -Xmx256m`) | V4 实测 (`-Xms128m -Xmx256m`) | 1 vCPU 低堆 (`-XX:ActiveProcessorCount=1 -Xms64m -Xmx192m`) |
+|---|---|---|---|
+| `ObjectPool raw` | `2.43M ops/s`, `411.5 ns/op`, `24.0 B/op` | **`2.54M ops/s`, `393.5 ns/op`, `0.0 B/op`** | — |
+| `ObjectPool / NetObjectPool lease` | `2.34M ops/s`, `427.5 ns/op`, `80.0 B/op` | **`2.60M ops/s`, `384.9 ns/op`, `19.3 B/op`** | **`2.14M ops/s`, `466.8 ns/op`, `25.5 B/op`** |
+| `TransportCore TCP` (264B echo) | `7,498 req/s`, P50=`119.8us`, P95=`216.1us`, P99=`296.1us`, direct=`12,582,912 B` | **`6,888 req/s`, P50=`135.0us`, P95=`218.2us`, P99=`298.8us`, direct=`12,582,912 B`** | **`5,795 req/s`, P50=`162.1us`, P95=`244.7us`, P99=`303.1us`, udpPort=0, direct=`8,388,608 B`** |
+| Phase 4 WarmPool A/B (64 keys) | — | **Dedicated**: `20.44M ops/s`, `48.9 ns/op`, `0.0 B/op`, `104,864 B` (0 timers) vs **ObjectPool**: `1.95M ops/s`, `512.6 ns/op`, `224.0 B/op`, `135,160 B` (64 timers) | — |
+| 1-vCPU 运行态 | — | — | `heapUsed=12.8 MiB`, `heapCommitted=61.9 MiB`, `gcDelta=12 (67 ms)`, `liveThreads=12`, `globalPool=1`, `netPool=1`, `finalizerDropped=0` |
 
-本次仅静态 Review 与计划整理，未独立执行 JDK8 编译、测试或 Benchmark，外部调用方未完整核实。具体 NetObjectPool 继承/组合、tryTake、共享预算和旧 TCP 删除范围为待验证设计，不能把计划视为已实施事实。
+### 10.3 破坏性变更与未核实边界
+- 已移除公共类/方法：`org.rx.net.transport.{TcpClient, DefaultTcpClient, TcpServer, TcpServerEventArgs, TcpChannelCodec, KcpClient, KcpClientConfig}`、`TcpClientConfig`/`TcpServerConfig.codec`、`org.rx.core.ForkJoinPoolWrapper`、`org.rx.net.rpc.NonTransportClientPool`、`RpcTransportClientPool.{ClientLease, borrowClient, returnClient}` 及 `Socks5UpstreamPoolManager.UdpLeasePool.{BorrowedLease, borrowedLeases, borrow, recycle, discard}`。
+- 仓外外部消费者调用及旧 TCP wire 互通需求不在本仓静态扫描覆盖范围内，升级前须协同确认；真实生产 1 vCPU / 768 MiB RSS Server 整机长稳压测待独立部署环境验收。

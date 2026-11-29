@@ -5,10 +5,16 @@
 ## 核心类介绍
 
 - **`Sockets`**:
-  底层 Socket 操作和网络参数提取的核心工具类。提供了端口检查、IP 解析、Netty `EventLoopGroup` 分配、快速获取本地/远程地址等静态工具方法。
+  底层 Socket 操作和网络参数提取的核心工具类。提供了端口检查、IP 解析、Netty `EventLoopGroup` 分配、`isEventLoopThread()` 线程守卫、快速获取本地/远程地址以及全局 `Sockets.scheduler()` 网络业务池入口等静态工具方法。
+
+- **`NetObjectPool<T>`**:
+  位于 `org.rx.net` 的薄网络对象池层（V4 新增），以组合方式委托给核心零网络依赖的 `org.rx.core.ObjectPool<T>`：
+  - 默认以 `Sockets.scheduler()` 作为维护执行器，不新增额外业务线程池，不复制状态机与重复包装 `Lease`。
+  - 提供 `AsyncResourceOp<T>`、`asyncFactory(...)` 与 `awaitAsync(...)` 异步建连桥接：强制单一单调纳秒截止时间（`ObjectPool.resolveBorrowTimeout` + 跨 `op.start()` 与 `future.get()` 统一扣减）、在 `WheelTimer` 与 Netty `EventLoop` 线程上立即抛 `IllegalStateException` 禁止同步阻塞、对池工作线程包裹 `ThreadPool.beforeManagedBlock` 防死锁，并在超时/取消/中断/迟到成功时原子中止并销毁底层连接（提供 `channelDestroyer()`）。
+  - 服务于 `RpcTransportClientPoolImpl`、`Socks5UpstreamPoolManager.UdpLeasePool` 及 `TcpWarmPool` 的异步建连助手。
 
 - **`TransportFlags`**:
-  传输特征位：压缩、对称加密、HTTP 伪装、TLS、RSS 认证 TLS、RSS PSK AES、GFW。TCP/UDP 混合传输不在这个枚举里，由 `org.rx.net.transport.hybrid` 单独实现。
+  传输特征位：压缩、对称加密、HTTP 伪装、TLS、RSS 认证 TLS、RSS PSK AES、GFW。可靠字节流混合传输由 `org.rx.net.transport.core` 统一实现。
 
 - **`TcpBackpressureHandler`**:
    TCP relay 管道中的背压控制器，通过监听 outbound 通道的 `channelWritabilityChanged` 事件，在写水位（Write Buffer Watermark）过高时自动挂起 inbound 读取操作，防止 OOM。这是高性能模式下内存泄漏防护的关键。

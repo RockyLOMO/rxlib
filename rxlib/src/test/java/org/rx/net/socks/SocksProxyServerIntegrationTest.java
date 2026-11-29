@@ -2759,11 +2759,11 @@ class SocksProxyServerIntegrationTest {
             if (pool == null) {
                 return false;
             }
-            Socks5Client.Socks5UdpLease lease = pool.borrow();
+            org.rx.core.ObjectPool.Lease<Socks5Client.Socks5UdpLease> lease = pool.borrowLease();
             if (lease == null) {
                 return false;
             }
-            pool.recycle(lease);
+            lease.recycle();
             return true;
         }, 5000, "udp lease should be recycled back into pool");
     }

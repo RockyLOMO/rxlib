@@ -74,6 +74,8 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     private volatile DefaultTransportSession session;
     private volatile CompletableFuture<TransportSession> handshakePromise;
     private volatile InetSocketAddress connectingEp;
+    private volatile boolean currentAttemptReconnect;
+    private volatile boolean hasEstablishedSession;
     private volatile SocketAddress localCarrierTarget;
     private volatile BiConsumer<TransportSession, ByteBuf> receiveHandler;
 
@@ -326,6 +328,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
 
     @Override
     protected SocketAddress resolveConnectEndpoint(boolean reconnect) {
+        currentAttemptReconnect = reconnect;
         if (localCarrierTarget != null) {
             return localCarrierTarget;
         }
@@ -541,7 +544,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                 p.addLast("coreZipEncoder", ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, negotiatedCompLevel));
             }
 
-            boolean wasReconnect = session != null || connectingEp != null;
+            boolean wasReconnect = currentAttemptReconnect || hasEstablishedSession;
+            hasEstablishedSession = true;
+            currentAttemptReconnect = false;
             DefaultTransportSession created = new DefaultTransportSession(ack.sessionId, localPeerId,
                     ack.peerId, ch, config.getMaxFrameBytes(), adaptive || deferredAdaptive, adaptiveHandler,
                     adaptiveKey, useAead, useCompress, egressCodec);

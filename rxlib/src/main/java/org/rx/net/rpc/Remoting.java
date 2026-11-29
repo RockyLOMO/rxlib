@@ -17,6 +17,7 @@ import org.rx.bean.DynamicProxyBean;
 import org.rx.core.EventArgs;
 import org.rx.core.EventPublisher;
 import org.rx.core.Linq;
+import org.rx.core.ObjectPool;
 import org.rx.core.Reflects;
 import org.rx.core.ResetEventWait;
 import org.rx.core.RunFlag;
@@ -233,7 +234,16 @@ public final class Remoting {
             }
         });
 
+        if (Tasks.isFinalizerSaturated()) {
+            eventBean.contextMap.remove(computePack.computeId, publishContext);
+            log.warn("serverSide event {} {} -> COMPUTE_ARGS skipped due to saturated completion finalizer",
+                    p.eventName, session.remoteEndpoint());
+            publishContext.computedPromise.trySuccess(publishContext.computedArgs);
+            return;
+        }
+
         long timeoutMillis = server.getConfig().getTcpServerConfig().getConnectTimeoutMillis();
+        final Tasks.FinalizationPermit permit = Tasks.tryReserveFinalization();
         final Runnable completeComputeTimeout = () -> {
             if (!publishContext.computedPromise.isDone()) {
                 log.warn("serverSide event {} {} -> COMPUTE_ARGS TIMEOUT", p.eventName,
@@ -242,13 +252,28 @@ public final class Remoting {
             }
         };
         final org.rx.core.TimeoutFuture<?> computeTimeoutFuture = Sockets.setPriorityTimeout(
-                completeComputeTimeout::run, timeoutMillis, null, null, err -> {
-                    eventBean.contextMap.remove(computePack.computeId, publishContext);
-                    if (!Tasks.dispatchFinalization(completeComputeTimeout)) {
-                        log.warn("serverSide event {} COMPUTE_ARGS timeout finalization dropped: {}", p.eventName, err.toString());
+                () -> {
+                    if (permit != null) {
+                        permit.release();
+                    }
+                    completeComputeTimeout.run();
+                }, timeoutMillis, null, null, err -> {
+                    boolean handedOff = Tasks.dispatchCriticalFinalization(
+                            permit,
+                            () -> eventBean.contextMap.remove(computePack.computeId, publishContext),
+                            completeComputeTimeout,
+                            "rpc-compute-timeout:" + p.eventName);
+                    if (!handedOff) {
+                        log.error("serverSide event {} COMPUTE_ARGS timeout finalization exhausted (context cleaned): {}",
+                                p.eventName, err.toString());
                     }
                 });
-        publishContext.computedPromise.addListener(future -> computeTimeoutFuture.cancel(false));
+        publishContext.computedPromise.addListener(future -> {
+            computeTimeoutFuture.cancel(false);
+            if (permit != null) {
+                permit.release();
+            }
+        });
 
         try {
             sendEncoded(publishContext.computingSession, bean.codec, computePack);
@@ -357,8 +382,8 @@ public final class Remoting {
             }
             RpcTransportClientPool pool = resolveClientPool(config);
 
-            RpcTransportClientPool.ClientLease clientLease = borrowFacadeClientLease(ref, p.getProxyObject(), pool);
-            TransportClient client = clientLease.client();
+            ObjectPool.Lease<TransportClient> clientLease = borrowFacadeClientLease(ref, p.getProxyObject(), pool);
+            TransportClient client = clientLease.get();
             TransportSession session = currentSession(client);
 
             MethodMessage methodMessage = as(pack, MethodMessage.class);
@@ -412,7 +437,7 @@ public final class Remoting {
                     removeWaitBean(client, requestId);
                 }
                 if (releaseClient(client) && (!config.isUsePool() || !hasPendingWaitBeans(client))) {
-                    recycleClientLease(pool, ref.sync, clientLease, discardOnReturn);
+                    releaseClientLease(clientLease, discardOnReturn);
                 }
             }
             return clientBean.pack != null ? clientBean.pack.returnValue : null;
@@ -470,14 +495,14 @@ public final class Remoting {
         }
 
         RpcTransportClientPool pool = resolveClientPool(ref.config);
-        RpcTransportClientPool.ClientLease clientLease = null;
+        ObjectPool.Lease<TransportClient> clientLease = null;
         TransportClient client = null;
         ClientBean clientBean = new ClientBean();
         clientBean.pack = new MethodMessage(generator.increment(), M_PING, null, ThreadPool.traceId());
         int requestId = clientBean.pack.id;
         try {
             clientLease = borrowFacadeClientLease(ref, facade, pool);
-            client = clientLease.client();
+            client = clientLease.get();
             TransportSession session = currentSession(client);
             getClientBeans(client).put(requestId, clientBean);
             clientBean.sent = true;
@@ -495,18 +520,18 @@ public final class Remoting {
             if (client != null) {
                 removeWaitBean(client, requestId);
                 if (releaseClient(client) && (!ref.config.isUsePool() || !hasPendingWaitBeans(client))) {
-                    recycleClientLease(pool, ref.sync, clientLease, false);
+                    releaseClientLease(clientLease, false);
                 }
             }
         }
     }
 
     private static RpcTransportClientPool resolveClientPool(RpcClientConfig<?> config) {
+        if (!config.isUsePool()) {
+            return null;
+        }
         return clientPools.computeIfAbsent(config, k -> {
             log.info("RpcTransportClientPool {}", toJsonString(k));
-            if (!config.isUsePool()) {
-                return new NonTransportClientPool(config.getTransportConfig(), config.getLocalAddress());
-            }
             return new RpcTransportClientPoolImpl(config);
         });
     }
@@ -548,10 +573,10 @@ public final class Remoting {
                 || System.currentTimeMillis() - lastHeartbeatMillis <= heartbeatTimeoutSeconds * 2000L;
     }
 
-    private static RpcTransportClientPool.ClientLease borrowFacadeClientLease(ClientRef ref, Object proxyObject, RpcTransportClientPool pool) {
+    private static ObjectPool.Lease<TransportClient> borrowFacadeClientLease(ClientRef ref, Object proxyObject, RpcTransportClientPool pool) {
         if (ref.config.isUsePool()) {
-            RpcTransportClientPool.ClientLease lease = pool.borrowLease();
-            TransportClient client = lease.client();
+            ObjectPool.Lease<TransportClient> lease = pool.borrowLease();
+            TransportClient client = lease.get();
             try {
                 init(client, proxyObject, ref);
                 retainClient(client);
@@ -564,8 +589,8 @@ public final class Remoting {
         }
 
         if (ref.sync.v == null) {
-            TransportClient candidate = pool.borrowClient();
-            boolean returnCandidate = false;
+            TransportClient candidate = RpcTransportClientPoolImpl.createSharedClient(ref.config);
+            boolean closeCandidate = false;
             boolean assignedCandidate = false;
             boolean initOk = false;
             try {
@@ -576,7 +601,7 @@ public final class Remoting {
                         init(candidate, proxyObject, ref);
                         initOk = true;
                     } else {
-                        returnCandidate = true;
+                        closeCandidate = true;
                     }
                 }
             } catch (Throwable e) {
@@ -587,40 +612,24 @@ public final class Remoting {
                         }
                     }
                     clearClient(candidate);
-                    pool.returnClient(candidate);
+                    candidate.close();
+                } else if (!assignedCandidate) {
+                    candidate.close();
                 }
                 throw InvalidException.sneaky(e);
             }
-            if (returnCandidate) {
-                pool.returnClient(candidate);
+            if (closeCandidate) {
+                // Losing candidate in concurrent first-call race: close explicitly so the socket never leaks.
+                candidate.close();
             }
         }
 
         synchronized (ref.sync) {
             final TransportClient client = ref.sync.v;
             retainClient(client);
-            return new RpcTransportClientPool.ClientLease() {
-                @Override
-                public TransportClient client() {
-                    return client;
-                }
-
-                @Override
-                public void recycle() {
-                    synchronized (ref.sync) {
-                        if (ref.sync.v == client) {
-                            ref.sync.v = pool.returnClient(client);
-                            return;
-                        }
-                    }
-                    pool.returnClient(client);
-                }
-
-                @Override
-                public void discard() {
-                    recycle();
-                }
-            };
+            // Shared stateful facade owns the connection until closeFacade() / non-reconnect disconnect;
+            // per-request release must NOT close the shared connection.
+            return ObjectPool.Lease.unpooled(client, null, null);
         }
     }
 
@@ -850,8 +859,7 @@ public final class Remoting {
         return true;
     }
 
-    private static void recycleClientLease(RpcTransportClientPool pool, $<TransportClient> sync,
-                                           RpcTransportClientPool.ClientLease lease, boolean discard) {
+    private static void releaseClientLease(ObjectPool.Lease<TransportClient> lease, boolean discard) {
         if (lease == null) {
             return;
         }

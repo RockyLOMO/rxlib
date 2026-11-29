@@ -75,6 +75,10 @@ public class ThreadPool extends ThreadPoolExecutor {
         return (int) Math.max(Constants.CPU_THREADS, raw);
     }
 
+    public static boolean isPoolWorkerThread() {
+        return Thread.currentThread() instanceof PoolWorkerThread;
+    }
+
     static final class PoolWorkerThread extends FastThreadLocalThread {
         static final int STATE_ALLOCATED = 0;
         static final int STATE_STARTING = 1;
@@ -1442,9 +1446,18 @@ public class ThreadPool extends ThreadPoolExecutor {
         volatile boolean hasCancelledNodes;
         volatile SerialRunnable<?> retryingRunnable;
         volatile TimeoutFuture<?> retryTimeout;
+        volatile Tasks.FinalizationPermit finalizationPermit;
 
         SerialChain(Object taskId) {
             this.taskId = taskId;
+        }
+
+        void releasePermit() {
+            Tasks.FinalizationPermit p = finalizationPermit;
+            if (p != null) {
+                finalizationPermit = null;
+                p.release();
+            }
         }
     }
 
@@ -2563,7 +2576,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     public Future<Void> run(Action task, Object taskId, FlagsEnum<RunFlag> flags) {
         Task<Void> t = Task.adapt(task, flags, taskId);
         if (t.flags.has(RunFlag.SERIAL) && t.id != null) {
-            return runSerialAsync(t, t.id, t.flags, false);
+            return runSerialAsync(t, t.id, t.flags);
         }
         return submit((Callable<Void>) t);
     }
@@ -2576,7 +2589,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
         Task<?> task = peekTask(command);
         if (task != null && task.flags.has(RunFlag.SERIAL) && task.id != null) {
-            runSerialAsync((Task<Object>) task, task.id, task.flags, false);
+            runSerialAsync((Task<Object>) task, task.id, task.flags);
             return;
         }
         executeInternal(Task.adapt(command, null, null));
@@ -2589,7 +2602,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     public <T> Future<T> run(Func<T> task, Object taskId, FlagsEnum<RunFlag> flags) {
         Task<T> t = Task.adapt(task, flags, taskId);
         if (t.flags.has(RunFlag.SERIAL) && t.id != null) {
-            return runSerialAsync(t, t.id, t.flags, false);
+            return runSerialAsync(t, t.id, t.flags);
         }
         return submit((Callable<T>) t);
     }
@@ -2624,7 +2637,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     public CompletableFuture<Void> runAsync(Action task, Object taskId, FlagsEnum<RunFlag> flags) {
         Task<Void> t = Task.adapt(task, flags, taskId);
         if (t.flags.has(RunFlag.SERIAL) && t.id != null) {
-            return runSerialAsync(t, t.id, t.flags, false);
+            return runSerialAsync(t, t.id, t.flags);
         }
         return submitAsyncTask(t);
     }
@@ -2636,7 +2649,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     public <T> CompletableFuture<T> runAsync(Func<T> task, Object taskId, FlagsEnum<RunFlag> flags) {
         Task<T> t = Task.adapt(task, flags, taskId);
         if (t.flags.has(RunFlag.SERIAL) && t.id != null) {
-            return runSerialAsync(t, t.id, t.flags, false);
+            return runSerialAsync(t, t.id, t.flags);
         }
         return submitAsyncTask(t);
     }
@@ -2740,25 +2753,27 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     public <T> Future<T> runSerial(Func<T> task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return runSerialAsync(task, taskId, flags, true);
+        return runSerialAsync(task, taskId, flags);
     }
 
     public <T> CompletableFuture<T> runSerialAsync(Func<T> task, Object taskId) {
         return runSerialAsync(task, taskId, null);
     }
 
-    public <T> CompletableFuture<T> runSerialAsync(Func<T> task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return runSerialAsync(task, taskId, flags, false);
+    public <T> CompletableFuture<T> runSerialAsync(@NonNull Func<T> task, @NonNull Object taskId, FlagsEnum<RunFlag> flags) {
+        return runSerialAsync(Task.adapt(task, flags, taskId), taskId, flags);
     }
 
-    <T> CompletableFuture<T> runSerialAsync(@NonNull Func<T> task, @NonNull Object taskId, FlagsEnum<RunFlag> flags, boolean reuse) {
-        return runSerialAsync(Task.adapt(task, flags, taskId), taskId, flags, reuse);
-    }
-
-    <T> CompletableFuture<T> runSerialAsync(@NonNull Task<T> t, @NonNull Object taskId, FlagsEnum<RunFlag> flags, boolean reuse) {
+    <T> CompletableFuture<T> runSerialAsync(@NonNull Task<T> t, @NonNull Object taskId, FlagsEnum<RunFlag> flags) {
         if (isShutdown()) {
             RejectedExecutionException ex = new RejectedExecutionException("ThreadPool " + poolName + " is shutdown");
             taskRejectedCount.increment();
+            throw ex;
+        }
+        if (Tasks.isFinalizerSaturated() && getQueue().remainingCapacity() == 0) {
+            RejectedExecutionException ex = new RejectedExecutionException(
+                    "ThreadPool " + poolName + " and completion finalizer are saturated");
+            serialRejectedCount.increment();
             throw ex;
         }
         int maxCap = serialQueueCapacity();
@@ -2774,13 +2789,18 @@ public class ThreadPool extends ThreadPoolExecutor {
             }
             if (chain == null) {
                 chain = new SerialChain(taskId);
+                chain.finalizationPermit = Tasks.tryReserveFinalization();
             } else if (chain.hasCancelledNodes && chain.pendingCount >= maxCap) {
                 // Only scan cancelled nodes under capacity pressure (avoids O(N^2) scans on long chains)
                 purgeCancelledQueuedNodes(chain);
             }
             if (chain.pendingCount >= maxCap) {
                 rejectedCap[0] = true;
-                return chain.running || !chain.queue.isEmpty() ? chain : null;
+                if (!chain.running && chain.queue.isEmpty()) {
+                    chain.releasePermit();
+                    return null;
+                }
+                return chain;
             }
             node.chain = chain;
             chain.pendingCount++;
@@ -2862,7 +2882,11 @@ public class ThreadPool extends ThreadPoolExecutor {
 
                 chain.running = false;
                 chain.hasCancelledNodes = false;
-                return chain.pendingCount <= 0 ? null : chain;
+                if (chain.pendingCount <= 0) {
+                    chain.releasePermit();
+                    return null;
+                }
+                return chain;
             });
 
             SerialRunnable<?> next = nextHolder[0];
@@ -2932,7 +2956,7 @@ public class ThreadPool extends ThreadPoolExecutor {
                 if (next.isCancelledBeforeStart()) {
                     next.node.markCancelledIfQueued();
                     clearRetryingRunnable(chain, next);
-                    dispatchSerialControlOffTimer(next::advanceOnce);
+                    dispatchSerialControlOffTimer(chain, next::advanceOnce);
                     return;
                 }
                 if (isShutdown()) {
@@ -2975,7 +2999,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
     }
 
-    private void dispatchSerialControlOffTimer(Runnable action) {
+    private void dispatchSerialControlOffTimer(SerialChain chain, Runnable action) {
         if (!isShutdown() && tryExecute(action)) {
             return;
         }
@@ -2983,17 +3007,37 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (fallback != null && fallback.tryExecute(action)) {
             return;
         }
-        Tasks.dispatchFinalization(action);
+        Tasks.FinalizationPermit permit = chain != null ? chain.finalizationPermit : null;
+        if (permit != null && chain != null) {
+            chain.finalizationPermit = null;
+        }
+        boolean handedOff = Tasks.dispatchCriticalFinalization(permit, null, action, "serial-control:" + poolName);
+        if (!handedOff) {
+            log.error("Serial control handoff exhausted on pool {}", poolName);
+        }
     }
 
     private void failSerialContinuationOffTimer(SerialRunnable<?> next, RejectedExecutionException ex) {
         // NEVER invoke user CompletableFuture continuations or bulk chain drains on WheelTimer thread.
+        SerialChain chain = next.node.chain;
+        Runnable internalCleanup = () -> {
+            next.node.task = null;
+            next.node.state.compareAndSet(SerialNode.QUEUED, SerialNode.CANCELLED);
+        };
         Runnable action = () -> next.failAndAdvance(ex);
         ThreadPool fallback = this != Tasks.pool() ? Tasks.pool() : null;
         if (fallback != null && fallback.tryExecute(action)) {
             return;
         }
-        Tasks.dispatchFinalization(action);
+        Tasks.FinalizationPermit permit = chain != null ? chain.finalizationPermit : null;
+        if (permit != null && chain != null) {
+            chain.finalizationPermit = null;
+        }
+        boolean handedOff = Tasks.dispatchCriticalFinalization(permit, internalCleanup, action,
+                "serial-fail:" + poolName + ":" + next.node.taskId);
+        if (!handedOff) {
+            log.error("Serial continuation failure finalization exhausted on pool {} for taskId={}", poolName, next.node.taskId);
+        }
     }
 
     private void completeSerialFailureOffThread(SerialNode<?> node, RejectedExecutionException ex) {
@@ -3002,10 +3046,14 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (fallback != null && fallback.tryExecute(action)) {
             return;
         }
-        if (Tasks.dispatchFinalization(action)) {
+        if (Tasks.dispatchCriticalFinalization(null, null, action, "serial-node-fail:" + poolName)) {
             return;
         }
-        node.userFuture.completeExceptionally(ex);
+        if (!WheelTimer.isTimerThread()) {
+            node.userFuture.completeExceptionally(ex);
+        } else {
+            log.error("Serial node failure completion exhausted on timer thread for pool {} taskId={}", poolName, node.taskId);
+        }
     }
     // endregion
 
@@ -3302,7 +3350,11 @@ public class ThreadPool extends ThreadPoolExecutor {
                         }
                     }
                 }
-                return (!chain.running && chain.queue.isEmpty() && chain.pendingCount <= 0) ? null : chain;
+                if (!chain.running && chain.queue.isEmpty() && chain.pendingCount <= 0) {
+                    chain.releasePermit();
+                    return null;
+                }
+                return chain;
             });
             if (retryTimeoutHolder[0] != null) {
                 retryTimeoutHolder[0].cancel(false);

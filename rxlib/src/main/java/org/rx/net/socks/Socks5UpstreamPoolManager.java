@@ -13,6 +13,7 @@ import org.rx.core.Tasks;
 import org.rx.core.cache.MemoryCache;
 import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.AuthenticEndpoint;
+import org.rx.net.NetObjectPool;
 import org.rx.net.Sockets;
 import org.rx.net.support.UpstreamSupport;
 import org.rx.net.socks.Socks5Client.Socks5UdpLease;
@@ -40,6 +41,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Socks5UpstreamPoolManager extends Disposable {
     public static final Socks5UpstreamPoolManager INSTANCE = new Socks5UpstreamPoolManager();
     public static final int DEFAULT_MAX_TCP_POOLS = 64;
+    public static final int DEFAULT_MAX_UDP_POOLS = 64;
     public static final int DEFAULT_MAX_TOTAL_WARM_CHANNELS = 64;
     public static final int DEFAULT_MAX_IN_FLIGHT_CREATES = 8;
 
@@ -63,12 +65,14 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         final AuthenticEndpoint serverEndpoint;
         final InetSocketAddress adaptiveUdpClient;
         final UpstreamSupport upstreamSupport;
+        final Object queueLock = new Object();
         final ConcurrentLinkedDeque<Channel> readyChannels = new ConcurrentLinkedDeque<>();
         final AtomicInteger createFailures = new AtomicInteger();
         final AtomicBoolean refilling = new AtomicBoolean();
         final AtomicLong hits = new AtomicLong();
         final AtomicLong misses = new AtomicLong();
         final AtomicLong unusedExpired = new AtomicLong();
+        boolean queueClosed;
         volatile long lastBorrowAtMillis;
         volatile long nextRefillAt;
 
@@ -87,7 +91,20 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         Channel borrow() {
             lastBorrowAtMillis = System.currentTimeMillis();
             for (; ; ) {
-                Channel channel = readyChannels.pollFirst();
+                Channel channel;
+                int remainingReady;
+                synchronized (queueLock) {
+                    if (queueClosed) {
+                        channel = null;
+                        remainingReady = 0;
+                    } else {
+                        channel = readyChannels.pollFirst();
+                        if (channel != null) {
+                            owner.releaseWarmChannelSlot();
+                        }
+                        remainingReady = readyChannels.size();
+                    }
+                }
                 if (channel == null) {
                     misses.incrementAndGet();
                     owner.totalMisses.incrementAndGet();
@@ -97,7 +114,6 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                     scheduleDemandRefill();
                     return null;
                 }
-                owner.totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
                 Socks5WarmupHandler handler = channel.pipeline().get(Socks5WarmupHandler.class);
                 if (handler == null || !channel.isActive()) {
                     retire(channel, "inactive", false);
@@ -113,7 +129,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                 if (DiagnosticMetrics.isEnabled()) {
                     DiagnosticMetrics.record("socks.tcp.warm.hit.count", 1D, "key=" + key);
                 }
-                if (readyChannels.size() < targetSize(System.currentTimeMillis())) {
+                if (remainingReady < targetSize(System.currentTimeMillis())) {
                     scheduleDemandRefill();
                 }
                 return channel;
@@ -149,10 +165,9 @@ public final class Socks5UpstreamPoolManager extends Disposable {
             pruneStale(nowMillis);
             int target = targetSize(nowMillis);
             if (target == 0) {
-                // Drain surplus ready channels once the pool goes idle.
-                Channel surplus;
-                while ((surplus = readyChannels.pollFirst()) != null) {
-                    owner.totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                // Drain surplus ready channels atomically under queueLock once the pool goes idle.
+                java.util.List<Channel> drained = drainReadyChannels(false);
+                for (Channel surplus : drained) {
                     retire(surplus, "idle-shrink", true);
                 }
                 return;
@@ -165,15 +180,59 @@ public final class Socks5UpstreamPoolManager extends Disposable {
 
         private void pruneStale(long nowMillis) {
             long maxIdle = Math.max(1000L, config.getTcpWarmPoolMaxIdleMillis());
-            for (Channel ch : readyChannels) {
-                Socks5WarmupHandler h = ch.pipeline().get(Socks5WarmupHandler.class);
-                boolean inactive = h == null || !ch.isActive();
-                boolean expired = !inactive && (nowMillis - h.getReadyAtMillis() >= maxIdle);
-                if ((inactive || expired) && readyChannels.remove(ch)) {
-                    owner.totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
-                    retire(ch, inactive ? "inactive" : "stale-age", expired);
+            java.util.List<Channel> inactiveList = null;
+            java.util.List<Channel> expiredList = null;
+            synchronized (queueLock) {
+                if (queueClosed || readyChannels.isEmpty()) {
+                    return;
+                }
+                for (java.util.Iterator<Channel> it = readyChannels.iterator(); it.hasNext(); ) {
+                    Channel ch = it.next();
+                    Socks5WarmupHandler h = ch.pipeline().get(Socks5WarmupHandler.class);
+                    boolean inactive = h == null || !ch.isActive();
+                    boolean expired = !inactive && (nowMillis - h.getReadyAtMillis() >= maxIdle);
+                    if (inactive || expired) {
+                        it.remove();
+                        owner.releaseWarmChannelSlot();
+                        if (inactive) {
+                            if (inactiveList == null) {
+                                inactiveList = new java.util.ArrayList<>();
+                            }
+                            inactiveList.add(ch);
+                        } else {
+                            if (expiredList == null) {
+                                expiredList = new java.util.ArrayList<>();
+                            }
+                            expiredList.add(ch);
+                        }
+                    }
                 }
             }
+            if (inactiveList != null) {
+                for (Channel ch : inactiveList) {
+                    retire(ch, "inactive", false);
+                }
+            }
+            if (expiredList != null) {
+                for (Channel ch : expiredList) {
+                    retire(ch, "stale-age", true);
+                }
+            }
+        }
+
+        private java.util.List<Channel> drainReadyChannels(boolean markClosed) {
+            java.util.List<Channel> drained = new java.util.ArrayList<>();
+            synchronized (queueLock) {
+                if (markClosed) {
+                    queueClosed = true;
+                }
+                Channel ch;
+                while ((ch = readyChannels.pollFirst()) != null) {
+                    owner.releaseWarmChannelSlot();
+                    drained.add(ch);
+                }
+            }
+            return drained;
         }
 
         private void scheduleDemandRefill() {
@@ -210,7 +269,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                     break;
                 }
                 if (!tryReserve(owner.inFlightCreates, owner.maxInFlightCreates)) {
-                    owner.totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                    owner.releaseWarmChannelSlot();
                     break;
                 }
                 Channel channel = null;
@@ -220,7 +279,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                     owner.inFlightCreates.updateAndGet(v -> v > 0 ? v - 1 : 0);
                 }
                 if (channel == null) {
-                    owner.totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                    owner.releaseWarmChannelSlot();
                     owner.totalCreateFailures.incrementAndGet();
                     int failures = Math.min(createFailures.incrementAndGet(), 10);
                     long delay = Math.min(config.getTcpWarmPoolRefillIntervalMillis() * (1L << failures), 30_000L);
@@ -230,47 +289,128 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                     }
                     break;
                 }
-                if (isClosed() || targetSize(System.currentTimeMillis()) == 0) {
-                    owner.totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                boolean accepted;
+                synchronized (queueLock) {
+                    if (queueClosed || isClosed() || targetSize(System.currentTimeMillis()) == 0 || !channel.isActive()) {
+                        accepted = false;
+                    } else {
+                        readyChannels.offerLast(channel);
+                        accepted = true;
+                    }
+                }
+                if (!accepted) {
+                    owner.releaseWarmChannelSlot();
                     retire(channel, "closed-during-create", false);
                     break;
                 }
                 createFailures.set(0);
                 nextRefillAt = 0L;
-                readyChannels.offerLast(channel);
                 target = targetSize(System.currentTimeMillis());
             }
         }
 
         private Channel createWarmChannel() {
-            Socks5WarmupHandler handler = new Socks5WarmupHandler(serverEndpoint.getConnectEndpoint(), serverEndpoint.getUsername(),
-                    serverEndpoint.getPassword(), config.getConnectTimeoutMillis());
-            handler.setAdaptiveTcp(config.isAdaptiveTcp());
-            handler.setAdaptiveProfile(config.getAdaptiveProfile());
-            handler.setUdpHop(config.isUdpHop());
-            handler.setAdaptiveUdpMtu(config.resolveDailyUdpMtu());
-            handler.setAdaptiveUdpAddress(adaptiveUdpClient);
-            handler.setUpstreamSupport(upstreamSupport);
+            final long totalTimeoutMillis = Math.max(config.getConnectTimeoutMillis(), 1000L);
             try {
-                ChannelFuture connectFuture = Sockets.bootstrap(config, serverEndpoint.getConnectEndpoint(), ch -> {
-                    Sockets.addTcpClientHandler(ch, config, serverEndpoint.getInetEndpoint());
-                    SocksConnectionTagRegistry.bindOnActive(ch, key.getTrafficUser());
-                    ch.pipeline().addLast(handler);
-                }).connect(serverEndpoint.getConnectEndpoint());
-                long timeout = Math.max(config.getConnectTimeoutMillis(), 1000);
-                connectFuture.get(timeout, TimeUnit.MILLISECONDS);
-                return handler.readyFuture().get(timeout, TimeUnit.MILLISECONDS);
+                return NetObjectPool.awaitAsync(totalTimeoutMillis, new NetObjectPool.AsyncResourceOp<Channel>() {
+                    private final java.util.concurrent.atomic.AtomicReference<Channel> channelRef = new java.util.concurrent.atomic.AtomicReference<>();
+                    private final AtomicBoolean aborted = new AtomicBoolean();
+                    private volatile ChannelFuture connectFuture;
+                    private volatile Socks5WarmupHandler warmupHandler;
+
+                    @Override
+                    public CompletableFuture<Channel> start(long timeoutMillis) {
+                        Socks5WarmupHandler handler = new Socks5WarmupHandler(
+                                serverEndpoint.getConnectEndpoint(), serverEndpoint.getUsername(),
+                                serverEndpoint.getPassword(), (int) Math.min(Integer.MAX_VALUE, timeoutMillis));
+                        handler.setAdaptiveTcp(config.isAdaptiveTcp());
+                        handler.setAdaptiveProfile(config.getAdaptiveProfile());
+                        handler.setUdpHop(config.isUdpHop());
+                        handler.setAdaptiveUdpMtu(config.resolveDailyUdpMtu());
+                        handler.setAdaptiveUdpAddress(adaptiveUdpClient);
+                        handler.setUpstreamSupport(upstreamSupport);
+                        this.warmupHandler = handler;
+
+                        final CompletableFuture<Channel> combined = new CompletableFuture<Channel>() {
+                            @Override
+                            public boolean cancel(boolean mayInterruptIfRunning) {
+                                boolean cancelled = super.cancel(mayInterruptIfRunning);
+                                if (cancelled) {
+                                    abort();
+                                }
+                                return cancelled;
+                            }
+                        };
+
+                        ChannelFuture cf = Sockets.bootstrap(config, serverEndpoint.getConnectEndpoint(), ch -> {
+                            channelRef.set(ch);
+                            if (aborted.get() || isClosed() || combined.isDone()) {
+                                if (ch.isOpen()) {
+                                    ch.close();
+                                }
+                                return;
+                            }
+                            Sockets.addTcpClientHandler(ch, config, serverEndpoint.getInetEndpoint());
+                            SocksConnectionTagRegistry.bindOnActive(ch, key.getTrafficUser());
+                            ch.pipeline().addLast(handler);
+                        }).connect(serverEndpoint.getConnectEndpoint());
+                        this.connectFuture = cf;
+
+                        cf.addListener((io.netty.channel.ChannelFutureListener) f -> {
+                            if (!f.isSuccess()) {
+                                if (f.channel() != null && f.channel().isOpen()) {
+                                    f.channel().close();
+                                }
+                                combined.completeExceptionally(f.cause());
+                            } else if (aborted.get() || isClosed() || combined.isDone()) {
+                                if (f.channel() != null && f.channel().isOpen()) {
+                                    f.channel().close();
+                                }
+                            }
+                        });
+                        handler.readyFuture().whenComplete((ch, err) -> {
+                            if (err != null) {
+                                if (ch != null && ch.isOpen()) {
+                                    ch.close();
+                                }
+                                combined.completeExceptionally(err);
+                                return;
+                            }
+                            if (aborted.get() || isClosed() || !combined.complete(ch)) {
+                                if (ch != null && ch.isOpen()) {
+                                    ch.close();
+                                }
+                            }
+                        });
+                        if (aborted.get() || isClosed()) {
+                            abort();
+                        }
+                        return combined;
+                    }
+
+                    @Override
+                    public void abort() {
+                        if (aborted.compareAndSet(false, true)) {
+                            Socks5WarmupHandler h = warmupHandler;
+                            if (h != null) {
+                                h.readyFuture().cancel(true);
+                            }
+                            ChannelFuture cf = connectFuture;
+                            if (cf != null) {
+                                cf.cancel(false);
+                                if (cf.channel() != null && cf.channel().isOpen()) {
+                                    cf.channel().close();
+                                }
+                            }
+                            Channel ch = channelRef.get();
+                            if (ch != null && ch.isOpen()) {
+                                ch.close();
+                            }
+                        }
+                    }
+                }, NetObjectPool.channelDestroyer());
             } catch (Throwable e) {
                 log.warn("create warm channel fail {}", serverEndpoint, e);
-                if (handler.readyFuture().isDone()) {
-                    try {
-                        Channel ch = handler.readyFuture().getNow(null);
-                        if (ch != null) {
-                            Sockets.closeOnFlushed(ch);
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
                 return null;
             }
         }
@@ -291,153 +431,144 @@ public final class Socks5UpstreamPoolManager extends Disposable {
 
         @Override
         protected void dispose() {
-            Channel channel;
-            while ((channel = readyChannels.pollFirst()) != null) {
-                owner.totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
+            for (Channel channel : drainReadyChannels(true)) {
                 Sockets.closeOnFlushed(channel);
             }
         }
     }
 
-    @RequiredArgsConstructor
     public static final class UdpLeasePool extends Disposable {
         final UdpLeasePoolKey key;
         final SocksConfig config;
         final AuthenticEndpoint serverEndpoint;
         final long effectiveIdleMillis;
-        final ObjectPool<Socks5UdpLease> delegate;
-        final AtomicInteger borrowedLeases = new AtomicInteger();
+        final NetObjectPool<Socks5UdpLease> delegate;
+        final AtomicInteger borrowGate = new AtomicInteger();
+        volatile long lastBorrowAtMillis = System.currentTimeMillis();
 
-        /**
-         * Generation-safe per-borrow credential backed directly by {@link ObjectPool.Lease}.
-         * Eliminates identity-map ABA: late or duplicate {@link #recycle()} / {@link #discard()}
-         * on an older generation is an idempotent no-op and never affects a newer borrower.
-         */
-        public static final class BorrowedLease implements AutoCloseable {
-            final UdpLeasePool pool;
-            final ObjectPool.Lease<Socks5UdpLease> poolLease;
-            final Socks5UdpLease lease;
-            final AtomicBoolean released = new AtomicBoolean();
+        UdpLeasePool(UdpLeasePoolKey key, SocksConfig config, AuthenticEndpoint serverEndpoint,
+                     long effectiveIdleMillis, org.rx.util.function.Func<Socks5UdpLease> factory) {
+            this.key = key;
+            this.config = config;
+            this.serverEndpoint = serverEndpoint;
+            this.effectiveIdleMillis = effectiveIdleMillis;
+            int minSize = Math.max(0, config.getUdpLeasePoolMinSize());
+            int maxSize = Math.max(Math.max(1, minSize), config.getUdpLeasePoolMaxSize());
+            ObjectPool.Config<Socks5UdpLease> poolConfig = ObjectPool.Config
+                    .of(minSize, maxSize, factory,
+                            lease -> lease != null && !lease.isClosed() && lease.getTcpControl().isActive())
+                    .borrowTimeout(config.getConnectTimeoutMillis())
+                    .idleTimeout(effectiveIdleMillis)
+                    // UDP sessions can be long-lived; never force-close borrowed leases on short leak threshold.
+                    .leakDetectionThreshold(0L)
+                    .closeObjectOnLeak(false)
+                    .destroyHandler(Socks5UdpLease::close)
+                    .maintainExecutor(Sockets.scheduler())
+                    .name("socks-udp:" + key)
+                    .releaseObserver(this::onLeaseReleased);
+            this.delegate = new NetObjectPool<>(poolConfig);
+        }
 
-            BorrowedLease(UdpLeasePool pool, ObjectPool.Lease<Socks5UdpLease> poolLease, Socks5UdpLease lease) {
-                this.pool = pool;
-                this.poolLease = poolLease;
-                this.lease = lease;
-            }
+        UdpLeasePool(UdpLeasePoolKey key, SocksConfig config, AuthenticEndpoint serverEndpoint,
+                     long effectiveIdleMillis, NetObjectPool<Socks5UdpLease> delegate) {
+            this.key = key;
+            this.config = config;
+            this.serverEndpoint = serverEndpoint;
+            this.effectiveIdleMillis = effectiveIdleMillis;
+            this.delegate = delegate;
+        }
 
-            public Socks5UdpLease get() {
-                return lease;
-            }
-
-            public boolean isReleased() {
-                return released.get() || poolLease.isReleased();
-            }
-
-            public void recycle() {
-                if (!released.compareAndSet(false, true)) {
-                    return;
-                }
-                pool.borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-                if (pool.isClosed()) {
-                    poolLease.discard();
-                } else {
-                    poolLease.recycle();
-                }
-                DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D, "result=success");
-                pool.recordState("recycle");
-            }
-
-            public void discard() {
-                if (!released.compareAndSet(false, true)) {
-                    return;
-                }
-                pool.borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-                try {
-                    poolLease.discard();
-                } catch (Throwable e) {
-                    log.warn("discard udp lease fail {}", pool.key, e);
-                }
+        void onLeaseReleased(Boolean discarded) {
+            if (Boolean.TRUE.equals(discarded)) {
                 DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D, "result=discard");
-                pool.recordState("discard");
-            }
-
-            @Override
-            public void close() {
-                recycle();
+                recordState("discard");
+            } else {
+                DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D, "result=success");
+                recordState("recycle");
             }
         }
 
-        public BorrowedLease borrowLease() {
+        boolean isClosing() {
+            return isClosed() || borrowGate.get() < 0;
+        }
+
+        private boolean tryEnterBorrow() {
+            while (true) {
+                int cur = borrowGate.get();
+                if (cur < 0 || isClosed()) {
+                    return false;
+                }
+                if (borrowGate.compareAndSet(cur, cur + 1)) {
+                    return true;
+                }
+            }
+        }
+
+        private void exitBorrow() {
+            borrowGate.decrementAndGet();
+        }
+
+        boolean tryMarkClosingIfIdle() {
+            if (delegate.borrowedSize() > 0) {
+                return false;
+            }
+            if (!borrowGate.compareAndSet(0, Integer.MIN_VALUE)) {
+                return false;
+            }
+            if (delegate.borrowedSize() > 0) {
+                borrowGate.compareAndSet(Integer.MIN_VALUE, 0);
+                return false;
+            }
+            return true;
+        }
+
+        boolean isIdleExpired(long nowMillis) {
+            long idleWindow = Math.max(1000L, effectiveIdleMillis);
+            return borrowGate.get() == 0 && delegate.borrowedSize() == 0
+                    && nowMillis - lastBorrowAtMillis >= idleWindow;
+        }
+
+        public ObjectPool.Lease<Socks5UdpLease> borrowLease() {
+            if (!tryEnterBorrow()) {
+                return null;
+            }
+            lastBorrowAtMillis = System.currentTimeMillis();
             try {
                 ObjectPool.Lease<Socks5UdpLease> poolLease = delegate.borrowLease();
-                Socks5UdpLease lease = poolLease.get();
-                borrowedLeases.incrementAndGet();
                 DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D, "result=hit");
                 recordState("borrow-hit");
-                return new BorrowedLease(this, poolLease, lease);
+                return poolLease;
             } catch (TimeoutException e) {
                 DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D, "result=miss");
                 recordState("borrow-miss");
                 return null;
+            } finally {
+                exitBorrow();
             }
         }
 
-        /**
-         * Legacy raw borrow API (cannot protect against cross-generation ABA on duplicate raw returns).
-         * Internal callers must use {@link #borrowLease()}.
-         */
-        public Socks5UdpLease borrow() {
-            try {
-                Socks5UdpLease lease = delegate.borrow();
-                borrowedLeases.incrementAndGet();
-                DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D,
-                        "result=hit");
-                recordState("borrow-hit");
-                return lease;
-            } catch (TimeoutException e) {
-                DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D,
-                        "result=miss");
-                recordState("borrow-miss");
-                return null;
-            }
+        public int size() {
+            return delegate.size();
         }
 
-        public void recycle(Socks5UdpLease lease) {
-            if (lease == null) {
-                return;
-            }
-            borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-            delegate.recycle(lease);
-            DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D,
-                    "result=success");
-            recordState("recycle");
+        public int idleSize() {
+            return delegate.idleSize();
         }
 
-        public void discard(Socks5UdpLease lease) {
-            if (lease == null) {
-                return;
-            }
-            borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-            try {
-                lease.close();
-                delegate.recycle(lease);
-            } catch (Throwable e) {
-                log.warn("discard udp lease fail {}", key, e);
-            }
-            DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D,
-                    "result=discard");
-            recordState("discard");
+        public int borrowedSize() {
+            return delegate.borrowedSize();
         }
 
         void recordState(String action) {
             DiagnosticMetrics.record("socks.udp.lease.pool.idle.count", delegate.idleSize(),
                     "action=" + action);
-            DiagnosticMetrics.record("socks.udp.lease.pool.borrowed.count", borrowedLeases.get(),
+            DiagnosticMetrics.record("socks.udp.lease.pool.borrowed.count", delegate.borrowedSize(),
                     "action=" + action);
         }
 
         @Override
         protected void dispose() {
+            borrowGate.set(Integer.MIN_VALUE);
             delegate.close();
         }
     }
@@ -453,12 +584,23 @@ public final class Socks5UpstreamPoolManager extends Disposable {
     private final AtomicLong totalUnusedExpired = new AtomicLong();
     private final AtomicLong totalCreateFailures = new AtomicLong();
     private final Object schedulerLock = new Object();
+    private final Object tcpRegistryLock = new Object();
+    private final Object udpRegistryLock = new Object();
     private volatile ScheduledFuture<?> sharedMaintenanceTask;
     volatile int maxTcpPools = DEFAULT_MAX_TCP_POOLS;
+    volatile int maxUdpPools = DEFAULT_MAX_UDP_POOLS;
     volatile int maxTotalWarmChannels = DEFAULT_MAX_TOTAL_WARM_CHANNELS;
     volatile int maxInFlightCreates = DEFAULT_MAX_IN_FLIGHT_CREATES;
 
     private Socks5UpstreamPoolManager() {
+    }
+
+    public int udpPoolCount() {
+        return udpPools.size();
+    }
+
+    void releaseWarmChannelSlot() {
+        totalWarmChannels.updateAndGet(v -> v > 0 ? v - 1 : 0);
     }
 
     public TcpWarmPoolStats tcpWarmPoolStats() {
@@ -481,34 +623,56 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         }
         TcpWarmPoolKey key = upstream.warmPoolKey();
         TcpWarmPool pool = tcpPools.get(key);
-        if (pool == null) {
-            evictIfPoolCapReached();
-            pool = tcpPools.computeIfAbsent(key, k -> new TcpWarmPool(
-                    this, k, config, upstream.getServerEndpoint(),
-                    upstream.getAdaptiveUdpClient(), upstream.getUpstreamSupport()));
+        if (pool == null || pool.isClosed()) {
+            java.util.List<TcpWarmPool> evicted = null;
+            synchronized (tcpRegistryLock) {
+                pool = tcpPools.get(key);
+                if (pool != null && pool.isClosed()) {
+                    tcpPools.remove(key, pool);
+                    pool = null;
+                }
+                if (pool == null) {
+                    evicted = evictTcpPoolsLocked();
+                    pool = new TcpWarmPool(
+                            this, key, config, upstream.getServerEndpoint(),
+                            upstream.getAdaptiveUdpClient(), upstream.getUpstreamSupport());
+                    tcpPools.put(key, pool);
+                }
+            }
+            if (evicted != null) {
+                for (TcpWarmPool old : evicted) {
+                    old.close();
+                }
+            }
             ensureSharedMaintenanceStarted(config.getTcpWarmPoolRefillIntervalMillis());
         }
         return pool.borrow();
     }
 
-    private void evictIfPoolCapReached() {
-        if (tcpPools.size() < maxTcpPools) {
-            return;
+    private java.util.List<TcpWarmPool> evictTcpPoolsLocked() {
+        int cap = Math.max(1, maxTcpPools);
+        if (tcpPools.size() < cap) {
+            return null;
         }
-        TcpWarmPoolKey oldestKey = null;
-        TcpWarmPool oldestPool = null;
-        long oldestBorrow = Long.MAX_VALUE;
-        for (Map.Entry<TcpWarmPoolKey, TcpWarmPool> entry : tcpPools.entrySet()) {
-            long ts = entry.getValue().lastBorrowAtMillis;
-            if (ts < oldestBorrow) {
-                oldestBorrow = ts;
-                oldestKey = entry.getKey();
-                oldestPool = entry.getValue();
+        java.util.List<TcpWarmPool> evicted = new java.util.ArrayList<>();
+        while (tcpPools.size() >= cap) {
+            TcpWarmPoolKey oldestKey = null;
+            TcpWarmPool oldestPool = null;
+            long oldestBorrow = Long.MAX_VALUE;
+            for (Map.Entry<TcpWarmPoolKey, TcpWarmPool> entry : tcpPools.entrySet()) {
+                long ts = entry.getValue().lastBorrowAtMillis;
+                if (ts < oldestBorrow) {
+                    oldestBorrow = ts;
+                    oldestKey = entry.getKey();
+                    oldestPool = entry.getValue();
+                }
             }
+            if (oldestKey == null || !tcpPools.remove(oldestKey, oldestPool)) {
+                break;
+            }
+            evicted.add(oldestPool);
         }
-        if (oldestKey != null && tcpPools.remove(oldestKey, oldestPool)) {
-            oldestPool.close();
-        }
+        return evicted;
     }
 
     private void ensureSharedMaintenanceStarted(int hintIntervalMillis) {
@@ -520,25 +684,32 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                 return;
             }
             long period = Math.max(500L, Math.min(5000L, hintIntervalMillis > 0 ? hintIntervalMillis : 1000L));
-            sharedMaintenanceTask = Sockets.schedulePeriod(this::maintainTcpPools, period);
+            sharedMaintenanceTask = Sockets.schedulePeriod(this::maintainPools, period);
         }
     }
 
     private void stopSharedMaintenanceIfEmpty() {
-        if (!tcpPools.isEmpty()) {
+        if (!tcpPools.isEmpty() || !udpPools.isEmpty()) {
             return;
         }
         synchronized (schedulerLock) {
-            if (tcpPools.isEmpty() && sharedMaintenanceTask != null) {
+            if (tcpPools.isEmpty() && udpPools.isEmpty() && sharedMaintenanceTask != null) {
                 sharedMaintenanceTask.cancel(false);
                 sharedMaintenanceTask = null;
             }
         }
     }
 
+    void maintainPools() {
+        maintainTcpPools();
+        maintainUdpPools();
+        if (tcpPools.isEmpty() && udpPools.isEmpty()) {
+            stopSharedMaintenanceIfEmpty();
+        }
+    }
+
     void maintainTcpPools() {
         if (tcpPools.isEmpty()) {
-            stopSharedMaintenanceIfEmpty();
             return;
         }
         long now = System.currentTimeMillis();
@@ -549,9 +720,73 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                 pool.close();
             }
         }
-        if (tcpPools.isEmpty()) {
-            stopSharedMaintenanceIfEmpty();
+    }
+
+    void maintainUdpPools() {
+        if (udpPools.isEmpty()) {
+            return;
         }
+        long now = System.currentTimeMillis();
+        java.util.List<UdpLeasePool> evicted = null;
+        for (Map.Entry<UdpLeasePoolKey, UdpLeasePool> entry : udpPools.entrySet()) {
+            UdpLeasePool pool = entry.getValue();
+            if (pool.isIdleExpired(now) && pool.tryMarkClosingIfIdle()) {
+                if (udpPools.remove(entry.getKey(), pool)) {
+                    if (evicted == null) {
+                        evicted = new java.util.ArrayList<>();
+                    }
+                    evicted.add(pool);
+                } else {
+                    pool.borrowGate.compareAndSet(Integer.MIN_VALUE, 0);
+                }
+            }
+        }
+        if (evicted != null) {
+            for (UdpLeasePool pool : evicted) {
+                udpRpcFailures.remove(pool.key);
+                pool.close();
+            }
+        }
+    }
+
+    private java.util.List<UdpLeasePool> evictUdpPoolsLocked() {
+        int cap = Math.max(1, maxUdpPools);
+        if (udpPools.size() < cap) {
+            return null;
+        }
+        java.util.List<UdpLeasePool> evicted = new java.util.ArrayList<>();
+        while (udpPools.size() >= cap) {
+            UdpLeasePoolKey oldestKey = null;
+            UdpLeasePool oldestPool = null;
+            long oldestBorrow = Long.MAX_VALUE;
+            for (Map.Entry<UdpLeasePoolKey, UdpLeasePool> entry : udpPools.entrySet()) {
+                UdpLeasePool candidate = entry.getValue();
+                if (candidate.delegate.borrowedSize() > 0 || candidate.borrowGate.get() != 0) {
+                    continue;
+                }
+                long ts = candidate.lastBorrowAtMillis;
+                if (ts < oldestBorrow) {
+                    oldestBorrow = ts;
+                    oldestKey = entry.getKey();
+                    oldestPool = candidate;
+                }
+            }
+            if (oldestKey == null || oldestPool == null) {
+                // All existing pools have active borrows; never forcibly kill active UDP sessions for key cap.
+                break;
+            }
+            if (oldestPool.tryMarkClosingIfIdle()) {
+                if (udpPools.remove(oldestKey, oldestPool)) {
+                    evicted.add(oldestPool);
+                } else {
+                    oldestPool.borrowGate.compareAndSet(Integer.MIN_VALUE, 0);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        return evicted;
     }
 
     private static boolean tryReserve(AtomicInteger counter, int limit) {
@@ -580,37 +815,57 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         }
         long effectiveIdle = idleHint > 0 ? Math.min(config.getUdpLeasePoolMaxIdleMillis(), idleHint) : config.getUdpLeasePoolMaxIdleMillis();
         UdpLeasePoolKey key = upstream.poolKey();
-        return udpPools.computeIfAbsent(key, k -> {
-            ObjectPool<Socks5UdpLease> pool = new ObjectPool<>(config.getUdpLeasePoolMinSize(), config.getUdpLeasePoolMaxSize(),
-                    () -> {
-                        long remaining = ObjectPool.currentBorrowRemainingMillis();
-                        if (remaining == 0L) {
-                            throw new TimeoutException("UDP lease borrow deadline exceeded before associate");
-                        }
-                        long timeout = Math.max(config.getConnectTimeoutMillis(), 1000L);
-                        if (remaining > 0L) {
-                            timeout = Math.max(1L, Math.min(timeout, remaining));
-                        }
-                        Socks5Client client = new Socks5Client(upstream.getServerEndpoint(), config);
-                        java.util.concurrent.CompletableFuture<Socks5UdpLease> future = client.udpAssociateLeaseAsync();
-                        try {
-                            return future.get(timeout, TimeUnit.MILLISECONDS);
-                        } catch (Throwable e) {
-                            future.cancel(true);
-                            future.whenComplete((lateLease, ignoredErr) -> {
-                                if (lateLease != null) {
-                                    lateLease.close();
+        UdpLeasePool existing = udpPools.get(key);
+        if (existing != null && !existing.isClosing()) {
+            return existing;
+        }
+
+        final long defaultTimeout = Math.max(config.getConnectTimeoutMillis(), 1000L);
+        final AuthenticEndpoint serverEp = upstream.getServerEndpoint();
+        java.util.List<UdpLeasePool> evicted = null;
+        UdpLeasePool pool;
+        synchronized (udpRegistryLock) {
+            pool = udpPools.get(key);
+            if (pool != null && pool.isClosing()) {
+                udpPools.remove(key, pool);
+                pool = null;
+            }
+            if (pool == null) {
+                evicted = evictUdpPoolsLocked();
+                org.rx.util.function.Func<Socks5UdpLease> factory = NetObjectPool.asyncFactory(
+                        defaultTimeout,
+                        () -> new NetObjectPool.AsyncResourceOp<Socks5UdpLease>() {
+                            private volatile CompletableFuture<Socks5UdpLease> inFlight;
+
+                            @Override
+                            public CompletableFuture<Socks5UdpLease> start(long timeoutMillis) {
+                                Socks5Client client = new Socks5Client(serverEp, config);
+                                CompletableFuture<Socks5UdpLease> f = client.udpAssociateLeaseAsync(timeoutMillis);
+                                this.inFlight = f;
+                                return f;
+                            }
+
+                            @Override
+                            public void abort() {
+                                CompletableFuture<Socks5UdpLease> f = this.inFlight;
+                                if (f != null) {
+                                    f.cancel(true);
                                 }
-                            });
-                            throw e;
-                        }
-                    },
-                    lease -> lease != null && !lease.isClosed() && lease.getTcpControl().isActive(),
-                    Sockets.scheduler());
-            pool.setBorrowTimeout(config.getConnectTimeoutMillis());
-            pool.setIdleTimeout(effectiveIdle);
-            return new UdpLeasePool(k, config, upstream.getServerEndpoint(), effectiveIdle, pool);
-        });
+                            }
+                        },
+                        Socks5UdpLease::close);
+                pool = new UdpLeasePool(key, config, serverEp, effectiveIdle, factory);
+                udpPools.put(key, pool);
+            }
+        }
+        if (evicted != null) {
+            for (UdpLeasePool old : evicted) {
+                udpRpcFailures.remove(old.key);
+                old.close();
+            }
+        }
+        ensureSharedMaintenanceStarted(1000);
+        return pool;
     }
 
     public boolean isUdpBreakerOpen(UdpLeasePoolKey key) {
@@ -647,12 +902,13 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                 entry.getValue().close();
             }
         }
-        stopSharedMaintenanceIfEmpty();
         for (Map.Entry<UdpLeasePoolKey, UdpLeasePool> entry : udpPools.entrySet()) {
             if (entry.getKey().isSameEndpoint(endpoint) && udpPools.remove(entry.getKey(), entry.getValue())) {
+                udpRpcFailures.remove(entry.getKey());
                 entry.getValue().close();
             }
         }
+        stopSharedMaintenanceIfEmpty();
     }
 
     @Override
@@ -665,11 +921,11 @@ public final class Socks5UpstreamPoolManager extends Disposable {
             pool.close();
         }
         tcpPools.clear();
-        stopSharedMaintenanceIfEmpty();
         for (UdpLeasePool pool : udpPools.values()) {
             pool.close();
         }
         udpPools.clear();
         udpRpcFailures.clear();
+        stopSharedMaintenanceIfEmpty();
     }
 }

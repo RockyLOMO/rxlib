@@ -1043,7 +1043,7 @@ public class ThreadPoolTest extends AbstractTester {
     @Test
     public void inheritThreadLocal() {
         Class.forName(Tasks.class.getName());
-        ForkJoinPoolWrapper.transform();
+        AsyncTraceAgent.installForkJoin();
         //线程trace，支持异步trace包括Executor(ThreadPool), ScheduledExecutorService(WheelTimer), CompletableFuture.xxAsync(), parallelStream()系列方法。
         RxConfig.INSTANCE.getThreadPool().setTraceName("rx-traceId");
         ThreadPool.traceIdGenerator = () -> UUID.randomUUID().toString().replace("-", "");

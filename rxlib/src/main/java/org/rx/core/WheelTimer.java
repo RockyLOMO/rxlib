@@ -54,6 +54,10 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         }
     }
 
+    public static boolean isTimerThread() {
+        return Thread.currentThread() instanceof TimerWorkerThread;
+    }
+
     private static ThreadFactory newTimerThreadFactory() {
         return new DefaultThreadFactory(ThreadPool.POOL_NAME_PREFIX + "TIMER", true, Thread.NORM_PRIORITY) {
             @Override

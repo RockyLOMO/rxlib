@@ -28,17 +28,24 @@
 
 ## 基础 I/O 组件 (org.rx.net.transport)
 
-- **`TcpServer`**:
-  基础 TCP 服务器封装，支持端口监听、SSL 与连接/报文回调。
+- **`AbstractTcpReconnectClient` / `ClientDisconnectedException`**:
+  通用断线重连基类与断连异常（`TransportClient` 继承自 `AbstractTcpReconnectClient`，统一通过 `Tasks.FinalizationPermit` / `Tasks.dispatchCriticalFinalization` 保障重连与终结不丢；`TransportClient` 在重连成功握手后正确触发 `onReconnected`）。
 
-- **`TcpClient` / `AbstractTcpReconnectClient`**:
-  基础 TCP 客户端与通用断线重连基类（`TransportClient` 亦继承自 `AbstractTcpReconnectClient`）。
+- **`TcpClientConfig` / `TcpServerConfig`**:
+  共享 TCP 客户端/服务端基础配置（供 `TransportConfig`、`TransportClient`、`TransportServer`、`Sockets`、RPC、RSS、RRP、Rendezvous 复用；V4 已移除仅服务于旧实现的 `codec` 字段，保留 `waitConnectMillis`、`heartbeatTimeout`、`capacity` 等有效配置）。
+
+- **`CipherEncoder` / `CipherDecoder` / `CipherCodec` / `HandshakeMode`**:
+  供 `Sockets`、SOCKS、Shadowsocks 与 Transport Core 使用的基础加解密与握手模式枚举。
+
+- **`PingPacket` / `ErrorPacket`**:
+  保留于 `FuryRemotingCodecFactory` 注册（类型 ID `3001`/`3002`），避免影响既有 Fury 类型编号。
 
 - **`SftpClient`**:
   基于 SFTP 协议的文件传输客户端。
 
-- **已退役删除**：
-  旧版对象/消息 `org.rx.net.transport.UdpClient`、`UdpClientConfig`、`UdpServerHandler`、`FuryUdpClientCodec`、`Hybrid*` 及 `org.rx.net.udp.UdpHolePunch*` 已彻底删除（2026-11-28）。RPC 与 `NameserverImpl` 全部运行在 `org.rx.net.transport.core` 之上；原生 UDP 数据报请使用 `DatagramTransport`。
+- **已退役删除（破坏性变更）**：
+  - 2026-11-28：删除旧版对象/消息 `org.rx.net.transport.UdpClient`、`UdpClientConfig`、`UdpServerHandler`、`FuryUdpClientCodec`、`Hybrid*` 及 `org.rx.net.udp.UdpHolePunch*`。
+  - 2026-11-29（V4 收口）：删除旧版私有消息 TCP/KCP 实现 `org.rx.net.transport.TcpClient`、`DefaultTcpClient`、`TcpServer`、`TcpServerEventArgs`、`TcpChannelCodec`、`KcpClient`、`KcpClientConfig` 及 `TcpClientConfig`/`TcpServerConfig` 的 `codec` 字段。私有可靠消息流统一使用 `org.rx.net.transport.core`（纯 TCP 零 UDP Socket 请使用 `TransportConfig.pureTcpClient(ep)` / `TransportConfig.pureTcpServer(port)` 并由业务显式管理 `ByteBuf` codec；标准原始 TCP/SOCKS/Shadowsocks/HTTP/SFTP 仍保留 Netty 原始通道能力，不套用私有 `RXTC` 握手）。注意：Transport Core 并非旧 TCP 对象协议的直接 wire-compatible 替换，若存在仓外外部消费方需先协同迁移对端。
 
 ## 适用场景
 - 原始二进制协议/自定义字节流服务（直接使用 `TransportServer` / `TransportClient`，无需构造 RPC facade）。

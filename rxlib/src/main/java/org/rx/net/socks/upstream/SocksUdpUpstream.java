@@ -5,6 +5,7 @@ import io.netty.util.AttributeKey;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.core.CachePolicy;
+import org.rx.core.ObjectPool;
 import org.rx.core.Tasks;
 import org.rx.core.cache.MemoryCache;
 import org.rx.diagnostic.DiagnosticMetrics;
@@ -324,7 +325,7 @@ public class SocksUdpUpstream extends Upstream {
         if (socksConfig.isUdpLeasePoolEnabled() && facade != null && !poolManager.isUdpBreakerOpen(poolKey())) {
             Socks5UpstreamPoolManager.UdpLeasePool pool = poolManager.udpPool(this);
             if (pool != null) {
-                Socks5UpstreamPoolManager.UdpLeasePool.BorrowedLease borrowed = pool.borrowLease();
+                ObjectPool.Lease<Socks5UdpLease> borrowed = pool.borrowLease();
                 if (borrowed != null) {
                     if (claimRelay(channel, borrowed.get(), facade, poolManager, socksConfig)) {
                         return SessionHolder.pooled(pool, borrowed);
@@ -1589,7 +1590,7 @@ public class SocksUdpUpstream extends Upstream {
         final Socks5Client client;
         final Socks5UdpSession session;
         final Socks5UdpLease lease;
-        final Socks5UpstreamPoolManager.UdpLeasePool.BorrowedLease borrowedLease;
+        final ObjectPool.Lease<Socks5UdpLease> borrowedLease;
         final Socks5UpstreamPoolManager.UdpLeasePool pool;
         final InetSocketAddress relayAddr;
         final RpcRelayGroupControl rpcControl;
@@ -1601,7 +1602,7 @@ public class SocksUdpUpstream extends Upstream {
         }
 
         static SessionHolder pooled(Socks5UpstreamPoolManager.UdpLeasePool pool,
-                                    Socks5UpstreamPoolManager.UdpLeasePool.BorrowedLease borrowedLease) {
+                                    ObjectPool.Lease<Socks5UdpLease> borrowedLease) {
             Socks5UdpLease lease = borrowedLease.get();
             return new SessionHolder(null, null, lease, borrowedLease, pool, lease.getRelayAddress(), true);
         }
@@ -1611,13 +1612,13 @@ public class SocksUdpUpstream extends Upstream {
         }
 
         SessionHolder(Socks5Client client, Socks5UdpSession session, Socks5UdpLease lease,
-                      Socks5UpstreamPoolManager.UdpLeasePool.BorrowedLease borrowedLease,
+                      ObjectPool.Lease<Socks5UdpLease> borrowedLease,
                       Socks5UpstreamPoolManager.UdpLeasePool pool, InetSocketAddress relayAddr, boolean pooled) {
             this(client, session, lease, borrowedLease, pool, relayAddr, pooled, null, null);
         }
 
         SessionHolder(Socks5Client client, Socks5UdpSession session, Socks5UdpLease lease,
-                      Socks5UpstreamPoolManager.UdpLeasePool.BorrowedLease borrowedLease,
+                      ObjectPool.Lease<Socks5UdpLease> borrowedLease,
                       Socks5UpstreamPoolManager.UdpLeasePool pool, InetSocketAddress relayAddr, boolean pooled,
                       RpcRelayGroupControl rpcControl, String relayId) {
             this.client = client;

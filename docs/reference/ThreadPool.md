@@ -1,16 +1,19 @@
-# ThreadPool 线程池组件（Adaptive ThreadPool V3 与 JDK 8 AsyncTrace）
+# ThreadPool 线程池组件（Adaptive ThreadPool V4 与 JDK 8 AsyncTrace）
 
 ## 1. 核心架构：Global + Net 双动态业务池与有界离线终结器
 
-`rxlib` V2/V3 移除了旧版静态 `replicas` 多副本 + P2C 随机分发，以及分散在 `TcpServer` / `DefaultTcpClient` / `TransportClient` / `TransportServer` 中的独立静态 RPC 池，统一收口为 **Global + Net 两个默认自适应动态业务线程池**，共享统一的整机/进程线程硬预算（`CpuWatchman.SHARED_BUDGET`）：
+`rxlib` 移除了旧版静态 `replicas` 多副本 + P2C 随机分发，以及分散在旧传输类与 `TransportClient` / `TransportServer` 中的独立静态 RPC 池，统一收口为 **Global + Net 两个默认自适应动态业务线程池**，共享统一的整机/进程线程硬预算（`CpuWatchman.SHARED_BUDGET`）：
 
 | 线程池入口 | 名称 | 默认职责 | 控制保留通道 |
 | :--- | :--- | :--- | :--- |
 | `Tasks.pool()` / `Tasks.executor()` | `GLOBAL` | 通用业务异步任务、非网络定时回调、事件分发（`EventPublisher`）、GeoIP / 数据库异步刷盘等 | 无（`controlReserve = 0`） |
-| `Sockets.scheduler()` / `Sockets.executor()` | `NET` | TCP/Transport/RPC 服务端调用与客户端事件回调、`COMPUTE_ARGS`、SOCKS5/Shadowsocks/UDP/RRP/DNS/Rendezvous/Nameserver 异步任务及网络定时器（`Sockets.setTimeout` / `Sockets.setPriorityTimeout` / `Sockets.schedulePeriod`） | 有（默认 `netControlReserve = 16`，保护 `RunFlag.PRIORITY` 控制任务免受普通流量洪峰阻塞） |
+| `Sockets.scheduler()` / `Sockets.executor()` | `NET` | Transport Core / RPC 服务端调用与客户端事件回调、`COMPUTE_ARGS`、SOCKS5/Shadowsocks/UDP/RRP/DNS/Rendezvous/Nameserver 异步任务、`NetObjectPool` 维护及网络定时器（`Sockets.setTimeout` / `Sockets.setPriorityTimeout` / `Sockets.schedulePeriod`） | 有（默认 `netControlReserve = 16`，保护 `RunFlag.PRIORITY` 控制任务免受普通流量洪峰阻塞） |
 
-- **I/O 与专属池隔离**：Netty `EventLoop`、`WheelTimer` 单线程时间轮、`HttpServer.ownedBusinessExecutor`、`HttpTunnelClient.clientExecutor`、`ShadowsocksServer.SHARED_CRYPTO_GROUP` 及用户自定义的 `RpcServerConfig.executor` 均保持隔离。
-- **有界离线终结器（`Tasks.dispatchFinalization`，非通用业务池）**：当 Net 优先通道连续拒绝耗尽且 Global 业务池拥堵/饱和时，`SERIAL` 离线失败推进与网络关键超时终结（`NtpClient`、`PeerUdpPuncher`、`Remoting COMPUTE_ARGS`、`AbstractTcpReconnectClient`）将内部 O(1) 状态清理保留在时间轮，把可能执行任意用户同步回调的 Future 终结投递至固定有界内部终结器（`0..2` 懒加载守护线程、30s 空闲回收、`1024` 有界队列、满载记 `rx.thread_pool.finalizer.dropped.count` 与限频告警），彻底杜绝时间轮/EventLoop 阻塞与双池饱和静默挂死。
+- **I/O 与专属池隔离**：Netty `EventLoop`、`WheelTimer` 单线程时间轮、`HttpServer.ownedBusinessExecutor`、`HttpTunnelClient.clientExecutor`、`ShadowsocksServer.SHARED_CRYPTO_GROUP` 及用户自定义的 `RpcServerConfig.executor` 均保持隔离。新增 `WheelTimer.isTimerThread()`、`ThreadPool.isPoolWorkerThread()` 与 `Sockets.isEventLoopThread()` 统一线程角色识别。
+- **有界离线终结器与准入预留（V4 R5-05，`Tasks.FinalizationPermit` / `Tasks.dispatchCriticalFinalization`，非通用业务池）**：
+  - 严格维持固定上限 **`0..2` 懒加载守护线程 / 30s 空闲回收 / `1024` 有界总容量**（不变式：`EXECUTOR.getQueue().size() + activePermits <= occupiedSlots <= 1024`），绝不扩张为第三个业务池。
+  - 关键调用方（`ThreadPool` `SerialChain`、`NtpClient`、`PeerUdpPuncher`、`Remoting.dispatchPublishComputeAsync`、`AbstractTcpReconnectClient`）在接纳请求前调用 `Tasks.tryReserveFinalization()` 预留 `FinalizationPermit`，在 `Tasks.isFinalizerSaturated()` 时对新请求快速拒绝以保护已接纳请求；终结时先立即执行 O(1) 内部状态清理，再通过 `Tasks.dispatchCriticalFinalization(permit, internalCleanup, userDelivery, context)` 消费预留槽投递用户回调，永不在 `WheelTimer` 线程内联用户同步回调；无预留且瞬时拥堵时通过 `WheelTimer` 执行严格有界非阻塞重投退避（`MAX_PENDING_RETRIES = 256`、`MAX_RETRY_ATTEMPTS = 25`），统一消费布尔返回值并通过 `finalizerOccupiedSlots()` / `finalizerActivePermits()` / `finalizerQueueSize()` / `finalizerPendingRetries()` / `finalizerDroppedCount()` / `finalizerRetriedCount()` / `finalizerExhaustedCount()` 暴露只读观测。
+  - 若外部用户回调自身永久阻塞占满全部 2 个终结器线程，系统保证内部状态清理完成、时间轮/EventLoop 不被阻塞、新关键请求可感知饱和并被拒绝，同时明确无法保证任意阻塞用户代码自身进度。
 - **共享池防误关闭**：`Tasks.pool()` 与 `Sockets.scheduler()` 标记为 `sharedManaged = true`，外部直接调用 `shutdown()` / `shutdownNow()` 仅打印告警并忽略；`Tasks.executor()` / `Sockets.executor()` 返回非持有包装器。
 
 ---
@@ -45,7 +48,7 @@
 
 ### 2.3 Managed Blocking 依赖补偿与防死锁
 - `ThreadPool.beforeManagedBlock(BlockReason, targetPool)` / `afterManagedBlock(token)` / `managedBlock(...)` 为 rxlib `PoolWorkerThread` 提供零分配受管阻塞登记（非 Worker 线程直接返回 `0` 零开销，嵌套调用仅外层计数一次）。
-- **已接入点**：`FutureTaskAdapter` / `PoolCompletableFuture` / `SerialFuture` 的 `get`/`join`（已完成 fast-path 跳过）、`Tasks.await` / `awaitQuietly`、`ResetEventWait.waitOne`、`ObjectPool` 借用等待（`BlockReason.RESOURCE`，不触发依赖补偿）、`DefaultTcpClient.connect`、`TransportClient.awaitReady`、`Remoting.awaitComputedArgs`。
+- **已接入点**：`FutureTaskAdapter` / `PoolCompletableFuture` / `SerialFuture` 的 `get`/`join`（已完成 fast-path 跳过）、`Tasks.await` / `awaitQuietly`、`ResetEventWait.waitOne`、`ObjectPool` 借用等待（`BlockReason.RESOURCE`，不触发依赖补偿）、`NetObjectPool.awaitAsync`、`TransportClient.awaitReady`、`Remoting.awaitComputedArgs`。
 - **精准补偿**：仅当目标池存在可执行积压（`queued > idle + starting`）且存在 `DEPENDENCY` 阻塞（本池或跨池 `incomingDependencyWaiters`）时，在 `compensationMax` 与全局硬预算内立即增加 `compensationTarget`（不受 CPU 水位阻塞）；`BlockReason.RESOURCE` 与锁竞争绝不触发依赖补偿。
 - **快速失败**：同 Future 自等待与 `SERIAL` 同 `taskId` 后继自等待直接抛 `IllegalStateException`，不消耗线程预算。
 
@@ -69,7 +72,7 @@
 | **`PRIORITY`** | **高优/控制通道**：提交时立刻通知 `CpuWatchman`；在启用 `controlReserve > 0` 的池（如 Net 池）中准入独立控制保留槽并按 4:1 公平突发上限优先出队；底层 `CONTROL_WAKEUP` 唤醒标记通过 `AtomicBoolean` + Dekker 内存序严格合并至最多 1 个节点，杜绝纯控制洪峰下内部节点堆积与丢唤醒。 | RPC `COMPUTE_ARGS`、高优超时回调与紧急控制。 |
 | **`THREAD_TRACE`** | **链路追踪**：经统一 `AsyncTrace` 核心跨 `ThreadPool`、`WheelTimer` 及 JDK 8 透明 Trace Agent 透传异步 `traceId`。 | 全链路排障。 |
 
-> **V2/V3 精简边界说明**：保持删除 `ThreadPoolQueueOfferMode`（`BLOCK` / `CALLER_RUNS` / `TIMEOUT_REJECT`）、`RunFlag.TRANSFER`、`RunFlag.INHERIT_FAST_THREAD_LOCALS`、`ThreadPool.completionReturnedValue()`、`patchCompletableFutureAsyncPool`（`sun.misc.Unsafe` 全局补丁）、JDK `CompletableFuture.AsynchronousCompletionTask.fn` 私有反射与 `taskMap` 侧表以及 `fixedWithCompensation`。原生 `CompletableFuture` 与 `parallelStream` 跨线程 Trace 透传由统一 `AsyncTrace` 与 JDK 8 ByteBuddy Agent 解决，绝不篡改默认执行器。
+> **V2/V3/V4 精简边界说明**：保持删除 `ThreadPoolQueueOfferMode`、`RunFlag.TRANSFER`、`RunFlag.INHERIT_FAST_THREAD_LOCALS`、`ThreadPool.completionReturnedValue()`、`patchCompletableFutureAsyncPool`、JDK `AsynchronousCompletionTask.fn` 反射与 `taskMap` 侧表以及 `fixedWithCompensation`；V4 进一步删除旧 facade `org.rx.core.ForkJoinPoolWrapper`（统一改用 `AsyncTraceAgent.installForkJoin()`）、`Constants.ADVICE_SHARE_FORK_JOIN_FUNC_INDEX` 与内部无效的 `runSerialAsync(..., boolean reuse)` 重载（公共 `runSerial`/`runSerialAsync` 签名及 5 项便利 API 全部保留）。原生 `CompletableFuture` 与 `parallelStream` 跨线程 Trace 透传由统一 `AsyncTrace` 与 JDK 8 ByteBuddy Agent 解决，绝不篡改默认执行器。
 
 ### 3.3 唯一有界入队语义、队列丢弃终结与自定义 Reject Handler
 `ThreadPool.ThreadQueue` 基于 `LinkedTransferQueue + Semaphore`（可选 `ordinarySlots` + `controlQueue` 控制保留通道），采用**唯一内建有界入队策略**：
