@@ -183,9 +183,9 @@ Tasks.java L36–65、L144–173：独立 finalizer 最大 2 daemon、1024 有�
 
 源文件：org/rx/net/transport/TcpClient.java、DefaultTcpClient.java、TcpServer.java、TcpServerEventArgs.java、TcpChannelCodec.java；新版 org/rx/net/transport/core/TransportClient.java、TransportServer.java、TransportSession.java、TransportConfig.java。
 
-固定 SHA 中 DefaultTcpClient 实现 TcpClient、继承 AbstractTcpReconnectClient；TcpServer 内部 ClientImpl 实现 TcpClient。TransportClient 也继承 AbstractTcpReconnectClient，TransportServer 使用 TransportSession 和会话表。代码搜索 new DefaultTcpClient/new TcpServer 主要命中 TcpTransportTest，未发现生产模块在旧实现之外直接实例化；RPC 已通过 TransportClient/TransportServer，RSS/其他业务继续核对实际引用。GitHub 搜索不能证明全仓库/外部包无使用。
+固定 SHA 中 DefaultTcpClient 实现 TcpClient、继承 AbstractTcpReconnectClient；TcpServer 内部 ClientImpl 实现 TcpClient。TransportClient 也继承 AbstractTcpReconnectClient，TransportServer 使用 TransportSession 和会话表。代码搜索 `new DefaultTcpClient(` / `new TcpServer(` 均只命中 `TcpTransportTest`；`TestSocks.java` L53 与 `RssTest.java` L57 还有未使用的 `TcpServer` import，须同步清理（实际 RPC 构造仍使用 TcpServerConfig）。未发现生产模块在旧实现之外直接实例化；RPC 已通过 TransportClient/TransportServer，RSS/其他业务继续核对实际引用。GitHub 搜索不能证明全仓库/外部包无使用。
 
-结论：建议删除旧 TCP 私有消息传输实现，统一至 Transport Core；**不是直接替换 wire protocol**。旧 TCP 支持 Object packet、TcpChannelCodec 自定义 pipeline、PingPacket/heartbeat 和旧事件；新版 ByteBuf、有独立握手、session、可选加密/压缩/Adaptive UDP。纯 TCP 场景配置 enableAdaptiveUdp=false 保证不新增 UDP socket；按既有安全策略保留认证/加密，不因迁移降级。原始标准 TCP、SOCKS、Shadowsocks、HTTP、SFTP 等协议不得强制套入私有 Transport Core 握手；保留 Netty 原始通道能力。
+结论：建议删除旧 TCP 私有消息传输实现，统一至 Transport Core；**不是直接替换 wire protocol**。旧 TCP 支持 Object packet、TcpChannelCodec 自定义 pipeline、PingPacket/heartbeat 和旧事件；新版 ByteBuf、有独立握手、session、可选加密/压缩/Adaptive UDP。纯 TCP 场景优先使用现有 `TransportConfig.pureTcpClient(endpoint)` / `TransportConfig.pureTcpServer(port)` 工厂（L90–105），设置 enableAdaptiveUdp=false 保证不新增 UDP socket；按既有安全策略保留认证/加密，不因迁移降级。原始标准 TCP、SOCKS、Shadowsocks、HTTP、SFTP 等协议不得强制套入私有 Transport Core 握手；保留 Netty 原始通道能力。
 
 ### 8.2 删除和保留清单
 
