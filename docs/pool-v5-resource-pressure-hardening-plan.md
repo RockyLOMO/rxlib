@@ -12,6 +12,7 @@
 | 模块 | 决策 |
 |---|---|
 | Global / Net ThreadPool | 两个共享动态业务池，保持 CPU + demand 控制，禁止外部 shutdown/shutdownNow |
+| ResourceWatchman / ResourcePressure | CpuWatchman 重命名演进为唯一资源采样与控制入口；ResourcePressure 仅为只读缓存快照，无独立线程或控制器 |
 | ObjectPool | 并发需求 + 内存压力，动态目标，保留安全硬上限 |
 | NetObjectPool | 薄组合层，复用 ObjectPool；附加 CPU/内存压力、网络创建反馈及可选跨池预算 |
 | TCP WarmPool | 保留专用一次性交付队列，复用 NetObjectPool 的网络创建；不强行模拟 Lease |
@@ -116,7 +117,7 @@ ObjectPool.java L810–815 构造期将正数 idleTimeout 提升至至少 10s，
 
 PoolLease.isReleased 目前只代表句柄自身已释放；get 也可能返回已被强制退休/池关闭的资源。明确句柄状态和资源有效状态的差异，候选 isValid/isRetired 或在 get 增加轻量代次校验；不保证 get 返回后资源永久有效。不要破坏 raw 零分配路径。补强制退休与迟到 recycle/discard、重复归还、关闭竞态及借出计数测试。
 
-## 6. 低成本共享 ResourcePressure
+## 6. ResourceWatchman 与共享 ResourcePressure
 
 ### 6.1 设计原则
 
@@ -130,16 +131,47 @@ PoolLease.isReleased 目前只代表句柄自身已释放；get 也可能返回�
 | TCP WarmPool | 实际 warm hit/miss 与近期需求 | 同网络资源压力、既有跨 key 预算 |
 | Finalizer | 不动态扩容 | 固定有界 |
 
-### 6.2 共享采样实现
+### 6.2 合并采样入口，保留各 Pool 独立容量决策（已确认）
 
-候选 org.rx.core.ResourcePressure（名称可调整），提供一份低频缓存快照。复用 CpuWatchman 已有 CPU 采样与控制线程的低频 tick，或现有诊断采样中合适的路径；不新增采样线程、不为每池新增 timer，不引第三方依赖。即使 Global/Net 尚未 lazy 初始化，ObjectPool 也有明确的 UNKNOWN/fallback；不得为了采样强制初始化两个业务池。系统采样不能长时间占用 CPU 控制线程，慢文件 I/O 低频且有成本上界。
+基线 CpuWatchman.java L271–442、L527–575 已有单例、独立控制线程、LockSupport 唤醒、活跃/空闲采样周期、CPU 缓存和采样成本反馈。将 CpuWatchman 重命名并演进为 org.rx.core.ResourceWatchman，复用现有线程、唤醒、CPU 采样及调度机制；不并存两个 Watchman，不新增独立采样线程、线程池、每池 timer 或第三方依赖。ResourcePressure 是只读资源压力快照，不是另一个控制器。
+
+```text
+ResourceWatchman（原 CpuWatchman；唯一控制线程）
+  ├─ 原 CPU / Worker CPU / ThreadPool BudgetGroup 调度（保持算法）
+  └─ CPU / Heap / 容器内存等低频资源采样
+       └─ ResourcePressure（共享只读快照）
+            ├─ ThreadPool：CPU + 任务需求
+            ├─ ObjectPool：内存 + 借用需求
+            └─ NetObjectPool / TCP WarmPool：内存 + CPU + 网络反馈
+```
+
+- ResourceWatchman 负责资源采样、缓存、有效期、已有 ThreadPool 调度；ThreadPool 的 CPU 预算、扩容公式、Worker CPU 采样、Managed Blocking、即时唤醒等保持原有语义，不借重命名重新实现。
+- ObjectPool 仍自行计算 target、执行借还/退休及维护；NetObjectPool 仍负责连接创建反馈和可选共享网络资源预算。Watchman 不注册、不扫描、不持有 ObjectPool / NetObjectPool 实例，不执行网络工厂、销毁或业务回调。
+- 通过轻量只读访问器或 volatile 快照发布；按采样周期更新，不在每次控制循环或借还分配新快照。各指标具有独立采样时间和有效性，快速 CPU 采样不刷新旧内存数据的时间戳。普通资源借还不读系统指标。
+- ObjectPool 可在未初始化 Global/Net 时使用快照；启动 Watchman 不得强制初始化两个业务池。尚未有样本则 UNKNOWN/fallback；不要因没有 ThreadPool 注册就永久停止内存采样，按真实消费者需求懒启/低频采样即可。
+- 重命名前全仓库检查 CpuWatchman、内部类、BudgetGroup、测试、配置、反射与外部公开 API 引用。迁移现有调用和测试；若外部兼容确有必要，仅保留无状态转发 facade，不能产生第二套实例或采样线程。既有 CPU 配置键默认不改，不顺带改变公开行为。
+
+### 6.3 独立采样频率与低开销约束
+
+| 指标 | 候选周期 |
+|---|---|
+| ThreadPool 需求信号 | 原有即时唤醒 |
+| CPU 活跃/有压力 | 约 200ms，沿用现有自适应频率 |
+| CPU 空闲 | 1–3s，沿用现有空闲配置 |
+| JVM Heap | 约 1s |
+| Direct Memory | 1–3s |
+| 容器内存使用量 | 2–3s |
+| 容器内存限制 | 30–60s |
+| FD / Socket 数量 | 5–10s，可选 |
+
+周期为待压测建议，不覆盖现有 CPU 采样配置。复用现有控制循环的低频 tick，分别判定各指标是否到期；需求唤醒不触发全量资源采样。优先处理 ThreadPool 扩容信号，内存采样不得拖慢快速扩容。慢文件 I/O 低频、缓存路径、限制工作量；若实测同步 cgroup/系统采样显著阻塞控制线程，降低频率、跳过或利用现有诊断采样/既有执行器异步刷新缓存（单次在途、无堆积、不新增线程），不要牺牲控制响应。
 
 - CPU：复用现有有效 CPU utilization 与采样 epoch；不重复读取 MXBean。
 - Heap：Runtime.totalMemory - freeMemory 表示已用 heap；对 maxMemory 的比例与可用增长余量一起看，不能仅看 freeMemory。短时 GC 前峰值不立即触发剧烈缩容。
 - 容器：优先可确认的有效 cgroup v1/v2 memory limit/current，考虑父级有限约束、无限/异常值、cache/reclaimable 的解释。低频缓存 cgroup 路径与限制；不每次 borrow 读文件。
 - 非容器：可用物理内存作为辅助；宿主总内存不代表容器可用内存。若限制未知，标记未知，不伪造 100% 可用。
 - Direct memory / FD：网络层按需要贡献已有 Netty allocator/PlatformDependent 指标及已知连接预算；core 不依赖 Netty 或 net。direct 指标可能只覆盖某些分配，不能当作整个进程 RSS；容器使用量已包含的内存不再相加重复计费。FD 仅在低成本现有指标可用时采样，不在热路径遍历 /proc/self/fd。
-- 快照含 timestamp、有效性与压力级别；采样建议 1–3s，滞回/连续样本抑制震荡；旧/失效样本回退原需求算法 + 硬预算，记录状态。内存压力来源与阈值可配置/观测，严禁以不可信样本无限扩容。
+- 快照含各指标独立 timestamp、有效性与压力级别；按上表分别采样，滞回/连续样本抑制震荡；旧/失效样本回退原需求算法 + 硬预算，记录状态。内存压力来源与阈值可配置/观测，严禁以不可信样本无限扩容。
 - 普通空闲资源 borrow/recycle 不采样、不扫描池、不重复分配压力对象；仅 create reservation、预热、维护及必要 trim 读取缓存。利用既有周期维护，压力严重时优先抑制新建和空闲冗余，不主动 System.gc()。
 
 ## 7. ObjectPool 动态容量（需求 + 内存）
@@ -215,7 +247,7 @@ NetObjectPool 继续薄组合 ObjectPool，不重复状态机。网络资源包�
 - [ ] Phase 1：R6-02 成功/取消所有权、R6-05 非阻塞保护、R6-06 idle hint；解决资源误关闭与超时，不等待新容量算法。
 - [ ] Phase 2：R6-03/04/07 UDP/TCP registry hard cap、锁外创建、关闭代次与 fallback。
 - [ ] Phase 3：R6-01 Finalizer 简化及内部状态终结回归；删除预留许可与重复 fallback，不扩大线程/队列。
-- [ ] Phase 4：共享 ResourcePressure 最小采样与未知状态回退；ObjectPool 压力感知 target/创建/缩容，保留原无压力行为。
+- [ ] Phase 4：CpuWatchman -> ResourceWatchman，保持原 ThreadPool 调度行为；共享 ResourcePressure 只读快照、独立采样频率与 UNKNOWN 回退；ObjectPool 压力感知 target/创建/缩容，保留原无压力行为。补单实例/无新增线程、未初始化共享池、指标独立过期、慢采样与即时扩容延迟回归测试。
 - [ ] Phase 5：NetObjectPool 可选共享预算、网络创建反馈与 warm 压力适配；R6-08/09 Lease 状态语义及低价值重复 API 清理。
 - [ ] Phase 6：R6-10 TransportCore A/B 复测与必要 profiling；全量 JDK8 编译、测试、低资源实测；通过后更新 docs/reference 与 .memory ADR。其他 JDK Agent 适配不在范围内。
 
@@ -225,4 +257,4 @@ NetObjectPool 继续薄组合 ObjectPool，不重复状态机。网络资源包�
 
 ## 11. 本次边界
 
-基于固定 SHA 静态 Review、源码差异与仓库 ADR。V4 ADR 自报核心 199/199、独立 Agent 7/7 与 4/4、网络回归无失败（2 个既有 skipped）；SNAPSHOT Actions 46265824639 成功，但发布 workflow 跳过测试。本次未独立执行 Java 8 编译、测试、benchmark 或真实容器压测。ResourcePressure 命名/采样落点、压力阈值、共享预算默认值、tryBorrowLease 具体实现均为待验证方案；Finalizer 简化是用户明确认可的保障范围调整，不代表已解决所有永久 pending 风险。仅修改计划文档。
+基于固定 SHA 静态 Review、源码差异与仓库 ADR。V4 ADR 自报核心 199/199、独立 Agent 7/7 与 4/4、网络回归无失败（2 个既有 skipped）；SNAPSHOT Actions 46265824639 成功，但发布 workflow 跳过测试。本次未独立执行 Java 8 编译、测试、benchmark 或真实容器压测。ResourceWatchman 合并采样入口与 ResourcePressure 只读快照已确认；采样落点、各指标周期、压力阈值、共享预算默认值、tryBorrowLease 具体实现及外部 API 兼容性均待验证；Finalizer 简化是用户明确认可的保障范围调整，不代表已解决所有永久 pending 风险。仅修改计划文档。
