@@ -1,0 +1,18 @@
+[Unit]
+Description=RSS server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/rss-svr
+ExecStart=/bin/bash /home/rss-svr/start.sh run
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=180
+TimeoutStopSec=30
+KillMode=mixed
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target

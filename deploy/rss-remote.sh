@@ -80,6 +80,9 @@ fi
 ln -s "$stage/keys" "$stage/new-link"
 mv -Tf "$stage/new-link" transport
 for file in start.sh rollback.sh; do chmod 755 "$stage/$file"; mv -f "$stage/$file" "$file"; done
+if [[ $role == server && -f $stage/rss-svr.service ]]; then
+    mv -f "$stage/rss-svr.service" rss-svr.service
+fi
 mv -f "$stage/app.jar" app.jar.publish
 if [[ $role == server ]]; then
     run_private bash start.sh publish

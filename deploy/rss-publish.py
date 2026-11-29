@@ -117,7 +117,9 @@ def main():
                 for name, value in secrets.items():
                     sftp.putfo(io.BytesIO(value.encode()), "keys/" + name)
                     sftp.chmod("keys/" + name, 0o600)
-                for name in ("start.sh", "rollback.sh"):
+                for name in ("start.sh", "rollback.sh", "rss-svr.service"):
+                    if role == "client" and name == "rss-svr.service":
+                        continue
                     sftp.put(f"deploy/{directory}/{name}", name)
                 for name in ("rss-remote.sh", "rss-java21.sh"):
                     sftp.put("deploy/" + name, name)
