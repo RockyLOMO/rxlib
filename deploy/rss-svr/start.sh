@@ -312,7 +312,8 @@ wait_for_startup() {
 
     pid="${1:-}"
     wait_count=0
-    while [ ${wait_count} -lt 30 ]; do
+    # A 1-core host can spend more than 30s in class loading and heap pretouch before bind.
+    while [ ${wait_count} -lt 120 ]; do
         if [ -n "${pid}" ]; then
             if ! pid_alive "${pid}"; then
                 echo "${RED}[${LOCAL_TIME}] 启动失败！进程已退出，请手动查看 ${APP_LOG_FILE}"
