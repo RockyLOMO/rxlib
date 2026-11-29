@@ -88,11 +88,11 @@ public class ThreadPoolQueueShutdownTest {
     }
 
     @Test
-    void blockUntilSlotShouldRejectWhenPoolShutsDown() throws Exception {
+    void boundedWaitShouldRejectPromptlyWhenPoolShutsDown() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch blocking = new CountDownLatch(1);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
+            conf.setQueueOfferTimeoutMillis(5000);
             fillQueue(blocking);
 
             submitter = Executors.newSingleThreadExecutor();
@@ -112,7 +112,7 @@ public class ThreadPoolQueueShutdownTest {
                 }
             });
 
-            Thread.sleep(200);
+            Thread.sleep(100);
             pool.shutdownNow();
             blocking.countDown();
 
@@ -124,16 +124,19 @@ public class ThreadPoolQueueShutdownTest {
     }
 
     @Test
-    void callerRunsOverflowShouldNotLeakSlotsWhenShutdownRaces() throws Exception {
+    void rejectHandlerOverflowShouldNotLeakSlotsWhenShutdownRaces() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch blocking = new CountDownLatch(1);
-        CountDownLatch callerRunning = new CountDownLatch(1);
-        CountDownLatch releaseCaller = new CountDownLatch(1);
-        AtomicInteger callerRuns = new AtomicInteger();
+        CountDownLatch handlerRunning = new CountDownLatch(1);
+        CountDownLatch releaseHandler = new CountDownLatch(1);
+        AtomicInteger handledRuns = new AtomicInteger();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
             conf.setQueueOfferTimeoutMillis(0);
             fillQueue(blocking);
+            pool.setRejectHandler((p, r) -> {
+                r.run();
+                return true;
+            });
 
             submitter = Executors.newSingleThreadExecutor();
             Future<Boolean> overflow = submitter.submit(new java.util.concurrent.Callable<Boolean>() {
@@ -142,10 +145,10 @@ public class ThreadPoolQueueShutdownTest {
                     pool.execute(new Runnable() {
                         @Override
                         public void run() {
-                            callerRuns.incrementAndGet();
-                            callerRunning.countDown();
+                            handledRuns.incrementAndGet();
+                            handlerRunning.countDown();
                             try {
-                                releaseCaller.await(5, TimeUnit.SECONDS);
+                                releaseHandler.await(5, TimeUnit.SECONDS);
                             } catch (InterruptedException e) {
                                 Thread.currentThread().interrupt();
                             }
@@ -155,17 +158,16 @@ public class ThreadPoolQueueShutdownTest {
                 }
             });
 
-            assertTrue(callerRunning.await(3, TimeUnit.SECONDS));
+            assertTrue(handlerRunning.await(3, TimeUnit.SECONDS));
             pool.shutdownNow();
-            releaseCaller.countDown();
+            releaseHandler.countDown();
             blocking.countDown();
 
             assertTrue(overflow.get(3, TimeUnit.SECONDS));
-            assertEquals(1, callerRuns.get());
+            assertEquals(1, handledRuns.get());
             assertQueueInvariant((ThreadPool.ThreadQueue) pool.getQueue(), 0);
-            assertTrue(pool.taskMap.isEmpty());
         } finally {
-            releaseCaller.countDown();
+            releaseHandler.countDown();
             blocking.countDown();
         }
     }

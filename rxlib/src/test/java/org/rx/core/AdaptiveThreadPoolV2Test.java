@@ -481,7 +481,8 @@ public class AdaptiveThreadPoolV2Test {
             CpuWatchman.INSTANCE.runControlCycle();
             assertEquals(12, pool.normalTarget(), "expected dynamic step 4 (8 -> 12) for N=8, R=5%, H_cpu=0.4");
 
-            // Invalid MXBean sample (-1) with unknown R -> conservative +1 probe fallback
+            // Invalid MXBean sample (-1) immediately after growth must NOT release unverified reservation (TP-04);
+            // once the stale reservation window elapses, conservative +1 probe fallback resumes
             metrics.processCpu = -1D;
             metrics.systemCpu = -1D;
             metrics.threadCpuSupported = false;
@@ -489,7 +490,11 @@ public class AdaptiveThreadPoolV2Test {
             entry.workerCpuRatioEwma = -1D;
             metrics.advanceMillis(100);
             CpuWatchman.INSTANCE.runControlCycle();
-            assertEquals(13, pool.normalTarget(), "invalid CPU / unknown R must conservatively probe +1");
+            assertEquals(12, pool.normalTarget(), "invalid CPU right after growth must not prematurely release pending reservation");
+
+            metrics.advanceMillis(2100);
+            CpuWatchman.INSTANCE.runControlCycle();
+            assertEquals(13, pool.normalTarget(), "after stale reservation expires, invalid CPU / unknown R must conservatively probe +1");
 
             // Release all tasks -> pool goes idle -> slow shrink lowers normalTarget step by step
             release.countDown();
@@ -517,7 +522,6 @@ public class AdaptiveThreadPoolV2Test {
         CountDownLatch releaseWorker = new CountDownLatch(1);
         List<String> order = Collections.synchronizedList(new ArrayList<>());
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.TIMEOUT_REJECT);
             conf.setQueueOfferTimeoutMillis(0L);
 
             // capacity=8, controlReserve=2 -> ordinaryCapacity=6
@@ -582,7 +586,7 @@ public class AdaptiveThreadPoolV2Test {
         CountDownLatch bStarted = new CountDownLatch(1);
         CountDownLatch releaseB = new CountDownLatch(1);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
+            conf.setQueueOfferTimeoutMillis(5000L);
             ThreadPool poolA = track(ThreadPool.fixed("V2-CROSS-SRC", 1, 4));
             ThreadPool poolB = track(ThreadPool.fixed("V2-CROSS-DST", 1, 1));
 
@@ -773,7 +777,6 @@ public class AdaptiveThreadPoolV2Test {
         CountDownLatch startGate = new CountDownLatch(1);
         ExecutorService producers = Executors.newFixedThreadPool(4);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.TIMEOUT_REJECT);
             conf.setQueueOfferTimeoutMillis(1L);
 
             List<Future<?>> submitters = new ArrayList<>();
@@ -902,6 +905,398 @@ public class AdaptiveThreadPoolV2Test {
             ioQueued.get(3, TimeUnit.SECONDS);
         } finally {
             stop.set(true);
+        }
+    }
+
+    // ===== V2 Hardening Regression Tests (TP-01 ~ TP-09) =====
+
+    // TP-01: Pure control-task burst must NOT accumulate CONTROL_WAKEUP nodes or lose wakeups
+    @Test
+    void tp01ControlWakeupMustStayCoalescedUnderSustainedPriorityFlood() throws Exception {
+        ThreadPool pool = track(ThreadPool.adaptive("V2-TP01-CTRL", 1, 1, 2, 0, 2, 16, 4, null));
+        ThreadPool.ThreadQueue queue = (ThreadPool.ThreadQueue) pool.getQueue();
+        CountDownLatch holdStarted = new CountDownLatch(1);
+        CountDownLatch releaseHold = new CountDownLatch(1);
+        try {
+            // 1. Hold single worker busy, enqueue 4 PRIORITY tasks -> backing queue must hold at most 1 CONTROL_WAKEUP sentinel
+            Future<?> holder = pool.submit(() -> {
+                holdStarted.countDown();
+                try {
+                    releaseHold.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(holdStarted.await(3, TimeUnit.SECONDS));
+
+            List<CompletableFuture<Integer>> batch = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                final int v = i;
+                batch.add(pool.runAsync(() -> v, null, RunFlag.PRIORITY.flags()));
+            }
+            assertTrue(queue.rawBackingNodeCountForTest() <= 1,
+                    "backing queue must coalesce CONTROL_WAKEUP to <= 1 sentinel, actual: " + queue.rawBackingNodeCountForTest());
+
+            releaseHold.countDown();
+            holder.get(3, TimeUnit.SECONDS);
+            for (int i = 0; i < batch.size(); i++) {
+                assertEquals(i, batch.get(i).get(3, TimeUnit.SECONDS).intValue());
+            }
+
+            // 2. Sustained 200 PRIORITY tasks wave: zero lost wakeups, bounded backing nodes, zero permit leaks
+            List<CompletableFuture<Integer>> flood = new ArrayList<>();
+            for (int i = 0; i < 200; i++) {
+                final int v = i;
+                flood.add(pool.runAsync(() -> v, null, RunFlag.PRIORITY.flags()));
+                assertTrue(queue.rawBackingNodeCountForTest() <= 2,
+                        "raw backing nodes must stay bounded during pure PRIORITY flood, actual: " + queue.rawBackingNodeCountForTest());
+            }
+            for (int i = 0; i < flood.size(); i++) {
+                assertEquals(i, flood.get(i).get(5, TimeUnit.SECONDS).intValue());
+            }
+            waitUntil(() -> queue.size() == 0 && queue.rawBackingNodeCountForTest() == 0, 3000);
+            assertEquals(16, queue.availableSlots.availablePermits());
+            assertEquals(12, queue.ordinarySlots.availablePermits());
+        } finally {
+            releaseHold.countDown();
+        }
+    }
+
+    // TP-02: Blocking synchronous continuation on priority timeout future must NOT stall WheelTimer
+    @Test
+    void tp02BlockingContinuationOnPriorityTimeoutMustNotStallWheelTimer() throws Exception {
+        ThreadPool pool = track(ThreadPool.adaptive("V2-TP02-TMR", 2, 1, 4, 0, 4, 16, 4, null));
+        WheelTimer timer = track(new WheelTimer(pool));
+        CountDownLatch contEntered = new CountDownLatch(1);
+        CountDownLatch releaseCont = new CountDownLatch(1);
+        AtomicReference<String> timeoutThread = new AtomicReference<>();
+        try {
+            CompletableFuture<Void> target = new CompletableFuture<>();
+            target.whenComplete((v, ex) -> {
+                timeoutThread.set(Thread.currentThread().getName());
+                contEntered.countDown();
+                try {
+                    releaseCont.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            timer.setPriorityTimeout(() -> target.completeExceptionally(new TimeoutException("timeout")),
+                    20L, null, null, pool, err -> target.completeExceptionally(err));
+            assertTrue(contEntered.await(3, TimeUnit.SECONDS));
+            assertFalse(timeoutThread.get().contains("WheelTimer"),
+                    "priority timeout callback must run on worker pool, not WheelTimer thread: " + timeoutThread.get());
+
+            // While that synchronous continuation is blocked, another WheelTimer tick MUST still fire promptly!
+            CountDownLatch otherTick = new CountDownLatch(1);
+            long start = System.nanoTime();
+            timer.setPriorityTimeout(otherTick::countDown, 30L, null, null, pool, null);
+            assertTrue(otherTick.await(1, TimeUnit.SECONDS),
+                    "WheelTimer must not be stalled by blocking continuation of another timeout");
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(elapsedMs < 800L, "subsequent timer tick stalled: " + elapsedMs + "ms");
+        } finally {
+            releaseCont.countDown();
+        }
+    }
+
+    // TP-03: CPU 100% + full queue + worker/EventLoop submit must NEVER spawn unauthorized Non-Core workers
+    @Test
+    void tp03Cpu100FullQueueWorkerAndEventLoopSubmitMustNotBypassCpuCap() throws Exception {
+        RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
+        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        metrics.processCpu = 1.0D;
+        metrics.systemCpu = 1.0D;
+        NioEventLoopGroup group = new NioEventLoopGroup(1);
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            conf.setTargetCpu(70);
+            conf.setQueueOfferTimeoutMillis(0L);
+            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+
+            ThreadPool pool = track(ThreadPool.adaptive("V2-TP03-CAP", 1, 1, 6, 0, 6, 1, 0, null));
+            Future<?> running = pool.submit(() -> {
+                workerStarted.countDown();
+                try {
+                    releaseWorker.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(workerStarted.await(3, TimeUnit.SECONDS));
+            Future<?> queued = pool.submit(() -> {
+            });
+            waitUntil(() -> pool.getQueue().size() == 1, 3000);
+
+            // EventLoop submit on full queue at 100% CPU must reject without spawning Non-Core worker
+            CompletableFuture<Throwable> elRes = new CompletableFuture<>();
+            group.next().execute(() -> {
+                try {
+                    pool.execute(() -> {
+                    });
+                    elRes.complete(null);
+                } catch (Throwable t) {
+                    elRes.complete(t);
+                }
+            });
+            assertTrue(elRes.get(2, TimeUnit.SECONDS) instanceof RejectedExecutionException);
+
+            // Control cycle at 100% CPU must keep normalTarget == 1
+            CpuWatchman.INSTANCE.runControlCycle();
+            assertEquals(1, pool.normalTarget());
+            assertEquals(1, pool.getMaximumPoolSize());
+            assertEquals(1, pool.getLargestPoolSize());
+
+            releaseWorker.countDown();
+            running.get(3, TimeUnit.SECONDS);
+            queued.get(3, TimeUnit.SECONDS);
+        } finally {
+            releaseWorker.countDown();
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
+    // TP-04: Invalid CPU (-1) must NOT release unverified reservation; dual-pool unknown R probe must not double-spend headroom
+    @Test
+    void tp04InvalidCpuMustNotReleaseReservationAndDualPoolProbeRespectsHeadroom() throws Exception {
+        RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
+        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        metrics.processCpu = 0.20D;
+        metrics.systemCpu = 0.20D;
+        CountDownLatch holdA = new CountDownLatch(1);
+        CountDownLatch holdB = new CountDownLatch(1);
+        CountDownLatch aStarted = new CountDownLatch(1);
+        CountDownLatch bStarted = new CountDownLatch(1);
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            conf.setTargetCpu(70);
+            conf.setActiveSamplingMillis(50L);
+            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+
+            CpuWatchman.BudgetGroup group = new CpuWatchman.BudgetGroup("TP04-GRP", 16);
+            ThreadPool poolA = track(ThreadPool.adaptive("V2-TP04-A", 1, 1, 8, 0, 8, 16, 0, group));
+            ThreadPool poolB = track(ThreadPool.adaptive("V2-TP04-B", 1, 1, 8, 0, 8, 16, 0, group));
+
+            Future<?> fa = poolA.submit(() -> {
+                aStarted.countDown();
+                try {
+                    holdA.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            Future<?> fb = poolB.submit(() -> {
+                bStarted.countDown();
+                try {
+                    holdB.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(aStarted.await(3, TimeUnit.SECONDS));
+            assertTrue(bStarted.await(3, TimeUnit.SECONDS));
+
+            // Enqueue waiting tasks in both pools (ratioConfident == false -> unknown R probe)
+            Future<?> fa2 = poolA.submit(() -> {
+            });
+            Future<?> fb2 = poolB.submit(() -> {
+            });
+            waitUntil(() -> poolA.getQueue().size() == 1 && poolB.getQueue().size() == 1, 3000);
+
+            // Cycle 1: valid CPU sample -> at most ONE pool should probe +1 in this window!
+            metrics.advanceMillis(100L);
+            CpuWatchman.INSTANCE.runControlCycle();
+            int totalTargetAfter1 = poolA.normalTarget() + poolB.normalTarget();
+            assertEquals(3, totalTargetAfter1,
+                    "dual unknown-R pools in same BudgetGroup must rate-limit +1 probe to 1 total per window, got A="
+                            + poolA.normalTarget() + ", B=" + poolB.normalTarget());
+            assertTrue(group.pendingCpuReservation > 0D, "probe must record pendingCpuReservation");
+
+            // Cycle 2: invalid CPU (-1) arrives -> must NOT clear pendingCpuReservation or expand again!
+            metrics.processCpu = -1D;
+            metrics.systemCpu = -1D;
+            metrics.advanceMillis(100L);
+            CpuWatchman.INSTANCE.runControlCycle();
+            assertEquals(3, poolA.normalTarget() + poolB.normalTarget(),
+                    "invalid CPU (-1) must NOT trigger expansion or release unverified reservation");
+            assertTrue(group.pendingCpuReservation > 0D,
+                    "invalid CPU (-1) must NOT clear pendingCpuReservation");
+
+            holdA.countDown();
+            holdB.countDown();
+            fa.get(3, TimeUnit.SECONDS);
+            fb.get(3, TimeUnit.SECONDS);
+            fa2.get(3, TimeUnit.SECONDS);
+            fb2.get(3, TimeUnit.SECONDS);
+        } finally {
+            holdA.countDown();
+            holdB.countDown();
+        }
+    }
+
+    // TP-05: BudgetGroup strict activePermits cap across closing-but-alive pool + concurrent starts
+    @Test
+    void tp05BudgetGroupActivePermitsEnforcesHardCapIncludingClosingAliveWorkers() throws Exception {
+        CpuWatchman.BudgetGroup group = new CpuWatchman.BudgetGroup("TP05-STRICT", 2);
+        CountDownLatch p1Started = new CountDownLatch(2);
+        CountDownLatch releaseP1 = new CountDownLatch(1);
+        CountDownLatch p2Started = new CountDownLatch(1);
+        try {
+            ThreadPool p1 = track(ThreadPool.adaptive("V2-TP05-P1", 2, 1, 2, 0, 2, 8, 0, group));
+            Future<?> t1 = p1.submit(() -> {
+                p1Started.countDown();
+                try {
+                    releaseP1.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            Future<?> t2 = p1.submit(() -> {
+                p1Started.countDown();
+                try {
+                    releaseP1.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(p1Started.await(3, TimeUnit.SECONDS));
+            assertEquals(2, group.activePermitCount());
+
+            // Call shutdown() on p1 while its 2 workers are still alive (holding OS threads!)
+            p1.shutdown();
+            assertEquals(2, group.activePermitCount(), "closing pool with alive workers must retain activePermits");
+
+            // Create p2 in the same BudgetGroup(cap=2): must NOT spawn a 3rd OS thread while p1 workers are alive!
+            ThreadPool p2 = track(ThreadPool.adaptive("V2-TP05-P2", 1, 1, 2, 0, 2, 8, 0, group));
+            CompletableFuture<String> p2Task = p2.runAsync(() -> {
+                p2Started.countDown();
+                return "p2-ok";
+            });
+            Thread.sleep(60L);
+            assertTrue(group.activePermitCount() <= 2,
+                    "BudgetGroup activePermits must NEVER exceed hard cap 2, actual: " + group.activePermitCount());
+            assertEquals(0, p2.workerPermitCount(), "p2 must not steal permit while p1 still holds both");
+
+            // Release p1 workers -> p1 terminates and releases permits -> p2 acquires permit and finishes!
+            releaseP1.countDown();
+            t1.get(3, TimeUnit.SECONDS);
+            t2.get(3, TimeUnit.SECONDS);
+            assertTrue(p1.awaitTermination(3, TimeUnit.SECONDS));
+            waitUntil(() -> p1.workerPermitCount() == 0, 3000);
+
+            // Trigger Watchman / demand signal so p2 prestarts its core worker now that budget opened
+            CpuWatchman.INSTANCE.signal(p2);
+            CpuWatchman.INSTANCE.runControlCycle();
+            assertEquals("p2-ok", p2Task.get(3, TimeUnit.SECONDS));
+            assertTrue(p2Started.await(3, TimeUnit.SECONDS));
+            assertTrue(group.activePermitCount() <= 2);
+
+            p2.shutdownNow();
+            assertTrue(p2.awaitTermination(3, TimeUnit.SECONDS));
+            waitUntil(() -> group.activePermitCount() == 0, 3000);
+        } finally {
+            releaseP1.countDown();
+        }
+    }
+
+    // TP-06: Idle transition and MXBean unavailability must reset stale workerCpuRatioEwma & ratioConfident
+    @Test
+    void tp06IdleAndMxBeanUnavailableMustResetStaleWorkerCpuRatio() throws Exception {
+        RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
+        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        metrics.processCpu = 0.25D;
+        metrics.systemCpu = 0.25D;
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            conf.setActiveSamplingMillis(50L);
+            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+
+            ThreadPool pool = track(ThreadPool.adaptive("V2-TP06-RATIO", 1, 1, 4, 0, 4, 16, 0, null));
+            CpuWatchman.PoolEntry entry = CpuWatchman.INSTANCE.entryOf(pool);
+
+            // Simulate a real previous sampled R with lastValidRatioNanos > 0
+            entry.workerCpuRatioEwma = 0.85D;
+            entry.ratioConfident = true;
+            entry.lastValidRatioNanos = metrics.nanoTime();
+
+            // Pool is completely idle (active == 0) -> control cycle must reset stale R!
+            metrics.advanceMillis(100L);
+            CpuWatchman.INSTANCE.runControlCycle();
+            assertFalse(entry.ratioConfident, "idle pool must invalidate stale ratioConfident");
+            assertEquals(-1D, entry.workerCpuRatioEwma, 0.0001D, "idle pool must reset stale workerCpuRatioEwma");
+            assertEquals(0L, entry.lastValidRatioNanos);
+
+            // Also verify MXBean becoming unavailable resets stale R
+            entry.workerCpuRatioEwma = 0.75D;
+            entry.ratioConfident = true;
+            entry.lastValidRatioNanos = metrics.nanoTime();
+            metrics.threadCpuSupported = false;
+            metrics.advanceMillis(100L);
+            CpuWatchman.INSTANCE.runControlCycle();
+            assertFalse(entry.ratioConfident, "unavailable ThreadMXBean must invalidate ratioConfident");
+            assertEquals(-1D, entry.workerCpuRatioEwma, 0.0001D);
+        }
+    }
+
+    // TP-09: SERIAL queue.remove / queue.clear / shutdownNow / post-shutdown reject leave zero stranded futures
+    @Test
+    void tp09SerialShutdownNowQueueClearAndPostShutdownLeaveZeroStrandedFutures() throws Exception {
+        // 1. shutdownNow while head is running and successors are queued in SerialQueue -> all queued futures fail cleanly
+        ThreadPool pool1 = track(ThreadPool.fixed("V2-TP09-SHUT", 1, 8));
+        String id1 = "tp09-shut-" + UUID.randomUUID();
+        CountDownLatch headStarted = new CountDownLatch(1);
+        CompletableFuture<String> s1 = pool1.runSerialAsync(() -> {
+            headStarted.countDown();
+            Thread.sleep(5000L);
+            return "s1";
+        }, id1);
+        assertTrue(headStarted.await(3, TimeUnit.SECONDS));
+
+        CompletableFuture<String> s2 = pool1.runSerialAsync(() -> "s2", id1);
+        CompletableFuture<String> s3 = pool1.runSerialAsync(() -> "s3", id1);
+
+        pool1.shutdownNow();
+        assertThrows(ExecutionException.class, () -> s2.get(3, TimeUnit.SECONDS));
+        assertThrows(ExecutionException.class, () -> s3.get(3, TimeUnit.SECONDS));
+        assertTrue(s2.isCompletedExceptionally());
+        assertTrue(s3.isCompletedExceptionally());
+        assertThrows(RejectedExecutionException.class, () -> pool1.runSerialAsync(() -> "after-shut", id1));
+        assertTrue(pool1.awaitTermination(3, TimeUnit.SECONDS));
+        waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(id1), 3000);
+
+        // 2. Direct queue.clear() while a SerialRunnable is queued in ThreadQueue -> fails chain cleanly, no stranded entry
+        ThreadPool pool2 = track(ThreadPool.fixed("V2-TP09-CLR", 1, 8));
+        CountDownLatch holdStarted = new CountDownLatch(1);
+        CountDownLatch releaseHold = new CountDownLatch(1);
+        String id2 = "tp09-clr-" + UUID.randomUUID();
+        try {
+            Future<?> blocker = pool2.submit(() -> {
+                holdStarted.countDown();
+                try {
+                    releaseHold.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(holdStarted.await(3, TimeUnit.SECONDS));
+
+            CompletableFuture<String> q1 = pool2.runSerialAsync(() -> "q1", id2);
+            CompletableFuture<String> q2 = pool2.runSerialAsync(() -> "q2", id2);
+            waitUntil(() -> pool2.getQueue().size() == 1, 3000);
+
+            pool2.getQueue().clear();
+            assertThrows(CancellationException.class, () -> q1.get(3, TimeUnit.SECONDS));
+
+            releaseHold.countDown();
+            blocker.get(3, TimeUnit.SECONDS);
+            // Clearing queued head q1 advances the chain so queued successor q2 executes cleanly instead of stranding!
+            assertEquals("q2", q2.get(3, TimeUnit.SECONDS));
+            waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(id2), 3000);
+        } finally {
+            releaseHold.countDown();
         }
     }
 

@@ -1,6 +1,6 @@
 # ThreadPool / ObjectPool V2 精简与正确性加固计划
 
-- 状态：待实施。本次仅提交计划，不修改源码或配置。
+- 状态：已在 `master`（JDK 8）完成 Phase 0 ~ Phase 6 实施与验证（详见 `.memory/thread_and_timer.md` 与 `.memory/memory_and_pool.md` ADR；`rss-21` 合并与 JDK 21 回归待提交确认后执行）。
 - 基准：master `5be460b4675c3790c13502542abd995a92c679ad`（up threadpool）。
 - 前置文档：[Adaptive ThreadPool V2](adaptive-threadpool-v2-plan.md)、[第一轮 Review](threadpool-objectpool-review-20261128.md)。
 - 本文汇总第三轮 Review 及后续精简讨论；最新确认：删除 BLOCK、TRANSFER、CALLER_RUNS、队列策略枚举、SERIAL 隐式前驱结果及 ObjectPool 维护池运行时切换；唯一内建策略为有限等待/超时拒绝，增加可选自定义 Reject Handler。相关决策覆盖前置文档中的兼容保留建议。
@@ -280,13 +280,13 @@ direct backoff 已改善 flag 卡住问题；Net/Global 持续饱和时 tryExecu
 
 ## 6. 实施顺序
 
-- [ ] Phase 0：基准测试；全量扫描实际调用方、配置和系统属性；补确定性复现 TP-01/02、OP-01/02；确认拟删除项及外部使用风险。
-- [ ] Phase 1（P0）：修复控制 lane 唤醒标记、DirectTimeout、关键 timer 最终失败/清理。保留 Net/Global 架构。
-- [ ] Phase 2（精简提交）：删除 BLOCK/TRANSFER/CALLER_RUNS 及策略枚举、配置，无兼容层；收敛为有限等待/立即拒绝，普通外部默认 100ms，Worker/I/O/timer 非阻塞；加入可选 BiPredicate<ThreadPool, Runnable> Reject Handler 及安全接管契约；SERIAL 已接纳后继正确终结。优先删除 Non-Core/reject fallback，统一即时扩容信号；修复 TP-03/07/08/09。
-- [ ] Phase 3（P1）：修复共享 CPU 探测预留、真实 Worker 生命周期许可证、R 置信度/过期、跨池依赖及关键响应；补 TP-04/05/06/10。
-- [ ] Phase 4（精简上下文）：删除已确认的 SERIAL 隐式传值；删除核对后确认无必要的 Unsafe 全局 patch、FTL map 继承、JDK CF 私有 fn 反射/side map 及薄包装；保留 Trace / Managed Blocking / 必需任务语义。
-- [ ] Phase 5（ObjectPool）：修复 OP-01/02/03/05，构造时指定维护 executor，迁移高风险调用到 Lease，评估删除 closeObjectOnLeak，明确 borrow deadline。
-- [ ] Phase 6：实际执行完整测试和性能压测，更新 docs/reference/ThreadPool.md、rx.yml、RxConfig 配置及 .memory/thread_and_timer.md、.memory/memory_and_pool.md ADR。仅在实际变更完成后追加 ADR；不把本文计划当作已实施事实。
+- [x] Phase 0：基准测试；全量扫描实际调用方、配置和系统属性；补确定性复现 TP-01/02、OP-01/02；确认拟删除项及外部使用风险。
+- [x] Phase 1（P0）：修复控制 lane 唤醒标记、DirectTimeout、关键 timer 最终失败/清理。保留 Net/Global 架构。
+- [x] Phase 2（精简提交）：删除 BLOCK/TRANSFER/CALLER_RUNS 及策略枚举、配置，无兼容层；收敛为有限等待/立即拒绝，普通外部默认 100ms，Worker/I/O/timer 非阻塞；加入可选 BiPredicate<ThreadPool, Runnable> Reject Handler 及安全接管契约；SERIAL 已接纳后继正确终结。优先删除 Non-Core/reject fallback，统一即时扩容信号；修复 TP-03/07/08/09。
+- [x] Phase 3（P1）：修复共享 CPU 探测预留、真实 Worker 生命周期许可证、R 置信度/过期、跨池依赖及关键响应；补 TP-04/05/06/10。
+- [x] Phase 4（精简上下文）：删除已确认的 SERIAL 隐式传值；删除核对后确认无必要的 Unsafe 全局 patch、FTL map 继承、JDK CF 私有 fn 反射/side map 及薄包装；保留 Trace / Managed Blocking / 必需任务语义。
+- [x] Phase 5（ObjectPool）：修复 OP-01/02/03/05，构造时指定维护 executor，迁移高风险调用到 Lease，评估删除 closeObjectOnLeak，明确 borrow deadline。
+- [x] Phase 6：实际执行完整测试和性能压测，更新 docs/reference/ThreadPool.md、rx.yml、RxConfig 配置及 .memory/thread_and_timer.md、.memory/memory_and_pool.md ADR。仅在实际变更完成后追加 ADR；不把本文计划当作已实施事实。
 
 每阶段单独提交、可回归；可并行修复 ObjectPool，但不得在关键完成路径未保护前放大全局拒绝范围。不要在修复过程中引入第三个默认业务池。
 

@@ -1282,3 +1282,42 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 </details>
 
 ---
+
+<details>
+<summary><b>[2026-11-29] ThreadPool / WheelTimer / Tasks V2 精简与正确性加固（TP-01 ~ TP-10）</b></summary>
+
+> **设计文档**: `docs/threadpool-objectpool-v2-hardening-plan.md`
+> **落盘日期**: 2026-11-29
+> **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
+
+### 核心精简与架构演进
+
+1. **删除旧队列策略与罕用特性（零兼容层，生产零调用核验）**：
+   - 删除 `ThreadPoolQueueOfferMode`（`BLOCK` / `CALLER_RUNS` / `TIMEOUT_REJECT`）、`app.threadPool.queueOfferMode` 配置、`RunFlag.TRANSFER`、`RunFlag.INHERIT_FAST_THREAD_LOCALS`、`ThreadPool.completionReturnedValue()`、`app.threadPool.patchCompletableFutureAsyncPool`（`sun.misc.Unsafe` 全局补丁与 1s 延迟定时器）、JDK `CompletableFuture.AsynchronousCompletionTask.fn` 私有反射与 `taskMap` 侧表、`MultiTaskFuture` / `runAnyAsync` / `runAllAsync` / `newCompletionService` / `computeThreads` / `fixedWithCompensation`、`Tasks.shutdown()` / `Tasks.shutdownNow()` 以及 `CpuWatchman.evaluateScheduledPool`。
+   - 收口为**唯一内建有界入队策略**（`app.threadPool.queueOfferTimeoutMillis` 默认 `100` ms，`0` 立即拒绝，负值钳位 `0`），并新增每池可选自定义拒绝接管回调 `setRejectHandler(BiPredicate<ThreadPool, Runnable>)`（默认 `null`）。
+   - `ExternalRejectedTask` 保证自定义 handler 接管时完整驱动原 `Future` / `CompletableFuture` 终结、保留 `SINGLE` / `THREAD_TRACE` 语义、至多执行一次、不污染原池 Worker 统计，且通过 `IN_REJECT_HANDLER` 防止重入递归；`shutdown` / 中断 / 任意 `PoolWorkerThread` / Netty `EventLoop` / `WheelTimer` / `try*` / `SERIAL` 强制绕过自定义 handler。
+
+2. **P0/P1 正确性加固（TP-01 ~ TP-10）**：
+   - **TP-01（控制通道唤醒标记合并）**：`ThreadQueue` 引入 `AtomicBoolean controlWakeupPending` + Dekker 全序屏障，将底层 `LinkedTransferQueue` 中的 `CONTROL_WAKEUP` 严格限制在最多 1 个节点，消除纯控制洪峰下节点堆积与丢唤醒；同步修正 `peek()` / `peekHeadEnqueueNanos()` 跳过控制标记。
+   - **TP-02 / TP-10（DirectTimeout 收窄与关键超时隔离）**：`WheelTimer.setDirectTimeout` 收窄为包内私有；新增 `WheelTimer.setPriorityTimeout` 与 `Sockets.setPriorityTimeout`（走 `RunFlag.PRIORITY` 控制保留通道并支持 `onFinalFailure` 兜底），迁移 `NtpClient`、`Remoting`（`COMPUTE_ARGS` 超时 + 客户端拒绝立即回复防服务端干等）、`PeerUdpPuncher` 与 `AbstractTcpReconnectClient`，彻底杜绝同步回调阻塞时间轮线程。
+   - **TP-03（移除 Non-Core 旁路）**：删除 `SLOT_TRY_NON_CORE` / `tryReserveNonCoreExpansion` 与 `tryOfferDirect`，将 JDK `super.maximumPoolSize` 与 `corePoolSize` 在 `coreResizeLock` 内严格同步，杜绝绕过 `CpuWatchman` 预算派生非核心线程。
+   - **TP-04 / TP-05 / TP-06（CpuWatchman 预算、许可证与画像治理）**：分离 `validCpuSampleEpoch` 与 `cpuSampleAttemptEpoch`，无效 CPU `-1` 不提前释放未验证预留（超时后自动过期避免永久冻结）；按 `BudgetGroup` 节流 `+1` 探测并扣减 `pendingCpuReservation`；引入 `BudgetGroup.activePermits` 真实线程生命周期许可证（覆盖关闭但尚存活的线程，`SHARED_BUDGET` 在 `cap >= 2` 时为 `GLOBAL` 保底 >= 1 槽位）；池空闲/MXBean 不可用/陈旧时重置 `workerCpuRatioEwma` 与 `ratioConfident`；控制线程优先级下调至 `NORM_PRIORITY + 1`。
+   - **TP-07 / TP-08 / TP-09（执行深度与 SERIAL 终结）**：删除 `runInCaller` / `runSerialInline`；`SerialChain` 增加 `hasCancelledNodes` 脏标记按需清理消除 O(N²) 扫描；关闭后拒绝新串行提交；`ThreadQueue.remove` / `clear` / `shutdownNowManaged` 清理并终结所有未启动 `SerialRunnable` / `taskSerialMap` 后继；瞬时满队列接力改用 `WheelTimer` 有界非阻塞重试（4 次：10/20/40/80ms），耗尽后显式失败并清理映射。
+
+### 精简度量、JDK 8 验证与基准对比
+
+- **精简指标**：删除 1 个策略枚举（`ThreadPoolQueueOfferMode`，3 种模式 -> 1 种唯一策略）、删除全部 3 处热点/启动私密反射与 Unsafe 补丁（`InternalThreadLocalMap` FTL map 反射、`AsynchronousCompletionTask.fn` 反射、`Unsafe` CF 补丁），`Tasks.java` 净减 104 行，`ThreadPool.java` 与 `ThreadPoolQueueOfferMode.java` 合计净减 38 行（在新增 `ExternalRejectedTask`、真实许可证与完整 SERIAL 终结逻辑的基础上实现净精简）。
+- **JDK 8 编译（OpenJDK `1.8.0_504`）**：`mvn -pl rxlib,rxlib-x -DskipTests=false -Dmaven.test.skip=false test-compile` 全部 `BUILD SUCCESS`（`rxlib` 490 主源 + 192 测试源，`rxlib-x` 35 主源）。
+- **核心与对象池单测（18 类）**：17 个核心测试类（含新增 `ThreadPoolRejectHandlerTest` 8 用例及 TP-01~09 / OP-01~07 确定性回归）**154 run, 0 failed, 0 errors, 0 skipped**（`CpuWatchman` 日志零报错）+ `ThreadPoolTest` **51 run, 0 failed, 0 errors, 0 skipped**，合计 **205/205 通过**。
+- **网络回归（24 类）**：23 个网络测试类全部通过（含 `RemotingTest`、`SocksProxyServerIntegrationTest`、`ShadowsocksServerIntegrationTest`、`Socks5ClientIntegrationTest`、`RrpIntegrationTest`、`DnsOptimizationTest` 24/24、`NameserverImplTest` 19/19、`TcpTransportTest`、`TransportCore*`、`HttpServerLifecycleTest`、`HttpTunnelTest`、`RendezvousAndPathSelectorTest` 等，共 252 个用例中 250 passed, 2 skipped）；`DnsServerIntegrationTest` 因本机 Windows Hyper-V UDP 排除端口段（`53199..53398`）与 `freeDnsPort()` 顺序 `ServerSocket(0)` 分配冲突，未落在排除段的 4/10 用例全部通过，其余 6 例在 `freeDnsPort()` 阶段报端口分配失败（非业务代码故障）。
+- **JDK 8 性能基准（对比基线 `5be460b4`）**：
+  - 首次需求唤醒延迟（50 轮）：**P50 = 0.48 ms / P95 = 1.85 ms / P99 = 3.79 ms**（基线 `0.64 / 2.18 / 15.51 ms`）。
+  - 100% CPU 下 `Managed Blocking` 补偿（40 轮）：**P50 = 0.75 ms / P95 = 1.24 ms / P99 = 5.59 ms**（基线 `1.12 / 2.09 / 8.20 ms`）。
+  - 短任务热路径吞吐（200,000 任务 / 4 Worker）：**420.4 ms，475,704 TPS（2.10 us/task）**（基线 `647.3 ms, ~309k TPS`，**+54%**）。
+  - 控制保留通道纯 `PRIORITY` 洪峰（20,000 任务）：**57.3 ms，348,781 TPS，`peakRawBackingNodes = 1`, `finalRawBackingNodes = 0`, `availSlots = 128/128`**（TP-01 O(1) 严格有界）。
+  - 真实本地 TCP Socket I/O 突发（1 vCPU，48 并发 25ms RTT）：**48/48 通过，511 ms，`peakWorkers = 4`, `R = 0.005`, `groupPermits = 4`**。
+- **监控建议**：联动观测 `rx.thread_pool.*`、`rx.wheel_timer.*` 与 **JVM 堆外内存（Direct Memory）及 Netty `PooledByteBufAllocator` 指标**（`usedDirectMemory`、`usedHeapMemory`、线程栈 RSS、EventLoop 延迟与 RPC 过载拒绝率）。
+
+</details>
+
+---

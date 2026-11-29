@@ -1,6 +1,6 @@
 # ObjectPool 参考文档
 
-`ObjectPool<T>` 是一个基于并发需求自适应扩缩容和低锁/代次 CAS 状态机设计的对象池组件，专为高性能、高并发场景（如网络连接、昂贵对象复用）设计。它完全兼容项目的高性能模式（Netty 底层网络编程），提供精细的生命周期管理、租约安全保护与严格的内存泄漏检测。
+`ObjectPool<T>` 是一个基于并发需求自适应扩缩容和低锁/代次 CAS 状态机设计的对象池组件，专为高性能、高并发场景（如网络连接、昂贵对象复用）设计。它完全兼容项目的高性能模式（Netty 底层网络编程），提供精细的生命周期管理、租约安全保护与严格的内存泄漏观测。
 
 ## 1. 核心特性：基于并发需求峰值的自适应扩缩容 (Adaptive Refill)
 
@@ -18,34 +18,37 @@
 
 ## 2. 高性能与并发安全设计
 
-*   **代次化原子状态机 (`AtomicLong stateAndGen`)**：
-    内部 `ObjectConf` 使用单 `AtomicLong` 打包 `(generation << 3) | state`（`IDLE`, `BORROWED`, `RETIRED`, `VALIDATING`, `CREATING`），每次进入 `BORROWED` 自动递增代次 `generation`，从根源上消除跨代次 ABA 与误关闭问题。
-*   **可选租约句柄 `Lease<T>` (`borrowLease()`)**：
-    提供 `try (ObjectPool.Lease<T> lease = pool.borrowLease())` 语义，支持幂等 `close()` / `recycle()` / `discard()` 与跨线程安全归还；旧代次句柄的延迟归还或关闭不会破坏新借用者。原有 `borrow()` / `recycle(T)` 保持零额外分配完全兼容。
+*   **代次化原子状态机与发布前元数据可见性 (`AtomicLong stateAndGen`)**：
+    内部 `ObjectConf` 使用单 `AtomicLong` 打包 `(generation << 3) | state`（`IDLE`, `BORROWED`, `RETIRED`, `VALIDATING`, `CREATING`, `ACQUIRING`），每次进入 `BORROWED` 自动递增代次 `generation`，从根源上消除跨代次 ABA 问题。
+    所有发布为 `IDLE` / `BORROWED` 的迁移均先独占状态（`CREATING` / `VALIDATING` / `ACQUIRING`）并**在发布 CAS 之前写入 `idleSinceTime` / `borrowTime` / `t` / `stateTime`**，通过 happens-before 保证并发扫描器（`validNow()`）绝不读到旧时间戳导致误回收或误报泄漏（零额外分配）。
+*   **推荐租约句柄 `Lease<T>` (`borrowLease()`)**：
+    提供 `try (ObjectPool.Lease<T> lease = pool.borrowLease())` 语义，支持幂等 `close()` / `recycle()` / `discard()` 与跨线程安全归还；旧代次句柄的延迟归还或关闭不会破坏新借用者。`RpcTransportClientPoolImpl` 与 `Socks5UpstreamPoolManager.UdpLeasePool` 等高风险网络池均已迁移至 `Lease`。原有 `borrow()` / `recycle(T)` 仍保留供低分配同步且严格单次归还场景使用。
 *   **共享 LIFO 空闲栈 + 全局静态 `lookupKey`**：
-    采用共享 LIFO 双向链表保证热点对象局部性，移除会产生强引用泄漏的实例级 `threadLocalCache`；归还查找键改为全 JVM 共享的 `static final FastThreadLocal<IdentityWrapper<Object>> lookupKey`，归还后立即清零引用。
-*   **精确所有权与关闭竞态消除**：
+    采用共享 LIFO 双向链表保证热点对象局部性；归还查找键采用全 JVM 共享的 `static final FastThreadLocal<IdentityWrapper<Object>> lookupKey`，归还后立即清零引用。
+*   **精确所有权、借出线性化与关闭竞态消除**：
     创建阶段先经 `CREATING` 状态通过 `conf.putIfAbsent` 原子注册再执行生命周期回调，配合 `disposing` Dekker 双边检查与 `conf.remove(c.wrapper, c)` 唯一退休所有权，确保每个已创建对象在并发 `close()` 下至多关闭一次且零残留。
+    `borrowConf()` 在 `validateHandler` 返回后重新校验 `disposing` / `isClosed()` / `conf.get` / 精确 `stateAndGen` 及剩余超时预算，若校验期间发生池关闭、中断或超时，立即安全退休或归还对象，绝不交出已关闭对象或泄漏在借计数。
 *   **重复实例保护**：
     若 `createHandler` 误返回已在池中的实例，仅释放预留槽、记录告警与冷却，绝不对原在用/空闲实例执行 `activate`/`validate`/`passivate`/`close`。
-*   **非阻塞后台维护**：
-    `triggerMinIdleMaintain()` 使用 `Tasks.tryExecute()` 非阻塞提交，提交被拒或异常时立即复位 `minIdleMaintaining` 并记录拒绝指标，绝不阻塞 I/O 线程，也不影响已成功 `borrow()` 的对象。
+*   **构造时固定维护执行器与合并有界重试**：
+    维护线程在构造时通过 `maintainExecutor` 参数确定（不可变 `final`，默认 `Tasks.pool()`；网络对象池传入 `Sockets.scheduler()`，已删除运行时 `setMaintainExecutor` 切换）。
+    `triggerMinIdleMaintain()` 使用 `maintainExecutor.tryExecute(...)` 非阻塞提交；遇到目标池瞬时饱和拒绝时，通过单一合并 `minIdleRetryFuture` 在 `Tasks.timer` 上做有界退避重试（最多 4 次，实际创建/校验始终在 `maintainExecutor` 执行，绝不在时间轮线程执行），并在 `close()` 时取消残留重试定时任务。
 
 ## 3. 完善的生命周期管理
 
 *   **独立语义时间戳**：
     拆分 `createTime`、`idleSinceTime`、`borrowTime` 与 `stateTime`。后台 `validNow()` 健康检查将健康对象放回空闲时**不刷新 `idleSinceTime`**，确保 `validationPeriod < idleTimeout` 时 `idleTimeout` 依然准确生效；`validNow()` 先 CAS 切入 `VALIDATING` 并摘离空闲链后再重判 `maxLifetime`（优先于 `minIdleSize`）与 `idleTimeout`。
-*   **统一单调纳秒超时**：
-    `borrowTimeout` 入口一次性计算 `deadlineNanos`，`doPollNanos` / `pollSharedIdleNanos` 全程纳秒推进，避免毫秒截断忙自旋。
-*   **内存泄漏检测 (Leak Detection)**：
-    通过 `leakDetectionThreshold` 设定；默认 `closeObjectOnLeak=false` 只上报 `OBJECT_POOL_LEAK` 指标；开启 `closeObjectOnLeak=true` 时，扫描采用双读 `stateAndGen` + `borrowTime` 与带代次 CAS 原子推进到 `RETIRED`，绝不误杀已归还并重新借出的新代次对象。
+*   **统一单调纳秒超时与回调剩余预算**：
+    `borrowTimeout` 入口一次性计算 `deadlineNanos`，`doPollNanos` / `pollSharedIdleNanos` 全程纳秒推进，并通过 `ObjectPool.currentBorrowRemainingMillis()` 向同步创建/握手/校验回调暴露剩余超时预算；若健康对象在校验返回时已超过 `deadlineNanos`，自动归还空闲队列并抛出 `TimeoutException`。
+*   **内存泄漏观测 (Leak Detection)**：
+    通过 `leakDetectionThreshold` 设定；扫描采用双读 `stateAndGen` + `borrowTime`，命中时上报 `OBJECT_POOL_LEAK` 指标并按 30s 限频输出告警日志。**V2 精简说明**：已移除破坏性 `closeObjectOnLeak` 强制关闭选项，避免后台误杀仍在执行合法长操作的在借连接；异常资源由调用方通过 `Lease.discard()` 显式销毁，正常老化由 `maxLifetime` / `idleTimeout` 负责。
 *   **生命周期回调 (Handlers)**：
 
 ```text
-borrow 创建路径: create -> putIfAbsent(CREATING) -> activate -> BORROWED -> validate
+borrow 创建路径: create -> putIfAbsent(CREATING) -> activate -> BORROWED -> validate -> 线性化/deadline复查
 预热/refill 路径: create -> putIfAbsent(CREATING) -> validate -> passivate -> IDLE
-复用借出路径: idle -> BORROWED(CAS, gen++) -> activate -> validate
-归还路径: BORROWED -> VALIDATING -> validate -> passivate -> IDLE (或超容退休)
+复用借出路径: IDLE -> ACQUIRING(写borrowTime/t) -> BORROWED(CAS, gen++) -> activate -> validate -> 线性化/deadline复查
+归还路径: BORROWED -> VALIDATING -> validate -> passivate -> IDLE(写idleSinceTime) (或超容退休)
 ```
 
 ## 4. 可观测性 (Metrics)
@@ -54,7 +57,7 @@ borrow 创建路径: create -> putIfAbsent(CREATING) -> activate -> BORROWED -> 
 *   `rx.object_pool.size.count`：池总大小
 *   `rx.object_pool.idle.count`：共享空闲数
 *   `rx.object_pool.borrowed.count`：精确在借数（与 `BORROWED` 状态严格配对）
-*   `rx.object_pool.active.count`：当前活跃数（含 `BORROWED`/`VALIDATING`/`CREATING`）
+*   `rx.object_pool.active.count`：当前活跃数（含 `BORROWED`/`VALIDATING`/`CREATING`/`ACQUIRING`）
 *   `rx.object_pool.waiting.count`：等待借用线程数
 *   `rx.object_pool.borrow.window.count`：滑动窗口内借用次数
 *   `rx.object_pool.peak_demand.count`：本周期并发需求峰值
@@ -62,6 +65,8 @@ borrow 创建路径: create -> putIfAbsent(CREATING) -> activate -> BORROWED -> 
 *   `rx.object_pool.created.count` / `rx.object_pool.retired.count`：创建与销毁次数
 *   `rx.object_pool.borrow.timeout.count`：借用超时次数
 *   `rx.object_pool.maintain.rejected.count`：后台 `minIdle` 维护非阻塞提交拒绝次数
-*   `OBJECT_POOL_LEAK`：泄漏检测命中次数
+*   `OBJECT_POOL_LEAK`：泄漏检测命中次数（仅观测与限频告警，不强关在借对象）
 
 可通过 `setName(String)` 配置池名称，指标 tag 包含 `pool=<identity>`、`handler=<createHandler>` 和可选 `name=<poolName>`。
+
+> **高性能网络运行必看指标**：在 RPC / SOCKS5 / UDP 租约池化场景下，需将上述对象池指标与 **JVM 堆外内存（Direct Memory）及 Netty `PooledByteBufAllocator` 占用**、活跃连接/Channel 数、借用超时率与 `discard` 销毁速率联动监控，及时定位连接泄漏或底层缓冲区滞留。

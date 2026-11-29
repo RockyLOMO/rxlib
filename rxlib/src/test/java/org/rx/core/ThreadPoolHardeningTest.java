@@ -2,7 +2,6 @@ package org.rx.core;
 
 import io.netty.channel.EventLoop;
 import io.netty.channel.nio.NioEventLoopGroup;
-import io.netty.util.concurrent.FastThreadLocal;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.rx.exception.InvalidException;
@@ -67,14 +66,13 @@ public class ThreadPoolHardeningTest {
     // ========== TP-01: Same-pool worker reentrant submit must not deadlock ==========
 
     @Test
-    void tp01SamePoolWorkerReentrantSubmitInBlockModeShouldFailFastNotDeadlock() throws Exception {
+    void tp01SamePoolWorkerReentrantSubmitMustFailFastNotDeadlock() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch workerStarted = new CountDownLatch(1);
         CountDownLatch queueFilled = new CountDownLatch(1);
         AtomicReference<Throwable> innerError = new AtomicReference<>();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
-            conf.setQueueOfferTimeoutMillis(0);
+            conf.setQueueOfferTimeoutMillis(5000L);
             ThreadPool pool = track(ThreadPool.fixed("TP01-FIXED", 1, 1));
 
             Future<?> outer = pool.submit(() -> {
@@ -104,27 +102,24 @@ public class ThreadPoolHardeningTest {
     }
 
     @Test
-    void tp01SamePoolWorkerReentrantSubmitInElasticPoolShouldExpandNonCoreWorker() throws Exception {
+    void tp01SamePoolWorkerReentrantSubmitInElasticPoolMustFailFastWithoutNonCoreBypass() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch workerStarted = new CountDownLatch(1);
         CountDownLatch queueFilled = new CountDownLatch(1);
-        CountDownLatch innerRan = new CountDownLatch(1);
+        AtomicReference<Throwable> innerError = new AtomicReference<>();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
+            conf.setQueueOfferTimeoutMillis(5000L);
             conf.setMaxPoolSize(4);
+            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
             ThreadPool pool = track(new ThreadPool(1, 1, null, "TP01-ELASTIC"));
 
             Future<?> outer = pool.submit(() -> {
                 workerStarted.countDown();
                 try {
                     assertTrue(queueFilled.await(5, TimeUnit.SECONDS));
-                    Future<String> inner = pool.submit(() -> {
-                        innerRan.countDown();
-                        return "ok";
-                    });
-                    assertEquals("ok", inner.get(3, TimeUnit.SECONDS));
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
+                    pool.submit(() -> "never");
+                } catch (Throwable t) {
+                    innerError.set(t);
                 }
             });
             assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
@@ -134,9 +129,14 @@ public class ThreadPoolHardeningTest {
             waitUntil(() -> pool.getQueue().size() == 1, 3000);
             queueFilled.countDown();
 
-            assertTrue(innerRan.await(3, TimeUnit.SECONDS));
             outer.get(3, TimeUnit.SECONDS);
             queued.get(3, TimeUnit.SECONDS);
+            assertTrue(innerError.get() instanceof RejectedExecutionException,
+                    "worker submit on saturated elastic pool must fail fast without unauthorized non-core bypass, actual: " + innerError.get());
+            assertEquals(1, pool.getMaximumPoolSize(), "JDK maximumPoolSize must stay synced with Watchman coreTarget");
+            assertEquals(1, pool.getLargestPoolSize(), "must not spawn unauthorized non-core worker");
+        } finally {
+            CpuWatchman.INSTANCE.setAutoControlPausedForTest(false);
         }
     }
 
@@ -151,7 +151,6 @@ public class ThreadPoolHardeningTest {
         AtomicBoolean aFinished = new AtomicBoolean();
         AtomicBoolean bRan = new AtomicBoolean();
         AtomicBoolean cSawAFinished = new AtomicBoolean();
-        AtomicReference<Object> cPrevValue = new AtomicReference<>("UNSET");
 
         CompletableFuture<String> a = pool.runSerialAsync(() -> {
             aStarted.countDown();
@@ -168,7 +167,6 @@ public class ThreadPoolHardeningTest {
 
         CompletableFuture<String> c = pool.runSerialAsync(() -> {
             cSawAFinished.set(aFinished.get());
-            cPrevValue.set(ThreadPool.completionReturnedValue());
             return "C-RESULT";
         }, taskId);
 
@@ -183,7 +181,6 @@ public class ThreadPoolHardeningTest {
         assertEquals("C-RESULT", c.get(3, TimeUnit.SECONDS));
         assertFalse(bRan.get(), "cancelled middle task B must not execute");
         assertTrue(cSawAFinished.get(), "C must execute strictly after A finished");
-        assertNull(cPrevValue.get(), "cancelled B should clear completionReturnedValue for C");
         waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(taskId), 3000);
     }
 
@@ -221,66 +218,52 @@ public class ThreadPoolHardeningTest {
     }
 
     @Test
-    void tp09SerialSubtasksMustHonorSingleTraceAndFastThreadLocalAndChainValue() throws Exception {
+    void tp09SerialSubtasksMustHonorSingleAndTrace() throws Exception {
         ThreadPool pool = track(ThreadPool.fixed("TP09-FLAGS", 2, 16));
         String taskId = "tp09-flags-" + UUID.randomUUID();
         String singleId = "tp09-single-" + UUID.randomUUID();
-        FastThreadLocal<String> local = new FastThreadLocal<>();
         CountDownLatch aStarted = new CountDownLatch(1);
         CountDownLatch releaseA = new CountDownLatch(1);
         AtomicReference<String> bTrace = new AtomicReference<>();
-        AtomicReference<String> bLocal = new AtomicReference<>();
-        AtomicReference<Object> bPrev = new AtomicReference<>();
         AtomicBoolean bAcquiredSingle = new AtomicBoolean();
 
         String expectedTrace = ThreadPool.startTrace("tp09-trace-" + UUID.randomUUID());
         try {
-            local.set("submit-value");
             CompletableFuture<String> a = pool.runSerialAsync(() -> {
                 aStarted.countDown();
                 assertTrue(releaseA.await(5, TimeUnit.SECONDS));
                 return "VAL-A";
-            }, taskId, RunFlag.SERIAL.flags(RunFlag.THREAD_TRACE, RunFlag.INHERIT_FAST_THREAD_LOCALS));
+            }, taskId, RunFlag.SERIAL.flags(RunFlag.THREAD_TRACE));
             assertTrue(aStarted.await(3, TimeUnit.SECONDS));
 
-            // Second task in serial chain carries SINGLE + THREAD_TRACE + INHERIT_FAST_THREAD_LOCALS
+            // Second task in serial chain carries SINGLE + THREAD_TRACE
             CompletableFuture<String> b = pool.runSerialAsync(() -> {
                 bTrace.set(ThreadPool.traceId());
-                bLocal.set(local.get());
-                bPrev.set(ThreadPool.completionReturnedValue());
                 bAcquiredSingle.set(ThreadPool.runningSingleTasks.contains(taskId));
                 return "VAL-B";
-            }, taskId, RunFlag.SERIAL.flags(RunFlag.SINGLE, RunFlag.THREAD_TRACE, RunFlag.INHERIT_FAST_THREAD_LOCALS));
-
-            // Modify parent FTL immediately after submit to also verify TP-12 snapshot isolation
-            local.set("mutated-after-submit");
+            }, taskId, RunFlag.SERIAL.flags(RunFlag.SINGLE, RunFlag.THREAD_TRACE));
 
             releaseA.countDown();
             assertEquals("VAL-A", a.get(3, TimeUnit.SECONDS));
             assertEquals("VAL-B", b.get(3, TimeUnit.SECONDS));
             assertEquals(expectedTrace, bTrace.get());
-            assertEquals("submit-value", bLocal.get());
-            assertEquals("VAL-A", bPrev.get());
             assertTrue(bAcquiredSingle.get(), "subsequent SERIAL task must run through beforeExecute and acquire SINGLE lock");
             waitUntil(() -> !ThreadPool.runningSingleTasks.contains(taskId)
                     && !ThreadPool.runningSingleTasks.contains(singleId)
                     && !ThreadPool.taskSerialMap.containsKey(taskId), 3000);
         } finally {
-            local.remove();
             ThreadPool.clearTrace();
         }
     }
 
     @Test
-    void tp02SerialChainOnSaturatedFixedPoolShouldCompleteViaTrampolineWithoutDeadlock() throws Exception {
-        RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
+    void tp02SerialChainOnSaturatedFixedPoolShouldCompleteViaBoundedContinuationRetryWithoutDeadlock() throws Exception {
         CountDownLatch aStarted = new CountDownLatch(1);
         CountDownLatch releaseA = new CountDownLatch(1);
         List<Integer> order = Collections.synchronizedList(new ArrayList<>());
-        String taskId = "tp02-trampoline-" + UUID.randomUUID();
+        String taskId = "tp02-retry-" + UUID.randomUUID();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
-            ThreadPool pool = track(ThreadPool.fixed("TP02-TRAMP", 1, 1));
+            ThreadPool pool = track(ThreadPool.fixed("TP02-RETRY", 1, 1));
 
             CompletableFuture<Integer> a = pool.runSerialAsync(() -> {
                 aStarted.countDown();
@@ -310,7 +293,7 @@ public class ThreadPoolHardeningTest {
             assertEquals(3, c.get(5, TimeUnit.SECONDS).intValue());
             blocker.get(5, TimeUnit.SECONDS);
             assertEquals(java.util.Arrays.asList(1, 2, 3), order);
-            waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(taskId), 3000);
+            waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(taskId) && pool.activeWorkerCount() == 0, 3000);
         }
     }
 
@@ -376,8 +359,7 @@ public class ThreadPoolHardeningTest {
         CountDownLatch workerStarted = new CountDownLatch(1);
         CountDownLatch periodicRan = new CountDownLatch(2);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
-            conf.setQueueOfferTimeoutMillis(0);
+            conf.setQueueOfferTimeoutMillis(5000L);
             ThreadPool pool = track(ThreadPool.fixed("TP03-FULL", 1, 1));
             WheelTimer timer = track(new WheelTimer(pool));
 
@@ -416,14 +398,21 @@ public class ThreadPoolHardeningTest {
     }
 
     @Test
-    void tp03NettyEventLoopSubmitMustBypassBlockAndCallerRuns() throws Exception {
+    void tp03NettyEventLoopSubmitMustBypassFiniteWaitAndRejectHandler() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         NioEventLoopGroup group = new NioEventLoopGroup(1);
         CountDownLatch blockWorker = new CountDownLatch(1);
         CountDownLatch workerStarted = new CountDownLatch(1);
         AtomicBoolean ranOnEventLoop = new AtomicBoolean();
+        AtomicInteger handlerCalled = new AtomicInteger();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            conf.setQueueOfferTimeoutMillis(5000L);
             ThreadPool pool = track(ThreadPool.fixed("TP03-EL", 1, 1));
+            pool.setRejectHandler((p, r) -> {
+                handlerCalled.incrementAndGet();
+                r.run();
+                return true;
+            });
             Future<?> running = pool.submit(() -> {
                 workerStarted.countDown();
                 try {
@@ -439,41 +428,31 @@ public class ThreadPoolHardeningTest {
 
             EventLoop eventLoop = group.next();
 
-            // 1. BLOCK mode: EventLoop must reject immediately without blocking
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
-            CompletableFuture<Throwable> blockRes = new CompletableFuture<>();
+            // EventLoop must reject immediately without waiting 5s timeout or invoking custom RejectHandler
+            long startNanos = System.nanoTime();
+            CompletableFuture<Throwable> res = new CompletableFuture<>();
             eventLoop.execute(() -> {
                 try {
                     pool.execute(() -> ranOnEventLoop.set(true));
-                    blockRes.complete(null);
+                    res.complete(null);
                 } catch (Throwable t) {
-                    blockRes.complete(t);
+                    res.complete(t);
                 }
             });
-            assertTrue(blockRes.get(2, TimeUnit.SECONDS) instanceof RejectedExecutionException);
+            assertTrue(res.get(2, TimeUnit.SECONDS) instanceof RejectedExecutionException);
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos) < 1000L,
+                    "EventLoop submit must reject immediately without waiting finite timeout");
+            assertFalse(ranOnEventLoop.get(), "EventLoop must never inline rejected task");
+            assertEquals(0, handlerCalled.get(), "custom RejectHandler must never be invoked for EventLoop caller");
+            assertTrue(((ThreadPool.ThreadQueue) pool.getQueue()).offerNonBlockingBypassCount.sum() >= 1L);
 
-            // 2. CALLER_RUNS mode: EventLoop must also reject immediately, never inline business logic
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
-            conf.setQueueOfferTimeoutMillis(0);
-            CompletableFuture<Throwable> callerRunsRes = new CompletableFuture<>();
-            eventLoop.execute(() -> {
-                try {
-                    pool.execute(() -> ranOnEventLoop.set(true));
-                    callerRunsRes.complete(null);
-                } catch (Throwable t) {
-                    callerRunsRes.complete(t);
-                }
-            });
-            assertTrue(callerRunsRes.get(2, TimeUnit.SECONDS) instanceof RejectedExecutionException);
-            assertFalse(ranOnEventLoop.get(), "EventLoop must never inline business task in CALLER_RUNS mode");
-            assertTrue(((ThreadPool.ThreadQueue) pool.getQueue()).offerNonBlockingBypassCount.sum() >= 2L);
-
-            // 3. Explicit tryExecute / tryRunAsync on regular thread
+            // Explicit tryExecute / tryRunAsync on regular thread
             assertFalse(pool.tryExecute(() -> {
             }));
             CompletableFuture<Void> failed = pool.tryRunAsync(() -> {
             });
             assertTrue(failed.isCompletedExceptionally());
+            assertEquals(0, handlerCalled.get(), "custom RejectHandler must never be invoked for try* calls");
 
             blockWorker.countDown();
             running.get(3, TimeUnit.SECONDS);
@@ -571,7 +550,6 @@ public class ThreadPoolHardeningTest {
     void tp07BeforeExecuteExceptionShouldRollbackLocksAndCompleteFutures() throws Exception {
         String singleId = "tp07-rollback-" + UUID.randomUUID();
         String serialId = "tp07-serial-" + UUID.randomUUID();
-        FastThreadLocal<String> local = new FastThreadLocal<>();
         AtomicBoolean failNext = new AtomicBoolean(true);
         ThreadPool pool = track(new ThreadPool(1, 8, null, "TP07-FAIL") {
             @Override
@@ -581,52 +559,51 @@ public class ThreadPoolHardeningTest {
                 }
             }
         });
-        try {
-            local.set("submit-val");
+        // 1. AsyncTaskRunnable: beforeExecute acquires SINGLE + trace, then fails
+        CompletableFuture<String> asyncFail = pool.runAsync(() -> "should-not-run",
+                singleId, RunFlag.SINGLE.flags(RunFlag.THREAD_TRACE));
+        ExecutionException asyncErr = assertThrows(ExecutionException.class, () -> asyncFail.get(3, TimeUnit.SECONDS));
+        assertTrue(asyncErr.getCause() instanceof IllegalStateException);
+        assertFalse(ThreadPool.runningSingleTasks.contains(singleId),
+                "SINGLE lock must be rolled back when beforeExecute fails");
 
-            // 1. AsyncTaskRunnable: beforeExecute acquires SINGLE + FTL + trace, then fails
-            CompletableFuture<String> asyncFail = pool.runAsync(() -> "should-not-run",
-                    singleId, RunFlag.SINGLE.flags(RunFlag.THREAD_TRACE, RunFlag.INHERIT_FAST_THREAD_LOCALS));
-            ExecutionException asyncErr = assertThrows(ExecutionException.class, () -> asyncFail.get(3, TimeUnit.SECONDS));
-            assertTrue(asyncErr.getCause() instanceof IllegalStateException);
-            assertFalse(ThreadPool.runningSingleTasks.contains(singleId),
-                    "SINGLE lock must be rolled back when beforeExecute fails");
+        // 2. FutureTaskAdapter: also fails cleanly instead of hanging forever
+        failNext.set(true);
+        Future<String> futureFail = pool.run(() -> "should-not-run",
+                singleId, RunFlag.SINGLE.flags(RunFlag.THREAD_TRACE));
+        ExecutionException futureErr = assertThrows(ExecutionException.class, () -> futureFail.get(3, TimeUnit.SECONDS));
+        assertTrue(futureErr.getCause() instanceof IllegalStateException);
+        assertFalse(ThreadPool.runningSingleTasks.contains(singleId));
 
-            // 2. FutureTaskAdapter: also fails cleanly instead of hanging forever
-            failNext.set(true);
-            Future<String> futureFail = pool.run(() -> "should-not-run",
-                    singleId, RunFlag.SINGLE.flags(RunFlag.THREAD_TRACE));
-            ExecutionException futureErr = assertThrows(ExecutionException.class, () -> futureFail.get(3, TimeUnit.SECONDS));
-            assertTrue(futureErr.getCause() instanceof IllegalStateException);
-            assertFalse(ThreadPool.runningSingleTasks.contains(singleId));
-
-            // 3. SerialRunnable: first fails inside beforeExecute, chain MUST advance to second
-            failNext.set(true);
-            CompletableFuture<String> s1 = pool.runSerialAsync(() -> "s1-never",
-                    serialId, RunFlag.SERIAL.flags(RunFlag.SINGLE, RunFlag.THREAD_TRACE));
-            CompletableFuture<String> s2 = pool.runSerialAsync(() -> "s2-ok", serialId);
-            ExecutionException s1Err = assertThrows(ExecutionException.class, () -> s1.get(3, TimeUnit.SECONDS));
-            assertTrue(s1Err.getCause() instanceof IllegalStateException);
-            assertEquals("s2-ok", s2.get(3, TimeUnit.SECONDS));
-            assertFalse(ThreadPool.runningSingleTasks.contains(serialId));
-            waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(serialId), 3000);
-        } finally {
-            local.remove();
-        }
+        // 3. SerialRunnable: first fails inside beforeExecute, chain MUST advance to second
+        failNext.set(true);
+        CompletableFuture<String> s1 = pool.runSerialAsync(() -> "s1-never",
+                serialId, RunFlag.SERIAL.flags(RunFlag.SINGLE, RunFlag.THREAD_TRACE));
+        CompletableFuture<String> s2 = pool.runSerialAsync(() -> "s2-ok", serialId);
+        ExecutionException s1Err = assertThrows(ExecutionException.class, () -> s1.get(3, TimeUnit.SECONDS));
+        assertTrue(s1Err.getCause() instanceof IllegalStateException);
+        assertEquals("s2-ok", s2.get(3, TimeUnit.SECONDS));
+        assertFalse(ThreadPool.runningSingleTasks.contains(serialId));
+        waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(serialId), 3000);
     }
 
-    // ========== TP-08: CALLER_RUNS must not execute on interrupt or shutdown ==========
+    // ========== TP-08: RejectHandler must not execute on interrupt or shutdown ==========
 
     @Test
-    void tp08CallerRunsMustNotRunTaskWhenInterruptedOrShutdownDuringWait() throws Exception {
+    void tp08RejectHandlerMustNotRunTaskWhenInterruptedOrShutdownDuringWait() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch workerStarted = new CountDownLatch(1);
         CountDownLatch releaseWorker = new CountDownLatch(1);
         AtomicBoolean taskExecuted = new AtomicBoolean();
+        AtomicInteger handlerInvoked = new AtomicInteger();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
-            conf.setQueueOfferTimeoutMillis(5000);
+            conf.setQueueOfferTimeoutMillis(5000L);
             ThreadPool pool = track(ThreadPool.fixed("TP08-INT", 1, 1));
+            pool.setRejectHandler((p, r) -> {
+                handlerInvoked.incrementAndGet();
+                r.run();
+                return true;
+            });
             ThreadPool.ThreadQueue queue = (ThreadPool.ThreadQueue) pool.getQueue();
 
             Future<?> running = pool.submit(() -> {
@@ -662,10 +639,10 @@ public class ThreadPoolHardeningTest {
 
             assertFalse(caller.isAlive());
             assertFalse(taskExecuted.get(), "interrupted caller must NOT run task inline");
+            assertEquals(0, handlerInvoked.get(), "custom RejectHandler must NOT run when caller was interrupted");
             assertTrue(callerException.get() instanceof RejectedExecutionException);
             assertTrue(interruptedFlagPreserved.get(), "interrupt status must be preserved");
             assertEquals(1L, queue.offerRejectedCount.sum(), "offerRejectedCount should increment exactly once");
-            assertEquals(0L, queue.offerCallerRunsCount.sum());
 
             releaseWorker.countDown();
             running.get(3, TimeUnit.SECONDS);
@@ -674,7 +651,7 @@ public class ThreadPoolHardeningTest {
         }
     }
 
-    // ========== TP-10 / TP-12 / TP-13 ==========
+    // ========== TP-10 ==========
 
     @Test
     void tp10CpuWatchmanConcurrentControlCyclesStayWithinBounds() throws Exception {
@@ -699,47 +676,6 @@ public class ThreadPoolHardeningTest {
         } finally {
             exec.shutdownNow();
         }
-    }
-
-    @Test
-    void tp12InheritFastThreadLocalsShouldSnapshotAtSubmitTime() throws Exception {
-        ThreadPool pool = track(ThreadPool.fixed("TP12-FTL", 1, 8));
-        FastThreadLocal<String> local = new FastThreadLocal<>();
-        CountDownLatch blockerStarted = new CountDownLatch(1);
-        CountDownLatch releaseBlocker = new CountDownLatch(1);
-        AtomicReference<String> childObserved = new AtomicReference<>();
-        try {
-            Future<?> blocker = pool.submit(() -> {
-                blockerStarted.countDown();
-                try {
-                    releaseBlocker.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-            assertTrue(blockerStarted.await(3, TimeUnit.SECONDS));
-
-            local.set("at-submit");
-            CompletableFuture<Void> child = pool.runAsync(() -> childObserved.set(local.get()),
-                    null, RunFlag.INHERIT_FAST_THREAD_LOCALS.flags());
-
-            // Parent mutates FTL BEFORE child even starts executing
-            local.set("mutated-later");
-            releaseBlocker.countDown();
-
-            blocker.get(3, TimeUnit.SECONDS);
-            child.get(3, TimeUnit.SECONDS);
-            assertEquals("at-submit", childObserved.get(),
-                    "child must observe FTL snapshot from submit time, not later parent mutation");
-        } finally {
-            releaseBlocker.countDown();
-            local.remove();
-        }
-    }
-
-    @Test
-    void tp13DefaultPatchCompletableFutureAsyncPoolIsFalse() {
-        assertFalse(RxConfig.INSTANCE.getThreadPool().isPatchCompletableFutureAsyncPool());
     }
 
     private void waitUntil(Condition condition, long timeoutMillis) throws Exception {

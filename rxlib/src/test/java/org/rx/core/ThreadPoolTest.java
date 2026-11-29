@@ -21,7 +21,6 @@ import org.rx.bean.*;
 import org.rx.util.function.TripleAction;
 import org.rx.exception.InvalidException;
 import org.rx.core.Constants;
-import io.netty.util.concurrent.FastThreadLocal;
 import org.slf4j.MDC;
 import static org.rx.core.Extends.*;
 import static org.rx.core.Sys.*;
@@ -118,27 +117,6 @@ public class ThreadPoolTest extends AbstractTester {
     public void testCoreThreadsAllowTimeout() {
         ThreadPool p = createPool(2, 64);
         assertTrue(p.allowsCoreThreadTimeOut());
-    }
-
-    // ===== computeThreads =====
-
-    @Test
-    public void testComputeThreads() {
-        // CPU-bound: cpuUtilization=1, waitTime=0, cpuTime=1 → max(CPU_THREADS, CPU_THREADS * 1 * 1) = CPU_THREADS
-        int cpuBound = ThreadPool.computeThreads(1, 0, 1);
-        assertEquals(Constants.CPU_THREADS, cpuBound);
-
-        // IO-bound: cpuUtilization=1, waitTime=9, cpuTime=1 → CPU_THREADS * 1 * (1+9) = CPU_THREADS * 10
-        int ioBound = ThreadPool.computeThreads(1, 9, 1);
-        assertEquals(Constants.CPU_THREADS * 10, ioBound);
-
-        // Half utilization: cpuUtilization=0.5, waitTime=1, cpuTime=1 → CPU_THREADS * 0.5 * 2 = CPU_THREADS
-        int half = ThreadPool.computeThreads(0.5, 1, 1);
-        assertEquals(Constants.CPU_THREADS, half);
-
-        // Zero utilization → returns at least CPU_THREADS
-        int zero = ThreadPool.computeThreads(0, 1, 1);
-        assertEquals(Constants.CPU_THREADS, zero);
     }
 
     // ===== TraceId Lifecycle =====
@@ -351,38 +329,6 @@ public class ThreadPoolTest extends AbstractTester {
         assertEquals("result=10", result);
     }
 
-    @SneakyThrows
-    @Test
-    public void testRunAllAsync() {
-        ThreadPool p = createPool(4, 64);
-        List<Func<Integer>> tasks = new ArrayList<>();
-        for (int i = 0; i < 5; i++) {
-            int x = i;
-            tasks.add(() -> x * 2);
-        }
-        ThreadPool.MultiTaskFuture<Void, Integer> mf = p.runAllAsync(tasks);
-        mf.getFuture().get(5, TimeUnit.SECONDS);
-        assertEquals(5, mf.getSubFutures().length);
-        for (int i = 0; i < 5; i++) {
-            assertEquals(i * 2, mf.getSubFutures()[i].get(5, TimeUnit.SECONDS));
-        }
-    }
-
-    @SneakyThrows
-    @Test
-    public void testRunAnyAsync() {
-        ThreadPool p = createPool(4, 64);
-        List<Func<Integer>> tasks = new ArrayList<>();
-        for (int i = 0; i < 3; i++) {
-            int x = i;
-            tasks.add(() -> x + 50);
-        }
-        ThreadPool.MultiTaskFuture<Integer, Integer> mf = p.runAnyAsync(tasks);
-        Integer result = mf.getFuture().get(5, TimeUnit.SECONDS);
-        assertNotNull(result);
-        assertTrue(result >= 50 && result <= 52);
-    }
-
     // ===== RunFlag.SINGLE =====
 
     @SneakyThrows
@@ -502,24 +448,6 @@ public class ThreadPoolTest extends AbstractTester {
         serialHold.countDown();
     }
 
-    // ===== RunFlag.TRANSFER =====
-
-    @SneakyThrows
-    @Test
-    public void testRunFlagTransfer() {
-        ThreadPool p = createPool(4, 64);
-        AtomicBoolean executed = new AtomicBoolean();
-        CountDownLatch latch = new CountDownLatch(1);
-
-        p.run(() -> {
-            executed.set(true);
-            latch.countDown();
-        }, "t-id", RunFlag.TRANSFER.flags());
-
-        assertTrue(latch.await(5, TimeUnit.SECONDS));
-        assertTrue(executed.get());
-    }
-
     // ===== ThreadQueue backpressure =====
 
     @SneakyThrows
@@ -623,28 +551,6 @@ public class ThreadPoolTest extends AbstractTester {
         assertTrue(ex.getCause().getMessage().contains("async-error"));
     }
 
-    // ===== CompletionService =====
-
-    @SneakyThrows
-    @Test
-    public void testNewCompletionService() {
-        ThreadPool p = createPool(4, 64);
-        CompletionService<Integer> cs = p.newCompletionService();
-        for (int i = 0; i < 3; i++) {
-            int x = i;
-            cs.submit(() -> x * 3);
-        }
-
-        int sum = 0;
-        for (int i = 0; i < 3; i++) {
-            Future<Integer> f = cs.poll(5, TimeUnit.SECONDS);
-            assertNotNull(f);
-            sum += f.get();
-        }
-        // 0*3 + 1*3 + 2*3 = 9
-        assertEquals(9, sum);
-    }
-
     // ===== Concurrent submission =====
 
     @SneakyThrows
@@ -735,90 +641,96 @@ public class ThreadPoolTest extends AbstractTester {
     @SneakyThrows
     @Test
     public void testThreadQueueConditionFastUnblock() {
-        // Verify that the synchronized/wait(500) signaling unblocks quickly via notify()
-        ThreadPool p = createPool(1, 1);
-        CountDownLatch blockLatch = new CountDownLatch(1);
-        CountDownLatch taskStarted = new CountDownLatch(1);
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            RxConfig.INSTANCE.getThreadPool().setQueueOfferTimeoutMillis(5000L);
+            pool = ThreadPool.fixed("TEST-FAST-UNBLOCK", 1, 1);
+            ThreadPool p = pool;
+            CountDownLatch blockLatch = new CountDownLatch(1);
+            CountDownLatch taskStarted = new CountDownLatch(1);
 
-        // Occupy the single thread
-        p.execute(() -> {
-            taskStarted.countDown();
-            try {
-                blockLatch.await(10, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        });
-        assertTrue(taskStarted.await(5, TimeUnit.SECONDS));
-
-        // Fill the queue (capacity=1)
-        Thread offerThread = new Thread(() -> p.execute(() -> {
-        }));
-        offerThread.start();
-        Thread.sleep(200);
-
-        // Now another offer should block because queue is full
-        AtomicBoolean offerCompleted = new AtomicBoolean();
-        long startNanos = System.nanoTime();
-        Thread blockedOfferThread = new Thread(() -> {
+            // Occupy the single thread
             p.execute(() -> {
+                taskStarted.countDown();
+                try {
+                    blockLatch.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             });
-            offerCompleted.set(true);
-        });
-        blockedOfferThread.start();
-        Thread.sleep(200); // Let the thread enter the blocking wait
-        assertFalse(offerCompleted.get(), "Offer should be blocked while queue is full");
+            assertTrue(taskStarted.await(5, TimeUnit.SECONDS));
 
-        // Release the blocking task — should unblock immediately via notify()
-        blockLatch.countDown();
-        blockedOfferThread.join(3000);
-        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
-        assertTrue(offerCompleted.get(), "Offer should have completed after queue space freed");
-        // Even with wait(500), notify() should wake it up much faster than 500ms
-        log.info("Backpressure unblock elapsed: {}ms", elapsedMs);
+            // Fill the queue (capacity=1)
+            Thread offerThread = new Thread(() -> p.execute(() -> {
+            }));
+            offerThread.start();
+            Thread.sleep(200);
+
+            // Now another offer should wait bounded until space frees
+            AtomicBoolean offerCompleted = new AtomicBoolean();
+            long startNanos = System.nanoTime();
+            Thread blockedOfferThread = new Thread(() -> {
+                p.execute(() -> {
+                });
+                offerCompleted.set(true);
+            });
+            blockedOfferThread.start();
+            Thread.sleep(200); // Let the thread enter finite wait
+            assertFalse(offerCompleted.get(), "Offer should be waiting while queue is full");
+
+            // Release the blocking task — should unblock promptly when slot frees
+            blockLatch.countDown();
+            blockedOfferThread.join(3000);
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+            assertTrue(offerCompleted.get(), "Offer should have completed after queue space freed");
+            log.info("Backpressure unblock elapsed: {}ms", elapsedMs);
+        }
     }
 
     @SneakyThrows
     @Test
     public void testThreadQueueConcurrentBackpressure() {
-        // Multiple producers blocked on a full queue should all eventually proceed
-        ThreadPool p = createPool(1, 1);
-        int producerCount = 5;
-        CountDownLatch blockLatch = new CountDownLatch(1);
-        CountDownLatch taskStarted = new CountDownLatch(1);
-        AtomicInteger completed = new AtomicInteger();
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            RxConfig.INSTANCE.getThreadPool().setQueueOfferTimeoutMillis(5000L);
+            // Multiple producers waiting on a full queue should all eventually proceed once space opens
+            pool = ThreadPool.fixed("TEST-BACKPRESSURE", 1, 1);
+            ThreadPool p = pool;
+            int producerCount = 5;
+            CountDownLatch blockLatch = new CountDownLatch(1);
+            CountDownLatch taskStarted = new CountDownLatch(1);
+            AtomicInteger completed = new AtomicInteger();
 
-        // Occupy the single thread
-        p.execute(() -> {
-            taskStarted.countDown();
-            try {
-                blockLatch.await(30, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            // Occupy the single thread
+            p.execute(() -> {
+                taskStarted.countDown();
+                try {
+                    blockLatch.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(taskStarted.await(5, TimeUnit.SECONDS));
+
+            // Fill queue
+            p.execute(() -> completed.incrementAndGet());
+
+            // Spawn multiple producers that will wait bounded
+            CountDownLatch producersDone = new CountDownLatch(producerCount);
+            for (int i = 0; i < producerCount; i++) {
+                new Thread(() -> {
+                    p.execute(() -> completed.incrementAndGet());
+                    producersDone.countDown();
+                }).start();
             }
-        });
-        assertTrue(taskStarted.await(5, TimeUnit.SECONDS));
 
-        // Fill queue
-        p.execute(() -> completed.incrementAndGet());
+            Thread.sleep(300); // Let producers enter wait
 
-        // Spawn multiple producers that will block
-        CountDownLatch producersDone = new CountDownLatch(producerCount);
-        for (int i = 0; i < producerCount; i++) {
-            new Thread(() -> {
-                p.execute(() -> completed.incrementAndGet());
-                producersDone.countDown();
-            }).start();
+            // Release — all producers should eventually complete
+            blockLatch.countDown();
+            assertTrue(producersDone.await(15, TimeUnit.SECONDS),
+                    "All producers should complete after queue is unblocked");
+            Thread.sleep(2000);
+            assertEquals(producerCount + 1, completed.get());
         }
-
-        Thread.sleep(500); // Let producers enter wait
-
-        // Release — all producers should eventually complete
-        blockLatch.countDown();
-        assertTrue(producersDone.await(15, TimeUnit.SECONDS),
-                "All producers should complete after queue is unblocked");
-        Thread.sleep(2000);
-        assertEquals(producerCount + 1, completed.get());
     }
 
     // ===== runSerialAsync with compute() atomicity =====
@@ -906,9 +818,8 @@ public class ThreadPoolTest extends AbstractTester {
             return order.incrementAndGet(); // should be 1
         }, taskId);
 
-        // This should chain onto f1 via thenApplyAsync
+        // This should chain onto f1 via serial queue
         CompletableFuture<Integer> f2 = p.runSerialAsync(() -> {
-            Integer prev = ThreadPool.completionReturnedValue();
             return order.incrementAndGet(); // should be 2
         }, taskId);
 
@@ -925,11 +836,9 @@ public class ThreadPoolTest extends AbstractTester {
     public void threadPool() {
         ThreadPool pool = Tasks.pool();
         //RunFlag.SINGLE        根据taskId单线程执行，只要有一个线程在执行，其它线程直接跳过执行。
-        //RunFlag.SYNCHRONIZED  根据taskId同步执行，只要有一个线程在执行，其它线程等待执行。
-        //RunFlag.TRANSFER      直到任务被执行或放入队列否则一直阻塞调用线程。
-        //RunFlag.PRIORITY      如果线程和队列都无可用的则直接新建线程执行。
-        //RunFlag.INHERIT_THREAD_LOCALS 子线程会继承父线程的FastThreadLocal
-        //RunFlag.THREAD_TRACE  开启trace,支持timer和CompletableFuture
+        //RunFlag.SERIAL        根据taskId串行执行，只要有一个线程在执行，其它线程排队串行执行。
+        //RunFlag.PRIORITY      进入控制保留通道优先调度。
+        //RunFlag.THREAD_TRACE  开启trace,支持timer和ThreadPool
         AtomicInteger c = new AtomicInteger();
         for (int i = 0; i < 5; i++) {
             int x = i;
@@ -959,22 +868,6 @@ public class ThreadPoolTest extends AbstractTester {
             sleep(100);
         }
         assertEquals(6, c.get());
-
-        for (int i = 0; i < 5; i++) {
-            int x = i;
-            Future<Void> f1 = pool.run(() -> {
-                log.info("exec TRANSFER begin {}", x);
-                c.incrementAndGet();
-                sleep(oneSecond);
-                log.info("exec TRANSFER end {}", x);
-            }, c, RunFlag.TRANSFER.flags());
-        }
-        start = System.currentTimeMillis();
-        while (c.get() < 11 && System.currentTimeMillis() - start < 10000) {
-            sleep(100);
-        }
-        assertEquals(11, c.get());
-
 
         c.set(0);
         for (int i = 0; i < 5; i++) {
@@ -1025,48 +918,26 @@ public class ThreadPoolTest extends AbstractTester {
         for (Future<Integer> future : futures) {
             log.info("runAll get {}", future.get(10, TimeUnit.SECONDS));
         }
-
-        ThreadPool.MultiTaskFuture<Integer, Integer> anyMf = pool.runAnyAsync(tasks);
-        anyMf.getFuture().whenCompleteAsync((r, e) -> log.info("ANY TASK MAIN uni"));
-        for (CompletableFuture<Integer> sf : anyMf.getSubFutures()) {
-            sf.whenCompleteAsync((r, e) -> log.info("ANY TASK uni {}", r));
-        }
-        for (CompletableFuture<Integer> sf : anyMf.getSubFutures()) {
-            sf.get(10, TimeUnit.SECONDS);
-        }
-        log.info("wait ANY TASK");
-        anyMf.getFuture().get(10, TimeUnit.SECONDS);
-
-        ThreadPool.MultiTaskFuture<Void, Integer> mf = pool.runAllAsync(tasks);
-        mf.getFuture().whenCompleteAsync((r, e) -> log.info("ALL TASK MAIN uni"));
-        for (CompletableFuture<Integer> sf : mf.getSubFutures()) {
-            sf.whenCompleteAsync((r, e) -> log.info("ALL TASK uni {}", r));
-        }
-        for (CompletableFuture<Integer> sf : mf.getSubFutures()) {
-            sf.get(10, TimeUnit.SECONDS);
-        }
-        log.info("wait ALL TASK");
-        mf.getFuture().get(10, TimeUnit.SECONDS);
     }
 
     @Test
     public void threadPoolAutosize() {
-        //LinkedTransferQueue基于CAS实现，大部分场景下性能比LinkedBlockingQueue好。
-        //拒绝策略 当thread和queue都满了后会block调用线程直到queue加入成功，平衡生产和消费
-        //支持netty FastThreadLocal
         long delayMillis = 100;
-        ThreadPool pool = new ThreadPool(1, 1, new IntWaterMark(20, 40), "DEV");
-        try {
-            for (int i = 0; i < 4; i++) {
-                int x = i;
-                pool.execute(() -> {
-                    log.info("exec {} begin..", x);
-                    sleep(delayMillis);
-                    log.info("exec {} end..", x);
-                });
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            RxConfig.INSTANCE.getThreadPool().setQueueOfferTimeoutMillis(2000L);
+            ThreadPool pool = new ThreadPool(1, 1, new IntWaterMark(20, 40), "DEV");
+            try {
+                for (int i = 0; i < 4; i++) {
+                    int x = i;
+                    pool.execute(() -> {
+                        log.info("exec {} begin..", x);
+                        sleep(delayMillis);
+                        log.info("exec {} end..", x);
+                    });
+                }
+            } finally {
+                pool.shutdownNow();
             }
-        } finally {
-            pool.shutdownNow();
         }
     }
 
@@ -1079,7 +950,7 @@ public class ThreadPoolTest extends AbstractTester {
         RxConfig.INSTANCE.getThreadPool().setTraceName("rx-traceId");
         ThreadPool.traceIdGenerator = () -> UUID.randomUUID().toString().replace("-", "");
         ThreadPool.onTraceIdChanged.add((s, e) -> MDC.put("rx-traceId", e));
-        ThreadPool pool = new ThreadPool(3, 1, new IntWaterMark(20, 40), "DEV");
+        ThreadPool pool = new ThreadPool(3, 16, new IntWaterMark(20, 40), "DEV");
 
         //当线程池无空闲线程时，任务放置队列后，当队列任务执行时会带上正确的traceId
         ThreadPool.startTrace(null);
@@ -1187,21 +1058,6 @@ public class ThreadPoolTest extends AbstractTester {
         sleep(7500);
         System.out.println("---next---");
 
-        //netty FastThreadLocal 支持继承
-        FastThreadLocal<Integer> ftl = new FastThreadLocal<>();
-        ftl.set(64);
-        pool.run(() -> {
-            assert ftl.get() == 64;
-            log.info("Inherit ok 1");
-        }, null, RunFlag.INHERIT_FAST_THREAD_LOCALS.flags());
-
-        pool.runAsync(() -> {
-            assert ftl.get() == 64;
-            log.info("Inherit ok 2");
-        }, null, RunFlag.INHERIT_FAST_THREAD_LOCALS.flags());
-        sleep(500);
-        System.out.println("---next---");
-
         //ExecutorService
         ThreadPool.startTrace(null);
         log.info("root scope begin");
@@ -1289,7 +1145,7 @@ public class ThreadPoolTest extends AbstractTester {
             Object tid = i % 2 == 0 ? tid1 : tid2;
             int finalI = i;
             fa = pool.runSerialAsync(() -> {
-                log.info("serial {} - {} CTX:{}", tid, finalI, ThreadPool.completionReturnedValue());
+                log.info("serial {} - {}", tid, finalI);
                 return finalI + 100;
             }, tid);
             if (i == 5) {

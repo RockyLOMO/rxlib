@@ -22,11 +22,9 @@ app:
     samplingTimes: 2
     minIdleSize: 1
     maxPoolSize: 1000
-    queueOfferMode: BLOCK
-    queueOfferTimeoutMillis: 0
+    queueOfferTimeoutMillis: 100
     serialQueueCapacity: 4096
     serialQueueHardLimit: 100000
-    patchCompletableFutureAsyncPool: false
     resizeCooldownMillis: 200
     targetCpu: 70
     growthFactor: 0.5

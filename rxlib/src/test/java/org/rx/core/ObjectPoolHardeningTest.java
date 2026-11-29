@@ -201,40 +201,285 @@ public class ObjectPoolHardeningTest {
         }
     }
 
-    // ========== OP-06: closeObjectOnLeak generation CAS prevents killing new borrower ==========
+    // ========== OP-07 (Hardening): Leak detection warns/records metric without force-closing borrowed instance ==========
 
     @Test
-    void op06LeakCloseGenerationCasPreventsRetiringReborrowedInstance() throws Exception {
+    void op07LeakDetectionLeavesBorrowedObjectAliveAndExplicitDiscardRetires() throws Exception {
         ObjectPool<TrackedResource> pool = new ObjectPool<>(0, 1,
                 () -> new TrackedResource(1),
                 x -> !x.closed.get());
         try {
             pool.setDemandFactor(0);
             pool.leakDetectionThreshold = 80;
-            pool.setCloseObjectOnLeak(true);
 
-            TrackedResource r = pool.borrow();
+            ObjectPool.Lease<TrackedResource> lease = pool.borrowLease();
+            TrackedResource r = lease.get();
             ObjectPool.ObjectConf<TrackedResource> c = pool.conf.values().iterator().next();
-            long staleSg = c.getStateAndGen();
 
-            // Original borrower returns and a new borrower checks out the same object (generation++)
-            pool.recycle(r);
-            TrackedResource r2 = pool.borrow();
-            assertSame(r, r2);
-            assertTrue(c.getGeneration() > ObjectPool.ObjectConf.genOf(staleSg));
+            Thread.sleep(120);
+            assertTrue(c.isLeaked(pool.leakDetectionThreshold));
+            pool.validNow();
 
-            // Stale generation CAS from paused leak scanner MUST fail
-            assertFalse(c.casStateWithGen(staleSg, ObjectPool.ObjectConf.RETIRED),
-                    "stale generation CAS must fail when object has moved to new borrow generation");
-            assertFalse(r2.closed.get());
+            // V2 Hardening OP-07: leak scanner NEVER force-closes a borrowed instance behind caller's back
+            assertFalse(r.closed.get(), "leak detection must not force-close borrowed object");
+            assertEquals(1, pool.size());
             assertEquals(1, pool.borrowedSize());
 
-            // Real leak exceeding threshold should be force-retired cleanly
-            Thread.sleep(120);
-            pool.validNow();
-            assertTrue(r2.closed.get(), "truly leaked object should be closed when closeObjectOnLeak=true");
+            // Caller still owns the lease and can explicitly discard or recycle cleanly
+            lease.discard();
+            assertTrue(r.closed.get());
+            assertEquals(1, r.closeCount.get());
             assertEquals(0, pool.size());
             assertEquals(0, pool.borrowedSize());
+        } finally {
+            pool.close();
+        }
+    }
+
+    // ========== OP-01 (Hardening): Metadata happens-before visibility on IDLE / BORROWED publish ==========
+
+    @Test
+    void op01MetadataPublishedBeforeIdleAndBorrowedStatesBecomeVisible() throws Exception {
+        ObjectPool<TrackedResource> pool = new ObjectPool<>(0, 1,
+                () -> new TrackedResource(1),
+                x -> !x.closed.get());
+        try {
+            pool.setDemandFactor(0);
+            pool.idleTimeout = 200;
+            pool.leakDetectionThreshold = 200;
+
+            // Borrow & recycle once, then simulate aged idleSinceTime and borrowTime
+            TrackedResource r = pool.borrow();
+            ObjectPool.ObjectConf<TrackedResource> c = pool.conf.values().iterator().next();
+            assertTrue(c.borrowTime > 0L, "borrowTime must be initialized before BORROWED");
+            assertNotNull(c.t);
+
+            // Recycle -> idleSinceTime refreshed BEFORE IDLE becomes visible
+            long beforeRecycle = System.nanoTime();
+            pool.recycle(r);
+            assertEquals(ObjectPool.ObjectConf.IDLE, c.getState());
+            assertTrue(c.idleSinceTime >= beforeRecycle, "idleSinceTime must be refreshed before IDLE");
+            assertEquals(0L, c.borrowTime);
+            assertNull(c.t);
+
+            // Re-borrow from IDLE -> goes through exclusive ACQUIRING so borrowTime is fresh before BORROWED!
+            long beforeReborrow = System.nanoTime();
+            TrackedResource r2 = pool.borrow();
+            assertSame(r, r2);
+            assertEquals(ObjectPool.ObjectConf.BORROWED, c.getState());
+            assertTrue(c.borrowTime >= beforeReborrow, "borrowTime must be updated before BORROWED becomes visible");
+            assertSame(Thread.currentThread(), c.t);
+            assertFalse(c.isLeaked(200), "freshly borrowed object must never appear leaked");
+            pool.recycle(r2);
+        } finally {
+            pool.close();
+        }
+    }
+
+    // ========== OP-02 (Hardening): Interrupt during validate retires cleanly; close during validate never hands out closed ==========
+
+    @Test
+    void op02InterruptDuringBorrowValidateRetiresObjectWithZeroLeak() throws Exception {
+        CountDownLatch validateEntered = new CountDownLatch(1);
+        CountDownLatch releaseValidate = new CountDownLatch(1);
+        AtomicBoolean shouldBlockValidate = new AtomicBoolean(false);
+        TrackedResource res = new TrackedResource(1);
+
+        ObjectPool<TrackedResource> pool = new ObjectPool<>(0, 1,
+                () -> res,
+                x -> {
+                    if (shouldBlockValidate.get()) {
+                        validateEntered.countDown();
+                        try {
+                            releaseValidate.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                    }
+                    return !x.closed.get();
+                });
+        try {
+            pool.setBorrowTimeout(5000);
+            TrackedResource first = pool.borrow();
+            pool.recycle(first);
+            assertEquals(1, pool.idleSize());
+
+            // Next borrow enters validateHandler and gets interrupted
+            shouldBlockValidate.set(true);
+            AtomicBoolean interruptPreserved = new AtomicBoolean();
+            AtomicBoolean gotTimeout = new AtomicBoolean();
+            Thread borrower = new Thread(() -> {
+                try {
+                    pool.borrow();
+                } catch (TimeoutException e) {
+                    gotTimeout.set(true);
+                    interruptPreserved.set(Thread.currentThread().isInterrupted());
+                } catch (Throwable t) {
+                    interruptPreserved.set(Thread.currentThread().isInterrupted());
+                }
+            });
+            borrower.start();
+            assertTrue(validateEntered.await(3, TimeUnit.SECONDS));
+            borrower.interrupt();
+            borrower.join(3000);
+
+            assertFalse(borrower.isAlive());
+            assertTrue(gotTimeout.get() || interruptPreserved.get());
+            assertTrue(res.closed.get(), "object interrupted during borrow validation must be retired cleanly");
+            assertEquals(0, pool.size());
+            assertEquals(0, pool.borrowedSize());
+            assertEquals(0, pool.idleSize());
+        } finally {
+            releaseValidate.countDown();
+            pool.close();
+        }
+    }
+
+    @Test
+    void op02ConcurrentCloseDuringBorrowValidateNeverHandsOutClosedObject() throws Exception {
+        CountDownLatch validateEntered = new CountDownLatch(1);
+        CountDownLatch releaseValidate = new CountDownLatch(1);
+        AtomicBoolean blockOnSecondBorrow = new AtomicBoolean(false);
+        TrackedResource res = new TrackedResource(1);
+
+        ObjectPool<TrackedResource> pool = new ObjectPool<>(0, 1,
+                () -> res,
+                x -> {
+                    if (blockOnSecondBorrow.get()) {
+                        validateEntered.countDown();
+                        try {
+                            releaseValidate.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return true;
+                });
+        ExecutorService exec = Executors.newSingleThreadExecutor();
+        try {
+            pool.setBorrowTimeout(3000);
+            TrackedResource r1 = pool.borrow();
+            pool.recycle(r1);
+
+            blockOnSecondBorrow.set(true);
+            Future<TrackedResource> f = exec.submit(pool::borrow);
+            assertTrue(validateEntered.await(3, TimeUnit.SECONDS));
+
+            pool.close();
+            releaseValidate.countDown();
+
+            assertThrows(java.util.concurrent.ExecutionException.class, () -> f.get(3, TimeUnit.SECONDS));
+            assertTrue(res.closed.get());
+            assertEquals(1, res.closeCount.get());
+            assertEquals(0, pool.size());
+            assertEquals(0, pool.borrowedSize());
+        } finally {
+            releaseValidate.countDown();
+            exec.shutdownNow();
+            if (!pool.isClosed()) {
+                pool.close();
+            }
+        }
+    }
+
+    // ========== OP-03 & OP-05 (Hardening): Constructor maintainExecutor + saturated maintain bounded retry ==========
+
+    @Test
+    void op03AndOp05ConstructorMaintainExecutorRoutesMaintenanceAndRecoversFromSaturation() throws Exception {
+        ThreadPool customPool = ThreadPool.fixed("OP05-MAINT", 1, 1);
+        CountDownLatch holdStarted = new CountDownLatch(1);
+        CountDownLatch releaseHold = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> maintThread = new java.util.concurrent.atomic.AtomicReference<>();
+        AtomicInteger created = new AtomicInteger();
+
+        ObjectPool<TrackedResource> pool = new ObjectPool<>(1, 2,
+                () -> {
+                    maintThread.set(Thread.currentThread().getName());
+                    return new TrackedResource(created.incrementAndGet());
+                },
+                x -> !x.closed.get(),
+                null,
+                null,
+                customPool);
+        try {
+            // 1. Saturate customPool (1 worker + 1 queue slot)
+            Future<?> busy = customPool.submit(() -> {
+                holdStarted.countDown();
+                try {
+                    releaseHold.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(holdStarted.await(3, TimeUnit.SECONDS));
+            Future<?> queued = customPool.submit(() -> {
+            });
+            waitUntil(() -> customPool.getQueue().size() == 1, 3000);
+
+            // 2. Borrow while customPool is saturated -> insureMinIdleAsync rejects & schedules bounded WheelTimer retry
+            TrackedResource r = pool.borrow();
+            assertNotNull(r);
+            waitUntil(() -> pool.maintainRejectedCount.sum() >= 1L, 3000);
+
+            // 3. Release customPool saturation -> bounded retry runs on customPool, replenishes minIdle=1, clears flag
+            releaseHold.countDown();
+            busy.get(3, TimeUnit.SECONDS);
+            queued.get(3, TimeUnit.SECONDS);
+            waitUntil(() -> pool.idleSize() >= 1 && !pool.minIdleMaintaining.get(), 3000);
+            assertTrue(maintThread.get().contains("OP05-MAINT"),
+                    "minIdle replenishment must run on constructor-specified maintainExecutor, got: " + maintThread.get());
+
+            pool.recycle(r);
+        } finally {
+            releaseHold.countDown();
+            pool.close();
+            customPool.shutdownNow();
+        }
+    }
+
+    // ========== OP-06 (Hardening): Slow validation exceeding borrowTimeout recycles healthy object & exposes remaining budget ==========
+
+    @Test
+    void op06SlowValidationExceedingBorrowTimeoutRecyclesHealthyObjectAndThrowsTimeout() throws Exception {
+        AtomicBoolean slowValidate = new AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicLong observedRemainingMs = new java.util.concurrent.atomic.AtomicLong(-1L);
+        TrackedResource res = new TrackedResource(1);
+
+        ObjectPool<TrackedResource> pool = new ObjectPool<>(0, 1,
+                () -> res,
+                x -> {
+                    if (slowValidate.get()) {
+                        observedRemainingMs.set(ObjectPool.currentBorrowRemainingMillis());
+                        try {
+                            Thread.sleep(320L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return !x.closed.get();
+                });
+        try {
+            pool.setBorrowTimeout(1000L);
+            TrackedResource r1 = pool.borrow();
+            pool.recycle(r1);
+
+            pool.setBorrowTimeout(250L);
+            slowValidate.set(true);
+            assertThrows(TimeoutException.class, pool::borrow);
+            assertTrue(observedRemainingMs.get() >= 0L && observedRemainingMs.get() <= 250L,
+                    "currentBorrowRemainingMillis should expose remaining budget, got " + observedRemainingMs.get());
+
+            // Healthy object must be cleanly recycled (not leaked as borrowed or destroyed)
+            slowValidate.set(false);
+            assertFalse(res.closed.get(), "healthy object timed out during validation should be recycled, not destroyed");
+            assertEquals(0, pool.borrowedSize());
+            assertEquals(1, pool.idleSize());
+
+            pool.setBorrowTimeout(1000L);
+            TrackedResource r2 = pool.borrow();
+            assertSame(res, r2);
+            pool.recycle(r2);
         } finally {
             pool.close();
         }

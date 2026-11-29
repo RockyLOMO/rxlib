@@ -120,38 +120,34 @@ class RxConfigTest {
         RxConfig conf = RxConfig.INSTANCE;
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             Map<String, Object> props = new HashMap<>();
-            props.put(RxConfig.ConfigNames.THREAD_POOL_QUEUE_OFFER_MODE, " timeout-reject ");
             props.put(RxConfig.ConfigNames.THREAD_POOL_QUEUE_OFFER_TIMEOUT_MILLIS, 25);
             props.put(RxConfig.ConfigNames.THREAD_POOL_SERIAL_QUEUE_CAPACITY, 16);
             props.put(RxConfig.ConfigNames.THREAD_POOL_SERIAL_QUEUE_HARD_LIMIT, 32);
-            props.put(RxConfig.ConfigNames.THREAD_POOL_PATCH_COMPLETABLE_FUTURE_ASYNC_POOL, true);
             props.put(RxConfig.ConfigNames.THREAD_POOL_RESIZE_COOLDOWN_MILLIS, 500);
             conf.refreshFrom(props);
 
-            assertEquals(ThreadPoolQueueOfferMode.TIMEOUT_REJECT, conf.threadPool.getQueueOfferMode());
             assertEquals(25, conf.threadPool.getQueueOfferTimeoutMillis());
             assertEquals(16, conf.threadPool.getSerialQueueCapacity());
             assertEquals(32, conf.threadPool.getSerialQueueHardLimit());
-            assertTrue(conf.threadPool.isPatchCompletableFutureAsyncPool());
             assertEquals(500, conf.threadPool.getResizeCooldownMillis());
         }
     }
 
     @Test
-    void refreshFromSystemProperty_acceptsRelaxedQueueOfferMode() {
+    void refreshFromSystemProperty_normalizesNegativeQueueOfferTimeoutToZero() {
         RxConfig conf = RxConfig.INSTANCE;
-        String propName = RxConfig.ConfigNames.THREAD_POOL_QUEUE_OFFER_MODE;
+        String propName = RxConfig.ConfigNames.THREAD_POOL_QUEUE_OFFER_TIMEOUT_MILLIS;
         String oldProp = System.getProperty(propName);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.threadPool.setQueueOfferMode(ThreadPoolQueueOfferMode.BLOCK);
+            assertEquals(100L, conf.threadPool.getQueueOfferTimeoutMillis());
 
-            System.setProperty(propName, " caller-runs ");
+            System.setProperty(propName, "75");
             conf.refreshFromSystemProperty();
-            assertEquals(ThreadPoolQueueOfferMode.CALLER_RUNS, conf.threadPool.getQueueOfferMode());
+            assertEquals(75L, conf.threadPool.getQueueOfferTimeoutMillis());
 
-            System.setProperty(propName, "bad-mode");
+            System.setProperty(propName, "-1");
             conf.refreshFromSystemProperty();
-            assertEquals(ThreadPoolQueueOfferMode.CALLER_RUNS, conf.threadPool.getQueueOfferMode());
+            assertEquals(0L, conf.threadPool.getQueueOfferTimeoutMillis());
         } finally {
             restoreProperty(propName, oldProp);
         }

@@ -227,14 +227,20 @@ public class NtpClient implements AutoCloseable {
             }
         });
 
-        // Direct O(1) timeout signal — cannot be delayed or dropped by a saturated business queue
-        req.timeoutTask = Tasks.timer().setDirectTimeout(() -> {
+        // Dispatch timeout via Net control-reserve lane so blocking user continuations on req.future
+        // never stall the shared WheelTimer thread; fallback to Global pool if Net retries are exhausted.
+        final Runnable completeTimeout = () -> {
             PendingRequest removed = pendingRequests.remove(xmitNtp);
             if (removed != null) {
                 removed.future.completeExceptionally(
                         new TimeoutException("NTP request to " + server + " timed out after " + timeoutMillis + "ms"));
             }
-        }, timeoutMillis);
+        };
+        req.timeoutTask = Sockets.setPriorityTimeout(completeTimeout::run, timeoutMillis, null, null, err -> {
+            if (!Tasks.tryExecute(completeTimeout)) {
+                log.warn("NTP timeout dispatch exhausted for {} after {}ms: {}", server, timeoutMillis, err.toString());
+            }
+        });
 
         return req.future;
     }

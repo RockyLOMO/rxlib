@@ -624,6 +624,15 @@ public final class Sockets {
         return Tasks.timer().setTimeout(task, delay, taskId, flags, scheduler());
     }
 
+    public static TimeoutFuture<?> setPriorityTimeout(@NonNull Action task, long delay) {
+        return Tasks.timer().setPriorityTimeout(task, delay, null, null, scheduler(), null);
+    }
+
+    public static TimeoutFuture<?> setPriorityTimeout(@NonNull Action task, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            java.util.function.Consumer<Throwable> onFinalFailure) {
+        return Tasks.timer().setPriorityTimeout(task, delay, taskId, flags, scheduler(), onFinalFailure);
+    }
+
     public static ScheduledFuture<?> schedulePeriod(@NonNull Action task, long period) {
         return schedulePeriod(task, period, period);
     }

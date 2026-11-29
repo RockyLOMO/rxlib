@@ -306,17 +306,18 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         final AuthenticEndpoint serverEndpoint;
         final long effectiveIdleMillis;
         final ObjectPool<Socks5UdpLease> delegate;
+        final ConcurrentHashMap<org.rx.core.IdentityWrapper<Socks5UdpLease>, ObjectPool.Lease<Socks5UdpLease>> activeLeases = new ConcurrentHashMap<>();
         final AtomicInteger borrowedLeases = new AtomicInteger();
 
         public Socks5UdpLease borrow() {
             try {
-                Socks5UdpLease lease = delegate.borrow();
-                if (lease != null) {
-                    borrowedLeases.incrementAndGet();
-                    DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D,
-                            "result=hit");
-                    recordState("borrow-hit");
-                }
+                ObjectPool.Lease<Socks5UdpLease> poolLease = delegate.borrowLease();
+                Socks5UdpLease lease = poolLease.get();
+                activeLeases.put(new org.rx.core.IdentityWrapper<>(lease), poolLease);
+                borrowedLeases.incrementAndGet();
+                DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D,
+                        "result=hit");
+                recordState("borrow-hit");
                 return lease;
             } catch (TimeoutException e) {
                 DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D,
@@ -327,22 +328,37 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         }
 
         public void recycle(Socks5UdpLease lease) {
-            borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-            delegate.recycle(lease);
+            if (lease == null) {
+                return;
+            }
+            ObjectPool.Lease<Socks5UdpLease> poolLease = activeLeases.remove(new org.rx.core.IdentityWrapper<>(lease));
+            if (poolLease != null) {
+                borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                poolLease.recycle();
+            } else {
+                borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                delegate.recycle(lease);
+            }
             DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D,
                     "result=success");
             recordState("recycle");
         }
 
         public void discard(Socks5UdpLease lease) {
+            if (lease == null) {
+                return;
+            }
+            ObjectPool.Lease<Socks5UdpLease> poolLease = activeLeases.remove(new org.rx.core.IdentityWrapper<>(lease));
             borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-            if (lease != null) {
-                lease.close();
-                try {
+            try {
+                if (poolLease != null) {
+                    poolLease.discard();
+                } else {
+                    lease.close();
                     delegate.recycle(lease);
-                } catch (Throwable e) {
-                    log.warn("discard udp lease fail {}", key, e);
                 }
+            } catch (Throwable e) {
+                log.warn("discard udp lease fail {}", key, e);
             }
             DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D,
                     "result=discard");
@@ -358,6 +374,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
 
         @Override
         protected void dispose() {
+            activeLeases.clear();
             delegate.close();
         }
     }
@@ -504,13 +521,17 @@ public final class Socks5UpstreamPoolManager extends Disposable {
             ObjectPool<Socks5UdpLease> pool = new ObjectPool<>(config.getUdpLeasePoolMinSize(), config.getUdpLeasePoolMaxSize(),
                     () -> {
                         Socks5Client client = new Socks5Client(upstream.getServerEndpoint(), config);
+                        long remaining = ObjectPool.currentBorrowRemainingMillis();
                         long timeout = Math.max(config.getConnectTimeoutMillis(), 1000);
-                        return client.udpAssociateLeaseAsync().get(timeout, TimeUnit.MILLISECONDS);
+                        if (remaining > 0L) {
+                            timeout = Math.min(timeout, remaining);
+                        }
+                        return client.udpAssociateLeaseAsync().get(Math.max(1L, timeout), TimeUnit.MILLISECONDS);
                     },
-                    lease -> lease != null && !lease.isClosed() && lease.getTcpControl().isActive());
+                    lease -> lease != null && !lease.isClosed() && lease.getTcpControl().isActive(),
+                    Sockets.scheduler());
             pool.setBorrowTimeout(config.getConnectTimeoutMillis());
             pool.setIdleTimeout(effectiveIdle);
-            pool.setMaintainExecutor(Sockets.scheduler());
             return new UdpLeasePool(k, config, upstream.getServerEndpoint(), effectiveIdle, pool);
         });
     }

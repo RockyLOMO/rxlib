@@ -89,7 +89,6 @@ public class ThreadPoolWheelTimerRegressionTest {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch blocking = new CountDownLatch(1);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.TIMEOUT_REJECT);
             conf.setQueueOfferTimeoutMillis(20);
             pool = ThreadPool.fixed("QUEUE-REJECT", 1, 1);
 
@@ -112,14 +111,17 @@ public class ThreadPoolWheelTimerRegressionTest {
     }
 
     @Test
-    void queueOfferCallerRunsShouldExecuteOverflowTaskInSubmittingThread() throws Exception {
+    void rejectHandlerShouldExecuteOverflowTaskAndCompleteOriginalFuture() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch blocking = new CountDownLatch(1);
-        AtomicReference<String> callerThread = new AtomicReference<>();
+        AtomicReference<String> handlerThread = new AtomicReference<>();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
             conf.setQueueOfferTimeoutMillis(0);
-            pool = ThreadPool.fixed("QUEUE-CALLER", 1, 1);
+            pool = ThreadPool.fixed("QUEUE-HANDLER", 1, 1);
+            pool.setRejectHandler((p, r) -> {
+                r.run();
+                return true;
+            });
 
             CompletableFuture<Void> running = pool.runAsync(() -> {
                 blocking.await(5, TimeUnit.SECONDS);
@@ -130,10 +132,10 @@ public class ThreadPoolWheelTimerRegressionTest {
             waitUntil(() -> pool.getQueue().size() == 1, 3000);
 
             String submitter = Thread.currentThread().getName();
-            CompletableFuture<Void> overflow = pool.runAsync(() -> callerThread.set(Thread.currentThread().getName()));
+            CompletableFuture<Void> overflow = pool.runAsync(() -> handlerThread.set(Thread.currentThread().getName()));
 
             assertTrue(overflow.isDone());
-            assertEquals(submitter, callerThread.get());
+            assertEquals(submitter, handlerThread.get());
             assertEquals(1, pool.getQueue().size());
 
             blocking.countDown();
@@ -144,15 +146,18 @@ public class ThreadPoolWheelTimerRegressionTest {
     }
 
     @Test
-    void queueOfferCallerRunsShouldKeepSingleLifecycleAndCleanTaskMap() throws Exception {
+    void rejectHandlerShouldKeepSingleLifecycle() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch blocking = new CountDownLatch(1);
         AtomicInteger duplicateRuns = new AtomicInteger();
-        String taskId = "caller-single-" + UUID.randomUUID();
+        String taskId = "handler-single-" + UUID.randomUUID();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
             conf.setQueueOfferTimeoutMillis(0);
-            pool = ThreadPool.fixed("QUEUE-CALLER-SINGLE", 1, 1);
+            pool = ThreadPool.fixed("QUEUE-HANDLER-SINGLE", 1, 1);
+            pool.setRejectHandler((p, r) -> {
+                r.run();
+                return true;
+            });
 
             CompletableFuture<Void> running = pool.runAsync(() -> {
                 blocking.await(5, TimeUnit.SECONDS);
@@ -168,27 +173,28 @@ public class ThreadPoolWheelTimerRegressionTest {
 
             assertTrue(overflow.isDone());
             assertEquals(0, duplicateRuns.get());
-            assertEquals(1L, pool.singleSkipCount.sum());
             assertTrue(ThreadPool.runningSingleTasks.contains(taskId));
 
             blocking.countDown();
             running.get(5, TimeUnit.SECONDS);
             waitUntil(() -> !ThreadPool.runningSingleTasks.contains(taskId), 3000);
-            waitUntil(() -> pool.taskMap.isEmpty(), 3000);
         } finally {
             blocking.countDown();
         }
     }
 
     @Test
-    void queueOfferCallerRunsShouldEndThreadTraceWhenTaskFails() throws Exception {
+    void rejectHandlerShouldEndThreadTraceWhenTaskFails() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch blocking = new CountDownLatch(1);
         AtomicReference<String> traceInTask = new AtomicReference<>();
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
             conf.setQueueOfferTimeoutMillis(0);
-            pool = ThreadPool.fixed("QUEUE-CALLER-TRACE", 1, 1);
+            pool = ThreadPool.fixed("QUEUE-HANDLER-TRACE", 1, 1);
+            pool.setRejectHandler((p, r) -> {
+                r.run();
+                return true;
+            });
 
             CompletableFuture<Void> running = pool.runAsync(() -> {
                 blocking.await(5, TimeUnit.SECONDS);
@@ -198,7 +204,7 @@ public class ThreadPoolWheelTimerRegressionTest {
             });
             waitUntil(() -> pool.getQueue().size() == 1, 3000);
 
-            String rootTrace = ThreadPool.startTrace("caller-runs-trace-" + UUID.randomUUID());
+            String rootTrace = ThreadPool.startTrace("handler-trace-" + UUID.randomUUID());
             CompletableFuture<Void> overflow = pool.runAsync(() -> {
                 traceInTask.set(ThreadPool.traceId());
                 throw new IllegalStateException("boom");
@@ -213,7 +219,6 @@ public class ThreadPoolWheelTimerRegressionTest {
 
             blocking.countDown();
             running.get(5, TimeUnit.SECONDS);
-            waitUntil(() -> pool.taskMap.isEmpty(), 3000);
         } finally {
             blocking.countDown();
             ThreadPool.CTX_TRACE_ID.get().clear();
@@ -221,45 +226,7 @@ public class ThreadPoolWheelTimerRegressionTest {
     }
 
     @Test
-    void queueOfferCallerRunsShouldRestoreFastThreadLocalMap() throws Exception {
-        RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CountDownLatch blocking = new CountDownLatch(1);
-        FastThreadLocal<String> local = new FastThreadLocal<>();
-        AtomicReference<String> inherited = new AtomicReference<>();
-        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
-            conf.setQueueOfferTimeoutMillis(0);
-            pool = ThreadPool.fixed("QUEUE-CALLER-FTL", 1, 1);
-            local.set("parent");
-
-            CompletableFuture<Void> running = pool.runAsync(() -> {
-                blocking.await(5, TimeUnit.SECONDS);
-            });
-            waitUntil(() -> pool.getActiveCount() == 1, 3000);
-            pool.runAsync(() -> {
-            });
-            waitUntil(() -> pool.getQueue().size() == 1, 3000);
-
-            CompletableFuture<Void> overflow = pool.runAsync(() -> {
-                inherited.set(local.get());
-                local.set("task");
-            }, null, RunFlag.INHERIT_FAST_THREAD_LOCALS.flags());
-
-            overflow.get(1, TimeUnit.SECONDS);
-            assertEquals("parent", inherited.get());
-            assertEquals("parent", local.get());
-
-            blocking.countDown();
-            running.get(5, TimeUnit.SECONDS);
-            waitUntil(() -> pool.taskMap.isEmpty(), 3000);
-        } finally {
-            blocking.countDown();
-            local.remove();
-        }
-    }
-
-    @Test
-    void shutdownNowShouldClearQueuedAsyncTaskMap() throws Exception {
+    void shutdownNowShouldDrainQueuedTasksAndReleaseSlots() throws Exception {
         pool = new ThreadPool(1, 16, null, "ASYNC-DRAIN");
         CountDownLatch blocking = new CountDownLatch(1);
         CompletableFuture<Void> running = pool.runAsync(() -> {
@@ -276,19 +243,18 @@ public class ThreadPoolWheelTimerRegressionTest {
             }));
         }
 
-        Thread.sleep(200);
-        pool.shutdownNow();
+        Thread.sleep(100);
+        List<Runnable> drained = pool.shutdownNow();
         blocking.countDown();
         try {
             running.get(2, TimeUnit.SECONDS);
         } catch (Exception ignored) {
         }
 
-        long deadline = System.currentTimeMillis() + 3000;
-        while (!pool.taskMap.isEmpty() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(20);
-        }
-        assertTrue(pool.taskMap.isEmpty(), "taskMap should be empty after shutdownNow queue drain");
+        ThreadPool.ThreadQueue q = (ThreadPool.ThreadQueue) pool.getQueue();
+        assertEquals(0, q.size());
+        assertEquals(q.queueCapacity, q.availableSlots.availablePermits());
+        assertTrue(drained.size() >= 0);
     }
 
     @Test

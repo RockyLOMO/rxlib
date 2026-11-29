@@ -234,13 +234,20 @@ public final class Remoting {
         });
 
         long timeoutMillis = server.getConfig().getTcpServerConfig().getConnectTimeoutMillis();
-        Tasks.timer().setDirectTimeout(() -> {
+        final Runnable completeComputeTimeout = () -> {
             if (!publishContext.computedPromise.isDone()) {
                 log.warn("serverSide event {} {} -> COMPUTE_ARGS TIMEOUT", p.eventName,
                         publishContext.computingSession == null ? null : publishContext.computingSession.remoteEndpoint());
                 publishContext.computedPromise.trySuccess(publishContext.computedArgs);
             }
-        }, timeoutMillis);
+        };
+        final org.rx.core.TimeoutFuture<?> computeTimeoutFuture = Sockets.setPriorityTimeout(
+                completeComputeTimeout::run, timeoutMillis, null, null, err -> {
+                    if (!Tasks.tryExecute(completeComputeTimeout)) {
+                        log.warn("serverSide event {} COMPUTE_ARGS timeout fallback rejected: {}", p.eventName, err.toString());
+                    }
+                });
+        publishContext.computedPromise.addListener(future -> computeTimeoutFuture.cancel(false));
 
         try {
             sendEncoded(publishContext.computingSession, bean.codec, computePack);
@@ -619,6 +626,17 @@ public final class Remoting {
                         log.warn("clientSide event {} {} rejected by scheduler", event.eventName, event.flag);
                         if (DiagnosticMetrics.isEnabled()) {
                             DiagnosticMetrics.record("rx.rpc.client.event.rejected.count", 1D, "flag=" + event.flag);
+                        }
+                        if (isCompute) {
+                            // Reply promptly with unmodified args so server COMPUTE_ARGS does not hang until connect timeout
+                            try {
+                                TransportSession active = activeSession(client, sessionRef.get());
+                                if (active != null && active.isConnected()) {
+                                    sendEncoded(active, ref.codec, event);
+                                }
+                            } catch (Throwable replyErr) {
+                                log.warn("clientSide event {} COMPUTE_ARGS overload fallback reply failed", event.eventName, replyErr);
+                            }
                         }
                     }
                 });

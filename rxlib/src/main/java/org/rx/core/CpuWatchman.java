@@ -19,7 +19,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,9 +32,16 @@ public class CpuWatchman {
         final String name;
         volatile int maxThreads;
         final Set<ThreadPool> members = ConcurrentHashMap.newKeySet();
+        /**
+         * Real live/starting/allocated worker permits across ALL pools in this group,
+         * including threads of pools that called shutdown() whose OS threads have not yet exited.
+         */
+        final AtomicInteger activePermits = new AtomicInteger();
         double pendingCpuReservation;
-        long pendingCpuSampleEpoch;
+        long pendingCpuValidEpoch;
         long lastReservationNanos;
+        long lastProbeNanos;
+        ThreadPool lastProbedPool;
 
         public BudgetGroup(String name, int maxThreads) {
             this.name = name;
@@ -55,14 +61,58 @@ public class CpuWatchman {
             this.maxThreads = Math.max(0, maxThreads);
         }
 
-        int totalFootprint() {
-            int sum = 0;
-            for (ThreadPool pool : members) {
-                if (pool != null && !pool.isShutdown()) {
-                    sum += pool.footprint();
+        public int activePermitCount() {
+            return activePermits.get();
+        }
+
+        /**
+         * Acquires a strict worker lifecycle permit for {@code requester}.
+         * On {@link #SHARED_BUDGET}, preserves at least 1 slot for non-control-reserved (Global) pools
+         * when {@code cap >= 2} so sustained Net bursts cannot starve Global down to 0 workers.
+         */
+        boolean tryAcquirePermit(ThreadPool requester) {
+            int cap = effectiveMaxThreads();
+            if (cap <= 0) {
+                return false;
+            }
+            for (;;) {
+                int cur = activePermits.get();
+                if (cur >= cap) {
+                    return false;
+                }
+                if (this == SHARED_BUDGET && cap >= 2 && requester != null && requester.controlReserve() > 0 && cur >= cap - 1) {
+                    if (hasZeroPermitGlobalMember()) {
+                        return false;
+                    }
+                }
+                if (activePermits.compareAndSet(cur, cur + 1)) {
+                    return true;
                 }
             }
-            return sum;
+        }
+
+        void releasePermit() {
+            activePermits.updateAndGet(v -> Math.max(0, v - 1));
+        }
+
+        private boolean hasZeroPermitGlobalMember() {
+            for (ThreadPool p : members) {
+                if (p != null && !p.isShutdown() && p.controlReserve() == 0 && p.workerPermitCount() == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        int totalFootprint() {
+            int planned = 0;
+            for (ThreadPool pool : members) {
+                if (pool != null && !pool.isShutdown()) {
+                    planned += pool.footprint();
+                }
+            }
+            // Closing pools with still-alive workers keep their activePermits until actual thread exit.
+            return Math.max(planned, activePermits.get());
         }
     }
 
@@ -149,29 +199,39 @@ public class CpuWatchman {
         volatile boolean lockContentionDetected;
         volatile long lastQueueAgeMillis;
         long lastWorkerSampleNanos;
+        long lastValidRatioNanos;
         long lastProbeNanos;
         long lastShrinkNanos;
         long idleSinceNanos;
         long lastDiagnosticMillis;
         double localPendingCpuReservation;
-        long localPendingCpuSampleEpoch;
+        long localPendingCpuValidEpoch;
         long localLastReservationNanos;
-        int decrementCounter;
-        int incrementCounter;
-        long lastScheduledResizeMillis;
 
         PoolEntry(IntWaterMark waterMark, BudgetGroup budgetGroup) {
             this.waterMark = waterMark;
             this.budgetGroup = budgetGroup;
         }
+
+        void resetRatioState(ThreadPool pool) {
+            workerCpuRatioEwma = -1D;
+            ratioConfident = false;
+            lastValidRatioNanos = 0L;
+            if (pool != null) {
+                for (ThreadPool.PoolWorkerThread w : pool.workers) {
+                    w.sampleLastCpuNanos = -1L;
+                    w.sampleLastEpoch = -1L;
+                }
+            }
+        }
     }
 
     private static final class SnapshotItem {
-        final ThreadPoolExecutor pool;
+        final ThreadPool pool;
         final PoolEntry entry;
         final int priorityRank;
 
-        SnapshotItem(ThreadPoolExecutor pool, PoolEntry entry, int priorityRank) {
+        SnapshotItem(ThreadPool pool, PoolEntry entry, int priorityRank) {
             this.pool = pool;
             this.entry = entry;
             this.priorityRank = priorityRank;
@@ -188,6 +248,8 @@ public class CpuWatchman {
 
     private static final long MIN_WORKER_SAMPLE_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(5L);
     private static final long MAX_SAMPLE_OVERHEAD_NANOS = TimeUnit.MILLISECONDS.toNanos(5L);
+    private static final long RESERVATION_STALE_MIN_NANOS = TimeUnit.SECONDS.toNanos(2L);
+    private static final long RATIO_STALE_MIN_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final double RATIO_SHIFT_THRESHOLD = 0.25D;
     private static final double EWMA_ALPHA_STEADY = 0.35D;
     private static final double EWMA_ALPHA_SHIFT = 0.60D;
@@ -213,13 +275,16 @@ public class CpuWatchman {
     volatile boolean cachedCpuValid;
     volatile boolean cpuThrottled;
     volatile long lastCpuSampleNanos;
+    volatile long lastValidCpuSampleNanos;
     volatile long lastCpuSampleCostNanos;
-    volatile long cpuSampleEpoch;
+    volatile long cpuSampleAttemptEpoch;
+    volatile long validCpuSampleEpoch;
 
     private final Thread controlThread;
 
     private CpuWatchman() {
-        Thread t = ThreadPool.newThreadFactory("watchman", Thread.MAX_PRIORITY).newThread(this::controlLoop);
+        int priority = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
+        Thread t = ThreadPool.newThreadFactory("watchman", priority).newThread(this::controlLoop);
         this.controlThread = t;
         t.start();
     }
@@ -250,27 +315,6 @@ public class CpuWatchman {
     void onUnknownTargetDependencyExit() {
         unknownTargetDependencyWaiters.updateAndGet(v -> Math.max(0, v - 1));
         wakeController();
-    }
-
-    boolean tryReserveNonCoreSlot(ThreadPool pool) {
-        if (shutdown || pool == null || pool.isShutdown() || !pool.dynamic) {
-            return false;
-        }
-        PoolEntry entry = entryOf(pool);
-        BudgetGroup group = entry != null ? entry.budgetGroup : pool.budgetGroup;
-        synchronized (budgetLock) {
-            if (pool.isShutdown()) {
-                return false;
-            }
-            if (pool.footprint() >= pool.maxPoolSize) {
-                return false;
-            }
-            if (group != null && group.totalFootprint() >= group.effectiveMaxThreads()) {
-                return false;
-            }
-            pool.pendingNonCoreSpawns.incrementAndGet();
-            return true;
-        }
     }
 
     private void controlLoop() {
@@ -314,34 +358,32 @@ public class CpuWatchman {
             boolean anyUrgentCompensation = false;
             boolean anyUrgentSignal = false;
             for (SnapshotItem item : snapshot) {
-                ThreadPoolExecutor exec = item.pool;
-                if (exec.isShutdown()) {
+                ThreadPool tp = item.pool;
+                if (tp.isShutdown()) {
                     continue;
                 }
-                if (exec instanceof ThreadPool) {
-                    ThreadPool tp = (ThreadPool) exec;
-                    boolean sig = tp.signalPending.get();
-                    if (tp.isDemandActive() || sig) {
-                        anyActive = true;
-                    }
-                    if (sig) {
-                        anyUrgentSignal = true;
-                    }
-                    int depBlocked = tp.dependencyBlockedWorkers.get() + tp.incomingDependencyWaiters.get();
-                    if (tp.compensationMax > 0
-                            && tp.runnableQueuedCount() > tp.idleWorkerCount() + tp.startingWorkerCount()
-                            && (depBlocked > tp.compensationTarget
-                            || (unknownTargetDependencyWaiters.get() > 0 && tp.effectiveWorkerCount() == 0))) {
-                        anyUrgentCompensation = true;
-                    }
+                tp.reclaimUnstartedWorkers(false);
+                boolean sig = tp.signalPending.get();
+                if (tp.isDemandActive() || sig) {
+                    anyActive = true;
+                }
+                if (sig) {
+                    anyUrgentSignal = true;
+                }
+                int depBlocked = tp.dependencyBlockedWorkers.get() + tp.incomingDependencyWaiters.get();
+                if (tp.compensationMax > 0
+                        && tp.runnableQueuedCount() > tp.idleWorkerCount() + tp.startingWorkerCount()
+                        && (depBlocked > tp.compensationTarget
+                        || (unknownTargetDependencyWaiters.get() > 0 && tp.effectiveWorkerCount() == 0))) {
+                    anyUrgentCompensation = true;
                 }
             }
 
             // Phase 0: Fast Managed Blocking compensation before any potentially slow OS CPU MXBean query.
             if (anyUrgentCompensation) {
                 for (SnapshotItem item : snapshot) {
-                    if (item.pool instanceof ThreadPool && !item.pool.isShutdown()) {
-                        applyImmediateCompensation((ThreadPool) item.pool, item.entry);
+                    if (!item.pool.isShutdown()) {
+                        applyImmediateCompensation(item.pool, item.entry);
                     }
                 }
             }
@@ -366,21 +408,16 @@ public class CpuWatchman {
             boolean stillActive = false;
             long samplingOverheadNanos = 0L;
             for (SnapshotItem item : snapshot) {
-                ThreadPoolExecutor exec = item.pool;
+                ThreadPool tp = item.pool;
                 PoolEntry entry = item.entry;
-                if (exec == null || entry == null || exec.isShutdown()) {
+                if (tp == null || entry == null || tp.isShutdown()) {
                     continue;
                 }
-                if (exec instanceof ThreadPool) {
-                    ThreadPool tp = (ThreadPool) exec;
-                    long sampleStart = provider.nanoTime();
-                    boolean poolActive = evaluateThreadPool(tp, entry, provider, conf, nowNanos, nowMillis, activeSamplingNanos, idleSamplingNanos);
-                    samplingOverheadNanos += Math.max(0L, provider.nanoTime() - sampleStart);
-                    if (poolActive) {
-                        stillActive = true;
-                    }
-                } else if (exec instanceof ScheduledExecutorService) {
-                    evaluateScheduledPool(exec, entry, conf, nowMillis);
+                long sampleStart = provider.nanoTime();
+                boolean poolActive = evaluateThreadPool(tp, entry, provider, conf, nowNanos, nowMillis, activeSamplingNanos, idleSamplingNanos);
+                samplingOverheadNanos += Math.max(0L, provider.nanoTime() - sampleStart);
+                if (poolActive) {
+                    stillActive = true;
                 }
             }
 
@@ -412,7 +449,7 @@ public class CpuWatchman {
         int desiredComp = Math.min(pool.compensationMax, depBlocked);
         int oldNormalTarget;
         int oldCompTarget;
-        int blockGrowth = 0;
+        int blockGrowth;
         int desiredCore;
         BudgetGroup group = entry != null && entry.budgetGroup != null ? entry.budgetGroup : pool.budgetGroup;
         synchronized (budgetLock) {
@@ -451,12 +488,7 @@ public class CpuWatchman {
         recordResizeMetric("grow", "compensation", oldNormalTarget + oldCompTarget, desiredCore, pool.poolName);
     }
 
-    private static int computePriorityRank(ThreadPoolExecutor exec) {
-        if (!(exec instanceof ThreadPool)) {
-            return 0;
-        }
-        ThreadPool tp = (ThreadPool) exec;
-        // Guarantee non-starvation if a pool has queued tasks and zero live/starting workers
+    private static int computePriorityRank(ThreadPool tp) {
         if (tp.runnableQueuedCount() > 0 && tp.liveWorkerCount() + tp.startingWorkerCount() == 0) {
             return 3;
         }
@@ -472,8 +504,9 @@ public class CpuWatchman {
             for (Map.Entry<ThreadPoolExecutor, PoolEntry> e : holder.entrySet()) {
                 ThreadPoolExecutor key = e.getKey();
                 PoolEntry val = e.getValue();
-                if (key != null && val != null && !key.isShutdown()) {
-                    list.add(new SnapshotItem(key, val, computePriorityRank(key)));
+                if (key instanceof ThreadPool && val != null && !key.isShutdown()) {
+                    ThreadPool tp = (ThreadPool) key;
+                    list.add(new SnapshotItem(tp, val, computePriorityRank(tp)));
                 }
             }
             return list;
@@ -494,8 +527,10 @@ public class CpuWatchman {
         double sys = normalizeUnitCpuLoad(sysRaw);
         double proc = normalizeUnitCpuLoad(procRaw);
         double combined = combineCpuLoad(sys, proc, conf.watchSystemCpu);
-        long nextEpoch;
+        cpuSampleAttemptEpoch++;
+        lastCpuSampleNanos = afterNanos;
         if (combined < 0D) {
+            // Invalid sample: do NOT increment validCpuSampleEpoch and do NOT release unverified reservations.
             cachedCpuValid = false;
             cachedCpuUtil = -1D;
             invalidCpuSampleCount.increment();
@@ -503,27 +538,26 @@ public class CpuWatchman {
                 DiagnosticMetrics.record("rx.thread_pool.cpu_load.invalid.count", 1D,
                         "sys=" + sysRaw + ",proc=" + procRaw);
             }
-            lastCpuSampleNanos = afterNanos;
-            nextEpoch = ++cpuSampleEpoch;
-        } else {
-            cachedCpuUtil = combined;
-            cachedCpuValid = true;
-            lastCpuSampleNanos = afterNanos;
-            nextEpoch = ++cpuSampleEpoch;
-
-            double highThreshold = Math.min(0.99D, Math.max(0.10D, conf.targetCpu / 100.0D));
-            double resumeThreshold = Math.max(0.10D, highThreshold - CPU_HYSTERESIS_BAND);
-            if (combined >= highThreshold) {
-                cpuThrottled = true;
-            } else if (cpuThrottled && combined <= resumeThreshold) {
-                cpuThrottled = false;
-            }
+            return;
         }
 
-        // Release pending CPU reservations once a fresh CPU sample has absorbed prior growth.
+        cachedCpuUtil = combined;
+        cachedCpuValid = true;
+        lastValidCpuSampleNanos = afterNanos;
+        long nextValidEpoch = ++validCpuSampleEpoch;
+
+        double highThreshold = Math.min(0.99D, Math.max(0.10D, conf.targetCpu / 100.0D));
+        double resumeThreshold = Math.max(0.10D, highThreshold - CPU_HYSTERESIS_BAND);
+        if (combined >= highThreshold) {
+            cpuThrottled = true;
+        } else if (cpuThrottled && combined <= resumeThreshold) {
+            cpuThrottled = false;
+        }
+
+        // Only fresh VALID CPU feedback absorbs previously reserved CPU headroom.
         synchronized (budgetLock) {
             if (SHARED_BUDGET.pendingCpuReservation > 0D
-                    && nextEpoch > SHARED_BUDGET.pendingCpuSampleEpoch
+                    && nextValidEpoch > SHARED_BUDGET.pendingCpuValidEpoch
                     && afterNanos - SHARED_BUDGET.lastReservationNanos >= activeSamplingNanos) {
                 SHARED_BUDGET.pendingCpuReservation = 0D;
             }
@@ -587,11 +621,17 @@ public class CpuWatchman {
         boolean demandActive = queued > 0 || depBlocked > 0;
         pool.samplingActive = demandActive;
 
-        if (demandActive && (entry.lastWorkerSampleNanos == 0L || nowNanos - entry.lastWorkerSampleNanos >= activeSamplingNanos)) {
-            sampleWorkerCpuRatio(pool, entry, provider, nowNanos);
-        } else if (!demandActive) {
+        if (demandActive) {
+            if (entry.lastWorkerSampleNanos == 0L || nowNanos - entry.lastWorkerSampleNanos >= activeSamplingNanos) {
+                sampleWorkerCpuRatio(pool, entry, provider, nowNanos, activeSamplingNanos);
+            }
+        } else {
             entry.lockContentionDetected = false;
             entry.lastQueueAgeMillis = 0L;
+            // Invalidate historical worker CPU ratio once pool becomes fully idle so next burst doesn't reuse stale profile.
+            if (active == 0 && entry.ratioConfident && entry.lastValidRatioNanos > 0L) {
+                entry.resetRatioState(pool);
+            }
         }
 
         int desiredCore;
@@ -602,21 +642,13 @@ public class CpuWatchman {
         boolean shrank = false;
         BudgetGroup group = entry.budgetGroup != null ? entry.budgetGroup : pool.budgetGroup;
         double reservedCpuDelta = 0D;
+        long reservationStaleNanos = Math.max(activeSamplingNanos * 5L, RESERVATION_STALE_MIN_NANOS);
 
         synchronized (budgetLock) {
             if (pool.isShutdown()) {
                 return false;
             }
-            if (group != null && group.pendingCpuReservation > 0D
-                    && cpuSampleEpoch > group.pendingCpuSampleEpoch
-                    && nowNanos - group.lastReservationNanos >= activeSamplingNanos) {
-                group.pendingCpuReservation = 0D;
-            }
-            if (entry.localPendingCpuReservation > 0D
-                    && cpuSampleEpoch > entry.localPendingCpuSampleEpoch
-                    && nowNanos - entry.localLastReservationNanos >= activeSamplingNanos) {
-                entry.localPendingCpuReservation = 0D;
-            }
+            maybeExpireReservationLocked(group, entry, nowNanos, activeSamplingNanos, reservationStaleNanos);
 
             oldNormalTarget = pool.normalTarget;
             oldCompTarget = pool.compensationTarget;
@@ -630,7 +662,6 @@ public class CpuWatchman {
             int runnableNeed = Math.max(0, queued - idle - starting);
             if (pool.compensationMax > 0 && runnableNeed > 0) {
                 int blockedNeed = Math.max(0, desiredComp - pool.compensationTarget);
-                // Conservative cross-pool advancement when target pool is unknown
                 if (blockedNeed == 0 && unknownTargetDependencyWaiters.get() > 0 && pool.effectiveWorkerCount() == 0) {
                     blockedNeed = 1;
                 }
@@ -655,6 +686,10 @@ public class CpuWatchman {
                 int globalRemaining = group != null
                         ? Math.max(0, group.effectiveMaxThreads() - group.totalFootprint() - blockGrowth)
                         : Integer.MAX_VALUE;
+                // Keep at least 1 slot for Global when Net tries to consume the very last shared slot.
+                if (group == SHARED_BUDGET && pool.controlReserve() > 0 && globalRemaining == 1 && group.hasZeroPermitGlobalMember()) {
+                    globalRemaining = 0;
+                }
                 int capacityCap = Math.min(normalRemaining, Math.min(poolHardRemaining, globalRemaining));
                 if (capacityCap > 0) {
                     int effectiveWorkers = Math.max(1, pool.effectiveWorkerCount());
@@ -662,14 +697,14 @@ public class CpuWatchman {
                     int cores = conf.resolveEffectiveCpuCores();
                     double uTarget = resolveTargetCpu(conf, entry.waterMark);
                     boolean cpuFresh = cachedCpuValid
-                            && lastCpuSampleNanos > 0L
-                            && (nowNanos - lastCpuSampleNanos <= Math.max(idleSamplingNanos * 2L, TimeUnit.SECONDS.toNanos(10L)));
+                            && lastValidCpuSampleNanos > 0L
+                            && (nowNanos - lastValidCpuSampleNanos <= Math.max(idleSamplingNanos * 2L, TimeUnit.SECONDS.toNanos(10L)));
                     boolean throttled = cpuThrottled || (cpuFresh && cachedCpuUtil >= uTarget);
+                    double pendingCpu = group != null ? group.pendingCpuReservation : entry.localPendingCpuReservation;
 
                     if (!throttled && !entry.lockContentionDetected) {
                         if (cpuFresh && entry.ratioConfident && entry.workerCpuRatioEwma >= 0D) {
                             double hCpu = cores * Math.max(0D, uTarget - cachedCpuUtil);
-                            double pendingCpu = group != null ? group.pendingCpuReservation : entry.localPendingCpuReservation;
                             double hAvailable = Math.max(0D, hCpu - pendingCpu);
                             double denom = Math.max(entry.workerCpuRatioEwma, conf.minWorkerCpuRatio);
                             int cpuGrowth = (int) Math.floor((hAvailable / denom) + 1e-9D);
@@ -679,13 +714,26 @@ public class CpuWatchman {
                                 reserveCpuHeadroomLocked(group, entry, reservedCpuDelta, nowNanos);
                             }
                         } else if (!cpuFresh || cachedCpuUtil < uTarget) {
-                            // CPU invalid/stale or worker CPU ratio not yet confident: conservative +1 probe
-                            if (entry.lastProbeNanos == 0L || nowNanos - entry.lastProbeNanos >= activeSamplingNanos) {
-                                normalGrowth = Math.max(0, Math.min(remainingDemand, Math.min(1, capacityCap)));
-                                if (normalGrowth > 0) {
-                                    entry.lastProbeNanos = nowNanos;
-                                    reservedCpuDelta = Math.max(0.25D, entry.workerCpuRatioEwma > 0D ? entry.workerCpuRatioEwma : 0.25D);
-                                    reserveCpuHeadroomLocked(group, entry, reservedCpuDelta, nowNanos);
+                            // CPU invalid/stale or R not yet confident: unified rate-limited +1 probe respecting pending reservations
+                            double probeCost = Math.max(0.25D, entry.workerCpuRatioEwma > 0D ? entry.workerCpuRatioEwma : 0.25D);
+                            boolean headroomAllowsProbe = !cpuFresh
+                                    || (cores * Math.max(0D, uTarget - cachedCpuUtil) - pendingCpu) >= Math.min(probeCost, 0.10D);
+                            long lastProbe = group != null ? group.lastProbeNanos : entry.lastProbeNanos;
+                            boolean intervalOk = lastProbe == 0L || (nowNanos - lastProbe >= activeSamplingNanos);
+                            if (headroomAllowsProbe && intervalOk) {
+                                // When CPU is invalid/stale, also avoid probing if an unverified reservation is still active.
+                                boolean canProbeInvalid = cpuFresh || pendingCpu <= 0D;
+                                if (canProbeInvalid) {
+                                    normalGrowth = Math.max(0, Math.min(remainingDemand, Math.min(1, capacityCap)));
+                                    if (normalGrowth > 0) {
+                                        entry.lastProbeNanos = nowNanos;
+                                        if (group != null) {
+                                            group.lastProbeNanos = nowNanos;
+                                            group.lastProbedPool = pool;
+                                        }
+                                        reservedCpuDelta = probeCost;
+                                        reserveCpuHeadroomLocked(group, entry, reservedCpuDelta, nowNanos);
+                                    }
                                 }
                             }
                         }
@@ -721,7 +769,6 @@ public class CpuWatchman {
 
         boolean applied = pool.applyCoreTarget(desiredCore, queued > 0);
         if (!applied && (normalGrowth > 0 || blockGrowth > 0)) {
-            // Roll back reservation if worker start / core expansion failed
             synchronized (budgetLock) {
                 pool.normalTarget = Math.min(pool.normalTarget, oldNormalTarget);
                 pool.compensationTarget = Math.min(pool.compensationTarget, oldCompTarget);
@@ -752,14 +799,36 @@ public class CpuWatchman {
         return demandActive || (pool.normalTarget > pool.minIdleSize && entry.idleSinceNanos > 0L && queued == 0 && conf.shrinkIdleSeconds <= 2);
     }
 
+    private void maybeExpireReservationLocked(BudgetGroup group, PoolEntry entry, long nowNanos,
+            long activeSamplingNanos, long staleNanos) {
+        if (group != null && group.pendingCpuReservation > 0D) {
+            boolean absorbedByValid = cachedCpuValid
+                    && validCpuSampleEpoch > group.pendingCpuValidEpoch
+                    && nowNanos - group.lastReservationNanos >= activeSamplingNanos;
+            boolean expiredStale = nowNanos - group.lastReservationNanos >= staleNanos;
+            if (absorbedByValid || expiredStale) {
+                group.pendingCpuReservation = 0D;
+            }
+        }
+        if (entry.localPendingCpuReservation > 0D) {
+            boolean absorbedByValid = cachedCpuValid
+                    && validCpuSampleEpoch > entry.localPendingCpuValidEpoch
+                    && nowNanos - entry.localLastReservationNanos >= activeSamplingNanos;
+            boolean expiredStale = nowNanos - entry.localLastReservationNanos >= staleNanos;
+            if (absorbedByValid || expiredStale) {
+                entry.localPendingCpuReservation = 0D;
+            }
+        }
+    }
+
     private void reserveCpuHeadroomLocked(BudgetGroup group, PoolEntry entry, double cpuDelta, long nowNanos) {
         if (group != null) {
             group.pendingCpuReservation += cpuDelta;
-            group.pendingCpuSampleEpoch = cpuSampleEpoch;
+            group.pendingCpuValidEpoch = validCpuSampleEpoch;
             group.lastReservationNanos = nowNanos;
         } else {
             entry.localPendingCpuReservation += cpuDelta;
-            entry.localPendingCpuSampleEpoch = cpuSampleEpoch;
+            entry.localPendingCpuValidEpoch = validCpuSampleEpoch;
             entry.localLastReservationNanos = nowNanos;
         }
     }
@@ -772,15 +841,15 @@ public class CpuWatchman {
         }
     }
 
-    private void sampleWorkerCpuRatio(ThreadPool pool, PoolEntry entry, CpuMetricsProvider provider, long nowNanos) {
+    private void sampleWorkerCpuRatio(ThreadPool pool, PoolEntry entry, CpuMetricsProvider provider,
+            long nowNanos, long activeSamplingNanos) {
         entry.lastWorkerSampleNanos = nowNanos;
 
         long headEnqueueNanos = pool.peekHeadEnqueueNanos();
         entry.lastQueueAgeMillis = headEnqueueNanos > 0L ? TimeUnit.NANOSECONDS.toMillis(Math.max(0L, nowNanos - headEnqueueNanos)) : 0L;
 
         if (!provider.isThreadCpuTimeAvailable()) {
-            entry.ratioConfident = false;
-            entry.workerCpuRatioEwma = -1D;
+            entry.resetRatioState(pool);
             entry.lockContentionDetected = detectLockContention(pool);
             return;
         }
@@ -837,10 +906,8 @@ public class CpuWatchman {
                 long deltaBlocked = Math.max(0L, blockedTotal - prevBlocked);
                 long deltaWall;
                 if (prevEpoch == epoch1 && epoch1 == epoch2 && prevSnapshotNanos > 0L && nowNanos > prevSnapshotNanos) {
-                    // Same continuous task execution interval across the window (works even if task started before samplingActive)
                     deltaWall = (nowNanos - prevSnapshotNanos) - deltaBlocked;
                 } else if (wallTotal > prevWall) {
-                    // Multiple tasks executed in this window; activeWallNanosTotal excludes idle gaps
                     deltaWall = (wallTotal - prevWall) - deltaBlocked;
                 } else {
                     deltaWall = 0L;
@@ -867,6 +934,14 @@ public class CpuWatchman {
                 double alpha = diff > RATIO_SHIFT_THRESHOLD ? EWMA_ALPHA_SHIFT : EWMA_ALPHA_STEADY;
                 entry.workerCpuRatioEwma = alpha * rSample + (1D - alpha) * entry.workerCpuRatioEwma;
                 entry.ratioConfident = true;
+            }
+            entry.lastValidRatioNanos = nowNanos;
+        } else if (entry.ratioConfident && entry.lastValidRatioNanos > 0L) {
+            long staleWindow = Math.max(activeSamplingNanos * 5L, RATIO_STALE_MIN_NANOS);
+            if (nowNanos - entry.lastValidRatioNanos >= staleWindow) {
+                entry.ratioConfident = false;
+                entry.workerCpuRatioEwma = -1D;
+                entry.lastValidRatioNanos = 0L;
             }
         }
     }
@@ -905,49 +980,6 @@ public class CpuWatchman {
         return Math.min(Math.min(a, b), Math.min(c, d));
     }
 
-    private void evaluateScheduledPool(ThreadPoolExecutor pool, PoolEntry entry, RxConfig.ThreadPoolConfig conf, long nowMillis) {
-        if (!cachedCpuValid) {
-            return;
-        }
-        double cpuPercent = cachedCpuUtil * 100D;
-        IntWaterMark waterMark = entry.waterMark;
-        int active = pool.getActiveCount();
-        int size = Math.max(1, pool.getCorePoolSize());
-        float busyPct = (float) active / size * 100f;
-        int minIdleSize = Math.max(1, conf.minIdleSize);
-        int maxSize = Math.max(minIdleSize, conf.maxPoolSize);
-
-        if (size > minIdleSize && (busyPct <= waterMark.getHigh() || cpuPercent > waterMark.getHigh())) {
-            if (++entry.decrementCounter >= Math.max(1, conf.samplingTimes)) {
-                if (nowMillis - entry.lastScheduledResizeMillis >= conf.resizeCooldownMillis) {
-                    int next = Math.max(minIdleSize, size - 1);
-                    if (next != size) {
-                        pool.setCorePoolSize(next);
-                        entry.lastScheduledResizeMillis = nowMillis;
-                    }
-                }
-                entry.decrementCounter = 0;
-            }
-        } else {
-            entry.decrementCounter = 0;
-        }
-
-        if (active >= size && cpuPercent < waterMark.getLow()) {
-            if (++entry.incrementCounter >= Math.max(1, conf.samplingTimes)) {
-                if (nowMillis - entry.lastScheduledResizeMillis >= conf.resizeCooldownMillis) {
-                    int next = Math.min(maxSize, size + 1);
-                    if (next != size) {
-                        pool.setCorePoolSize(next);
-                        entry.lastScheduledResizeMillis = nowMillis;
-                    }
-                }
-                entry.incrementCounter = 0;
-            }
-        } else {
-            entry.incrementCounter = 0;
-        }
-    }
-
     PoolEntry entryOf(ThreadPoolExecutor pool) {
         synchronized (holder) {
             return holder.get(pool);
@@ -970,11 +1002,14 @@ public class CpuWatchman {
                 this.cachedCpuValid = false;
                 this.cpuThrottled = false;
                 this.lastCpuSampleNanos = 0L;
+                this.lastValidCpuSampleNanos = 0L;
                 this.lastCpuSampleCostNanos = 0L;
-                this.cpuSampleEpoch = 0L;
+                this.cpuSampleAttemptEpoch = 0L;
+                this.validCpuSampleEpoch = 0L;
                 SHARED_BUDGET.pendingCpuReservation = 0D;
-                SHARED_BUDGET.pendingCpuSampleEpoch = 0L;
+                SHARED_BUDGET.pendingCpuValidEpoch = 0L;
                 SHARED_BUDGET.lastReservationNanos = 0L;
+                SHARED_BUDGET.lastProbeNanos = 0L;
             }
         }
     }
@@ -1000,9 +1035,6 @@ public class CpuWatchman {
     public void register(@NonNull ThreadPoolExecutor pool, @NonNull IntWaterMark waterMark, BudgetGroup budgetGroup) {
         if (shutdown) {
             return;
-        }
-        if (!(pool instanceof ThreadPool)) {
-            pool.setCorePoolSize(Math.max(1, RxConfig.INSTANCE.threadPool.minIdleSize));
         }
         if (waterMark.getLow() < 0) {
             waterMark.setLow(0);

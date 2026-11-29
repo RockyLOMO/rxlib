@@ -411,3 +411,34 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 
 ---
 
+
+<details>
+<summary><b>[2026-11-29] ObjectPool V2 状态机可见性、线性化借出、Lease 迁移与精简加固（OP-01 ~ OP-07）</b></summary>
+
+> **设计文档**: `docs/threadpool-objectpool-v2-hardening-plan.md`
+> **落盘日期**: 2026-11-29
+> **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
+
+### 核心架构演进
+
+1. **OP-01（元数据发布前 happens-before 可见性）**：
+   - `ObjectConf` 新增独占中间态 `ACQUIRING = 5`；所有进入 `IDLE` / `BORROWED` 的状态发布（`CREATING/VALIDATING -> IDLE`、`CREATING -> BORROWED`、`IDLE -> ACQUIRING -> BORROWED`）均在发布 CAS 之前写入 `idleSinceTime` / `borrowTime` / `t` / `stateTime`，杜绝并发 `validNow()` 扫描读到旧时间戳导致误回收或误报泄漏，且热路径零额外对象分配。
+2. **OP-02 / OP-06（借出线性化、中断退出与超时边界）**：
+   - `borrowConf()` 在 `validateHandler` 返回后重新校验 `disposing` / `isClosed()` / `conf.get(c.wrapper) == c` / 精确 `stateAndGen` 及剩余 `deadlineNanos`：池关闭则立即退休并拒绝交出；超时但对象健康则经 `recycleLease` 干净归还空闲并抛出 `TimeoutException`；校验回调捕获中断并抛出非受检异常或返回 `false` 时立即退休对象并退出循环，杜绝在借对象遗失与超时前空转。
+   - 新增 `ObjectPool.currentBorrowRemainingMillis()` 向同步连接/握手回调（如 `Socks5UpstreamPoolManager` UDP associate）暴露剩余超时预算。
+3. **OP-03 / OP-05（构造期固定维护池与合并有界重试）**：
+   - 删除运行时 `setMaintainExecutor` 切换；`maintainExecutor` 与周期校验句柄 `future` 改为 `final`（新增构造重载接受 `maintainExecutor`，默认 `Tasks.pool()`；RPC / SOCKS5 池构造时直接传入 `Sockets.scheduler()`）。
+   - `triggerMinIdleMaintain()` 饱和拒绝后改用单一合并 `minIdleRetryFuture` 在 `Tasks.timer` 上做有界退避重试（最多 4 次，实际补建始终在 `maintainExecutor` 执行），并在 `dispose()` 时显式取消，消除残留定时任务与标志卡死。
+4. **OP-04 / OP-07（高风险网络池 Lease 迁移与删除破坏性强制关闭）**：
+   - `RpcTransportClientPoolImpl` 与 `Socks5UpstreamPoolManager.UdpLeasePool` 迁移至 `pool.borrowLease()`，基于 `IdentityWrapper` 追踪在借租约并在归还/异常路径调用 `lease.recycle()` / `lease.discard()`。
+   - 删除破坏性 `closeObjectOnLeak` / `setCloseObjectOnLeak` 强制关闭策略，保留 `OBJECT_POOL_LEAK` 指标与 30s 限频告警，异常资源由调用方通过 `Lease.discard()` 显式销毁。
+
+### JDK 8 验证与热路径基准
+
+- **单元测试**：`ObjectPoolHardeningTest`、`ObjectPoolTest`、`ObjectPoolRecycleOwnershipTest` 全部通过（覆盖 OP-01~07 全部确定性场景），关联网络回归 `RemotingTest`、`Socks5SessionPoolTest`、`Socks5ClientIntegrationTest`、`SocksProxyServerIntegrationTest` 全部通过。
+- **JDK 8 热路径基准（200,000 次借还）**：`borrowLease()` + `close()` 耗时 `94.4 ms`（**2.12M ops/s**），`borrow()` + `recycle()` 耗时 `87.4 ms`（**2.29M ops/s**），`ACQUIRING` 状态与 `Lease` 封装仅约 35 ns/op 开销。
+- **监控建议**：联动观测 `rx.object_pool.*`（`size`/`idle`/`borrowed`/`waiting`/`borrow.timeout`/`maintain.rejected`/`OBJECT_POOL_LEAK`）与 **JVM 堆外内存（Direct Memory）及 Netty `PooledByteBufAllocator` 占用**、连接与 Channel 生命周期指标。
+
+</details>
+
+---

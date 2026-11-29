@@ -22,11 +22,9 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
     private final int samplingTimes;
     private final int minIdleSize;
     private final int maxPoolSize;
-    private final ThreadPoolQueueOfferMode queueOfferMode;
     private final long queueOfferTimeoutMillis;
     private final int serialQueueCapacity;
     private final int serialQueueHardLimit;
-    private final boolean patchCompletableFutureAsyncPool;
     private final long resizeCooldownMillis;
     private final int targetCpu;
     private final double growthFactor;
@@ -67,11 +65,9 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
         samplingTimes = conf.getSamplingTimes();
         minIdleSize = conf.getMinIdleSize();
         maxPoolSize = conf.getMaxPoolSize();
-        queueOfferMode = conf.getQueueOfferMode();
         queueOfferTimeoutMillis = conf.getQueueOfferTimeoutMillis();
         serialQueueCapacity = conf.getSerialQueueCapacity();
         serialQueueHardLimit = conf.getSerialQueueHardLimit();
-        patchCompletableFutureAsyncPool = conf.isPatchCompletableFutureAsyncPool();
         resizeCooldownMillis = conf.getResizeCooldownMillis();
         targetCpu = conf.getTargetCpu();
         growthFactor = conf.getGrowthFactor();
@@ -109,11 +105,9 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
         conf.setSamplingTimes(samplingTimes);
         conf.setMinIdleSize(minIdleSize);
         conf.setMaxPoolSize(maxPoolSize);
-        conf.setQueueOfferMode(queueOfferMode);
         conf.setQueueOfferTimeoutMillis(queueOfferTimeoutMillis);
         conf.setSerialQueueCapacity(serialQueueCapacity);
         conf.setSerialQueueHardLimit(serialQueueHardLimit);
-        conf.setPatchCompletableFutureAsyncPool(patchCompletableFutureAsyncPool);
         conf.setResizeCooldownMillis(resizeCooldownMillis);
         conf.setTargetCpu(targetCpu);
         conf.setGrowthFactor(growthFactor);

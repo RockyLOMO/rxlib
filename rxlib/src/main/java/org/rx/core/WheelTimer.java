@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.function.LongUnaryOperator;
 
 @Slf4j
@@ -68,6 +69,8 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         final LongUnaryOperator nextDelayFn;
         final ExecutorService targetExecutor;
         final boolean directSignal;
+        final boolean priority;
+        final Consumer<Throwable> onFinalFailure;
         final String traceId;
         final StackTraceElement[] stackTrace;
         final CountDownLatch createdLatch = new CountDownLatch(1);
@@ -87,17 +90,25 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         volatile Throwable terminalError;
 
         Task(Func<T> fn, FlagsEnum<TimeoutFlag> flags, Object id, LongUnaryOperator nextDelayFn) {
-            this(fn, flags, id, nextDelayFn, null, false);
+            this(fn, flags, id, nextDelayFn, null, false, false, null);
         }
 
         Task(Func<T> fn, FlagsEnum<TimeoutFlag> flags, Object id, LongUnaryOperator nextDelayFn,
                 ExecutorService targetExecutor, boolean directSignal) {
+            this(fn, flags, id, nextDelayFn, targetExecutor, directSignal, false, null);
+        }
+
+        Task(Func<T> fn, FlagsEnum<TimeoutFlag> flags, Object id, LongUnaryOperator nextDelayFn,
+                ExecutorService targetExecutor, boolean directSignal, boolean priority,
+                Consumer<Throwable> onFinalFailure) {
             this.fn = fn;
             this.flags = flags == null ? TimeoutFlag.NONE.flags() : flags;
             this.id = id;
             this.nextDelayFn = nextDelayFn;
             this.targetExecutor = targetExecutor;
             this.directSignal = directSignal;
+            this.priority = priority;
+            this.onFinalFailure = onFinalFailure;
             this.traceId = ThreadPool.traceId();
             this.stackTrace = captureStackTrace();
         }
@@ -151,7 +162,7 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                             }
                         }
                     }
-                }, traceId), target);
+                }, traceId, priority ? RunFlag.PRIORITY.flags() : null), target);
                 transientRejectionRetries = 0;
                 firstRejectionNanos = 0L;
                 future = submitted;
@@ -256,6 +267,13 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
             completeTask();
             publish();
             recordDiagnosticMetrics(false);
+            if (onFinalFailure != null && !cancelRequested.get()) {
+                try {
+                    onFinalFailure.accept(e);
+                } catch (Throwable callbackErr) {
+                    log.warn("WheelTimer final failure callback error for {}", this, callbackErr);
+                }
+            }
         }
 
         private void onExecutionFinished(boolean doContinue, Timer timer) {
@@ -778,15 +796,35 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
     }
 
     /**
-     * Schedules a strictly non-blocking O(1) timeout signal (such as completing a timeout promise/future)
-     * directly on the wheel timer thread so it cannot be blocked or dropped by a saturated business pool.
+     * Package-private internal O(1) signal on the wheel timer thread.
+     * Callers MUST guarantee strictly O(1), non-blocking state updates only (never run user callbacks,
+     * Future completions with synchronous user continuations, blocking I/O, locks, or thread creation).
      */
-    public TimeoutFuture<?> setDirectTimeout(@NonNull Action signal, long delay) {
+    TimeoutFuture<?> setDirectTimeout(@NonNull Action signal, long delay) {
         return setDirectTimeout(signal, delay, null, null);
     }
 
-    public TimeoutFuture<?> setDirectTimeout(@NonNull Action signal, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
-        Task<?> task = new Task<>(signal.toFunc(), flags, taskId, null, null, true);
+    TimeoutFuture<?> setDirectTimeout(@NonNull Action signal, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
+        Task<?> task = new Task<>(signal.toFunc(), flags, taskId, null, null, true, false, null);
+        task.delay = delay;
+        return setTimeout(task);
+    }
+
+    /**
+     * Schedules a critical one-shot timeout dispatched with {@link RunFlag#PRIORITY} (using target pool's
+     * control reserve lane when configured) and an optional {@code onFinalFailure} hook invoked if
+     * bounded transient retries are exhausted or the target executor is shut down.
+     */
+    public TimeoutFuture<?> setPriorityTimeout(@NonNull Action fn, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            ExecutorService targetExecutor, Consumer<Throwable> onFinalFailure) {
+        Task<?> task = new Task<>(fn.toFunc(), flags, taskId, null, targetExecutor, false, true, onFinalFailure);
+        task.delay = delay;
+        return setTimeout(task);
+    }
+
+    public TimeoutFuture<?> setTimeout(@NonNull Action fn, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            ExecutorService targetExecutor, Consumer<Throwable> onFinalFailure) {
+        Task<?> task = new Task<>(fn.toFunc(), flags, taskId, null, targetExecutor, false, false, onFinalFailure);
         task.delay = delay;
         return setTimeout(task);
     }

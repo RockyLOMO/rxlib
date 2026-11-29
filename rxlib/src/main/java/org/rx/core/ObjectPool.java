@@ -83,7 +83,7 @@ public class ObjectPool<T> extends Disposable {
     }
 
     static class ObjectConf<T> {
-        static final int IDLE = 0, BORROWED = 1, RETIRED = 2, VALIDATING = 3, CREATING = 4;
+        static final int IDLE = 0, BORROWED = 1, RETIRED = 2, VALIDATING = 3, CREATING = 4, ACQUIRING = 5;
         private static final int STATE_BITS = 3;
         private static final long STATE_MASK = (1L << STATE_BITS) - 1L;
 
@@ -155,7 +155,16 @@ public class ObjectPool<T> extends Disposable {
             return casState(expect, update, true);
         }
 
+        /**
+         * Publishes state transitions while guaranteeing happens-before metadata visibility:
+         * - Exclusive -> IDLE / BORROWED writes metadata BEFORE the publishing CAS.
+         * - IDLE -> BORROWED uses intermediate exclusive ACQUIRING state so borrowTime/t are
+         *   always published before BORROWED becomes visible to scanners.
+         */
         boolean casState(int expect, int update, boolean refreshIdleSince) {
+            if (expect == IDLE && update == BORROWED) {
+                return tryAcquireIdleForBorrow();
+            }
             while (true) {
                 long cur = stateAndGen.get();
                 if (stateOf(cur) != expect) {
@@ -163,31 +172,53 @@ public class ObjectPool<T> extends Disposable {
                 }
                 long curGen = genOf(cur);
                 long nextGen = update == BORROWED ? curGen + 1L : curGen;
+                if (isExclusiveState(expect)) {
+                    prepareMetadataBeforePublish(expect, update, refreshIdleSince);
+                    return stateAndGen.compareAndSet(cur, pack(update, nextGen));
+                }
                 if (stateAndGen.compareAndSet(cur, pack(update, nextGen))) {
-                    onStateTransition(expect, update, refreshIdleSince);
+                    onStateTransitionAfterCas(expect, update, refreshIdleSince);
                     return true;
                 }
             }
         }
 
+        private boolean tryAcquireIdleForBorrow() {
+            long cur;
+            while (true) {
+                cur = stateAndGen.get();
+                if (stateOf(cur) != IDLE) {
+                    return false;
+                }
+                long curGen = genOf(cur);
+                if (stateAndGen.compareAndSet(cur, pack(ACQUIRING, curGen))) {
+                    long now = System.nanoTime();
+                    stateTime = now;
+                    if (createTime == 0L) {
+                        createTime = now;
+                    }
+                    borrowTime = now;
+                    t = Thread.currentThread();
+                    return stateAndGen.compareAndSet(pack(ACQUIRING, curGen), pack(BORROWED, curGen + 1L));
+                }
+            }
+        }
+
+        private static boolean isExclusiveState(int state) {
+            return state == CREATING || state == VALIDATING || state == ACQUIRING;
+        }
+
         boolean casStateForGen(long expectedGen, int expectState, int updateState, boolean refreshIdleSince) {
             long expected = pack(expectState, expectedGen);
             long nextGen = updateState == BORROWED ? expectedGen + 1L : expectedGen;
+            if (isExclusiveState(expectState)) {
+                prepareMetadataBeforePublish(expectState, updateState, refreshIdleSince);
+                return stateAndGen.compareAndSet(expected, pack(updateState, nextGen));
+            }
             if (!stateAndGen.compareAndSet(expected, pack(updateState, nextGen))) {
                 return false;
             }
-            onStateTransition(expectState, updateState, refreshIdleSince);
-            return true;
-        }
-
-        boolean casStateWithGen(long expectedStateAndGen, int updateState) {
-            long expectedGen = genOf(expectedStateAndGen);
-            int expectState = stateOf(expectedStateAndGen);
-            long nextGen = updateState == BORROWED ? expectedGen + 1L : expectedGen;
-            if (!stateAndGen.compareAndSet(expectedStateAndGen, pack(updateState, nextGen))) {
-                return false;
-            }
-            onStateTransition(expectState, updateState, false);
+            onStateTransitionAfterCas(expectState, updateState, refreshIdleSince);
             return true;
         }
 
@@ -200,13 +231,13 @@ public class ObjectPool<T> extends Disposable {
                 }
                 long next = pack(RETIRED, genOf(cur));
                 if (stateAndGen.compareAndSet(cur, next)) {
-                    onStateTransition(prevState, RETIRED, false);
+                    onStateTransitionAfterCas(prevState, RETIRED, false);
                     return prevState;
                 }
             }
         }
 
-        private void onStateTransition(int expect, int update, boolean refreshIdleSince) {
+        private void prepareMetadataBeforePublish(int expect, int update, boolean refreshIdleSince) {
             long now = System.nanoTime();
             stateTime = now;
             if (createTime == 0L) {
@@ -216,15 +247,25 @@ public class ObjectPool<T> extends Disposable {
                 borrowTime = now;
                 t = Thread.currentThread();
             } else {
-                if (expect == BORROWED || update == RETIRED) {
-                    borrowTime = 0L;
-                    t = null;
-                } else if (update == IDLE || update == VALIDATING) {
-                    t = null;
-                }
+                borrowTime = 0L;
+                t = null;
                 if (update == IDLE && (refreshIdleSince || idleSinceTime == 0L)) {
                     idleSinceTime = now;
                 }
+            }
+        }
+
+        private void onStateTransitionAfterCas(int expect, int update, boolean refreshIdleSince) {
+            long now = System.nanoTime();
+            stateTime = now;
+            if (createTime == 0L) {
+                createTime = now;
+            }
+            if (expect == BORROWED || update == RETIRED) {
+                borrowTime = 0L;
+                t = null;
+            } else if (update == VALIDATING) {
+                t = null;
             }
         }
 
@@ -265,6 +306,21 @@ public class ObjectPool<T> extends Disposable {
             return new IdentityWrapper<>();
         }
     };
+    private static final FastThreadLocal<Long> CURRENT_BORROW_DEADLINE_NANOS = new FastThreadLocal<>();
+    private static final long LEAK_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30L);
+    private static final int MIN_IDLE_MAX_RETRY_ATTEMPTS = 4;
+
+    /**
+     * Returns remaining milliseconds for the active {@link #borrow()} / {@link #borrowLease()} call on this thread,
+     * or {@code -1L} when called outside a borrow operation. Useful for network factories to bound handshake waits.
+     */
+    public static long currentBorrowRemainingMillis() {
+        Long deadline = CURRENT_BORROW_DEADLINE_NANOS.getIfExists();
+        if (deadline == null) {
+            return -1L;
+        }
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+    }
 
     final Func<T> createHandler;
     final PredicateFunc<T> validateHandler;
@@ -280,8 +336,11 @@ public class ObjectPool<T> extends Disposable {
     final LongAdder maintainRejectedCount = new LongAdder();
     final ReentrantLock idleLock = new ReentrantLock();
     final Condition idleAvailable = idleLock.newCondition();
-    volatile TimeoutFuture<?> future;
-    volatile ThreadPool maintainExecutor;
+    final ThreadPool maintainExecutor;
+    final TimeoutFuture<?> future;
+    volatile TimeoutFuture<?> minIdleRetryFuture;
+    final AtomicInteger minIdleRetryAttempts = new AtomicInteger();
+    final AtomicLong lastLeakWarnNanos = new AtomicLong();
 
     @Getter
     volatile int maxPoolSize = 10;
@@ -297,8 +356,6 @@ public class ObjectPool<T> extends Disposable {
     volatile long maxLifetime = 0;
     @Getter
     volatile long leakDetectionThreshold;
-    @Getter
-    volatile boolean closeObjectOnLeak = false;
     ObjectConf<T> idleHead, idleTail;
     volatile boolean disposing;
 
@@ -406,21 +463,8 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
-    public void setCloseObjectOnLeak(boolean closeObjectOnLeak) {
-        this.closeObjectOnLeak = closeObjectOnLeak;
-    }
-
-    public void setMaintainExecutor(ThreadPool maintainExecutor) {
-        this.maintainExecutor = maintainExecutor;
-        if (!isClosed() && !disposing && future != null) {
-            future = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this,
-                    TimeoutFlag.PERIOD.flags(TimeoutFlag.REPLACE), maintainExecutor);
-        }
-    }
-
-    private ThreadPool effectiveMaintainExecutor() {
-        ThreadPool exec = maintainExecutor;
-        return exec != null ? exec : Tasks.pool();
+    public ThreadPool getMaintainExecutor() {
+        return maintainExecutor;
     }
 
     boolean needsMinIdleMaintain(int idleCount, int total) {
@@ -428,12 +472,24 @@ public class ObjectPool<T> extends Disposable {
     }
 
     public ObjectPool(int minIdleSize, int maxPoolSize, Func<T> createHandler, PredicateFunc<T> validateHandler) {
-        this(minIdleSize, maxPoolSize, createHandler, validateHandler, null, null);
+        this(minIdleSize, maxPoolSize, createHandler, validateHandler, null, null, null);
+    }
+
+    public ObjectPool(int minIdleSize, int maxPoolSize, Func<T> createHandler, PredicateFunc<T> validateHandler,
+                      ThreadPool maintainExecutor) {
+        this(minIdleSize, maxPoolSize, createHandler, validateHandler, null, null, maintainExecutor);
     }
 
     public ObjectPool(int minIdleSize, int maxPoolSize,
                       @NonNull Func<T> createHandler, @NonNull PredicateFunc<T> validateHandler,
                       BiAction<T> activateHandler, BiAction<T> passivateHandler) {
+        this(minIdleSize, maxPoolSize, createHandler, validateHandler, activateHandler, passivateHandler, null);
+    }
+
+    public ObjectPool(int minIdleSize, int maxPoolSize,
+                      @NonNull Func<T> createHandler, @NonNull PredicateFunc<T> validateHandler,
+                      BiAction<T> activateHandler, BiAction<T> passivateHandler,
+                      ThreadPool maintainExecutor) {
         if (minIdleSize < 0) {
             throw new InvalidException("MinIdleSize '{}' must greater than or equal to 0", minIdleSize);
         }
@@ -446,9 +502,10 @@ public class ObjectPool<T> extends Disposable {
         this.validateHandler = validateHandler;
         this.activateHandler = activateHandler;
         this.passivateHandler = passivateHandler;
+        this.maintainExecutor = maintainExecutor != null ? maintainExecutor : Tasks.pool();
 
         insureMinIdle();
-        future = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this, Constants.TIMER_PERIOD_FLAG, maintainExecutor);
+        this.future = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this, Constants.TIMER_PERIOD_FLAG, this.maintainExecutor);
         if (needsMinIdleMaintain(idleSize(), size())) {
             triggerMinIdleMaintain();
         }
@@ -458,7 +515,15 @@ public class ObjectPool<T> extends Disposable {
     protected void dispose() {
         disposing = true;
         signalBorrowers();
-        future.cancel();
+        TimeoutFuture<?> retry = minIdleRetryFuture;
+        if (retry != null) {
+            minIdleRetryFuture = null;
+            retry.cancel(false);
+        }
+        minIdleMaintaining.set(false);
+        if (future != null) {
+            future.cancel();
+        }
         for (ObjectConf<T> c : new ArrayList<>(conf.values())) {
             doRetire(c, RETIRE_CLOSE);
         }
@@ -683,14 +748,13 @@ public class ObjectPool<T> extends Disposable {
                     if (localLeakThreshold > 0L) {
                         long bt = c.borrowTime;
                         long sg2 = c.getStateAndGen();
-                        if (sg1 == sg2 && bt != 0L
-                                && (System.nanoTime() - bt) / Constants.NANO_TO_MILLIS > localLeakThreshold) {
-                            if (DiagnosticMetrics.isEnabled()) {
-                                DiagnosticMetrics.record(Constants.MetricName.OBJECT_POOL_LEAK.name(), 1D, diagnosticTags());
-                            }
-                            if (closeObjectOnLeak && c.casStateWithGen(sg1, ObjectConf.RETIRED)) {
-                                onLeaveBorrowed();
-                                doRetire(c, RETIRE_LEAKED);
+                        if (sg1 == sg2 && bt != 0L) {
+                            long borrowedMs = (System.nanoTime() - bt) / Constants.NANO_TO_MILLIS;
+                            if (borrowedMs > localLeakThreshold) {
+                                if (DiagnosticMetrics.isEnabled()) {
+                                    DiagnosticMetrics.record(Constants.MetricName.OBJECT_POOL_LEAK.name(), 1D, diagnosticTags());
+                                }
+                                warnLeakRateLimited(c, borrowedMs, localLeakThreshold);
                             }
                         }
                     }
@@ -774,6 +838,21 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
+    private void warnLeakRateLimited(ObjectConf<T> c, long borrowedMs, long thresholdMs) {
+        if (!log.isWarnEnabled()) {
+            return;
+        }
+        long now = System.nanoTime();
+        long prev = lastLeakWarnNanos.get();
+        if (prev != 0L && now - prev < LEAK_WARN_INTERVAL_NANOS) {
+            return;
+        }
+        if (lastLeakWarnNanos.compareAndSet(prev, now)) {
+            log.warn("ObjectPool {} detected borrowed object leak (held {}ms > {}ms, borrower={}, obj={})",
+                    name != null ? name : "unnamed", borrowedMs, thresholdMs, c.t, c.wrapper);
+        }
+    }
+
     void triggerMinIdleMaintain() {
         if (!needsMinIdleMaintain(idleSize(), size())) {
             return;
@@ -782,38 +861,79 @@ public class ObjectPool<T> extends Disposable {
             return;
         }
         long backoffNanos = idleCreateBackoffRemainingNanos();
-        if (backoffNanos > 0) {
+        if (backoffNanos > 0L) {
             long delayMillis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(backoffNanos));
-            try {
-                Tasks.timer.setDirectTimeout(() -> {
-                    minIdleMaintaining.set(false);
-                    triggerMinIdleMaintain();
-                }, delayMillis);
-            } catch (Throwable e) {
-                minIdleMaintaining.set(false);
-                maintainRejectedCount.increment();
-                log.warn("Schedule minIdle maintain retry failed", e);
-            }
+            scheduleMinIdleRetry(delayMillis);
             return;
         }
         boolean submitted = false;
         try {
-            submitted = effectiveMaintainExecutor().tryExecute(this::runMinIdleMaintain);
+            submitted = !maintainExecutor.isShutdown() && maintainExecutor.tryExecute(this::runMinIdleMaintain);
         } catch (Throwable e) {
             log.warn("Submit minIdle maintain task failed", e);
         }
         if (!submitted) {
+            maintainRejectedCount.increment();
+            int attempt = minIdleRetryAttempts.incrementAndGet();
+            if (attempt <= MIN_IDLE_MAX_RETRY_ATTEMPTS && !disposing && !isClosed() && !maintainExecutor.isShutdown()) {
+                long delayMs = Math.min(200L, 25L << Math.min(4, attempt - 1));
+                scheduleMinIdleRetry(delayMs);
+            } else {
+                minIdleRetryAttempts.set(0);
+                minIdleMaintaining.set(false);
+                if (log.isDebugEnabled()) {
+                    log.debug("Skip minIdle maintain after bounded retries because maintainExecutor rejected submit");
+                }
+            }
+        } else {
+            minIdleRetryAttempts.set(0);
+        }
+    }
+
+    private void scheduleMinIdleRetry(long delayMillis) {
+        if (disposing || isClosed() || maintainExecutor.isShutdown()) {
+            minIdleRetryAttempts.set(0);
+            minIdleMaintaining.set(false);
+            return;
+        }
+        try {
+            TimeoutFuture<?> scheduled = Tasks.timer.setTimeout(this::runMinIdleMaintainFromTimer, delayMillis,
+                    null, null, maintainExecutor, err -> {
+                        minIdleRetryFuture = null;
+                        minIdleRetryAttempts.set(0);
+                        minIdleMaintaining.set(false);
+                        maintainRejectedCount.increment();
+                        log.warn("minIdle maintain retry exhausted: {}", err.toString());
+                    });
+            minIdleRetryFuture = scheduled;
+            if (disposing || isClosed()) {
+                minIdleRetryFuture = null;
+                scheduled.cancel(false);
+                minIdleMaintaining.set(false);
+            }
+        } catch (Throwable e) {
+            minIdleRetryFuture = null;
+            minIdleRetryAttempts.set(0);
             minIdleMaintaining.set(false);
             maintainRejectedCount.increment();
-            if (log.isDebugEnabled()) {
-                log.debug("Skip minIdle maintain because worker pool rejected non-blocking submit");
-            }
+            log.warn("Schedule minIdle maintain retry failed", e);
         }
+    }
+
+    private void runMinIdleMaintainFromTimer() {
+        minIdleRetryFuture = null;
+        if (disposing || isClosed()) {
+            minIdleRetryAttempts.set(0);
+            minIdleMaintaining.set(false);
+            return;
+        }
+        runMinIdleMaintain();
     }
 
     private void runMinIdleMaintain() {
         boolean madeProgress = false;
         try {
+            minIdleRetryAttempts.set(0);
             while (true) {
                 int idle = idleSize();
                 int total = size();
@@ -862,9 +982,7 @@ public class ObjectPool<T> extends Disposable {
         totalCount.decrementAndGet();
         signalBorrowers();
 
-        if (action != RETIRE_LEAKED || closeObjectOnLeak) {
-            tryClose(c.wrapper);
-        }
+        tryClose(c.wrapper);
         if (!disposing && !isClosed()) {
             triggerMinIdleMaintain();
         }
@@ -1092,52 +1210,89 @@ public class ObjectPool<T> extends Disposable {
         checkBorrowable();
         Throwable lastError = null;
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(borrowTimeout);
-        while (true) {
-            long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) {
-                break;
-            }
-            checkBorrowable();
-            ObjectConf<T> c = null;
-            try {
-                boolean createAttempted = false;
-                c = doPollNanos(0L);
-                if (c == null) {
-                    if (size() < maxPoolSize) {
-                        createAttempted = true;
-                        c = doCreate();
-                    }
+        Long prevDeadline = CURRENT_BORROW_DEADLINE_NANOS.getIfExists();
+        CURRENT_BORROW_DEADLINE_NANOS.set(deadlineNanos);
+        try {
+            while (true) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    break;
+                }
+                checkBorrowable();
+                ObjectConf<T> c = null;
+                try {
+                    boolean createAttempted = false;
+                    c = doPollNanos(0L);
                     if (c == null) {
-                        remainingNanos = deadlineNanos - System.nanoTime();
-                        if (remainingNanos <= 0L) {
+                        if (size() < maxPoolSize) {
+                            createAttempted = true;
+                            c = doCreate();
+                        }
+                        if (c == null) {
+                            remainingNanos = deadlineNanos - System.nanoTime();
+                            if (remainingNanos <= 0L) {
+                                break;
+                            }
+                            if (createAttempted && size() < maxPoolSize && !disposing && !isClosed()) {
+                                backoffCreateFailureNanos(remainingNanos);
+                            } else {
+                                c = doPollNanos(remainingNanos);
+                            }
+                        }
+                    }
+
+                    if (c != null) {
+                        long expectedStateAndGen = c.getStateAndGen();
+                        checkBorrowable();
+                        if (validateHandler.test(c.wrapper.instance)) {
+                            // Linearization check: verify pool still open, identity/gen still BORROWED, and within deadline
+                            if (disposing || isClosed()
+                                    || conf.get(c.wrapper) != c
+                                    || c.getStateAndGen() != expectedStateAndGen) {
+                                doRetire(c, RETIRE_CLOSE);
+                                checkBorrowable();
+                                continue;
+                            }
+                            if (System.nanoTime() > deadlineNanos) {
+                                // Healthy object validated after borrow deadline: return cleanly to idle and fail timeout
+                                recycleLease(c, ObjectConf.genOf(expectedStateAndGen));
+                                break;
+                            }
+                            borrowAccumulator.increment();
+                            triggerMinIdleMaintain();
+                            return c;
+                        }
+                        doRetire(c, RETIRE_VALIDATE);
+                        if (Thread.currentThread().isInterrupted()) {
+                            lastError = new InterruptedException("borrow interrupted during validate");
                             break;
                         }
-                        if (createAttempted && size() < maxPoolSize && !disposing && !isClosed()) {
-                            backoffCreateFailureNanos(remainingNanos);
-                        } else {
-                            c = doPollNanos(remainingNanos);
-                        }
+                    }
+                } catch (InterruptedException e) {
+                    if (c != null) {
+                        doRetire(c, RETIRE_CLOSE);
+                    }
+                    Thread.currentThread().interrupt();
+                    lastError = e;
+                    break;
+                } catch (Throwable e) {
+                    if (c != null) {
+                        doRetire(c, RETIRE_CLOSE);
+                    }
+                    if (isClosed() || disposing) {
+                        checkBorrowable();
+                    }
+                    lastError = e;
+                    if (Thread.currentThread().isInterrupted()) {
+                        break;
                     }
                 }
-
-                if (c != null) {
-                    checkBorrowable();
-                    if (validateHandler.test(c.wrapper.instance)) {
-                        borrowAccumulator.increment();
-                        triggerMinIdleMaintain();
-                        return c;
-                    }
-                    doRetire(c, RETIRE_VALIDATE);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                lastError = e;
-                break;
-            } catch (Throwable e) {
-                if (c != null) {
-                    doRetire(c, RETIRE_CLOSE);
-                }
-                lastError = e;
+            }
+        } finally {
+            if (prevDeadline == null) {
+                CURRENT_BORROW_DEADLINE_NANOS.remove();
+            } else {
+                CURRENT_BORROW_DEADLINE_NANOS.set(prevDeadline);
             }
         }
         String msg = "borrow timeout";

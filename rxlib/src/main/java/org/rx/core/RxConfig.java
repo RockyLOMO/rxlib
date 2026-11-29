@@ -54,11 +54,9 @@ public final class RxConfig {
         String THREAD_POOL_SAMPLING_TIMES = "app.threadPool.samplingTimes";
         String THREAD_POOL_MIN_IDLE_SIZE = "app.threadPool.minIdleSize";
         String THREAD_POOL_MAX_POOL_SIZE = "app.threadPool.maxPoolSize";
-        String THREAD_POOL_QUEUE_OFFER_MODE = "app.threadPool.queueOfferMode";
         String THREAD_POOL_QUEUE_OFFER_TIMEOUT_MILLIS = "app.threadPool.queueOfferTimeoutMillis";
         String THREAD_POOL_SERIAL_QUEUE_CAPACITY = "app.threadPool.serialQueueCapacity";
         String THREAD_POOL_SERIAL_QUEUE_HARD_LIMIT = "app.threadPool.serialQueueHardLimit";
-        String THREAD_POOL_PATCH_COMPLETABLE_FUTURE_ASYNC_POOL = "app.threadPool.patchCompletableFutureAsyncPool";
         String THREAD_POOL_RESIZE_COOLDOWN_MILLIS = "app.threadPool.resizeCooldownMillis";
         String THREAD_POOL_TARGET_CPU = "app.threadPool.targetCpu";
         String THREAD_POOL_GROWTH_FACTOR = "app.threadPool.growthFactor";
@@ -253,11 +251,9 @@ public final class RxConfig {
         int samplingTimes = 2;
         int minIdleSize = 1;
         int maxPoolSize = 1000;
-        ThreadPoolQueueOfferMode queueOfferMode = ThreadPoolQueueOfferMode.BLOCK;
-        long queueOfferTimeoutMillis;
+        long queueOfferTimeoutMillis = 100L;
         int serialQueueCapacity = 4096;
         int serialQueueHardLimit = 100000;
-        boolean patchCompletableFutureAsyncPool;
         long resizeCooldownMillis = 200L;
 
         int targetCpu = 70;
@@ -704,12 +700,7 @@ public final class RxConfig {
 
     public void refreshFrom(Map<String, Object> props, byte flags) {
         Linq.from(Reflects.getFieldMap(ConfigNames.class).values()).select(p -> p.get(null)).join(props.entrySet(), (p, x) -> eq(p, x.getKey()), (p, x) -> {
-            if (ConfigNames.THREAD_POOL_QUEUE_OFFER_MODE.equals(x.getKey())) {
-                Object value = x.getValue();
-                threadPool.queueOfferMode = ThreadPoolQueueOfferMode.parse(value == null ? null : value.toString(), threadPool.queueOfferMode);
-            } else {
-                Reflects.writeFieldByPath(this, ConfigNames.getWithoutPrefix(x.getKey()), x.getValue(), flags);
-            }
+            Reflects.writeFieldByPath(this, ConfigNames.getWithoutPrefix(x.getKey()), x.getValue(), flags);
             return null;
         });
 
@@ -729,10 +720,10 @@ public final class RxConfig {
         threadPool.minIdleSize = Math.max(1, threadPool.minIdleSize);
         threadPool.maxPoolSize = Math.max(threadPool.minIdleSize, threadPool.maxPoolSize);
         threadPool.maxTraceDepth = Math.max(1, threadPool.maxTraceDepth);
-        if (threadPool.queueOfferMode == null) {
-            threadPool.queueOfferMode = ThreadPoolQueueOfferMode.BLOCK;
+        if (threadPool.queueOfferTimeoutMillis < 0L) {
+            log.warn("Invalid app.threadPool.queueOfferTimeoutMillis {}, clamp to 0", threadPool.queueOfferTimeoutMillis);
+            threadPool.queueOfferTimeoutMillis = 0L;
         }
-        threadPool.queueOfferTimeoutMillis = Math.max(0L, threadPool.queueOfferTimeoutMillis);
         threadPool.serialQueueHardLimit = Math.max(1, threadPool.serialQueueHardLimit);
         threadPool.serialQueueCapacity = Math.max(1, Math.min(threadPool.serialQueueCapacity, threadPool.serialQueueHardLimit));
         threadPool.resizeCooldownMillis = Math.max(0L, threadPool.resizeCooldownMillis);
@@ -825,16 +816,12 @@ public final class RxConfig {
         threadPool.samplingTimes = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_SAMPLING_TIMES, threadPool.samplingTimes);
         threadPool.minIdleSize = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_MIN_IDLE_SIZE, threadPool.minIdleSize);
         threadPool.maxPoolSize = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_MAX_POOL_SIZE, threadPool.maxPoolSize);
-        threadPool.queueOfferMode = ThreadPoolQueueOfferMode.parse(
-                SystemPropertyUtil.get(ConfigNames.THREAD_POOL_QUEUE_OFFER_MODE), threadPool.queueOfferMode);
         threadPool.queueOfferTimeoutMillis = SystemPropertyUtil.getLong(
                 ConfigNames.THREAD_POOL_QUEUE_OFFER_TIMEOUT_MILLIS, threadPool.queueOfferTimeoutMillis);
         threadPool.serialQueueCapacity = SystemPropertyUtil.getInt(
                 ConfigNames.THREAD_POOL_SERIAL_QUEUE_CAPACITY, threadPool.serialQueueCapacity);
         threadPool.serialQueueHardLimit = SystemPropertyUtil.getInt(
                 ConfigNames.THREAD_POOL_SERIAL_QUEUE_HARD_LIMIT, threadPool.serialQueueHardLimit);
-        threadPool.patchCompletableFutureAsyncPool = SystemPropertyUtil.getBoolean(
-                ConfigNames.THREAD_POOL_PATCH_COMPLETABLE_FUTURE_ASYNC_POOL, threadPool.patchCompletableFutureAsyncPool);
         threadPool.resizeCooldownMillis = SystemPropertyUtil.getLong(
                 ConfigNames.THREAD_POOL_RESIZE_COOLDOWN_MILLIS, threadPool.resizeCooldownMillis);
         threadPool.targetCpu = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_TARGET_CPU, threadPool.targetCpu);
