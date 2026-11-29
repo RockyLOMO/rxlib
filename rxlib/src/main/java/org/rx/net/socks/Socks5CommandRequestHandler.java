@@ -224,7 +224,7 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Def
         if (current != null) {
             return current;
         }
-        CompletableFuture<InetSocketAddress> created = Tasks.runAsync(() -> {
+        CompletableFuture<InetSocketAddress> created = Sockets.scheduler().tryRunAsync(() -> {
             InetSocketAddress recovered = server.recoverFakeEndpoint(fakeHost);
             if (recovered != null) {
                 DiagnosticMetrics.record("socks.fake.endpoint.recover.success.count", 1D, "port=" + server.getConfig().getListenPort());

@@ -110,6 +110,11 @@ public class Socks5Client extends Disposable {
         }
 
         @Override
+        public @NonNull org.rx.core.ThreadPool asyncScheduler() {
+            return Sockets.scheduler();
+        }
+
+        @Override
         protected void dispose() {
             Sockets.closeOnFlushed(tcpControl);
             if (closeUdpRelayOnDispose) {
@@ -158,7 +163,7 @@ public class Socks5Client extends Disposable {
             InetSocketAddress recipient = msg.recipient();
             content.retain();
             try {
-                session.asyncScheduler().runAsync(() -> session.onReceive.invokeEach(session,
+                session.asyncScheduler().tryRunAsync(() -> session.onReceive.invokeEach(session,
                         () -> new NEventArgs<>(new DatagramPacket(content.retainedDuplicate(), recipient, src))))
                         .whenComplete((v, error) -> {
                             content.release();

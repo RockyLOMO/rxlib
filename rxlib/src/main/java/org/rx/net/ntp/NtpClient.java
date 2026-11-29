@@ -227,8 +227,8 @@ public class NtpClient implements AutoCloseable {
             }
         });
 
-        // Timeout cleanup — no object allocation beyond the lambda capture
-        req.timeoutTask = Tasks.setTimeout(() -> {
+        // Direct O(1) timeout signal — cannot be delayed or dropped by a saturated business queue
+        req.timeoutTask = Tasks.timer().setDirectTimeout(() -> {
             PendingRequest removed = pendingRequests.remove(xmitNtp);
             if (removed != null) {
                 removed.future.completeExceptionally(

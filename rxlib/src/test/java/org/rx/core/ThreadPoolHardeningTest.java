@@ -484,64 +484,16 @@ public class ThreadPoolHardeningTest {
         }
     }
 
-    // ========== TP-05: Tasks hot replica scaling and safe shrink draining ==========
+    // ========== Dual-Pool Ownership: Single Global Pool & Shutdown Guard ==========
 
     @Test
-    void tp05TasksReplicaHotScalingShouldPreserveAllTasksAndDrainRetiredPools() throws Exception {
-        int originalReplicas = RxConfig.INSTANCE.getThreadPool().getReplicas();
-        long originalGrace = Tasks.retiringGraceNanos;
-        long originalSweep = Tasks.retiringSweepPeriodMillis;
-        ExecutorService submitters = Executors.newFixedThreadPool(4);
-        try {
-            Tasks.retiringGraceNanos = TimeUnit.MILLISECONDS.toNanos(50);
-            Tasks.retiringSweepPeriodMillis = 50L;
-            RxConfig.INSTANCE.getThreadPool().setReplicas(4);
-            Tasks.createPool(null);
-            assertEquals(4, Tasks.activePools.length);
-
-            AtomicInteger executed = new AtomicInteger();
-            AtomicInteger submittedCount = new AtomicInteger();
-            AtomicBoolean stop = new AtomicBoolean();
-            List<Future<?>> futures = new ArrayList<>();
-            for (int t = 0; t < 4; t++) {
-                futures.add(submitters.submit(() -> {
-                    while (!stop.get()) {
-                        Future<?> f = Tasks.run(executed::incrementAndGet);
-                        submittedCount.incrementAndGet();
-                        try {
-                            f.get(5, TimeUnit.SECONDS);
-                        } catch (Exception e) {
-                            throw new RuntimeException(e);
-                        }
-                    }
-                }));
-            }
-
-            RxConfig.INSTANCE.getThreadPool().setReplicas(5);
-            Tasks.createPool(null);
-            assertEquals(5, Tasks.activePools.length);
-            ThreadPool[] beforeShrink = Tasks.activePools;
-            RxConfig.INSTANCE.getThreadPool().setReplicas(2);
-            Tasks.createPool(null);
-            assertEquals(2, Tasks.activePools.length);
-
-            stop.set(true);
-            for (Future<?> f : futures) {
-                f.get(10, TimeUnit.SECONDS);
-            }
-            assertEquals(submittedCount.get(), executed.get());
-            // Retired pools should eventually be drained and shut down
-            waitUntil(() -> {
-                Tasks.drainRetiringPoolsNow();
-                return beforeShrink[2].isShutdown() && beforeShrink[3].isShutdown() && beforeShrink[4].isShutdown();
-            }, 5000);
-        } finally {
-            submitters.shutdownNow();
-            Tasks.retiringGraceNanos = originalGrace;
-            Tasks.retiringSweepPeriodMillis = originalSweep;
-            RxConfig.INSTANCE.getThreadPool().setReplicas(originalReplicas);
-            Tasks.createPool(null);
-        }
+    void tp05SharedGlobalPoolShouldIgnoreExternalShutdown() throws Exception {
+        ThreadPool global = Tasks.pool();
+        global.shutdown();
+        assertFalse(global.isShutdown(), "shared Global pool must ignore accidental shutdown()");
+        assertTrue(global.shutdownNow().isEmpty(), "shared Global pool must ignore accidental shutdownNow()");
+        assertFalse(global.isShutdown());
+        assertEquals("alive", Tasks.runAsync(() -> "alive").get(3, TimeUnit.SECONDS));
     }
 
     // ========== TP-06: ThreadQueue inherited APIs & purge() slot/counter invariants ==========
@@ -722,25 +674,22 @@ public class ThreadPoolHardeningTest {
         }
     }
 
-    // ========== TP-10 / TP-11 / TP-12 / TP-13 ==========
+    // ========== TP-10 / TP-12 / TP-13 ==========
 
     @Test
-    void tp10CpuWatchmanConcurrentResizeStaysWithinBounds() throws Exception {
-        ThreadPool pool = track(new ThreadPool(2, 16, null, "TP10-WATCH"));
+    void tp10CpuWatchmanConcurrentControlCyclesStayWithinBounds() throws Exception {
+        ThreadPool pool = track(ThreadPool.adaptive("TP10-WATCH", 2, 1, 4, 2, 6, 32, 0, null));
         ExecutorService exec = Executors.newFixedThreadPool(4);
         try {
             List<Future<?>> futures = new ArrayList<>();
             for (int t = 0; t < 4; t++) {
-                final int idx = t;
                 futures.add(exec.submit(() -> {
-                    for (int i = 0; i < 50; i++) {
-                        if ((idx + i) % 2 == 0) {
-                            CpuWatchman.incrSize(pool);
-                        } else {
-                            CpuWatchman.decrSize(pool);
-                        }
+                    for (int i = 0; i < 40; i++) {
+                        CpuWatchman.INSTANCE.signal(pool);
+                        CpuWatchman.INSTANCE.runControlCycle();
                         int core = pool.getCorePoolSize();
-                        assertTrue(core >= pool.minIdleSize() && core <= pool.maxPoolSize());
+                        assertTrue(core >= pool.minIdleSize() && core <= pool.maxPoolSize(),
+                                "core out of bounds: " + core);
                     }
                 }));
             }
@@ -749,34 +698,6 @@ public class ThreadPoolHardeningTest {
             }
         } finally {
             exec.shutdownNow();
-        }
-    }
-
-    @Test
-    void tp11TasksP2cShouldAvoidBackloggedReplica() throws Exception {
-        int originalReplicas = RxConfig.INSTANCE.getThreadPool().getReplicas();
-        try {
-            RxConfig.INSTANCE.getThreadPool().setReplicas(2);
-            Tasks.createPool(null);
-            ThreadPool[] snapshot = Tasks.activePools;
-            assertEquals(2, snapshot.length);
-            ThreadPool.ThreadQueue q0 = (ThreadPool.ThreadQueue) snapshot[0].getQueue();
-            // Simulate backlog on replica 0
-            q0.counter.addAndGet(50);
-            try {
-                int pickedReplica1 = 0;
-                for (int i = 0; i < 20; i++) {
-                    if (Tasks.nextPool(null, null, null) == snapshot[1]) {
-                        pickedReplica1++;
-                    }
-                }
-                assertEquals(20, pickedReplica1, "P2C with 2 replicas must consistently pick idle replica over backlogged one");
-            } finally {
-                q0.counter.addAndGet(-50);
-            }
-        } finally {
-            RxConfig.INSTANCE.getThreadPool().setReplicas(originalReplicas);
-            Tasks.createPool(null);
         }
     }
 

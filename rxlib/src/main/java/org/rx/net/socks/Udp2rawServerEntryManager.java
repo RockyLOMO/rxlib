@@ -32,7 +32,7 @@ final class Udp2rawServerEntryManager extends Disposable {
 
     Udp2rawServerEntryManager(SocksProxyServer server) {
         this.server = server;
-        this.cleanupTask = Tasks.schedulePeriod(this::cleanupIdleTunnels, 30_000L);
+        this.cleanupTask = Sockets.schedulePeriod(this::cleanupIdleTunnels, 30_000L);
     }
 
     synchronized void start() {

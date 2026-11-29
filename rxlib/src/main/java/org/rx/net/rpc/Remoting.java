@@ -19,6 +19,7 @@ import org.rx.core.EventPublisher;
 import org.rx.core.Linq;
 import org.rx.core.Reflects;
 import org.rx.core.ResetEventWait;
+import org.rx.core.RunFlag;
 import org.rx.core.RxConfig;
 import org.rx.core.Sys;
 import org.rx.core.Tasks;
@@ -52,6 +53,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -68,7 +70,7 @@ import static org.rx.core.Sys.toJsonString;
 @Slf4j
 public final class Remoting {
     public static class ClientBean {
-        final ResetEventWait syncRoot = new ResetEventWait();
+        final ResetEventWait syncRoot = new ResetEventWait(false, Sockets.scheduler());
         MethodMessage pack;
         volatile boolean idempotent;
         volatile boolean sent;
@@ -232,7 +234,7 @@ public final class Remoting {
         });
 
         long timeoutMillis = server.getConfig().getTcpServerConfig().getConnectTimeoutMillis();
-        Tasks.setTimeout(() -> {
+        Tasks.timer().setDirectTimeout(() -> {
             if (!publishContext.computedPromise.isDone()) {
                 log.warn("serverSide event {} {} -> COMPUTE_ARGS TIMEOUT", p.eventName,
                         publishContext.computingSession == null ? null : publishContext.computingSession.remoteEndpoint());
@@ -608,9 +610,17 @@ public final class Remoting {
             }
             if (value instanceof EventMessage) {
                 EventMessage event = (EventMessage) value;
-                client.asyncScheduler().runAsync(() -> {
+                boolean isCompute = event.flag == EventFlag.COMPUTE_ARGS;
+                client.asyncScheduler().tryRunAsync(() -> {
                     handleClientEvent(client, sessionRef.get(), ref.codec, proxyObject, ref.isCompute, event);
                     return null;
+                }, null, isCompute ? RunFlag.PRIORITY.flags() : null).whenComplete((v, err) -> {
+                    if (err instanceof RejectedExecutionException) {
+                        log.warn("clientSide event {} {} rejected by scheduler", event.eventName, event.flag);
+                        if (DiagnosticMetrics.isEnabled()) {
+                            DiagnosticMetrics.record("rx.rpc.client.event.rejected.count", 1D, "flag=" + event.flag);
+                        }
+                    }
                 });
             }
         });
@@ -952,27 +962,55 @@ public final class Remoting {
                 MethodMessage pack = (MethodMessage) value;
                 if (M_PING.equals(pack.methodName)) {
                     if (executor != null && bean.config.isExecutorForPing()) {
-                        executor.execute(() -> replyPing(bean.codec, session, pack));
+                        try {
+                            executor.execute(() -> replyPing(bean.codec, session, pack));
+                        } catch (RejectedExecutionException ex) {
+                            replyServerOverloaded(bean, session, pack, ex);
+                        }
                     } else {
                         replyPing(bean.codec, session, pack);
                     }
                     return;
                 }
                 if (executor != null) {
-                    executor.execute(() -> invokeAndReply(contractInstance, bean, session, pack));
+                    try {
+                        executor.execute(() -> invokeAndReply(contractInstance, bean, session, pack));
+                    } catch (RejectedExecutionException ex) {
+                        replyServerOverloaded(bean, session, pack, ex);
+                    }
                 } else {
-                    bean.server.asyncScheduler().runAsync(() -> {
-                        invokeAndReply(contractInstance, bean, session, pack);
-                        return null;
-                    });
+                    if (!bean.server.asyncScheduler().tryExecute(() -> invokeAndReply(contractInstance, bean, session, pack))) {
+                        replyServerOverloaded(bean, session, pack,
+                                new RejectedExecutionException("RPC server scheduler saturated"));
+                    }
                 }
                 return;
             }
             if (value instanceof EventMessage) {
                 EventMessage event = (EventMessage) value;
-                bean.server.asyncScheduler().runAsync(() -> {
+                boolean isComputeReply = event.flag == EventFlag.COMPUTE_ARGS;
+                bean.server.asyncScheduler().tryRunAsync(() -> {
                     handleServerEvent(contractInstance, bean, bean.server, session, event);
                     return null;
+                }, null, isComputeReply ? RunFlag.PRIORITY.flags() : null).whenComplete((v, err) -> {
+                    if (err != null && isComputeReply) {
+                        ServerBean.EventBean eb = bean.eventBeans.get(event.eventName);
+                        if (eb != null) {
+                            ServerBean.EventContext ctx = eb.contextMap.remove(event.computeId);
+                            if (ctx != null) {
+                                ctx.computedPromise.tryFailure(err);
+                            }
+                        }
+                        if (DiagnosticMetrics.isEnabled()) {
+                            DiagnosticMetrics.record("rx.rpc.server.event.rejected.count", 1D, "flag=" + event.flag);
+                        }
+                        log.warn("serverSide event {} {} dispatch failed", event.eventName, event.flag, err);
+                    } else if (err instanceof RejectedExecutionException) {
+                        if (DiagnosticMetrics.isEnabled()) {
+                            DiagnosticMetrics.record("rx.rpc.server.event.rejected.count", 1D, "flag=" + event.flag);
+                        }
+                        log.warn("serverSide event {} {} rejected by scheduler", event.eventName, event.flag);
+                    }
                 });
             }
         });
@@ -1057,6 +1095,23 @@ public final class Remoting {
                 break;
             default:
                 break;
+        }
+    }
+
+    private static void replyServerOverloaded(ServerBean bean, TransportSession session, MethodMessage pack, Throwable cause) {
+        if (DiagnosticMetrics.isEnabled()) {
+            DiagnosticMetrics.record("rx.rpc.server.rejected.count", 1D, "method=" + pack.methodName);
+        }
+        log.warn("serverSide RPC method {} rejected due to overload: {}", pack.methodName, cause.getMessage());
+        if (pack.parameters != null) {
+            Arrays.fill(pack.parameters, null);
+        }
+        pack.errorMessage = "Server overloaded: " + cause.getMessage();
+        try {
+            sendEncoded(session, bean.codec, pack);
+        } catch (Throwable sendErr) {
+            log.warn("serverSide overload reply failed for {}, closing session", pack.methodName, sendErr);
+            session.close();
         }
     }
 
@@ -1163,9 +1218,18 @@ public final class Remoting {
             EventMessage pack, TransportServer server) {
         try {
             sendEncoded(context.computingSession, bean.codec, pack);
+            int timeoutMillis = server.getConfig().getTcpServerConfig().getConnectTimeoutMillis();
             log.info("serverSide event {} {} -> COMPUTE_ARGS WAIT {}", pack.eventName,
-                    context.computingSession.remoteEndpoint(), server.getConfig().getTcpServerConfig().getConnectTimeoutMillis());
-            if (!context.computedPromise.await(server.getConfig().getTcpServerConfig().getConnectTimeoutMillis())) {
+                    context.computingSession.remoteEndpoint(), timeoutMillis);
+            int blockToken = context.computedPromise.isDone() ? 0
+                    : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, server.asyncScheduler());
+            boolean completed;
+            try {
+                completed = context.computedPromise.await(timeoutMillis);
+            } finally {
+                ThreadPool.afterManagedBlock(blockToken);
+            }
+            if (!completed) {
                 log.warn("serverSide event {} {} -> COMPUTE_ARGS TIMEOUT", pack.eventName, context.computingSession.remoteEndpoint());
             }
         } catch (Exception ex) {

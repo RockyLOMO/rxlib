@@ -133,7 +133,7 @@ public class DefaultTcpClient extends AbstractTcpReconnectClient implements TcpC
 
     @Override
     public @NonNull ThreadPool asyncScheduler() {
-        return TcpServer.SCHEDULER;
+        return Sockets.scheduler();
     }
 
     protected synchronized boolean isShouldReconnect() {
@@ -165,6 +165,8 @@ public class DefaultTcpClient extends AbstractTcpReconnectClient implements TcpC
     @Override
     public void connect(@NonNull InetSocketAddress remoteEp) throws TimeoutException {
         CompletableFuture<Void> promise = beginConnect(remoteEp);
+        int blockToken = promise.isDone() ? 0
+                : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, asyncScheduler());
         try {
             promise.get(config.getConnectTimeoutMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
@@ -178,6 +180,8 @@ public class DefaultTcpClient extends AbstractTcpReconnectClient implements TcpC
             TimeoutException ex = new TimeoutException(MessageFormatter.format("{} connect {} cancelled", this, remoteEp).getMessage());
             ex.initCause(e);
             throw ex;
+        } finally {
+            ThreadPool.afterManagedBlock(blockToken);
         }
     }
 

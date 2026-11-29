@@ -464,7 +464,7 @@ abstract class DnsResolverSupport extends Disposable {
         if (resolvePromise == null) {
             resolvePromise = newResolve;
             Promise<List<InetAddress>> targetPromise = resolvePromise;
-            Tasks.run(() -> {
+            if (!org.rx.net.Sockets.scheduler().tryExecute(() -> {
                 try {
                     List<InetAddress> resolvedIps = readOnWorker ? cachedLocalIps(cache, srcIp, domain, queryType) : null;
                     if (resolvedIps == null) {
@@ -479,7 +479,10 @@ abstract class DnsResolverSupport extends Disposable {
                 } finally {
                     resolvingPromises.remove(resolveKey, targetPromise);
                 }
-            });
+            })) {
+                resolvingPromises.remove(resolveKey, targetPromise);
+                targetPromise.tryFailure(new java.util.concurrent.RejectedExecutionException("Net scheduler saturated during DNS resolve"));
+            }
         }
         return resolvePromise;
     }

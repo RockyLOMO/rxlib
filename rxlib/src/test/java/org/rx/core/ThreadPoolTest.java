@@ -73,31 +73,22 @@ public class ThreadPoolTest extends AbstractTester {
     @Test
     public void threadPoolCopiesResizeConfigOnConstruction() {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        int oldMinIdleSize = conf.getMinIdleSize();
-        int oldMaxPoolSize = conf.getMaxPoolSize();
-        int oldResizeStep = conf.getResizeStep();
-        try {
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setMinIdleSize(2);
             conf.setMaxPoolSize(4);
-            conf.setResizeStep(1);
 
             ThreadPool p = createPool(2, 64);
             CpuWatchman.INSTANCE.unregister(p);
 
             assertEquals(2, p.minIdleSize());
             assertEquals(4, p.maxPoolSize());
-            assertEquals(1, p.resizeStep());
 
             conf.setMinIdleSize(8);
             conf.setMaxPoolSize(100);
-            conf.setResizeStep(50);
 
-            assertEquals(3, CpuWatchman.incrSize(p));
-            assertEquals(2, CpuWatchman.decrSize(p));
+            assertEquals(2, p.minIdleSize());
+            assertEquals(4, p.maxPoolSize());
         } finally {
-            conf.setMinIdleSize(oldMinIdleSize);
-            conf.setMaxPoolSize(oldMaxPoolSize);
-            conf.setResizeStep(oldResizeStep);
             if (pool != null) {
                 CpuWatchman.INSTANCE.unregister(pool);
             }
@@ -107,24 +98,16 @@ public class ThreadPoolTest extends AbstractTester {
     @Test
     public void threadPoolNormalizesResizeConfigDefaults() {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        int oldMinIdleSize = conf.getMinIdleSize();
-        int oldMaxPoolSize = conf.getMaxPoolSize();
-        int oldResizeStep = conf.getResizeStep();
-        try {
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setMinIdleSize(0);
             conf.setMaxPoolSize(0);
-            conf.setResizeStep(0);
 
             ThreadPool p = createPool(2, 64);
             CpuWatchman.INSTANCE.unregister(p);
 
             assertEquals(1, p.minIdleSize());
             assertEquals(2, p.maxPoolSize());
-            assertEquals(1, p.resizeStep());
         } finally {
-            conf.setMinIdleSize(oldMinIdleSize);
-            conf.setMaxPoolSize(oldMaxPoolSize);
-            conf.setResizeStep(oldResizeStep);
             if (pool != null) {
                 CpuWatchman.INSTANCE.unregister(pool);
             }
@@ -442,12 +425,10 @@ public class ThreadPoolTest extends AbstractTester {
     }
 
     @Test
-    public void testTasksSingleSelectsStablePoolByTaskId() {
-        Object taskId = "tasks-single";
-        FlagsEnum<RunFlag> flags = RunFlag.SINGLE.flags();
-        ThreadPool first = Tasks.nextPool(null, taskId, flags);
+    public void testTasksSingleUsesSingleGlobalPool() {
+        ThreadPool first = Tasks.pool();
         for (int i = 0; i < 16; i++) {
-            assertSame(first, Tasks.nextPool(null, taskId, flags));
+            assertSame(first, Tasks.pool());
         }
     }
 
@@ -942,7 +923,7 @@ public class ThreadPoolTest extends AbstractTester {
     @SneakyThrows
     @Test
     public void threadPool() {
-        ThreadPool pool = Tasks.nextPool();
+        ThreadPool pool = Tasks.pool();
         //RunFlag.SINGLE        根据taskId单线程执行，只要有一个线程在执行，其它线程直接跳过执行。
         //RunFlag.SYNCHRONIZED  根据taskId同步执行，只要有一个线程在执行，其它线程等待执行。
         //RunFlag.TRANSFER      直到任务被执行或放入队列否则一直阻塞调用线程。
@@ -1289,7 +1270,7 @@ public class ThreadPoolTest extends AbstractTester {
         ThreadPool.onTraceIdChanged.add((s, e) -> MDC.put("rx-traceId", e));
         ThreadPool.startTrace(null);
 
-        ThreadPool pool = Tasks.nextPool();
+        ThreadPool pool = Tasks.pool();
         String tid1 = "sat1", tid2 = "sat2";
         Future<Integer> f = null;
         for (int i = 0; i < 10; i++) {
@@ -1438,7 +1419,7 @@ public class ThreadPoolTest extends AbstractTester {
 //        log.info("dlt: {}", Sys.findDeadlockedThreads());
 //        log.info("at: {}", Sys.getAllThreads().toJoinString("\n", ThreadInfo::toString));
 
-        Tasks.nextPool().submit(() -> {
+        Tasks.pool().submit(() -> {
             log.info("pool exec");
             throw new Exception("pool exec");
         });

@@ -86,6 +86,11 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
         return channel == null ? null : channel.attr(SocksContext.SOCKS_SVR).get();
     }
 
+    @Override
+    public @NonNull org.rx.core.ThreadPool asyncScheduler() {
+        return Sockets.scheduler();
+    }
+
     UdpRelayGroupManager getUdpRelayGroupManager() {
         return udpRelayGroupManager;
     }

@@ -265,7 +265,7 @@ public final class PeerUdpPuncher extends Disposable {
             // Keep session briefly in passive ACK-responder mode so the peer's in-flight probes
             // still receive authenticated PUNCH_ACK even if we settled slightly earlier.
             long lingerMs = Math.max(50L, Math.min(2000L, expiresAtMillis - System.currentTimeMillis()));
-            lingerTask = Tasks.setTimeout(() -> {
+            lingerTask = org.rx.net.Sockets.setTimeout(() -> {
                 if (activeSessions.remove(punchSessionId, this)) {
                     releaseTrackedPairs();
                 }
@@ -452,9 +452,9 @@ public final class PeerUdpPuncher extends Disposable {
 
         pump.run();
         if (!state.settled.get()) {
-            state.pumpTask = Tasks.schedulePeriod(pump::run, interval);
+            state.pumpTask = org.rx.net.Sockets.schedulePeriod(pump::run, interval);
             long remainingMs = Math.max(50L, effectiveDeadline - System.currentTimeMillis());
-            state.deadlineTask = Tasks.setTimeout(() -> state.completeBest(), remainingMs);
+            state.deadlineTask = org.rx.net.Sockets.setTimeout(() -> state.completeBest(), remainingMs);
         }
         return state.bestPathFuture;
     }
@@ -664,7 +664,7 @@ public final class PeerUdpPuncher extends Disposable {
         if (state.settleWindowMillis <= 0L) {
             state.completeBest();
         } else if (state.settleTask == null && !state.settled.get()) {
-            state.settleTask = Tasks.setTimeout(() -> state.completeBest(), state.settleWindowMillis);
+            state.settleTask = org.rx.net.Sockets.setTimeout(() -> state.completeBest(), state.settleWindowMillis);
         }
     }
 

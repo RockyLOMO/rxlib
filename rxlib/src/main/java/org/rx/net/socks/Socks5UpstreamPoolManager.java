@@ -182,7 +182,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
             }
             boolean submitted = false;
             try {
-                submitted = Tasks.tryExecute(() -> {
+                submitted = Sockets.scheduler().tryExecute(() -> {
                     try {
                         refill();
                     } finally {
@@ -440,7 +440,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                 return;
             }
             long period = Math.max(500L, Math.min(5000L, hintIntervalMillis > 0 ? hintIntervalMillis : 1000L));
-            sharedMaintenanceTask = Tasks.schedulePeriod(this::maintainTcpPools, period);
+            sharedMaintenanceTask = Sockets.schedulePeriod(this::maintainTcpPools, period);
         }
     }
 
@@ -510,6 +510,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                     lease -> lease != null && !lease.isClosed() && lease.getTcpControl().isActive());
             pool.setBorrowTimeout(config.getConnectTimeoutMillis());
             pool.setIdleTimeout(effectiveIdle);
+            pool.setMaintainExecutor(Sockets.scheduler());
             return new UdpLeasePool(k, config, upstream.getServerEndpoint(), effectiveIdle, pool);
         });
     }

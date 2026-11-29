@@ -1235,3 +1235,50 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 
 ---
 
+
+<details>
+<summary><b>[2026-11-29] Adaptive ThreadPool V2 — Global / Net 双动态池与 CpuWatchman V2 架构落盘</b></summary>
+
+> **设计文档**: `docs/adaptive-threadpool-v2-plan.md`
+> **落盘日期**: 2026-11-29
+> **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
+
+### 核心架构演进
+
+1. **Global + Net 双动态业务池与统一预算（移除旧 `replicas` / P2C / 静态 RPC 池）**：
+   - `Tasks.pool()` 收口为单一自适应全局池 `GLOBAL`（`Tasks.executor()` 为非持有包装器），删除旧版 `nextPool()`、多副本数组、P2C 路由、`retiringPools` 退休机制及 `app.threadPool.replicas` / `resizeStep` 配置。
+   - `Sockets.scheduler()` 建立自适应网络业务池 `NET`（`Sockets.executor()`、`Sockets.setTimeout`、`Sockets.schedulePeriod`），移除旧版 `Sockets.newRpcScheduler()` 以及 `TcpServer` / `DefaultTcpClient` / `TransportClient` / `TransportServer` 的静态 `SCHEDULER` 字段。
+   - Global 与 Net 共享 `CpuWatchman.SHARED_BUDGET` 硬线程预算（默认 `max(24, C * 24)`；1 vCPU 下 Global `normal=4/comp=4/hard=8`、Net `normal=8/comp=8/hard=16, queue=1024, controlReserve=16`），并标记 `sharedManaged=true` 防止外部误 `shutdown()`。
+   - 保持 `HttpServer.ownedBusinessExecutor`、`HttpTunnelClient.clientExecutor`、`ShadowsocksServer.SHARED_CRYPTO_GROUP` 及 Netty `EventLoop` / `WheelTimer` 隔离。
+
+2. **ThreadPool V2 轻量 Worker 状态、Managed Blocking 与控制保留通道**：
+   - `PoolWorkerThread` 增加零分配 volatile 状态（`threadId`、`executing`、`taskEpoch`、`taskStartNanos`、`activeWallNanosTotal`、`managedBlockDepth`、`managedBlockedNanosTotal`、`currentBlockReason`、`currentBlockTargetPool`、`activeSerialTaskId`），覆写 `start()`/`run()` 精确维护 `startingWorkers`/`liveWorkers`/`workers` 及 `OOME` 启动失败回滚。
+   - 新增 `BlockReason`（`DEPENDENCY` / `IO` / `RESOURCE` / `UNKNOWN`）与零分配 `beforeManagedBlock` / `afterManagedBlock` / `managedBlock`；接入 `FutureTaskAdapter`、`PoolCompletableFuture`、`SerialFuture`、`Tasks.await`/`awaitQuietly`、`ResetEventWait`、`ObjectPool` 借用等待（`RESOURCE`）、`DefaultTcpClient.connect`、`TransportClient.awaitReady`、`Remoting.awaitComputedArgs`；支持同 Future 自等待与 `SERIAL` 同 ID 后继自等待 fail-fast（`IllegalStateException`）。
+   - `ThreadQueue` 支持可选控制保留通道（`controlReserve` + `ordinarySlots` + `controlQueue` + 4:1 公平突发上限），保护 `RunFlag.PRIORITY`（如 RPC `COMPUTE_ARGS`）免受普通任务洪峰阻塞；`controlReserve == 0` 时零额外开销。
+   - 非阻塞提交防线扩展至任意 `PoolWorkerThread`（含跨池提交）、Netty `EventLoop`、`WheelTimer.TimerWorkerThread` 及 `tryExecute/trySubmit/tryRunAsync`，满队列绝不无限 `BLOCK` 或内联用户任务，非核心扩容先经 `CpuWatchman.tryReserveNonCoreSlot` 预留硬预算。
+
+3. **CpuWatchman V2 自适应控制器**：
+   - 独立守护线程 `℞Threads-watchman` + `LockSupport.parkNanos`/`unpark` 合并唤醒，取代旧版 800ms 时间轮固定轮询；任务入队首次积压与 `Managed Blocking` 直接触发 O(1) CAS 信号唤醒，消除旧 `beforeExecute` 中的 `PRIORITY` 扩容依赖。
+   - 不可变 `SnapshotItem` 快照消除弱引用 `ReferenceEntry` 并发排序 NPE 与 TimSort 契约风险；`controlCycleLock` 串行控制周期。
+   - Phase 0 优先执行不依赖 CPU 指标的 `Managed Blocking` 即时补偿（不受 CPU 水位阻塞、仅目标池存在可执行积压时生效），随后再采样 OS CPU；对 Windows PDH 等高耗时 `OperatingSystemMXBean` 调用实施耗时测量与自适应间隔退避，紧急唤醒先用缓存 CPU 扩容再刷新采样。
+   - 按需采样 `ThreadMXBean.getThreadCpuTime` 结合有效墙钟增量（排除空闲与受管阻塞）和双速 EWMA（0.35 / 0.60）估算每 Worker CPU 占比 `R`；按 `H_cpu` 跨池原子预留（防双池重复消费同一 CPU 余量）、动态步长 `min(maxGrowthStep, max(1, ceil(N * growthFactor)))`、10% 迟滞回差、90% 整机保护、半数 `BLOCKED` 锁竞争抑制、无有效采样 `+1` 探测与持续空闲 `shrinkIdleSeconds` 慢缩容控制目标线程数。
+
+4. **WheelTimer V2 与网络 / RPC 过载保护**：
+   - `WheelTimer` 支持每任务路由 `targetExecutor`、一次性任务瞬时饱和有界指数退避重试（默认 4 次 / 25ms..200ms / 600ms 预算，区分 shutdown 立即失败）及 `setDirectTimeout` 非阻塞超时信号。
+   - `Remoting` 服务端 `MethodMessage` 被饱和拒绝时显式回复 `"Server overloaded"`（不再吞掉导致调用方干等超时）；`COMPUTE_ARGS` 使用 `RunFlag.PRIORITY` 走 Net 控制保留通道；`ObjectPool.minIdleMaintaining` 回退定时器改用 `setDirectTimeout` 防标志卡死；`DnsResolveCore` 拒绝路径确保 `ByteBuf` `release()` 与 Promise 失败成对闭合。
+
+### JDK 8 验证与基准证据
+
+- **编译**：`mvn -pl rxlib,rxlib-x -DskipTests compile`（`rxlib` 491 源 + `rxlib-x` 35 源）及 `rxlib-x` `test-compile` 全部 `BUILD SUCCESS`。
+- **核心单测（17 类）**：`AdaptiveThreadPoolV2Test`（15 用例）、`CpuWatchmanResizeTest`（5）、`ThreadPoolHardeningTest`（17）、`ObjectPool*`（49）、`WheelTimer*`、`Tasks*`、`RxConfigTest`、`ResetEventWaitTest` 等合计 **139 run, 0 failed, 0 errors, 0 skipped**，`CpuWatchman` 日志零报错。
+- **网络回归（24 类）**：`RemotingTest`（22）、`SocksProxyServerIntegrationTest`（39, 2 skipped）、`ShadowsocksServerIntegrationTest`（12）、`Socks5ClientIntegrationTest`（10）、`RrpIntegrationTest`（22）、`DnsServerIntegrationTest`（10）、`TcpTransportTest` / `TransportCore*` / `HttpServerLifecycleTest` / `HttpTunnelTest` / `NameserverImplTest` / `RendezvousAndPathSelectorTest` 等合计 **262 run, 0 failed, 0 errors, 2 skipped**。
+- **JDK 8 本地基准实测**：
+  - 首次需求到新 Worker 执行延迟：**P50 = 0.64 ms / P95 = 2.18 ms / P99 = 15.51 ms**（显著优于 `<= 50 ms` 目标）。
+  - 100% CPU 饱和下 `Managed Blocking` 补偿延迟：**P50 = 1.12 ms / P95 = 2.09 ms / P99 = 8.20 ms**。
+  - 短任务热路径吞吐（200,000 任务 / 4 Worker）：**647.3 ms，~309k TPS（3.2 us/task）**。
+  - 真实本地 TCP Socket I/O 突发（1 vCPU 预算，48 并发 25ms RTT 请求）：自动识别低 CPU 占比（`R=0.000`）并平滑扩容完成。
+- **监控建议**：除 `rx.thread_pool.*`（`normal_target`/`compensation_target`/`live`/`starting`/`blocked.*`/`worker.cpu_ratio`/`queue.age.millis`/`queue.control`/`demand.growth`/`compensation.growth`/`shrink`/`worker.start_fail`）与 `rx.wheel_timer.retry.count` 外，必须联动观测 **JVM 堆外内存（Direct Memory）与 Netty `PooledByteBufAllocator` 占用**、线程栈 RSS、EventLoop 延迟、连接数与 RPC 过载拒绝率。
+
+</details>
+
+---

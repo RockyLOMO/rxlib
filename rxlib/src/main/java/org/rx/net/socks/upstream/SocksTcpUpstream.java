@@ -254,7 +254,7 @@ public class SocksTcpUpstream extends Upstream {
         }
 
         try {
-            Tasks.runAsync(() -> facade.fakeEndpoint(fakeHost, endpoint, SocksRpcContract.rpcToken()))
+            Sockets.scheduler().tryRunAsync(() -> facade.fakeEndpoint(fakeHost, endpoint, SocksRpcContract.rpcToken()))
                     .whenComplete((result, error) -> {
                         RegistrationOutcome outcome;
                         if (error != null) {

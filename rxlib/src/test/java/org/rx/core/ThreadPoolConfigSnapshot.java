@@ -13,7 +13,6 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
     private final int cpuWaterMarkLow;
     private final int cpuWaterMarkHigh;
     private final boolean watchSystemCpu;
-    private final int replicas;
     private final String traceName;
     private final int maxTraceDepth;
     private final int slowMethodSamplingPercent;
@@ -23,13 +22,28 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
     private final int samplingTimes;
     private final int minIdleSize;
     private final int maxPoolSize;
-    private final int resizeStep;
     private final ThreadPoolQueueOfferMode queueOfferMode;
     private final long queueOfferTimeoutMillis;
     private final int serialQueueCapacity;
     private final int serialQueueHardLimit;
     private final boolean patchCompletableFutureAsyncPool;
     private final long resizeCooldownMillis;
+    private final int targetCpu;
+    private final double growthFactor;
+    private final int maxGrowthStep;
+    private final double minWorkerCpuRatio;
+    private final long activeSamplingMillis;
+    private final long idleSamplingMillis;
+    private final int shrinkIdleSeconds;
+    private final boolean managedBlocking;
+    private final int effectiveCpuCores;
+    private final int globalMaxThreads;
+    private final int globalNormalMax;
+    private final int globalCompensationMax;
+    private final int netNormalMax;
+    private final int netCompensationMax;
+    private final int netQueueCapacity;
+    private final int netControlReserve;
 
     static ThreadPoolConfigSnapshot capture() {
         return new ThreadPoolConfigSnapshot(RxConfig.INSTANCE.getThreadPool());
@@ -44,7 +58,6 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
         cpuWaterMarkLow = cpuWaterMark.getLow();
         cpuWaterMarkHigh = cpuWaterMark.getHigh();
         watchSystemCpu = conf.isWatchSystemCpu();
-        replicas = conf.getReplicas();
         traceName = conf.getTraceName();
         maxTraceDepth = conf.getMaxTraceDepth();
         slowMethodSamplingPercent = conf.getSlowMethodSamplingPercent();
@@ -54,13 +67,28 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
         samplingTimes = conf.getSamplingTimes();
         minIdleSize = conf.getMinIdleSize();
         maxPoolSize = conf.getMaxPoolSize();
-        resizeStep = conf.getResizeStep();
         queueOfferMode = conf.getQueueOfferMode();
         queueOfferTimeoutMillis = conf.getQueueOfferTimeoutMillis();
         serialQueueCapacity = conf.getSerialQueueCapacity();
         serialQueueHardLimit = conf.getSerialQueueHardLimit();
         patchCompletableFutureAsyncPool = conf.isPatchCompletableFutureAsyncPool();
         resizeCooldownMillis = conf.getResizeCooldownMillis();
+        targetCpu = conf.getTargetCpu();
+        growthFactor = conf.getGrowthFactor();
+        maxGrowthStep = conf.getMaxGrowthStep();
+        minWorkerCpuRatio = conf.getMinWorkerCpuRatio();
+        activeSamplingMillis = conf.getActiveSamplingMillis();
+        idleSamplingMillis = conf.getIdleSamplingMillis();
+        shrinkIdleSeconds = conf.getShrinkIdleSeconds();
+        managedBlocking = conf.isManagedBlocking();
+        effectiveCpuCores = conf.getEffectiveCpuCores();
+        globalMaxThreads = conf.getGlobalMaxThreads();
+        globalNormalMax = conf.getGlobalNormalMax();
+        globalCompensationMax = conf.getGlobalCompensationMax();
+        netNormalMax = conf.getNetNormalMax();
+        netCompensationMax = conf.getNetCompensationMax();
+        netQueueCapacity = conf.getNetQueueCapacity();
+        netControlReserve = conf.getNetControlReserve();
     }
 
     @Override
@@ -71,7 +99,6 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
         conf.getCpuWaterMark().setLow(cpuWaterMarkLow);
         conf.getCpuWaterMark().setHigh(cpuWaterMarkHigh);
         conf.setWatchSystemCpu(watchSystemCpu);
-        conf.setReplicas(replicas);
         conf.setTraceName(traceName);
         conf.setMaxTraceDepth(maxTraceDepth);
         conf.setSlowMethodSamplingPercent(slowMethodSamplingPercent);
@@ -82,13 +109,28 @@ final class ThreadPoolConfigSnapshot implements AutoCloseable {
         conf.setSamplingTimes(samplingTimes);
         conf.setMinIdleSize(minIdleSize);
         conf.setMaxPoolSize(maxPoolSize);
-        conf.setResizeStep(resizeStep);
         conf.setQueueOfferMode(queueOfferMode);
         conf.setQueueOfferTimeoutMillis(queueOfferTimeoutMillis);
         conf.setSerialQueueCapacity(serialQueueCapacity);
         conf.setSerialQueueHardLimit(serialQueueHardLimit);
         conf.setPatchCompletableFutureAsyncPool(patchCompletableFutureAsyncPool);
         conf.setResizeCooldownMillis(resizeCooldownMillis);
+        conf.setTargetCpu(targetCpu);
+        conf.setGrowthFactor(growthFactor);
+        conf.setMaxGrowthStep(maxGrowthStep);
+        conf.setMinWorkerCpuRatio(minWorkerCpuRatio);
+        conf.setActiveSamplingMillis(activeSamplingMillis);
+        conf.setIdleSamplingMillis(idleSamplingMillis);
+        conf.setShrinkIdleSeconds(shrinkIdleSeconds);
+        conf.setManagedBlocking(managedBlocking);
+        conf.setEffectiveCpuCores(effectiveCpuCores);
+        conf.setGlobalMaxThreads(globalMaxThreads);
+        conf.setGlobalNormalMax(globalNormalMax);
+        conf.setGlobalCompensationMax(globalCompensationMax);
+        conf.setNetNormalMax(netNormalMax);
+        conf.setNetCompensationMax(netCompensationMax);
+        conf.setNetQueueCapacity(netQueueCapacity);
+        conf.setNetControlReserve(netControlReserve);
         RxConfig.INSTANCE.afterSet();
     }
 }

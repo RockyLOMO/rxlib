@@ -4,7 +4,6 @@ import io.netty.util.internal.ThreadLocalRandom;
 import lombok.NonNull;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
-import org.rx.annotation.Subscribe;
 import org.rx.bean.DateTime;
 import org.rx.bean.FlagsEnum;
 import org.rx.diagnostic.DiagnosticMetrics;
@@ -15,34 +14,18 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.sql.Time;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.rx.core.Extends.circuitContinue;
-import static org.rx.core.RxConfig.ConfigNames.THREAD_POOL_REPLICAS;
-
-//Java 11 ForkJoinPool.commonPool() has class loading issue
+// Java 11 ForkJoinPool.commonPool() has class loading issue
 @Slf4j
 public final class Tasks {
-    static final class RetiringPool {
-        final ThreadPool pool;
-        final long retiredAtNanos;
-
-        RetiringPool(ThreadPool pool, long retiredAtNanos) {
-            this.pool = pool;
-            this.retiredAtNanos = retiredAtNanos;
-        }
+    private static final class GlobalPoolHolder {
+        static final ThreadPool POOL = ThreadPool.createGlobalPool();
     }
 
-    static volatile ThreadPool[] activePools = new ThreadPool[0];
-    static final List<RetiringPool> retiringPools = new CopyOnWriteArrayList<>();
-    static final AtomicInteger poolSequence = new AtomicInteger();
-    static volatile long retiringGraceNanos = TimeUnit.SECONDS.toNanos(1L);
-    static volatile long retiringSweepPeriodMillis = 10000L;
     static final ExecutorService executor;
     static final ExecutorService completableFutureExecutor;
     static final WheelTimer timer;
@@ -51,7 +34,6 @@ public final class Tasks {
     static final Method unsafeStaticFieldBase;
     static final Method unsafeStaticFieldOffset;
     static final Method unsafePutObject;
-    static volatile int poolCount;
 
     static {
         Object u = null;
@@ -74,22 +56,22 @@ public final class Tasks {
         executor = new AbstractExecutorService() {
             @Override
             public Future<?> submit(Runnable task) {
-                return nextPool(task, null, null).submit(task);
+                return pool().submit(task);
             }
 
             @Override
             public <T> Future<T> submit(Runnable task, T result) {
-                return nextPool(task, null, null).submit(task, result);
+                return pool().submit(task, result);
             }
 
             @Override
             public <T> Future<T> submit(Callable<T> task) {
-                return nextPool(task, null, null).submit(task);
+                return pool().submit(task);
             }
 
             @Override
             public void execute(Runnable command) {
-                nextPool(command, null, null).execute(command);
+                pool().execute(command);
             }
 
             @Override
@@ -121,16 +103,10 @@ public final class Tasks {
         completableFutureExecutor = Executors.unconfigurableExecutorService(executor);
         timer = new WheelTimer(executor);
 
-        createPool(new ObjectChangedEvent(RxConfig.INSTANCE, Collections.emptyMap()));
-
-
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            drainShutdownActions();
-        }));
+        Runtime.getRuntime().addShutdownHook(new Thread(Tasks::drainShutdownActions));
 
         // Delay CompletableFuture async-pool patching to avoid expanding the static-init dependency chain.
-        timer.setTimeout(() -> initCompletableFutureAsyncPool(), 1000);
-        timer.setTimeout(() -> ObjectChangeTracker.DEFAULT.register(Tasks.class), 30000);
+        timer.setTimeout(Tasks::initCompletableFutureAsyncPool, 1000);
     }
 
     static boolean initCompletableFutureAsyncPool() {
@@ -209,151 +185,8 @@ public final class Tasks {
         }
     }
 
-    @Subscribe(topicClass = RxConfig.class)
-    static synchronized void createPool(ObjectChangedEvent event) {
-        int newCount = Math.max(1, RxConfig.INSTANCE.threadPool.replicas);
-        ThreadPool[] current = activePools;
-        int oldCount = current.length;
-        if (newCount == oldCount) {
-            return;
-        }
-
-        log.info("RxMeta {} changed {} -> {}", THREAD_POOL_REPLICAS, oldCount, newCount);
-        if (newCount > oldCount) {
-            ThreadPool[] next = Arrays.copyOf(current, newCount);
-            for (int i = oldCount; i < newCount; i++) {
-                next[i] = new ThreadPool("N" + poolSequence.getAndIncrement());
-            }
-            activePools = next;
-            poolCount = newCount;
-            return;
-        }
-
-        ThreadPool[] next = Arrays.copyOf(current, newCount);
-        activePools = next;
-        poolCount = newCount;
-
-        long nowNanos = System.nanoTime();
-        for (int i = newCount; i < oldCount; i++) {
-            retiringPools.add(new RetiringPool(current[i], nowNanos));
-        }
-        scheduleRetiringSweep();
-    }
-
-    private static void scheduleRetiringSweep() {
-        if (retiringPools.isEmpty()) {
-            return;
-        }
-        long period = Math.max(100L, retiringSweepPeriodMillis);
-        timer.setTimeout(() -> {
-            drainRetiringPoolsNow();
-            if (retiringPools.isEmpty()) {
-                circuitContinue(false);
-            }
-        }, period, retiringPools, TimeoutFlag.PERIOD.flags(TimeoutFlag.SINGLE));
-    }
-
-    static void drainRetiringPoolsNow() {
-        long nowNanos = System.nanoTime();
-        long graceNanos = Math.max(0L, retiringGraceNanos);
-        for (RetiringPool entry : retiringPools) {
-            ThreadPool pool = entry.pool;
-            if (pool.isTerminated()) {
-                CpuWatchman.INSTANCE.unregister(pool);
-                retiringPools.remove(entry);
-                continue;
-            }
-            if (nowNanos - entry.retiredAtNanos < graceNanos) {
-                continue;
-            }
-            if (!pool.isShutdown()) {
-                if (pool.getActiveCount() == 0 && pool.getQueue().isEmpty()) {
-                    pool.shutdown();
-                }
-            }
-            if (pool.isTerminated()) {
-                retiringPools.remove(entry);
-            }
-        }
-    }
-
-    public static ThreadPool nextPool() {
-        return pickPool(activePools);
-    }
-
-    private static ThreadPool pickPool(ThreadPool[] pools) {
-        int len = pools.length;
-        if (len == 1) {
-            return pools[0];
-        }
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        if (len == 2) {
-            return pickLessLoaded(pools[0], pools[1], rnd);
-        }
-        int i = rnd.nextInt(len);
-        int j = rnd.nextInt(len - 1);
-        if (j >= i) {
-            j++;
-        }
-        return pickLessLoaded(pools[i], pools[j], rnd);
-    }
-
-    private static ThreadPool pickLessLoaded(ThreadPool a, ThreadPool b, ThreadLocalRandom rnd) {
-        int loadA = ((ThreadPool.ThreadQueue) a.getQueue()).size();
-        int loadB = ((ThreadPool.ThreadQueue) b.getQueue()).size();
-        if (loadA == loadB) {
-            return rnd.nextBoolean() ? a : b;
-        }
-        return loadA < loadB ? a : b;
-    }
-
-    static ThreadPool nextPool(Object task, Object taskId, FlagsEnum<RunFlag> flags) {
-        ThreadPool.Task<?> adapted = ThreadPool.Task.as(task);
-        if (adapted != null) {
-            if (taskId == null) {
-                taskId = adapted.id;
-            }
-            if (flags == null) {
-                flags = adapted.flags;
-            }
-        }
-        ThreadPool[] pools = activePools;
-        if (taskId != null && flags != null && flags.has(RunFlag.SINGLE)) {
-            return pools[Math.floorMod(taskId.hashCode(), pools.length)];
-        }
-        return pickPool(pools);
-    }
-
-    static <T> Future<T> submitNonBlocking(Callable<T> task) {
-        ThreadPool[] pools = activePools;
-        ThreadPool first = nextPool(task, null, null);
-        try {
-            return first.trySubmit(task);
-        } catch (RejectedExecutionException firstError) {
-            if (pools.length > 1) {
-                ThreadPool fallback = findFallbackPool(pools, first);
-                if (fallback != null) {
-                    return fallback.trySubmit(task);
-                }
-            }
-            throw firstError;
-        }
-    }
-
-    private static ThreadPool findFallbackPool(ThreadPool[] pools, ThreadPool excluded) {
-        ThreadPool best = null;
-        int bestLoad = Integer.MAX_VALUE;
-        for (ThreadPool p : pools) {
-            if (p == excluded || p.isShutdown()) {
-                continue;
-            }
-            int load = ((ThreadPool.ThreadQueue) p.getQueue()).size();
-            if (load < bestLoad) {
-                bestLoad = load;
-                best = p;
-            }
-        }
-        return best;
+    public static ThreadPool pool() {
+        return GlobalPoolHolder.POOL;
     }
 
     public static ExecutorService executor() {
@@ -420,10 +253,21 @@ public final class Tasks {
 
     @SneakyThrows
     public static <T> T await(Future<T> future) {
-        if (future instanceof CompletableFuture) {
-            return ((CompletableFuture<T>) future).join();
+        if (future.isDone()) {
+            return future instanceof CompletableFuture ? ((CompletableFuture<T>) future).join() : future.get();
         }
-        return future.get();
+        if (future instanceof ThreadPool.PoolFuture) {
+            return future instanceof CompletableFuture ? ((CompletableFuture<T>) future).join() : future.get();
+        }
+        int token = ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, null);
+        try {
+            if (future instanceof CompletableFuture) {
+                return ((CompletableFuture<T>) future).join();
+            }
+            return future.get();
+        } finally {
+            ThreadPool.afterManagedBlock(token);
+        }
     }
 
     public static <T> T awaitQuietly(Func<T> func, long millis) {
@@ -431,67 +275,61 @@ public final class Tasks {
     }
 
     public static <T> T awaitQuietly(Future<T> future, long millis) {
+        int token = 0;
+        if (!future.isDone() && !(future instanceof ThreadPool.PoolFuture)) {
+            token = ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, null);
+        }
         try {
             return future.get(millis, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            //catch +1 ?
             log.warn("awaitNow {} timeout", Reflects.CLASS_TRACER.getClassTrace(2).getName());
         } catch (Exception e) {
             log.error("awaitQuietly", e);
+        } finally {
+            ThreadPool.afterManagedBlock(token);
         }
         return null;
     }
 
     public static Future<Void> run(Action task) {
-        return nextPool(task, null, null).run(task);
+        return pool().run(task);
     }
 
     public static Future<Void> run(Action task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return nextPool(task, taskId, flags).run(task, taskId, flags);
+        return pool().run(task, taskId, flags);
     }
 
     public static <T> Future<T> run(Func<T> task) {
-        return nextPool(task, null, null).run(task);
+        return pool().run(task);
     }
 
     public static <T> Future<T> run(Func<T> task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return nextPool(task, taskId, flags).run(task, taskId, flags);
+        return pool().run(task, taskId, flags);
     }
 
     public static CompletableFuture<Void> runAsync(Action task) {
-        return nextPool(task, null, null).runAsync(task);
+        return pool().runAsync(task);
     }
 
     public static CompletableFuture<Void> runAsync(Action task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return nextPool(task, taskId, flags).runAsync(task, taskId, flags);
+        return pool().runAsync(task, taskId, flags);
     }
 
     public static <T> CompletableFuture<T> runAsync(Func<T> task) {
-        return nextPool(task, null, null).runAsync(task);
+        return pool().runAsync(task);
     }
 
     public static <T> CompletableFuture<T> runAsync(Func<T> task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return nextPool(task, taskId, flags).runAsync(task, taskId, flags);
+        return pool().runAsync(task, taskId, flags);
     }
 
     public static boolean tryExecute(@NonNull Runnable command) {
-        ThreadPool[] pools = activePools;
-        ThreadPool first = nextPool(command, null, null);
-        if (first.tryExecute(command)) {
-            return true;
-        }
-        if (pools.length > 1) {
-            ThreadPool fallback = findFallbackPool(pools, first);
-            if (fallback != null) {
-                return fallback.tryExecute(command);
-            }
-        }
-        return false;
+        return pool().tryExecute(command);
     }
 
     public static Future<Void> tryRun(@NonNull Action task) {
         try {
-            return submitNonBlocking(ThreadPool.Task.adapt(task, null, null));
+            return pool().trySubmit(ThreadPool.Task.adapt(task, null, null));
         } catch (RejectedExecutionException e) {
             return null;
         }
@@ -499,7 +337,7 @@ public final class Tasks {
 
     public static <T> Future<T> tryRun(@NonNull Func<T> task) {
         try {
-            return submitNonBlocking(ThreadPool.Task.adapt(task, null, null));
+            return pool().trySubmit(ThreadPool.Task.adapt(task, null, null));
         } catch (RejectedExecutionException e) {
             return null;
         }
@@ -510,7 +348,7 @@ public final class Tasks {
     }
 
     public static CompletableFuture<Void> tryRunAsync(@NonNull Action task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return nextPool(task, taskId, flags).tryRunAsync(task, taskId, flags);
+        return pool().tryRunAsync(task, taskId, flags);
     }
 
     public static <T> CompletableFuture<T> tryRunAsync(@NonNull Func<T> task) {
@@ -518,7 +356,7 @@ public final class Tasks {
     }
 
     public static <T> CompletableFuture<T> tryRunAsync(@NonNull Func<T> task, Object taskId, FlagsEnum<RunFlag> flags) {
-        return nextPool(task, taskId, flags).tryRunAsync(task, taskId, flags);
+        return pool().tryRunAsync(task, taskId, flags);
     }
 
     public static TimeoutFuture<?> setTimeout(Action task, long delay) {

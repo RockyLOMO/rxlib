@@ -231,12 +231,12 @@ threadPool:
 
 ## 10. 分阶段实施（每阶段独立测试）
 
-- [ ] P0 / Phase 0：冻结 baseline 与指标；复现队列未满饥饿、满队列重入、跨池等待、普通扩容慢、RPC COMPUTE_ARGS、timer rejection。先处理上一轮 P0/P1 影响推进的缺陷（SERIAL 取消/队列移除/关闭、timer、ObjectPool 维护拒绝等）。
-- [ ] P0 / Phase 1：ThreadPool Worker 轻量状态、统一预算、即时需求扩容、动态步长、并发扩容及拒绝安全；保留现有多副本用于对照，不先合并。
-- [ ] P0 / Phase 2：Managed Blocking、依赖目标/原因、跨池非阻塞提交、ResetEventWait/RPC 等接入、关键响应保护；验证无新任务提交也能推进既有积压。
-- [ ] P1 / Phase 3：CpuWatchman 快慢采样、Worker CPU Time、EWMA/有效 CPU、共享预算、降档/缩容；无效采样保守回退；消除旧 PRIORITY 执行后扩容依赖。
-- [ ] P1 / Phase 4：Tasks 单池化，删除 P2C/副本退休逻辑，保留兼容 API；建立 Sockets Net 动态池，迁移 TCP/Transport/Remoting/EventPublisher/网络定时任务。保留自定义 Executor 与 I/O 隔离。
-- [ ] P2 / Phase 5：评估 HTTP/HttpTunnel/其他网络异步调用，按职责迁移；完成基准对比、配置说明、.memory/thread_and_timer.md 等 ADR 更新；不为架构统一强制迁移需要隔离的实现。
+- [x] P0 / Phase 0：冻结 baseline 与指标；复现队列未满饥饿、满队列重入、跨池等待、普通扩容慢、RPC COMPUTE_ARGS、timer rejection。先处理上一轮 P0/P1 影响推进的缺陷（SERIAL 取消/队列移除/关闭、timer、ObjectPool 维护拒绝等）。
+- [x] P0 / Phase 1：ThreadPool Worker 轻量状态、统一预算、即时需求扩容、动态步长、并发扩容及拒绝安全；保留现有多副本用于对照，不先合并。
+- [x] P0 / Phase 2：Managed Blocking、依赖目标/原因、跨池非阻塞提交、ResetEventWait/RPC 等接入、关键响应保护；验证无新任务提交也能推进既有积压。
+- [x] P1 / Phase 3：CpuWatchman 快慢采样、Worker CPU Time、EWMA/有效 CPU、共享预算、降档/缩容；无效采样保守回退；消除旧 PRIORITY 执行后扩容依赖。
+- [x] P1 / Phase 4：Tasks 单池化，删除 P2C/副本退休逻辑，保留兼容 API；建立 Sockets Net 动态池，迁移 TCP/Transport/Remoting/EventPublisher/网络定时任务。保留自定义 Executor 与 I/O 隔离。
+- [x] P2 / Phase 5：评估 HTTP/HttpTunnel/其他网络异步调用，按职责迁移；完成基准对比、配置说明、.memory/thread_and_timer.md 等 ADR 更新；不为架构统一强制迁移需要隔离的实现。
 
 Phase 1–3 验证通过前不删除原有独立 Scheduler。阶段顺序以可独立回归为准。若自适应 CPU 估算的收益不足以覆盖采样成本，允许退回 CPU + 需求 + Managed Blocking + 动态步长的低成本版本；不回退到依赖副本随机分发来解决死锁。
 

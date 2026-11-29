@@ -59,8 +59,6 @@ import static org.rx.core.Extends.quietly;
  */
 @Slf4j
 public final class TransportClient extends AbstractTcpReconnectClient implements EventPublisher<TransportClient> {
-    static final ThreadPool SCHEDULER = Sockets.newRpcScheduler();
-
     public final Delegate<TransportClient, EventArgs> onConnected = Delegate.create();
     public final Delegate<TransportClient, EventArgs> onDisconnected = Delegate.create();
     public final Delegate<TransportClient, NEventArgs<InetSocketAddress>> onReconnecting = Delegate.create();
@@ -89,7 +87,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
 
     @Override
     public ThreadPool asyncScheduler() {
-        return SCHEDULER;
+        return Sockets.scheduler();
     }
 
     public void setReceiveHandler(BiConsumer<TransportSession, ByteBuf> handler) {
@@ -142,6 +140,8 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     }
 
     private void awaitReady(Future<Void> future, SocketAddress target) throws TimeoutException {
+        int blockToken = future.isDone() ? 0
+                : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, asyncScheduler());
         try {
             future.get(Math.max(500, config.getTcpClientConfig().getConnectTimeoutMillis()), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
@@ -159,6 +159,8 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             TimeoutException ex = new TimeoutException(MessageFormatter.format("{} connect {} cancelled", this, target).getMessage());
             ex.initCause(e);
             throw ex;
+        } finally {
+            ThreadPool.afterManagedBlock(blockToken);
         }
     }
 

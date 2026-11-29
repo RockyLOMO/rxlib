@@ -35,6 +35,11 @@ public interface RendezvousContract extends EventPublisher<RendezvousContract>, 
     boolean heartbeat();
 
     @Override
+    default org.rx.core.ThreadPool asyncScheduler() {
+        return org.rx.net.Sockets.scheduler();
+    }
+
+    @Override
     default void close() {
     }
 

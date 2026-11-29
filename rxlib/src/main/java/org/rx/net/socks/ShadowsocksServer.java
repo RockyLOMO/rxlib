@@ -81,6 +81,11 @@ public class ShadowsocksServer extends Disposable implements EventPublisher<Shad
         }).option(ChannelOption.RCVBUF_ALLOCATOR, UDP_RECV).attr(ShadowsocksConfig.SVR, this), config.getServerEndpoint(), config);
     }
 
+    @Override
+    public @NonNull org.rx.core.ThreadPool asyncScheduler() {
+        return Sockets.scheduler();
+    }
+
     /**
      * Returns the number of currently accepted TCP frontend channels.
      * UDP server channels and UDP outbound relay channels are intentionally not included.

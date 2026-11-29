@@ -105,7 +105,7 @@ public class Udp2rawUpstream extends Upstream {
             return existing.thenApply(v -> null);
         }
 
-        if (!Tasks.tryExecute(() -> initializeTunnelOffLoop(channel, created))) {
+        if (!Sockets.scheduler().tryExecute(() -> initializeTunnelOffLoop(channel, created))) {
             initMap.remove(tunnelKey, created);
             created.completeExceptionally(new RejectedExecutionException("udp2raw tunnel init rejected by worker pool"));
         }
@@ -593,7 +593,7 @@ public class Udp2rawUpstream extends Upstream {
         if (state.facade == null || state.tunnelId == null) {
             return;
         }
-        Tasks.runAsync(() -> {
+        Sockets.scheduler().tryRunAsync(() -> {
             try {
                 state.facade.closeUdp2rawTunnel(state.tunnelId, SocksRpcContract.rpcToken());
             } catch (Throwable e) {

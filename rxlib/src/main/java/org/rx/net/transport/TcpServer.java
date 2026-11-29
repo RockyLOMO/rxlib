@@ -217,7 +217,6 @@ public class TcpServer extends Disposable implements EventPublisher<TcpServer> {
         }
     }
 
-    static final ThreadPool SCHEDULER = Sockets.newRpcScheduler();
     public final Delegate<TcpServer, TcpServerEventArgs<Object>> onConnected = Delegate.create(),
             onDisconnected = Delegate.create(),
             onSend = Delegate.create(),
@@ -235,7 +234,7 @@ public class TcpServer extends Disposable implements EventPublisher<TcpServer> {
 
     @Override
     public @NonNull ThreadPool asyncScheduler() {
-        return SCHEDULER;
+        return Sockets.scheduler();
     }
 
     public boolean isStarted() {

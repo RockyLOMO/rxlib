@@ -97,17 +97,21 @@ class RxConfigTest {
     }
 
     @Test
-    void refreshFrom_acceptsRenamedThreadPoolResizeProps() {
+    void refreshFrom_acceptsThreadPoolAdaptiveProps() {
         RxConfig conf = RxConfig.INSTANCE;
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             Map<String, Object> props = new HashMap<>();
             props.put(RxConfig.ConfigNames.THREAD_POOL_MIN_IDLE_SIZE, 4);
             props.put(RxConfig.ConfigNames.THREAD_POOL_MAX_POOL_SIZE, 8);
-            props.put(RxConfig.ConfigNames.THREAD_POOL_RESIZE_STEP, 5);
+            props.put(RxConfig.ConfigNames.THREAD_POOL_TARGET_CPU, 65);
+            props.put(RxConfig.ConfigNames.THREAD_POOL_MAX_GROWTH_STEP, 6);
+            props.put(RxConfig.ConfigNames.THREAD_POOL_MANAGED_BLOCKING, false);
             conf.refreshFrom(props);
             assertEquals(4, conf.threadPool.getMinIdleSize());
             assertEquals(8, conf.threadPool.getMaxPoolSize());
-            assertEquals(5, conf.threadPool.getResizeStep());
+            assertEquals(65, conf.threadPool.getTargetCpu());
+            assertEquals(6, conf.threadPool.getMaxGrowthStep());
+            assertFalse(conf.threadPool.isManagedBlocking());
         }
     }
 

@@ -280,7 +280,8 @@ public class ObjectPool<T> extends Disposable {
     final LongAdder maintainRejectedCount = new LongAdder();
     final ReentrantLock idleLock = new ReentrantLock();
     final Condition idleAvailable = idleLock.newCondition();
-    final TimeoutFuture<?> future;
+    volatile TimeoutFuture<?> future;
+    volatile ThreadPool maintainExecutor;
 
     @Getter
     volatile int maxPoolSize = 10;
@@ -409,6 +410,19 @@ public class ObjectPool<T> extends Disposable {
         this.closeObjectOnLeak = closeObjectOnLeak;
     }
 
+    public void setMaintainExecutor(ThreadPool maintainExecutor) {
+        this.maintainExecutor = maintainExecutor;
+        if (!isClosed() && !disposing && future != null) {
+            future = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this,
+                    TimeoutFlag.PERIOD.flags(TimeoutFlag.REPLACE), maintainExecutor);
+        }
+    }
+
+    private ThreadPool effectiveMaintainExecutor() {
+        ThreadPool exec = maintainExecutor;
+        return exec != null ? exec : Tasks.pool();
+    }
+
     boolean needsMinIdleMaintain(int idleCount, int total) {
         return !isClosed() && !disposing && minIdleSize > 0 && idleCount < minIdleSize && total < maxPoolSize;
     }
@@ -434,7 +448,7 @@ public class ObjectPool<T> extends Disposable {
         this.passivateHandler = passivateHandler;
 
         insureMinIdle();
-        future = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this, Constants.TIMER_PERIOD_FLAG);
+        future = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this, Constants.TIMER_PERIOD_FLAG, maintainExecutor);
         if (needsMinIdleMaintain(idleSize(), size())) {
             triggerMinIdleMaintain();
         }
@@ -620,6 +634,7 @@ public class ObjectPool<T> extends Disposable {
         try {
             int waiters = waitingBorrowers.incrementAndGet();
             recordConcurrentDemand(borrowedCount.get() + waiters);
+            int blockToken = ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.RESOURCE, null);
             try {
                 while (true) {
                     if (disposing || isClosed()) {
@@ -638,6 +653,7 @@ public class ObjectPool<T> extends Disposable {
                     nanos = idleAvailable.awaitNanos(nanos);
                 }
             } finally {
+                ThreadPool.afterManagedBlock(blockToken);
                 waitingBorrowers.decrementAndGet();
             }
         } finally {
@@ -769,7 +785,7 @@ public class ObjectPool<T> extends Disposable {
         if (backoffNanos > 0) {
             long delayMillis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(backoffNanos));
             try {
-                Tasks.setTimeout(() -> {
+                Tasks.timer.setDirectTimeout(() -> {
                     minIdleMaintaining.set(false);
                     triggerMinIdleMaintain();
                 }, delayMillis);
@@ -782,7 +798,7 @@ public class ObjectPool<T> extends Disposable {
         }
         boolean submitted = false;
         try {
-            submitted = Tasks.tryExecute(this::runMinIdleMaintain);
+            submitted = effectiveMaintainExecutor().tryExecute(this::runMinIdleMaintain);
         } catch (Throwable e) {
             log.warn("Submit minIdle maintain task failed", e);
         }

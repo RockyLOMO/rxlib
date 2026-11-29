@@ -66,6 +66,8 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         final FlagsEnum<TimeoutFlag> flags;
         final Object id;
         final LongUnaryOperator nextDelayFn;
+        final ExecutorService targetExecutor;
+        final boolean directSignal;
         final String traceId;
         final StackTraceElement[] stackTrace;
         final CountDownLatch createdLatch = new CountDownLatch(1);
@@ -74,6 +76,8 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         final AtomicBoolean cancelRequested = new AtomicBoolean();
         long delay;
         long expiredTime;
+        int transientRejectionRetries;
+        long firstRejectionNanos;
         volatile Timeout timeout;
         volatile Future<T> future;
         volatile boolean executionStarted;
@@ -83,12 +87,23 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         volatile Throwable terminalError;
 
         Task(Func<T> fn, FlagsEnum<TimeoutFlag> flags, Object id, LongUnaryOperator nextDelayFn) {
+            this(fn, flags, id, nextDelayFn, null, false);
+        }
+
+        Task(Func<T> fn, FlagsEnum<TimeoutFlag> flags, Object id, LongUnaryOperator nextDelayFn,
+                ExecutorService targetExecutor, boolean directSignal) {
             this.fn = fn;
             this.flags = flags == null ? TimeoutFlag.NONE.flags() : flags;
             this.id = id;
             this.nextDelayFn = nextDelayFn;
+            this.targetExecutor = targetExecutor;
+            this.directSignal = directSignal;
             this.traceId = ThreadPool.traceId();
             this.stackTrace = captureStackTrace();
+        }
+
+        private ExecutorService effectiveExecutor() {
+            return targetExecutor != null ? targetExecutor : executor;
         }
 
         @Override
@@ -100,6 +115,12 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                 return;
             }
 
+            if (directSignal) {
+                runDirectSignal(timeout);
+                return;
+            }
+
+            ExecutorService target = effectiveExecutor();
             try {
                 Future<T> submitted = submitToExecutor((Callable<T>) ThreadPool.Task.adaptWithTrace(() -> {
                     runningTaskCount.incrementAndGet();
@@ -130,7 +151,9 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                             }
                         }
                     }
-                }, traceId));
+                }, traceId), target);
+                transientRejectionRetries = 0;
+                firstRejectionNanos = 0L;
                 future = submitted;
                 publish();
                 if (cancelRequested.get() && submitted.cancel(cancelMayInterruptIfRunning)) {
@@ -138,8 +161,9 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                 }
             } catch (RejectedExecutionException e) {
                 rejectedCount.increment();
-                if (flags.has(TimeoutFlag.PERIOD) && !executor.isShutdown()
-                        && !shutdown && !cancelRequested.get() && isCurrentHolder()) {
+                boolean transientSaturation = !target.isShutdown() && !shutdown && !shutdownNow
+                        && !cancelRequested.get() && isCurrentHolder();
+                if (transientSaturation && flags.has(TimeoutFlag.PERIOD)) {
                     if (log.isWarnEnabled()) {
                         log.warn("WheelTimer periodic task {} rejected by saturated executor, rescheduling next tick", this);
                     }
@@ -147,9 +171,69 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                     rescheduleAfterRejection(timeout.timer());
                     return;
                 }
+                if (transientSaturation && tryRescheduleTransientOneShot(timeout.timer())) {
+                    return;
+                }
                 failBeforeSubmit(e);
             } catch (Throwable e) {
                 failBeforeSubmit(e);
+            }
+        }
+
+        private void runDirectSignal(Timeout timeout) {
+            runningTaskCount.incrementAndGet();
+            executionStarted = true;
+            executedCount.increment();
+            recordDiagnosticMetrics(false);
+            try {
+                result = fn.get();
+            } catch (Throwable e) {
+                errorCount.increment();
+                terminalError = e;
+            } finally {
+                executionCompleted = true;
+                executionLatch.countDown();
+                completeTask();
+                publish();
+                runningTaskCount.decrementAndGet();
+            }
+        }
+
+        private boolean tryRescheduleTransientOneShot(Timer timer) {
+            int maxRetries = Math.max(0, oneShotMaxTransientRetries);
+            if (maxRetries <= 0 || transientRejectionRetries >= maxRetries) {
+                return false;
+            }
+            long nowNanos = System.nanoTime();
+            if (transientRejectionRetries == 0) {
+                firstRejectionNanos = nowNanos;
+            } else {
+                long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, nowNanos - firstRejectionNanos));
+                if (elapsedMillis >= Math.max(1L, oneShotRetryBudgetMillis)) {
+                    return false;
+                }
+            }
+            int attempt = ++transientRejectionRetries;
+            long base = Math.max(1L, oneShotRetryBaseDelayMillis);
+            long maxDelay = Math.max(base, oneShotRetryMaxDelayMillis);
+            long retryDelay = Math.min(maxDelay, base << Math.min(6, attempt - 1));
+            transientRetryCount.increment();
+            if (log.isWarnEnabled()) {
+                log.warn("WheelTimer one-shot task {} transiently rejected (attempt {}/{}), retrying in {}ms",
+                        this, attempt, maxRetries, retryDelay);
+            }
+            recordDiagnosticMetrics(false);
+            try {
+                if (shutdown || cancelRequested.get() || !isCurrentHolder()) {
+                    return false;
+                }
+                this.timeout = timer.newTimeout(this, retryDelay, TimeUnit.MILLISECONDS);
+                this.expiredTime = System.currentTimeMillis() + retryDelay;
+                scheduledCount.increment();
+                return true;
+            } catch (Throwable ex) {
+                failBeforeSubmit(ex);
+                return true;
             }
         }
 
@@ -316,6 +400,12 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
             if (terminalError != null && future == null) {
                 throw new ExecutionException(terminalError);
             }
+            if (directSignal && executionCompleted) {
+                if (cancelRequested.get()) {
+                    throw new CancellationException();
+                }
+                return result;
+            }
             Future<T> current = future;
             if (current == null) {
                 if (cancelRequested.get()) {
@@ -374,6 +464,7 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         final Runnable command;
         final long periodMillis;
         final boolean fixedRate;
+        final ExecutorService targetExecutor;
         final CountDownLatch terminalLatch = new CountDownLatch(1);
         final AtomicBoolean completed = new AtomicBoolean();
         final String traceId = ThreadPool.traceId();
@@ -389,11 +480,21 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         volatile long nextFireTime;
 
         PeriodicTask(Runnable command, long initialDelayMillis, long periodMillis, boolean fixedRate) {
+            this(command, initialDelayMillis, periodMillis, fixedRate, null);
+        }
+
+        PeriodicTask(Runnable command, long initialDelayMillis, long periodMillis, boolean fixedRate,
+                ExecutorService targetExecutor) {
             this.command = command;
             this.periodMillis = periodMillis;
             this.fixedRate = fixedRate;
+            this.targetExecutor = targetExecutor;
             this.nextFireTime = System.currentTimeMillis() + Math.max(0L, initialDelayMillis);
             periodicTasks.add(this);
+        }
+
+        private ExecutorService effectiveExecutor() {
+            return targetExecutor != null ? targetExecutor : executor;
         }
 
         void schedule(long delayMillis) {
@@ -416,6 +517,7 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                 return;
             }
 
+            ExecutorService target = effectiveExecutor();
             try {
                 Future<?> submitted = submitToExecutor((Callable<Void>) ThreadPool.Task.<Void>adaptWithTrace(() -> {
                     runningTaskCount.incrementAndGet();
@@ -443,14 +545,14 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                         }
                     }
                     return null;
-                }, traceId));
+                }, traceId), target);
                 future = submitted;
                 if (cancelled && submitted.cancel(cancelMayInterruptIfRunning)) {
                     signalComplete();
                 }
             } catch (RejectedExecutionException e) {
                 rejectedCount.increment();
-                if (!executor.isShutdown() && !shutdown && !cancelled) {
+                if (!target.isShutdown() && !shutdown && !cancelled) {
                     if (log.isWarnEnabled()) {
                         log.warn("WheelTimer scheduled periodic task rejected by saturated executor, rescheduling next tick");
                     }
@@ -628,6 +730,10 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
     }
 
     static final long TICK_DURATION = 100;
+    static volatile int oneShotMaxTransientRetries = 4;
+    static volatile long oneShotRetryBaseDelayMillis = 25L;
+    static volatile long oneShotRetryMaxDelayMillis = 200L;
+    static volatile long oneShotRetryBudgetMillis = 600L;
 
     public static LongUnaryOperator dailyOperator(@NonNull Func<String> timeFn) {
         return d -> {
@@ -647,6 +753,7 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
     final LongAdder cancelledCount = new LongAdder();
     final LongAdder errorCount = new LongAdder();
     final LongAdder rejectedCount = new LongAdder();
+    final LongAdder transientRetryCount = new LongAdder();
     final AtomicInteger runningTaskCount = new AtomicInteger();
     final AtomicLong lastDiagnosticMillis = new AtomicLong();
     final AtomicBoolean timerStopStarted = new AtomicBoolean();
@@ -655,52 +762,91 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
     volatile boolean shutdown;
     volatile boolean shutdownNow;
 
-    private <T> Future<T> submitToExecutor(Callable<T> callable) {
-        if (executor instanceof ThreadPool) {
-            return ((ThreadPool) executor).trySubmit(callable);
+    private <T> Future<T> submitToExecutor(Callable<T> callable, ExecutorService target) {
+        ExecutorService exec = target != null ? target : executor;
+        if (exec instanceof ThreadPool) {
+            return ((ThreadPool) exec).trySubmit(callable);
         }
-        if (executor == Tasks.executor) {
-            return Tasks.submitNonBlocking(callable);
+        if (exec == Tasks.executor) {
+            return Tasks.pool().trySubmit(callable);
         }
-        return executor.submit(callable);
+        return exec.submit(callable);
     }
 
     public TimeoutFuture<?> getFutureById(Object taskId) {
         return holder.get(taskId);
     }
 
+    /**
+     * Schedules a strictly non-blocking O(1) timeout signal (such as completing a timeout promise/future)
+     * directly on the wheel timer thread so it cannot be blocked or dropped by a saturated business pool.
+     */
+    public TimeoutFuture<?> setDirectTimeout(@NonNull Action signal, long delay) {
+        return setDirectTimeout(signal, delay, null, null);
+    }
+
+    public TimeoutFuture<?> setDirectTimeout(@NonNull Action signal, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
+        Task<?> task = new Task<>(signal.toFunc(), flags, taskId, null, null, true);
+        task.delay = delay;
+        return setTimeout(task);
+    }
+
     public TimeoutFuture<?> setTimeout(Action fn, LongUnaryOperator nextDelay) {
-        return setTimeout(fn, nextDelay, null, null);
+        return setTimeout(fn, nextDelay, null, null, null);
     }
 
     public TimeoutFuture<?> setTimeout(@NonNull Action fn, LongUnaryOperator nextDelay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
-        return setTimeout(new Task<>(fn.toFunc(), flags, taskId, nextDelay));
+        return setTimeout(fn, nextDelay, taskId, flags, null);
+    }
+
+    public TimeoutFuture<?> setTimeout(@NonNull Action fn, LongUnaryOperator nextDelay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            ExecutorService targetExecutor) {
+        return setTimeout(new Task<>(fn.toFunc(), flags, taskId, nextDelay, targetExecutor, false));
     }
 
     public <T> TimeoutFuture<T> setTimeout(Func<T> fn, LongUnaryOperator nextDelay) {
-        return setTimeout(fn, nextDelay, null, null);
+        return setTimeout(fn, nextDelay, null, null, null);
     }
 
     public <T> TimeoutFuture<T> setTimeout(@NonNull Func<T> fn, LongUnaryOperator nextDelay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
-        return setTimeout(new Task<>(fn, flags, taskId, nextDelay));
+        return setTimeout(fn, nextDelay, taskId, flags, null);
+    }
+
+    public <T> TimeoutFuture<T> setTimeout(@NonNull Func<T> fn, LongUnaryOperator nextDelay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            ExecutorService targetExecutor) {
+        return setTimeout(new Task<>(fn, flags, taskId, nextDelay, targetExecutor, false));
     }
 
     public TimeoutFuture<?> setTimeout(Action fn, long delay) {
-        return setTimeout(fn, delay, null, null);
+        return setTimeout(fn, delay, null, null, null);
+    }
+
+    public TimeoutFuture<?> setTimeout(@NonNull Action fn, long delay, ExecutorService targetExecutor) {
+        return setTimeout(fn, delay, null, null, targetExecutor);
     }
 
     public TimeoutFuture<?> setTimeout(@NonNull Action fn, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
-        Task<?> task = new Task<>(fn.toFunc(), flags, taskId, null);
+        return setTimeout(fn, delay, taskId, flags, null);
+    }
+
+    public TimeoutFuture<?> setTimeout(@NonNull Action fn, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            ExecutorService targetExecutor) {
+        Task<?> task = new Task<>(fn.toFunc(), flags, taskId, null, targetExecutor, false);
         task.delay = delay;
         return setTimeout(task);
     }
 
     public <T> TimeoutFuture<T> setTimeout(Func<T> fn, long delay) {
-        return setTimeout(fn, delay, null, null);
+        return setTimeout(fn, delay, null, null, null);
     }
 
     public <T> TimeoutFuture<T> setTimeout(@NonNull Func<T> fn, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
-        Task<T> task = new Task<>(fn, flags, taskId, null);
+        return setTimeout(fn, delay, taskId, flags, null);
+    }
+
+    public <T> TimeoutFuture<T> setTimeout(@NonNull Func<T> fn, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            ExecutorService targetExecutor) {
+        Task<T> task = new Task<>(fn, flags, taskId, null, targetExecutor, false);
         task.delay = delay;
         return setTimeout(task);
     }
@@ -848,6 +994,7 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         DiagnosticMetrics.record(now, "rx.wheel_timer.cancelled.count", cancelledCount.sum(), tags, null);
         DiagnosticMetrics.record(now, "rx.wheel_timer.error.count", errorCount.sum(), tags, null);
         DiagnosticMetrics.record(now, "rx.wheel_timer.rejected.count", rejectedCount.sum(), tags, null);
+        DiagnosticMetrics.record(now, "rx.wheel_timer.retry.count", transientRetryCount.sum(), tags, null);
         DiagnosticMetrics.record(now, "rx.wheel_timer.shutdown.count", shutdown ? 1D : 0D, tags, null);
     }
 
@@ -901,24 +1048,34 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
 
     @Override
     public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit) {
+        return scheduleAtFixedRate(command, initialDelay, period, unit, null);
+    }
+
+    public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit,
+            ExecutorService targetExecutor) {
         ensureRunning();
         long initialDelayMillis = Math.max(0L, TimeUnit.MILLISECONDS.convert(initialDelay, unit));
         long periodMillis = TimeUnit.MILLISECONDS.convert(period, unit);
         validatePeriodic(periodMillis, "period");
 
-        PeriodicTask periodicTask = new PeriodicTask(command, initialDelayMillis, periodMillis, true);
+        PeriodicTask periodicTask = new PeriodicTask(command, initialDelayMillis, periodMillis, true, targetExecutor);
         periodicTask.schedule(initialDelayMillis);
         return periodicTask;
     }
 
     @Override
     public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long period, TimeUnit unit) {
+        return scheduleWithFixedDelay(command, initialDelay, period, unit, null);
+    }
+
+    public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long period, TimeUnit unit,
+            ExecutorService targetExecutor) {
         ensureRunning();
         long initialDelayMillis = Math.max(0L, TimeUnit.MILLISECONDS.convert(initialDelay, unit));
         long periodMillis = TimeUnit.MILLISECONDS.convert(period, unit);
         validatePeriodic(periodMillis, "delay");
 
-        PeriodicTask periodicTask = new PeriodicTask(command, initialDelayMillis, periodMillis, false);
+        PeriodicTask periodicTask = new PeriodicTask(command, initialDelayMillis, periodMillis, false, targetExecutor);
         periodicTask.schedule(initialDelayMillis);
         return periodicTask;
     }

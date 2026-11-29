@@ -609,7 +609,7 @@ public class SocksUdpRelayHandler extends SimpleChannelInboundHandler<DatagramPa
                 context = SocksContext.getCtx(clientOriginAddr, dstEp);
                 SocksUserTraffic.attachFromChannel(context, relay);
                 final SocksContext newContext = context;
-                Tasks.runAsync(() -> {
+                Sockets.scheduler().tryRunAsync(() -> {
                     server.publishEvent(server.onUdpRoute, newContext);
                     return newContext;
                 }).whenComplete((routeContext, routeError) -> runOnRelayLoop(relay, () -> {

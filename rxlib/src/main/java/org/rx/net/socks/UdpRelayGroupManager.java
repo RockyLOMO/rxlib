@@ -73,7 +73,7 @@ final class UdpRelayGroupManager extends Disposable {
         } else {
             fixedChannel = null;
         }
-        cleanupTask = Tasks.schedulePeriod(this::cleanupIdleGroups, 30_000L);
+        cleanupTask = Sockets.schedulePeriod(this::cleanupIdleGroups, 30_000L);
     }
 
     SocksRpcCapabilities capabilities() {

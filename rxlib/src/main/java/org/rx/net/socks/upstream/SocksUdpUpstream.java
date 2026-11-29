@@ -267,7 +267,7 @@ public class SocksUdpUpstream extends Upstream {
             return existing.thenApply(v -> null);
         }
 
-        if (!Tasks.tryExecute(() -> initializeSessionOffLoop(channel, created))) {
+        if (!Sockets.scheduler().tryExecute(() -> initializeSessionOffLoop(channel, created))) {
             inits.remove(groupKey, created);
             created.completeExceptionally(new RejectedExecutionException("UDP upstream init rejected by worker pool"));
         }
@@ -824,7 +824,7 @@ public class SocksUdpUpstream extends Upstream {
         }
         if (group.carrier != null) group.carrier.close();
         if (group.rpcControl != null) {
-            Tasks.runAsync(() -> group.rpcControl.closeGroup());
+            Sockets.scheduler().tryRunAsync(() -> group.rpcControl.closeGroup());
             return;
         }
         SessionHolder[] holders = group.holders;
@@ -906,7 +906,7 @@ public class SocksUdpUpstream extends Upstream {
         if (group.holderCount() >= maxHopCount || !group.tryBeginScaleUp(System.currentTimeMillis())) {
             return;
         }
-        if (!Tasks.tryExecute(() -> expandGroupOffLoop(channel, group, maxHopCount))) {
+        if (!Sockets.scheduler().tryExecute(() -> expandGroupOffLoop(channel, group, maxHopCount))) {
             group.abortScaleUp();
         }
     }
@@ -919,7 +919,7 @@ public class SocksUdpUpstream extends Upstream {
         if (!group.tryBeginReplenish(System.currentTimeMillis(), socksConfig.getUdpPortHoppingReplenishDelayMillis())) {
             return;
         }
-        if (!Tasks.tryExecute(() -> replenishGroupOffLoop(channel, group))) {
+        if (!Sockets.scheduler().tryExecute(() -> replenishGroupOffLoop(channel, group))) {
             group.abortReplenish();
         }
     }
@@ -934,7 +934,7 @@ public class SocksUdpUpstream extends Upstream {
         if (intervalMillis <= 0L || !group.tryBeginHeartbeat(System.currentTimeMillis(), intervalMillis)) {
             return;
         }
-        boolean submitted = Tasks.tryExecute(() -> {
+        boolean submitted = Sockets.scheduler().tryExecute(() -> {
             boolean ok = group.rpcControl.heartbeat();
             channel.eventLoop().execute(() -> {
                 if (group.finishHeartbeat(ok, failureThreshold)) {
@@ -1142,7 +1142,7 @@ public class SocksUdpUpstream extends Upstream {
             return;
         }
 
-        Tasks.runAsync(() -> {
+        Sockets.scheduler().tryRunAsync(() -> {
             boolean ok = false;
             try {
                 ok = facade.resetUdpRelay(active.lease.getRelayPort(), SocksRpcContract.rpcToken());

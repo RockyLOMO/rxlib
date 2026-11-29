@@ -170,7 +170,7 @@ public final class NetEventWait extends Disposable implements WaitHandle {
                 if (CollectionUtils.isEmpty(urls)) {
                     return;
                 }
-                Tasks.run(() -> {
+                Sockets.scheduler().run(() -> {
                     Map<String, Object> params = new HashMap<>();
                     params.put("multicast", Sockets.toString(multicastEndpoint));
                     params.put("group", group);

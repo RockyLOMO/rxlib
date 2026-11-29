@@ -149,7 +149,7 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
         if (bootstrap == null) {
             return;
         }
-        Tasks.setTimeout(() -> doConnect(true), 1000, this, Constants.TIMER_SINGLE_FLAG);
+        Sockets.setTimeout(() -> doConnect(true), 1000, this, Constants.TIMER_SINGLE_FLAG);
     }
 
     private void scheduleRetry(SocketAddress endpoint, Throwable cause) {
@@ -157,7 +157,7 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
         long delay = previous >= 5000 ? 5000 : Math.max(previous * 2, 100);
         reconnectDelayMs = delay;
         onReconnectRetry(endpoint, delay, cause);
-        Tasks.setTimeout(() -> doConnect(true), delay, this, Constants.TIMER_REPLACE_FLAG);
+        Sockets.setTimeout(() -> doConnect(true), delay, this, Constants.TIMER_REPLACE_FLAG);
     }
 
     private boolean canRetryConnect() {

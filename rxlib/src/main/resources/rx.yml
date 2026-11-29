@@ -9,13 +9,12 @@ app:
     samplingCpuPeriod: 30000
   threadPool:
     initSize: 0
-    keepAliveSeconds: 300
+    keepAliveSeconds: 60
     queueCapacity: 0
     cpuWaterMark:
       low: 40
       high: 70
     watchSystemCpu: false
-    replicas: 2
     maxTraceDepth: 5
     slowMethodSamplingPercent: 2
     cpuLoadWarningThreshold: 80
@@ -23,13 +22,28 @@ app:
     samplingTimes: 2
     minIdleSize: 1
     maxPoolSize: 1000
-    resizeStep: 2
     queueOfferMode: BLOCK
     queueOfferTimeoutMillis: 0
     serialQueueCapacity: 4096
     serialQueueHardLimit: 100000
     patchCompletableFutureAsyncPool: false
-    resizeCooldownMillis: 1000
+    resizeCooldownMillis: 200
+    targetCpu: 70
+    growthFactor: 0.5
+    maxGrowthStep: 8
+    minWorkerCpuRatio: 0.01
+    activeSamplingMillis: 200
+    idleSamplingMillis: 3000
+    shrinkIdleSeconds: 60
+    managedBlocking: true
+    effectiveCpuCores: 0
+    globalMaxThreads: 0
+    globalNormalMax: 0
+    globalCompensationMax: 0
+    netNormalMax: 0
+    netCompensationMax: 0
+    netQueueCapacity: 0
+    netControlReserve: 16
   cache:
     physicalMemoryUsageWarningThreshold: 95
     provider: org.rx.core.cache.MemoryCache

@@ -45,6 +45,7 @@ class RpcTransportClientPoolImpl extends Disposable implements RpcTransportClien
         }
         pool.setBorrowTimeout(borrowTimeout);
         pool.setLeakDetectionThreshold(pool.getIdleTimeout());
+        pool.setMaintainExecutor(org.rx.net.Sockets.scheduler());
     }
 
     @Override

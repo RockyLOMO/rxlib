@@ -58,7 +58,7 @@ public abstract class DnsQueryUpstream extends Upstream {
             return;
         }
         try {
-            Tasks.run(() -> {
+            org.rx.net.Sockets.scheduler().run(() -> {
                 try {
                     byte[] response;
                     try {
