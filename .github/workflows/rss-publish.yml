@@ -11,6 +11,10 @@ on:
       fallback:
         default: false
         type: boolean
+      servers:
+        description: "RSS server ids: main, vps247, all, or a comma-separated list. Client runs ignore this."
+        default: ""
+        type: string
     secrets:
       deploy:
         required: true
@@ -43,4 +47,5 @@ jobs:
           ROLE: ${{ inputs.role }}
           MODE: ${{ inputs.mode }}
           FALLBACK: ${{ inputs.fallback && '1' || '0' }}
+          SERVERS: ${{ inputs.servers }}
         run: /usr/bin/python3 deploy/rss-publish.py

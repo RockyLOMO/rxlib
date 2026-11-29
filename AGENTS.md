@@ -100,6 +100,6 @@
 
 ## 9. 测试机器与双 NAT 实测环境（仅登记角色与入口，凭据统一放 `rss-env` / `.envKeys`）
 - 详细连接信息与凭据统一维护在工作区同级 [rss-env/readme.md](../rss-env/readme.md)「测试机器与双 NAT 验证环境」及 `${env:~~}\.envKeys\ssh\`，**本仓库不存明文密码或私钥**。
-- **高丢包公网传输 / 公网节点服务测试机**：`182.255.85.247`（Debian 12，1 vCPU / 960 MiB，OpenJDK 21，高丢包公网线路，用于传输 Profile、`EgressCodec`/`AUTO` 及公网 NodeRegistry/Rendezvous/RRP Relay 实测）。
+- **高丢包公网传输 / 公网节点服务机**：`182.255.85.247`（Debian 12，1 vCPU / 960 MiB，OpenJDK 21，高丢包公网线路）。GitHub Actions 服务端目标 id 是 `vps247`，RSS Server 目录 `/home/rss-svr`，占用 `9900/tcp`、`8082/tcp`、`9910/udp` 和 `20000-20127/udp`。传输实测仍可用，但必须避开这些端口和该目录。
 - **双 NAT 测试节点**：`AnZhi-PC`（`cloud.f-li.cn:6014`，Win10 LTSC，JDK 21，私钥 `D:\home\.envKeys\ssh\AnZhi-PC\id_ed25519`）与 `Xsy-PC`（`cloud.f-li.cn:6012`，Win10 LTSC，JDK 21，私钥 `D:\home\.envKeys\ssh\Xsy-PC\id_ed25519`）；跨不同公网 NAT 对照可结合本机 `Youfan-PC` / `rx-linux`。
 - 所有真机测试必须使用独立临时端口与临时目录，结束后彻底清理，禁止影响线上 RSS（`6885` / `6896-6899`）或其他生产服务。
