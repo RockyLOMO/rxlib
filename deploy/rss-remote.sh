@@ -22,7 +22,7 @@ recover() {
         unlink transport
     fi
     for file in start.sh rollback.sh; do
-        cp -p "$stage/previous-$file" "$file"
+        [[ -f "$stage/previous-$file" ]] && cp -p "$stage/previous-$file" "$file"
     done
     if [[ "$mode" == replace && -f app.jar && $(stat -c '%d:%i' app.jar) == "$(cat "$stage/new-inode")" ]]; then
         run_private bash rollback.sh
@@ -42,7 +42,9 @@ if [[ $role == server ]]; then
 elif [[ -f "$stage/keys/ca.pem" ]]; then
     openssl x509 -in "$stage/keys/ca.pem" -checkend 86400 -noout >/dev/null
 fi
-for file in start.sh rollback.sh; do cp -p "$file" "$stage/previous-$file"; done
+for file in start.sh rollback.sh; do
+    [[ -e $file ]] && cp -p "$file" "$stage/previous-$file"
+done
 readlink transport >"$stage/previous-link" || true
 # Record inode identity without keeping a second 90 MB JAR after deployment.
 new_inode=$(stat -c '%d:%i' "$stage/app.jar")
