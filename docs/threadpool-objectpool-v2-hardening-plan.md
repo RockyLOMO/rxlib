@@ -3,7 +3,7 @@
 - 状态：待实施。本次仅提交计划，不修改源码或配置。
 - 基准：master `5be460b4675c3790c13502542abd995a92c679ad`（up threadpool）。
 - 前置文档：[Adaptive ThreadPool V2](adaptive-threadpool-v2-plan.md)、[第一轮 Review](threadpool-objectpool-review-20261128.md)。
-- 本文汇总第三轮 Review 及后续精简讨论；对 BLOCK/TRANSFER 的删除决策覆盖前置文档中的兼容保留建议。
+- 本文汇总第三轮 Review 及后续精简讨论；最新确认：删除 BLOCK、TRANSFER、CALLER_RUNS、队列策略枚举、SERIAL 隐式前驱结果及 ObjectPool 维护池运行时切换；唯一内建策略为有限等待/超时拒绝，增加可选自定义 Reject Handler。相关决策覆盖前置文档中的兼容保留建议。
 - 目标：保留 Global + Net 双动态业务池，优先修复正确性、减少分支与反射、降低监控开销；不增加新的通用业务池。
 - 严格 Java 8，Netty EventLoop 不执行阻塞用户任务，RSS Server 1 vCPU / 768 MiB 整机内存（含 OS）；遵守 [AGENTS](../AGENTS.md)。
 
@@ -14,7 +14,11 @@
 - 删除 ThreadPoolQueueOfferMode.BLOCK（无限等待队列容量），删除 blockUntilSlot 及配置默认/解析回退/测试/文档中的 BLOCK。
 - 删除 RunFlag.TRANSFER（等待消费者领取任务），删除 LinkedTransferQueue.tryTransfer 的内部循环及 allowTransfer 分支。不保留 Deprecated 枚举、兼容入口或静默转成 NONE。
 - 保持其余 RunFlag 数值不变（留下 bit 空位），不要顺手重新编号。
-- 旧 BLOCK 配置不再受支持；迁移配置与系统属性示例，非法配置必须明确报错或告警后采用新默认，禁止静默恢复无限阻塞。
+- 删除 CALLER_RUNS 内建策略及任意用户任务内联 fallback；删除 ThreadPoolQueueOfferMode 整个枚举、queueOfferMode 配置和系统属性。只保留 queueOfferTimeoutMillis，默认暂定 100ms。
+- 删除 completionReturnedValue 及 SERIAL 隐式前驱结果传递；SERIAL 只负责同 ID 顺序执行，结果由 Future 显式表达。
+- 删除 ObjectPool.setMaintainExecutor 运行时切换；构造时指定可选维护 executor，默认 Global，网络资源池使用 Net。
+- 新增每个池独立的可选 Reject Handler（见 §2.2），默认 null，null/false 抛出拒绝异常。
+- 旧队列策略配置不再受支持；更新配置、系统属性示例和文档，不保留策略兼容层，禁止静默恢复无限阻塞。
 
 ### 1.2 建议删除（基于仓库使用情况，实施前核对外部调用方）
 
@@ -22,20 +26,17 @@ GitHub 默认分支代码搜索为辅助证据，不等于全量编译依赖审�
 
 | 功能 | 实际观察 | 建议 / 替代 | 优先级 |
 |---|---|---|---|
-| CALLER_RUNS | 主要是框架策略实现、配置解析、测试 | 建议一并删除；超载统一拒绝，调用方显式选择是否同步执行 | 高 |
 | INHERIT_FAST_THREAD_LOCALS | 实现及测试；未发现生产启用 | 删除整份 InternalThreadLocalMap 复制、私有字段/构造器反射、parent/oldThreadLocalMap 等状态；保留 Trace ID 传递 | 高 |
 | patchCompletableFutureAsyncPool | 默认 false；Tasks/RxConfig/配置及测试 | 删除 Unsafe 修改 JDK 全局 asyncPool/ASYNC_POOL、启动延迟 patch timer、专用指标和配置；使用显式 executor | 高 |
 | JDK CompletableFuture 内部 fn 反射 | ThreadPool.readCompletionTask / ASYNC_COMPLETION_FN_FIELDS / taskMap | 删除对 AsynchronousCompletionTask 私有字段的挖掘；框架任务显式封装 metadata；普通 JDK async runnable 按普通任务调度 | 高 |
-| completionReturnedValue | 实现及测试；未发现生产消费 | 删除 SERIAL 隐式前驱返回值、COMPLETION_RETURNED_VALUE、lastResult/lastSucceeded/clearPrevResult 等传值机制；顺序执行能力保留 | 高 |
 | ObjectPool.closeObjectOnLeak | 默认 false；仅实现与测试 | 建议删除自动强制回收借用中对象，保留泄漏检测/指标/限频日志；显式 Lease.discard 和 pool.close 是不同契约 | 高 |
-| ObjectPool.setMaintainExecutor 动态切换 | RPC Transport pool、SOCKS UDP upstream pool 构造后设置 | 改为构造时传入可选执行器；维护执行器 final，首次维护即正确路由，不再替换周期任务 | 高 |
 | runAnyAsync / runAllAsync / MultiTaskFuture | 实现、测试 | 可用 CompletableFuture.anyOf/allOf + 显式持有子 Future；建议删除薄包装 | 中 |
 | newCompletionService | 实现、测试 | new ExecutorCompletionService<>(executor) | 低 |
 | computeThreads | 实现、测试 | 新 CpuWatchman 算法已取代其调度用途；外部如需理论公式自行计算 | 低 |
 | fixedWithCompensation | 新增 API，仅发现定义和文档 | 暂不作为默认公开能力；若确无需求，删除并由 adaptive factory 统一表达；保留普通 fixed | 低 |
 | Tasks.shutdown / shutdownNow 非拥有型空操作 | 全局包装实际不关闭共享池 | 可删除这两个误导性便利入口（先核对调用方）；ExecutorService 接口及共享池所有权保护仍保留 | 低 |
 
-其他低价值便利 API（runAny/runAll、重复包装、未用内部参数等）仅在确证无调用或替代语义一致后精简；不把方法数量下降本身作为验收目标。上述建议是本轮拟议范围，不是用户已逐项明确批准的破坏性变更；实施时先检查使用并单独记录取舍。若存在合理生产需求，保留最小实现。
+其他低价值便利 API（runAny/runAll、重复包装、未用内部参数等）仅在确证无调用或替代语义一致后精简；不把方法数量下降本身作为验收目标。本节其余建议是待核对的拟议范围，不是用户已逐项明确批准的破坏性变更；实施时先检查使用并单独记录取舍。若存在合理生产需求，保留最小实现。
 
 ### 1.3 必须保留的能力
 
@@ -60,21 +61,58 @@ GitHub 默认分支代码搜索为辅助证据，不等于全量编译依赖审�
 ```yaml
 app:
   threadPool:
-    queueOfferMode: TIMEOUT_REJECT
     queueOfferTimeoutMillis: 100
 ```
 
-100ms 为初始压测值，非实测最优。TIMEOUT_REJECT + 0 = 满载立即拒绝；正值 = 普通外部生产者最多等待队列容量指定毫秒数，负值应明确拒绝配置或校验为 0，不代表无限等待。
+100ms 为初始压测值，非实测最优。0 = 满载立即拒绝；正值 = 普通外部生产者最多等待队列容量指定毫秒数，负值应明确拒绝配置或校验为 0，不代表无限等待。TIMEOUT_REJECT 是唯一内建行为，不再需要对应枚举或配置项。
 
 - 正常可用 Worker / 队列容量：非阻塞正常提交。
 - 队列满：发出即时需求扩容信号，普通外部生产者可有限等待；到期明确 RejectedExecutionException。
 - 任意 PoolWorkerThread、Netty EventLoop、WheelTimer、显式 tryExecute/trySubmit/tryRunAsync：满载立即拒绝，不等待、不内联任意业务。跨池 Worker 也不例外；移除当前跨池 TIMEOUT_REJECT 等容量路径（拟议简化）。
 - Future.get(timeout)/join 等是已经接纳任务的结果等待，独立于提交超时；禁止将提交超时说成任务整体 deadline。
 - 任务拒绝必须让调用方得到异常/false/失败 Future，不能静默丢任务。中断须保持 interrupt 标志并明确失败；关闭必须唤醒或及时终止容量等待。
-- 若 CALLER_RUNS 删除后只剩 TIMEOUT_REJECT 一种策略，建议进一步删除整个 ThreadPoolQueueOfferMode 枚举、queueOfferMode 字段/解析/指标，仅保留 queueOfferTimeoutMillis=100；0/正值即表达全部策略。上面的 YAML 是迁移说明，不必保留只有一个值的枚举。若最终保留 CALLER_RUNS 则保留枚举，但不得默认启用或允许 I/O 线程内联。
+- 删除整个 ThreadPoolQueueOfferMode 枚举、queueOfferMode 字段/解析/策略专用指标；只保留 queueOfferTimeoutMillis 与通用拒绝指标。超载的特殊处理由可选 Reject Handler 提供，不恢复内建 CallerRuns。
 - 不保留 BLOCK/TRANSFER 旧方法兼容；删除枚举常量不等于删除 BlockingQueue 接口标准方法。ThreadQueue 的 put/take/offer(timeout) 等必须符合契约或明确限定为内部接口，不允许绕过许可/容量。
 
-### 2.2 建议减少 Non-Core 扩容路径
+### 2.2 自定义 Reject Handler（已确认）
+
+建议直接使用 Java 8 标准接口，避免 Boolean 装箱及自定义三参数函数类型：
+
+```java
+private volatile BiPredicate<ThreadPool, Runnable> rejectHandler;
+
+// API 命名示意：每个 ThreadPool 独立配置，null 表示默认拒绝。
+public void setRejectHandler(BiPredicate<ThreadPool, Runnable> handler) {
+    this.rejectHandler = handler;
+}
+```
+
+在普通外部提交因容量不足且有限等待结束后，调用一次当前 handler。示意逻辑（不包含完整生命周期、异常及所有权处理）：
+
+```java
+BiPredicate<ThreadPool, Runnable> handler = rejectHandler;
+if (handler != null && handler.test(this, rejectedTask)) {
+    return; // 已接管
+}
+throw new RejectedExecutionException("ThreadPool " + poolName + " rejected task");
+```
+
+| Handler 结果 | 契约 |
+|---|---|
+| null / false | 没有接管；框架清理队列许可、metadata，按 API 契约抛拒绝异常或异常完成 Future |
+| true | 已接管；外部负责至多执行一次、取消或明确异常终结原任务，不允许静默丢弃 |
+| 抛异常 | 未接管时由框架清理并传播；handler 不得先执行/接纳任务又返回 false 或抛异常 |
+
+实现约束：
+
+- 传递真正待执行的框架任务包装（保留原 Future、必要 Trace 及执行元数据），而不是重新包装原始用户 lambda 导致原 Future 永不完成。接管决定前不得先将 Future 标为 rejected；接管成功后框架不得再次执行或异常完成同一个任务。
+- handler 由调用者线程同步执行，且不持有队列锁、预算锁、SERIAL map.compute、资源池锁。有限等待只限制队列容量等待时间，不能保证任意 handler 的执行时间；禁止阻塞型 handler，避免递归提交到同一个饱和池（应有重入保护）。
+- 默认仅对普通外部线程的普通任务容量拒绝调用 handler；PoolWorkerThread、Netty EventLoop、WheelTimer、显式 try* 非阻塞路径直接拒绝，不调自定义代码。shutdown、interrupt、非法参数及内部调度失败不进入普通满载 handler。共享 Global/Net 默认 handler=null。
+- SERIAL 不能任意外包执行破坏同 ID 顺序或 advance exactly once；默认 SERIAL 接纳/内部 continuation 不调用普通外部 handler，按专用接纳/推进契约失败终结或使用有界保留调度。若将来支持 SERIAL 接管，先证明原链的生命周期与顺序完整。
+- 外部可自行选择备用 executor 或同步处理，但不由框架维护 CallerRuns 策略。若直接运行任务或转移到其他 executor，必须明确包装器支持的上下文、Future targetPool/Managed Blocking 归属和实际执行完成协议；不允许绕过 ThreadPool 内部生命周期导致错误预算或卡链。必要时限制可接管的包装类型，而非宣称任意 Runnable.run 都安全。
+- 统一拒绝出口，区分任务最终拒绝与已接管；tryExecute/trySubmit/tryRunAsync 保持各自非阻塞失败契约；日志限频。测试 null/false/true/handler 异常、接管任务原 Future、恰好一次、重入、关闭/中断、关键线程 bypass、SERIAL 不被外包等场景。
+
+### 2.3 建议减少 Non-Core 扩容路径
 
 目前 queue.offer(false) + tryReserveNonCoreExpansion + JDK reject fallback 另有一套独立预算，绕过 CPU 决策，且存在 shutdown 后重入队竞态。建议优先删除该特殊快速路径，而不是再为它增加一套独立 CPU/补偿算法。
 
@@ -108,7 +146,7 @@ CompletableFuture.completeExceptionally 会同步触发非 async 用户 continua
 
 位置：CpuWatchman.java L255–274；ThreadPool.java L477–502。
 
-目前只检查 pool/global hard footprint；CPU 已饱和仍可能创建 Non-Core。优先按 §2.2 删除旁路；如保留，统一预算、区分依赖补偿和普通任务，不能以队列满为绕过 CPU 水位理由。
+目前只检查 pool/global hard footprint；CPU 已饱和仍可能创建 Non-Core。优先按 §2.3 删除旁路；如保留，统一预算、区分依赖补偿和普通任务，不能以队列满为绕过 CPU 水位理由。
 
 验收：CPU 100% 纯计算 + 满队列 + EventLoop/Worker 提交，不因普通任务突破常规目标和 CPU 限制；明确 DEPENDENCY 且有预算时仍可推进。
 
@@ -146,7 +184,7 @@ CompletableFuture.completeExceptionally 会同步触发非 async 用户 continua
 
 位置：ThreadPool.java L2826–2833、L2901–2910、L2973–2999。
 
-同一 Worker 父任务内联子任务时重复 activeWorkers++，覆盖 taskStartNanos；子任务退出后 executing=false 而父任务仍运行。建议删除 CALLER_RUNS 及 SERIAL 任意用户任务内联 fallback；如果有保留内联路径，必须按最外层 executionDepth 维护 Worker 状态、任务上下文分层管理。
+同一 Worker 父任务内联子任务时重复 activeWorkers++，覆盖 taskStartNanos；子任务退出后 executing=false 而父任务仍运行。删除 CALLER_RUNS 及 SERIAL 任意用户任务内联 fallback。自定义 Reject Handler 默认不在 Worker 执行；仍需审计残余嵌套执行路径，若必须保留则按最外层 executionDepth 维护 Worker 状态、任务上下文分层管理。
 
 验收：同池重入、连续 SERIAL、异常/拒绝、Trace、active/idle/epoch 及采样计数一致。
 
@@ -156,7 +194,7 @@ CompletableFuture.completeExceptionally 会同步触发非 async 用户 continua
 
 tryOfferDirect 入队前检查，但缺少入队后 JDK 状态复查。shutdown 可能完成后才入队，无 Worker 消费。
 
-修复：优先移除 fallback (§2.2)；如保留，重新入队后状态复查，必要时撤回并异常完成；开放池无消费者时必须启动或明示失败。清理 permit/metadata，不能执行两次。
+修复：优先移除 fallback (§2.3)；如保留，重新入队后状态复查，必要时撤回并异常完成；开放池无消费者时必须启动或明示失败。清理 permit/metadata，不能执行两次。
 
 ### TP-09 [P1] SERIAL 关闭/移除/推进契约与长链扫描
 
@@ -169,6 +207,8 @@ tryOfferDirect 入队前检查，但缺少入队后 JDK 状态复查。shutdown 
 - shutdownNow 只显式结束 SerialRunnable，其他未启动 Future 可能一直 pending；需定义框架拥有任务结果与 JDK 返回未执行任务的契约。
 
 修复：统一 serial node 接纳、取消、移除、完成和推进协议，推进 exactly once；区分 JDK 内部撤回、drainTo 转移、实际丢弃，不能误推进尚可能执行的任务。关闭后拒绝新接纳，已接纳后继必须按明确 graceful 或显式失败策略终结。清理只在取消脏标记/容量压力时发生；移除隐式前驱结果后简化 node/chain 状态。保留同 ID 互斥、提交顺序和真实循环依赖 fail-fast/有界等待；不承诺自动发现所有环。
+
+已确认删除 completionReturnedValue()：SERIAL 不再隐式携带前驱返回值。调用方改用显式 Future，例如 runSerialAsync(() -> 100, id).thenApply(v -> v + 1)；thenApply 只是结果回调，并非第二个 SERIAL 任务，如需同 ID 串行约束，应显式提交第二个任务并避免在同 ID 前驱中同步等待后继。删除仅用于传值的 ThreadLocal 和 chain/node 状态，不能删除取消/完成/推进必需的状态。
 
 验收：cancel/外部 complete/queue remove/clear/shutdownNow/shutdown/跨池 SERIAL、同 ID callback 等待、长链吞吐、所有已接纳 Future 最终完成或明确取消。避免锁内调用用户回调。
 
@@ -202,7 +242,7 @@ validateHandler 前 checkBorrowable，后直接返回；关闭可在验证中回
 
 构造已启动 Global 维护任务，之后切换 Net；dispose 取消旧 future 后仍可能创建新的周期任务，已关闭对象被定时器长期引用。
 
-修复：构造时传入维护执行器（默认 Global，RPC/SOCKS 显式 Net），字段与周期 future 尽量 final，删除运行时切换。所有首次维护/周期/补充/退避均按同一所有权，不关闭共享执行器。构造失败、dispose、回调正在执行时需正确取消并清理。
+修复（已确认）：构造时传入维护执行器（默认 Global，RPC/SOCKS 显式 Net），例如 new ObjectPool<>(..., Sockets.scheduler())，maintainExecutor 为 final；周期 future 尽量 final，删除 setMaintainExecutor 运行时切换。所有首次维护/周期/补充/退避均按同一所有权，不关闭共享执行器。构造失败、dispose、回调正在执行时需正确取消并清理。
 
 ### OP-04 [P1] 旧 recycle(T) 无法防旧借用 ABA
 
@@ -242,9 +282,9 @@ direct backoff 已改善 flag 卡住问题；Net/Global 持续饱和时 tryExecu
 
 - [ ] Phase 0：基准测试；全量扫描实际调用方、配置和系统属性；补确定性复现 TP-01/02、OP-01/02；确认拟删除项及外部使用风险。
 - [ ] Phase 1（P0）：修复控制 lane 唤醒标记、DirectTimeout、关键 timer 最终失败/清理。保留 Net/Global 架构。
-- [ ] Phase 2（精简提交）：确定删除 BLOCK/TRANSFER，无兼容层；建议删除 CALLER_RUNS；收敛为有限等待/立即拒绝，普通外部默认 100ms，Worker/I/O/timer 非阻塞；SERIAL 已接纳后继正确终结。优先删除 Non-Core/reject fallback，统一即时扩容信号；修复 TP-03/07/08/09。
+- [ ] Phase 2（精简提交）：删除 BLOCK/TRANSFER/CALLER_RUNS 及策略枚举、配置，无兼容层；收敛为有限等待/立即拒绝，普通外部默认 100ms，Worker/I/O/timer 非阻塞；加入可选 BiPredicate<ThreadPool, Runnable> Reject Handler 及安全接管契约；SERIAL 已接纳后继正确终结。优先删除 Non-Core/reject fallback，统一即时扩容信号；修复 TP-03/07/08/09。
 - [ ] Phase 3（P1）：修复共享 CPU 探测预留、真实 Worker 生命周期许可证、R 置信度/过期、跨池依赖及关键响应；补 TP-04/05/06/10。
-- [ ] Phase 4（精简上下文）：删除确认无必要的 Unsafe 全局 patch、FTL map 继承、JDK CF 私有 fn 反射/side map、SERIAL 隐式传值及薄包装；保留 Trace / Managed Blocking / 必需任务语义。
+- [ ] Phase 4（精简上下文）：删除已确认的 SERIAL 隐式传值；删除核对后确认无必要的 Unsafe 全局 patch、FTL map 继承、JDK CF 私有 fn 反射/side map 及薄包装；保留 Trace / Managed Blocking / 必需任务语义。
 - [ ] Phase 5（ObjectPool）：修复 OP-01/02/03/05，构造时指定维护 executor，迁移高风险调用到 Lease，评估删除 closeObjectOnLeak，明确 borrow deadline。
 - [ ] Phase 6：实际执行完整测试和性能压测，更新 docs/reference/ThreadPool.md、rx.yml、RxConfig 配置及 .memory/thread_and_timer.md、.memory/memory_and_pool.md ADR。仅在实际变更完成后追加 ADR；不把本文计划当作已实施事实。
 
@@ -257,7 +297,9 @@ direct backoff 已改善 flag 卡住问题；Net/Global 持续饱和时 tryExecu
 | 场景 | 验收 |
 |---|---|
 | 普通外部生产者满队列，timeout=0/100 | 立即拒绝/有界等待；中断/关闭不吞任务 |
-| Worker/Netty/WheelTimer 满队列 | 立即非阻塞拒绝，无用户内联；及时扩容信号 |
+| Worker/Netty/WheelTimer 满队列 | 立即非阻塞拒绝，不调用自定义 Handler、无用户内联；及时扩容信号 |
+| Reject Handler null/false/true/抛异常 | 拒绝或接管契约正确，原 Future 可终结，无重复执行、许可泄漏、递归拒绝 |
+| shutdown/interrupt/try*/SERIAL | 不误调用普通拒绝 Handler；保留生命周期和顺序 |
 | 纯 control 长时间洪峰 | 实际内部节点数有界；无 permit 泄漏；普通公平性 |
 | 阻塞 Future callback | timer/Netty 关键事件不受阻 |
 | CPU 饱和且普通队列满 | 不绕过 CPU/常规线程预算 |
@@ -281,4 +323,4 @@ direct backoff 已改善 flag 卡住问题；Net/Global 持续饱和时 tryExecu
 
 ThreadPool 负责有界任务调度、资源管理和依赖推进；Future 负责同步/异步结果；拒绝和有限背压负责过载；ObjectPool 负责清晰资源所有权。删除无限等待队列和罕用交接能力不等于删除必要的背压、Managed Blocking 或实际业务等待。真正的业务循环依赖、任意第三方不可见等待及资源耗尽仍不能保证自动解决。
 
-本轮仅静态审查及计划，未运行 Java 8/JDK21 测试或 Benchmark；外部调用方未完整核实。明确用户决策只有 BLOCK/TRANSFER 无兼容删除，其余是建议实施范围与设计取舍。
+本轮仅静态审查及计划，未运行 Java 8/JDK21 测试或 Benchmark；外部调用方未完整核实。明确用户决策：删除 BLOCK/TRANSFER/CALLER_RUNS 与策略枚举及配置，删除 completionReturnedValue、ObjectPool 运行时切换维护池；采用唯一内建有限等待/超时拒绝及可选自定义 Reject Handler。其余精简项仍是建议实施范围；具体 handler API 命名、接管包装及安全边界需实现和测试验证。
