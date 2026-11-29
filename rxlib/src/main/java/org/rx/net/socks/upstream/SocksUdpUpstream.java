@@ -5,6 +5,7 @@ import io.netty.util.AttributeKey;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.core.CachePolicy;
+import org.rx.core.ObjectPool;
 import org.rx.core.Tasks;
 import org.rx.core.cache.MemoryCache;
 import org.rx.diagnostic.DiagnosticMetrics;
@@ -40,6 +41,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -266,7 +268,10 @@ public class SocksUdpUpstream extends Upstream {
             return existing.thenApply(v -> null);
         }
 
-        Tasks.runAsync(() -> initializeSessionOffLoop(channel, created));
+        if (!Sockets.scheduler().tryExecute(() -> initializeSessionOffLoop(channel, created))) {
+            inits.remove(groupKey, created);
+            created.completeExceptionally(new RejectedExecutionException("UDP upstream init rejected by worker pool"));
+        }
         return created.thenApply(v -> null);
     }
 
@@ -320,12 +325,12 @@ public class SocksUdpUpstream extends Upstream {
         if (socksConfig.isUdpLeasePoolEnabled() && facade != null && !poolManager.isUdpBreakerOpen(poolKey())) {
             Socks5UpstreamPoolManager.UdpLeasePool pool = poolManager.udpPool(this);
             if (pool != null) {
-                Socks5UdpLease lease = pool.borrow();
-                if (lease != null) {
-                    if (claimRelay(channel, lease, facade, poolManager, socksConfig)) {
-                        return SessionHolder.pooled(pool, lease);
+                ObjectPool.Lease<Socks5UdpLease> borrowed = pool.borrowLease();
+                if (borrowed != null) {
+                    if (claimRelay(channel, borrowed.get(), facade, poolManager, socksConfig)) {
+                        return SessionHolder.pooled(pool, borrowed);
                     }
-                    pool.discard(lease);
+                    borrowed.discard();
                 }
             }
         }
@@ -803,8 +808,8 @@ public class SocksUdpUpstream extends Upstream {
             return;
         }
         if (holder.pooled) {
-            if (holder.pool != null) {
-                holder.pool.discard(holder.lease);
+            if (holder.borrowedLease != null) {
+                holder.borrowedLease.discard();
             } else {
                 tryClose(holder.lease);
             }
@@ -820,7 +825,7 @@ public class SocksUdpUpstream extends Upstream {
         }
         if (group.carrier != null) group.carrier.close();
         if (group.rpcControl != null) {
-            Tasks.runAsync(() -> group.rpcControl.closeGroup());
+            Sockets.scheduler().tryRunAsync(() -> group.rpcControl.closeGroup());
             return;
         }
         SessionHolder[] holders = group.holders;
@@ -902,7 +907,9 @@ public class SocksUdpUpstream extends Upstream {
         if (group.holderCount() >= maxHopCount || !group.tryBeginScaleUp(System.currentTimeMillis())) {
             return;
         }
-        Tasks.runAsync(() -> expandGroupOffLoop(channel, group, maxHopCount));
+        if (!Sockets.scheduler().tryExecute(() -> expandGroupOffLoop(channel, group, maxHopCount))) {
+            group.abortScaleUp();
+        }
     }
 
     private void maybeReplenishGroup(Channel channel, SessionGroup group) {
@@ -913,7 +920,9 @@ public class SocksUdpUpstream extends Upstream {
         if (!group.tryBeginReplenish(System.currentTimeMillis(), socksConfig.getUdpPortHoppingReplenishDelayMillis())) {
             return;
         }
-        Tasks.runAsync(() -> replenishGroupOffLoop(channel, group));
+        if (!Sockets.scheduler().tryExecute(() -> replenishGroupOffLoop(channel, group))) {
+            group.abortReplenish();
+        }
     }
 
     private void maybeHeartbeatGroup(Channel channel, SessionGroup group) {
@@ -926,7 +935,7 @@ public class SocksUdpUpstream extends Upstream {
         if (intervalMillis <= 0L || !group.tryBeginHeartbeat(System.currentTimeMillis(), intervalMillis)) {
             return;
         }
-        Tasks.runAsync(() -> {
+        boolean submitted = Sockets.scheduler().tryExecute(() -> {
             boolean ok = group.rpcControl.heartbeat();
             channel.eventLoop().execute(() -> {
                 if (group.finishHeartbeat(ok, failureThreshold)) {
@@ -934,6 +943,9 @@ public class SocksUdpUpstream extends Upstream {
                 }
             });
         });
+        if (!submitted) {
+            group.abortHeartbeat();
+        }
     }
 
     private void replenishGroupOffLoop(Channel channel, SessionGroup group) {
@@ -1123,15 +1135,15 @@ public class SocksUdpUpstream extends Upstream {
 
         SocksRpcContract facade = next.getFacade();
         if (facade == null) {
-            if (active.pool != null) {
-                active.pool.discard(active.lease);
+            if (active.borrowedLease != null) {
+                active.borrowedLease.discard();
             } else {
                 tryClose(active.lease);
             }
             return;
         }
 
-        Tasks.runAsync(() -> {
+        boolean submitted = Sockets.scheduler().tryExecute(() -> {
             boolean ok = false;
             try {
                 ok = facade.resetUdpRelay(active.lease.getRelayPort(), SocksRpcContract.rpcToken());
@@ -1150,17 +1162,23 @@ public class SocksUdpUpstream extends Upstream {
                 Socks5UpstreamPoolManager.INSTANCE.onUdpRpcFailure(poolKey(), (SocksConfig) config, "reset", e);
             }
 
-            Socks5UpstreamPoolManager.UdpLeasePool pool = active.pool;
-            if (ok && pool != null && !pool.isClosed()) {
-                pool.recycle(active.lease);
+            if (active.borrowedLease != null) {
+                if (ok && active.pool != null && !active.pool.isClosed()) {
+                    active.borrowedLease.recycle();
+                } else {
+                    active.borrowedLease.discard();
+                }
                 return;
             }
-            if (pool != null) {
-                pool.discard(active.lease);
+            tryClose(active.lease);
+        });
+        if (!submitted) {
+            if (active.borrowedLease != null) {
+                active.borrowedLease.discard();
             } else {
                 tryClose(active.lease);
             }
-        });
+        }
     }
 
     static boolean sameAddress(InetSocketAddress a, InetSocketAddress b) {
@@ -1464,6 +1482,10 @@ public class SocksUdpUpstream extends Upstream {
             replenishing.set(false);
         }
 
+        void abortReplenish() {
+            replenishing.set(false);
+        }
+
         boolean tryBeginHeartbeat(long nowMillis, long intervalMillis) {
             if (nowMillis - lastHeartbeatAtMillis < intervalMillis) {
                 return false;
@@ -1473,6 +1495,10 @@ public class SocksUdpUpstream extends Upstream {
             }
             lastHeartbeatAtMillis = nowMillis;
             return true;
+        }
+
+        void abortHeartbeat() {
+            heartbeating.set(false);
         }
 
         boolean finishHeartbeat(boolean success, int failureThreshold) {
@@ -1525,6 +1551,10 @@ public class SocksUdpUpstream extends Upstream {
             return true;
         }
 
+        void abortScaleUp() {
+            expanding.set(false);
+        }
+
         void finishScaleUp(boolean success, long nowMillis) {
             if (success) {
                 if (scaleUpBytes > 0L) {
@@ -1560,6 +1590,7 @@ public class SocksUdpUpstream extends Upstream {
         final Socks5Client client;
         final Socks5UdpSession session;
         final Socks5UdpLease lease;
+        final ObjectPool.Lease<Socks5UdpLease> borrowedLease;
         final Socks5UpstreamPoolManager.UdpLeasePool pool;
         final InetSocketAddress relayAddr;
         final RpcRelayGroupControl rpcControl;
@@ -1567,28 +1598,33 @@ public class SocksUdpUpstream extends Upstream {
         final boolean pooled;
 
         static SessionHolder session(Socks5Client client, Socks5UdpSession session) {
-            return new SessionHolder(client, session, null, null, session.getRelayAddress(), false);
+            return new SessionHolder(client, session, null, null, null, session.getRelayAddress(), false);
         }
 
-        static SessionHolder pooled(Socks5UpstreamPoolManager.UdpLeasePool pool, Socks5UdpLease lease) {
-            return new SessionHolder(null, null, lease, pool, lease.getRelayAddress(), true);
+        static SessionHolder pooled(Socks5UpstreamPoolManager.UdpLeasePool pool,
+                                    ObjectPool.Lease<Socks5UdpLease> borrowedLease) {
+            Socks5UdpLease lease = borrowedLease.get();
+            return new SessionHolder(null, null, lease, borrowedLease, pool, lease.getRelayAddress(), true);
         }
 
         static SessionHolder rpc(RpcRelayGroupControl control, String relayId, InetSocketAddress relayAddr) {
-            return new SessionHolder(null, null, null, null, relayAddr, false, control, relayId);
+            return new SessionHolder(null, null, null, null, null, relayAddr, false, control, relayId);
         }
 
         SessionHolder(Socks5Client client, Socks5UdpSession session, Socks5UdpLease lease,
+                      ObjectPool.Lease<Socks5UdpLease> borrowedLease,
                       Socks5UpstreamPoolManager.UdpLeasePool pool, InetSocketAddress relayAddr, boolean pooled) {
-            this(client, session, lease, pool, relayAddr, pooled, null, null);
+            this(client, session, lease, borrowedLease, pool, relayAddr, pooled, null, null);
         }
 
         SessionHolder(Socks5Client client, Socks5UdpSession session, Socks5UdpLease lease,
+                      ObjectPool.Lease<Socks5UdpLease> borrowedLease,
                       Socks5UpstreamPoolManager.UdpLeasePool pool, InetSocketAddress relayAddr, boolean pooled,
                       RpcRelayGroupControl rpcControl, String relayId) {
             this.client = client;
             this.session = session;
             this.lease = lease;
+            this.borrowedLease = borrowedLease;
             this.pool = pool;
             this.relayAddr = relayAddr;
             this.pooled = pooled;

@@ -42,7 +42,7 @@ public final class NameserverClient extends Disposable {
     static final ResetEventWait syncRoot = new ResetEventWait();
 
     static void reInject() {
-        Tasks.setTimeout(() -> {
+        Sockets.setTimeout(() -> {
             Linq<NsInfo> q = Linq.from(group).selectMany(RandomList::aliveList).where(p -> p.dnsPort != null);
             if (!q.any()) {
                 log.warn("nsc: At least one dns server that required");
@@ -137,7 +137,7 @@ public final class NameserverClient extends Disposable {
         }
         svrEps.addAll(Linq.from(registerEndpoints).selectMany(Sockets::newAllEndpoints).toSet());
 
-        return Tasks.runAsync(() -> each(svrEps, regEp -> {
+        return Sockets.scheduler().runAsync(() -> each(svrEps, regEp -> {
             synchronized (holder) {
                 if (Linq.from(holder).any(p -> eq(p.registerEndpoint, regEp))) {
                     return;
@@ -173,7 +173,7 @@ public final class NameserverClient extends Disposable {
                             reInject();
                             return;
                         }
-                        Tasks.setTimeout(() -> {
+                        Sockets.setTimeout(() -> {
                             try {
                                 if (!Strings.isEmpty(nodeId) && !Strings.isEmpty(nodeSecret)) {
                                     tuple.ns.authenticateNode(nodeId, nodeSecret);
@@ -241,7 +241,7 @@ public final class NameserverClient extends Disposable {
                     }, false);
                 });
                 tuple.ns = Remoting.createFacade(Nameserver.class, config);
-                tuple.healthTask = Tasks.schedulePeriod(handshake, DEFAULT_HEALTH_PERIOD);
+                tuple.healthTask = Sockets.schedulePeriod(handshake, DEFAULT_HEALTH_PERIOD);
                 handshake.invoke();
             }
         }));
@@ -257,7 +257,7 @@ public final class NameserverClient extends Disposable {
     }
 
     public CompletableFuture<?> deregisterAsync() {
-        return Tasks.runAsync(() -> each(holder, p -> retry(() -> p.ns.deregister(), DEFAULT_RETRY, quietlyRecover())));
+        return Sockets.scheduler().runAsync(() -> each(holder, p -> retry(() -> p.ns.deregister(), DEFAULT_RETRY, quietlyRecover())));
     }
 
     public List<InetAddress> discover(@NonNull String appName) {

@@ -42,7 +42,6 @@ import java.net.URI;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -137,6 +136,19 @@ public final class Sys extends SystemUtils {
             LoggingAgent.transform();
         }
 
+        boolean asyncProp = config.getTrace().isAsyncPropagation();
+        boolean fjProp = config.getTrace().isForkJoinAsyncPropagation();
+        AsyncTraceAgent.setCompletableFutureEnabled(asyncProp);
+        AsyncTraceAgent.setForkJoinEnabled(fjProp);
+        if (Strings.isNotEmpty(config.getThreadPool().getTraceName())) {
+            if (asyncProp) {
+                AsyncTraceAgent.installCompletableFuture();
+            }
+            if (fjProp) {
+                AsyncTraceAgent.installForkJoin();
+            }
+        }
+
         int syncMode = config.getNet().getNtp().getSyncMode();
         log.info("RxMeta {} changed {}", RxConfig.ConfigNames.NTP_SYNC_MODE, syncMode);
         if ((syncMode & 1) == 1) {
@@ -171,11 +183,6 @@ public final class Sys extends SystemUtils {
             } else {
                 share[ADVICE_SHARE_TIME_INDEX] = null;
             }
-        }
-
-        v = share[ADVICE_SHARE_FORK_JOIN_FUNC_INDEX];
-        if (!(v instanceof Function)) {
-            share[ADVICE_SHARE_FORK_JOIN_FUNC_INDEX] = ForkJoinPoolWrapper.ADVICE_FN;
         }
 
         if (changed) {

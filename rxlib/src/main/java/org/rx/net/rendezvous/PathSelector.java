@@ -885,7 +885,7 @@ public final class PathSelector {
 
         // Start UDP dimension asynchronously (independent of TCP; NEVER blocks direct TCP or cancels reliable carrier).
         if (req.getPuncher() != null && !udpPlan.getScheduled().isEmpty()) {
-            Tasks.run(() -> startUdpDimensionAsync(attempt));
+            org.rx.net.Sockets.scheduler().run(() -> startUdpDimensionAsync(attempt));
         } else {
             attempt.udpFuture.complete(null);
         }
@@ -988,7 +988,7 @@ public final class PathSelector {
             openOnDemandRelay(attempt);
         };
 
-        ScheduledFuture<?> timer = Tasks.setTimeout(() -> {
+        ScheduledFuture<?> timer = org.rx.net.Sockets.setTimeout(() -> {
             if (!attempt.isStopped()) {
                 attempt.addUncheckedReason("tcp:direct_budget_expired");
                 fallbackToRelay.run();
@@ -1031,7 +1031,7 @@ public final class PathSelector {
                 tryClose(cli);
                 return;
             }
-            Tasks.run(() -> {
+            org.rx.net.Sockets.scheduler().run(() -> {
                 try {
                     if (attempt.isStopped()) {
                         attempt.unregisterInFlight(cli);
@@ -1113,7 +1113,7 @@ public final class PathSelector {
                 attempt.openedRelayCarrier = carrierAddr;
                 attempt.relayOpened = true;
             }
-            Tasks.run(() -> {
+            org.rx.net.Sockets.scheduler().run(() -> {
                 if (attempt.isCancelled()) {
                     relay.cancelRawCarrier(carrierAddr);
                     return;

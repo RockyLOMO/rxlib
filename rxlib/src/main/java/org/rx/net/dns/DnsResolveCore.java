@@ -246,7 +246,7 @@ public final class DnsResolveCore {
                                              InetAddress srcIp, String domain, String resolveKey, DefaultDnsQuery query, boolean isTcp,
                                              Promise<List<InetAddress>> resolvePromise, Promise<DefaultDnsResponse> responsePromise) {
         query.retain();
-        Tasks.run(() -> {
+        if (!org.rx.net.Sockets.scheduler().tryExecute(() -> {
             List<InetAddress> resolvedIps = null;
             boolean handoffToUpstream = false;
             try {
@@ -276,7 +276,17 @@ public final class DnsResolveCore {
                 }
                 server.resolvingPromises.remove(resolveKey, resolvePromise);
             }
-        });
+        })) {
+            try {
+                java.util.concurrent.RejectedExecutionException err =
+                        new java.util.concurrent.RejectedExecutionException("Net scheduler saturated during DNS interceptor resolve");
+                resolvePromise.tryFailure(err);
+                responsePromise.trySuccess(DnsMessageUtil.newErrorResponse(query, DnsResponseCode.SERVFAIL));
+            } finally {
+                query.release();
+                server.resolvingPromises.remove(resolveKey, resolvePromise);
+            }
+        }
     }
 
     static List<InetAddress> resolveByInterceptorWithFailover(DnsResolverSupport resolver, RandomList<DnsResolveInterceptor> interceptors,
@@ -379,7 +389,7 @@ public final class DnsResolveCore {
             if (hit == null) {
                 // queryUpstream owns a retained query until the response is delivered or forwarded.
                 try {
-                    Tasks.run(() -> {
+                    org.rx.net.Sockets.scheduler().run(() -> {
                         try {
                             answerCachedOrQuery(server, upstream, query, isTcp, promise, question, domain, cacheKey,
                                     config, getCachedResponse(server, cacheKey, domain));

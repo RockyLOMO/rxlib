@@ -153,6 +153,11 @@ public interface SocksRpcContract extends AutoCloseable, DnsResolveInterceptor, 
     }
 
     @Override
+    default org.rx.core.ThreadPool asyncScheduler() {
+        return org.rx.net.Sockets.scheduler();
+    }
+
+    @Override
     default void close() {
         //rpc close
     }

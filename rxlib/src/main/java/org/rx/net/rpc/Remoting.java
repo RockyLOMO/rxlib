@@ -17,8 +17,10 @@ import org.rx.bean.DynamicProxyBean;
 import org.rx.core.EventArgs;
 import org.rx.core.EventPublisher;
 import org.rx.core.Linq;
+import org.rx.core.ObjectPool;
 import org.rx.core.Reflects;
 import org.rx.core.ResetEventWait;
+import org.rx.core.RunFlag;
 import org.rx.core.RxConfig;
 import org.rx.core.Sys;
 import org.rx.core.Tasks;
@@ -52,6 +54,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -68,7 +71,7 @@ import static org.rx.core.Sys.toJsonString;
 @Slf4j
 public final class Remoting {
     public static class ClientBean {
-        final ResetEventWait syncRoot = new ResetEventWait();
+        final ResetEventWait syncRoot = new ResetEventWait(false, Sockets.scheduler());
         MethodMessage pack;
         volatile boolean idempotent;
         volatile boolean sent;
@@ -203,7 +206,7 @@ public final class Remoting {
         }
     }
 
-    private static void dispatchPublishComputeAsync(ServerBean bean, ServerBean.EventBean eventBean, EventMessage p,
+    static void dispatchPublishComputeAsync(ServerBean bean, ServerBean.EventBean eventBean, EventMessage p,
             TransportSession session, TransportServer server) {
         ServerBean.EventContext publishContext = new ServerBean.EventContext(p.eventArgs);
         EventMessage computePack = prepareComputePack(bean, eventBean, p.eventName, p.eventArgs, publishContext);
@@ -231,14 +234,46 @@ public final class Remoting {
             }
         });
 
+        if (Tasks.isFinalizerSaturated()) {
+            eventBean.contextMap.remove(computePack.computeId, publishContext);
+            log.warn("serverSide event {} {} -> COMPUTE_ARGS skipped due to saturated completion finalizer",
+                    p.eventName, session.remoteEndpoint());
+            publishContext.computedPromise.trySuccess(publishContext.computedArgs);
+            return;
+        }
+
         long timeoutMillis = server.getConfig().getTcpServerConfig().getConnectTimeoutMillis();
-        Tasks.setTimeout(() -> {
+        final Tasks.FinalizationPermit permit = Tasks.tryReserveFinalization();
+        final Runnable completeComputeTimeout = () -> {
             if (!publishContext.computedPromise.isDone()) {
                 log.warn("serverSide event {} {} -> COMPUTE_ARGS TIMEOUT", p.eventName,
                         publishContext.computingSession == null ? null : publishContext.computingSession.remoteEndpoint());
                 publishContext.computedPromise.trySuccess(publishContext.computedArgs);
             }
-        }, timeoutMillis);
+        };
+        final org.rx.core.TimeoutFuture<?> computeTimeoutFuture = Sockets.setPriorityTimeout(
+                () -> {
+                    if (permit != null) {
+                        permit.release();
+                    }
+                    completeComputeTimeout.run();
+                }, timeoutMillis, null, null, err -> {
+                    boolean handedOff = Tasks.dispatchCriticalFinalization(
+                            permit,
+                            () -> eventBean.contextMap.remove(computePack.computeId, publishContext),
+                            completeComputeTimeout,
+                            "rpc-compute-timeout:" + p.eventName);
+                    if (!handedOff) {
+                        log.error("serverSide event {} COMPUTE_ARGS timeout finalization exhausted (context cleaned): {}",
+                                p.eventName, err.toString());
+                    }
+                });
+        publishContext.computedPromise.addListener(future -> {
+            computeTimeoutFuture.cancel(false);
+            if (permit != null) {
+                permit.release();
+            }
+        });
 
         try {
             sendEncoded(publishContext.computingSession, bean.codec, computePack);
@@ -347,12 +382,14 @@ public final class Remoting {
             }
             RpcTransportClientPool pool = resolveClientPool(config);
 
-            TransportClient client = borrowFacadeClient(ref, p.getProxyObject(), pool);
+            ObjectPool.Lease<TransportClient> clientLease = borrowFacadeClientLease(ref, p.getProxyObject(), pool);
+            TransportClient client = clientLease.get();
             TransportSession session = currentSession(client);
 
             MethodMessage methodMessage = as(pack, MethodMessage.class);
             boolean isMethodCall = methodMessage != null;
             int requestId = clientBean.pack == null ? -1 : clientBean.pack.id;
+            boolean discardOnReturn = false;
             try {
                 if (isMethodCall) {
                     clientBean.idempotent = config.isIdempotentMethod(methodMessage.methodName);
@@ -379,6 +416,7 @@ public final class Remoting {
                 sendEncoded(activeSession(client, session), ref.codec, pack);
             } catch (ClientDisconnectedException e) {
                 if (!client.getConfig().getTcpClientConfig().isEnableReconnect()) {
+                    discardOnReturn = config.isUsePool();
                     synchronized (ref.sync) {
                         if (ref.sync.v == client) {
                             ref.sync.v = null;
@@ -399,7 +437,7 @@ public final class Remoting {
                     removeWaitBean(client, requestId);
                 }
                 if (releaseClient(client) && (!config.isUsePool() || !hasPendingWaitBeans(client))) {
-                    recycleClient(pool, ref.sync, client);
+                    releaseClientLease(clientLease, discardOnReturn);
                 }
             }
             return clientBean.pack != null ? clientBean.pack.returnValue : null;
@@ -457,12 +495,14 @@ public final class Remoting {
         }
 
         RpcTransportClientPool pool = resolveClientPool(ref.config);
+        ObjectPool.Lease<TransportClient> clientLease = null;
         TransportClient client = null;
         ClientBean clientBean = new ClientBean();
         clientBean.pack = new MethodMessage(generator.increment(), M_PING, null, ThreadPool.traceId());
         int requestId = clientBean.pack.id;
         try {
-            client = borrowFacadeClient(ref, facade, pool);
+            clientLease = borrowFacadeClientLease(ref, facade, pool);
+            client = clientLease.get();
             TransportSession session = currentSession(client);
             getClientBeans(client).put(requestId, clientBean);
             clientBean.sent = true;
@@ -480,18 +520,18 @@ public final class Remoting {
             if (client != null) {
                 removeWaitBean(client, requestId);
                 if (releaseClient(client) && (!ref.config.isUsePool() || !hasPendingWaitBeans(client))) {
-                    recycleClient(pool, ref.sync, client);
+                    releaseClientLease(clientLease, false);
                 }
             }
         }
     }
 
     private static RpcTransportClientPool resolveClientPool(RpcClientConfig<?> config) {
+        if (!config.isUsePool()) {
+            return null;
+        }
         return clientPools.computeIfAbsent(config, k -> {
             log.info("RpcTransportClientPool {}", toJsonString(k));
-            if (!config.isUsePool()) {
-                return new NonTransportClientPool(config.getTransportConfig(), config.getLocalAddress());
-            }
             return new RpcTransportClientPoolImpl(config);
         });
     }
@@ -533,17 +573,24 @@ public final class Remoting {
                 || System.currentTimeMillis() - lastHeartbeatMillis <= heartbeatTimeoutSeconds * 2000L;
     }
 
-    private static TransportClient borrowFacadeClient(ClientRef ref, Object proxyObject, RpcTransportClientPool pool) {
+    private static ObjectPool.Lease<TransportClient> borrowFacadeClientLease(ClientRef ref, Object proxyObject, RpcTransportClientPool pool) {
         if (ref.config.isUsePool()) {
-            TransportClient client = pool.borrowClient();
-            init(client, proxyObject, ref);
-            retainClient(client);
-            return client;
+            ObjectPool.Lease<TransportClient> lease = pool.borrowLease();
+            TransportClient client = lease.get();
+            try {
+                init(client, proxyObject, ref);
+                retainClient(client);
+                return lease;
+            } catch (Throwable e) {
+                clearClient(client);
+                lease.discard();
+                throw InvalidException.sneaky(e);
+            }
         }
 
         if (ref.sync.v == null) {
-            TransportClient candidate = pool.borrowClient();
-            boolean returnCandidate = false;
+            TransportClient candidate = RpcTransportClientPoolImpl.createSharedClient(ref.config);
+            boolean closeCandidate = false;
             boolean assignedCandidate = false;
             boolean initOk = false;
             try {
@@ -554,7 +601,7 @@ public final class Remoting {
                         init(candidate, proxyObject, ref);
                         initOk = true;
                     } else {
-                        returnCandidate = true;
+                        closeCandidate = true;
                     }
                 }
             } catch (Throwable e) {
@@ -565,19 +612,24 @@ public final class Remoting {
                         }
                     }
                     clearClient(candidate);
-                    pool.returnClient(candidate);
+                    candidate.close();
+                } else if (!assignedCandidate) {
+                    candidate.close();
                 }
                 throw InvalidException.sneaky(e);
             }
-            if (returnCandidate) {
-                pool.returnClient(candidate);
+            if (closeCandidate) {
+                // Losing candidate in concurrent first-call race: close explicitly so the socket never leaks.
+                candidate.close();
             }
         }
 
         synchronized (ref.sync) {
-            TransportClient client = ref.sync.v;
+            final TransportClient client = ref.sync.v;
             retainClient(client);
-            return client;
+            // Shared stateful facade owns the connection until closeFacade() / non-reconnect disconnect;
+            // per-request release must NOT close the shared connection.
+            return ObjectPool.Lease.unpooled(client, null, null);
         }
     }
 
@@ -608,9 +660,28 @@ public final class Remoting {
             }
             if (value instanceof EventMessage) {
                 EventMessage event = (EventMessage) value;
-                client.asyncScheduler().runAsync(() -> {
+                boolean isCompute = event.flag == EventFlag.COMPUTE_ARGS;
+                client.asyncScheduler().tryRunAsync(() -> {
                     handleClientEvent(client, sessionRef.get(), ref.codec, proxyObject, ref.isCompute, event);
                     return null;
+                }, null, isCompute ? RunFlag.PRIORITY.flags() : null).whenComplete((v, err) -> {
+                    if (err instanceof RejectedExecutionException) {
+                        log.warn("clientSide event {} {} rejected by scheduler", event.eventName, event.flag);
+                        if (DiagnosticMetrics.isEnabled()) {
+                            DiagnosticMetrics.record("rx.rpc.client.event.rejected.count", 1D, "flag=" + event.flag);
+                        }
+                        if (isCompute) {
+                            // Reply promptly with unmodified args so server COMPUTE_ARGS does not hang until connect timeout
+                            try {
+                                TransportSession active = activeSession(client, sessionRef.get());
+                                if (active != null && active.isConnected()) {
+                                    sendEncoded(active, ref.codec, event);
+                                }
+                            } catch (Throwable replyErr) {
+                                log.warn("clientSide event {} COMPUTE_ARGS overload fallback reply failed", event.eventName, replyErr);
+                            }
+                        }
+                    }
                 });
             }
         });
@@ -788,14 +859,15 @@ public final class Remoting {
         return true;
     }
 
-    private static void recycleClient(RpcTransportClientPool pool, $<TransportClient> sync, TransportClient client) {
-        synchronized (sync) {
-            if (sync.v == client) {
-                sync.v = pool.returnClient(client);
-                return;
-            }
+    private static void releaseClientLease(ObjectPool.Lease<TransportClient> lease, boolean discard) {
+        if (lease == null) {
+            return;
         }
-        pool.returnClient(client);
+        if (discard) {
+            lease.discard();
+        } else {
+            lease.recycle();
+        }
     }
 
     private static void clearClient(TransportClient client) {
@@ -952,27 +1024,55 @@ public final class Remoting {
                 MethodMessage pack = (MethodMessage) value;
                 if (M_PING.equals(pack.methodName)) {
                     if (executor != null && bean.config.isExecutorForPing()) {
-                        executor.execute(() -> replyPing(bean.codec, session, pack));
+                        try {
+                            executor.execute(() -> replyPing(bean.codec, session, pack));
+                        } catch (RejectedExecutionException ex) {
+                            replyServerOverloaded(bean, session, pack, ex);
+                        }
                     } else {
                         replyPing(bean.codec, session, pack);
                     }
                     return;
                 }
                 if (executor != null) {
-                    executor.execute(() -> invokeAndReply(contractInstance, bean, session, pack));
+                    try {
+                        executor.execute(() -> invokeAndReply(contractInstance, bean, session, pack));
+                    } catch (RejectedExecutionException ex) {
+                        replyServerOverloaded(bean, session, pack, ex);
+                    }
                 } else {
-                    bean.server.asyncScheduler().runAsync(() -> {
-                        invokeAndReply(contractInstance, bean, session, pack);
-                        return null;
-                    });
+                    if (!bean.server.asyncScheduler().tryExecute(() -> invokeAndReply(contractInstance, bean, session, pack))) {
+                        replyServerOverloaded(bean, session, pack,
+                                new RejectedExecutionException("RPC server scheduler saturated"));
+                    }
                 }
                 return;
             }
             if (value instanceof EventMessage) {
                 EventMessage event = (EventMessage) value;
-                bean.server.asyncScheduler().runAsync(() -> {
+                boolean isComputeReply = event.flag == EventFlag.COMPUTE_ARGS;
+                bean.server.asyncScheduler().tryRunAsync(() -> {
                     handleServerEvent(contractInstance, bean, bean.server, session, event);
                     return null;
+                }, null, isComputeReply ? RunFlag.PRIORITY.flags() : null).whenComplete((v, err) -> {
+                    if (err != null && isComputeReply) {
+                        ServerBean.EventBean eb = bean.eventBeans.get(event.eventName);
+                        if (eb != null) {
+                            ServerBean.EventContext ctx = eb.contextMap.remove(event.computeId);
+                            if (ctx != null) {
+                                ctx.computedPromise.tryFailure(err);
+                            }
+                        }
+                        if (DiagnosticMetrics.isEnabled()) {
+                            DiagnosticMetrics.record("rx.rpc.server.event.rejected.count", 1D, "flag=" + event.flag);
+                        }
+                        log.warn("serverSide event {} {} dispatch failed", event.eventName, event.flag, err);
+                    } else if (err instanceof RejectedExecutionException) {
+                        if (DiagnosticMetrics.isEnabled()) {
+                            DiagnosticMetrics.record("rx.rpc.server.event.rejected.count", 1D, "flag=" + event.flag);
+                        }
+                        log.warn("serverSide event {} {} rejected by scheduler", event.eventName, event.flag);
+                    }
                 });
             }
         });
@@ -1057,6 +1157,23 @@ public final class Remoting {
                 break;
             default:
                 break;
+        }
+    }
+
+    private static void replyServerOverloaded(ServerBean bean, TransportSession session, MethodMessage pack, Throwable cause) {
+        if (DiagnosticMetrics.isEnabled()) {
+            DiagnosticMetrics.record("rx.rpc.server.rejected.count", 1D, "method=" + pack.methodName);
+        }
+        log.warn("serverSide RPC method {} rejected due to overload: {}", pack.methodName, cause.getMessage());
+        if (pack.parameters != null) {
+            Arrays.fill(pack.parameters, null);
+        }
+        pack.errorMessage = "Server overloaded: " + cause.getMessage();
+        try {
+            sendEncoded(session, bean.codec, pack);
+        } catch (Throwable sendErr) {
+            log.warn("serverSide overload reply failed for {}, closing session", pack.methodName, sendErr);
+            session.close();
         }
     }
 
@@ -1163,9 +1280,18 @@ public final class Remoting {
             EventMessage pack, TransportServer server) {
         try {
             sendEncoded(context.computingSession, bean.codec, pack);
+            int timeoutMillis = server.getConfig().getTcpServerConfig().getConnectTimeoutMillis();
             log.info("serverSide event {} {} -> COMPUTE_ARGS WAIT {}", pack.eventName,
-                    context.computingSession.remoteEndpoint(), server.getConfig().getTcpServerConfig().getConnectTimeoutMillis());
-            if (!context.computedPromise.await(server.getConfig().getTcpServerConfig().getConnectTimeoutMillis())) {
+                    context.computingSession.remoteEndpoint(), timeoutMillis);
+            int blockToken = context.computedPromise.isDone() ? 0
+                    : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, server.asyncScheduler());
+            boolean completed;
+            try {
+                completed = context.computedPromise.await(timeoutMillis);
+            } finally {
+                ThreadPool.afterManagedBlock(blockToken);
+            }
+            if (!completed) {
                 log.warn("serverSide event {} {} -> COMPUTE_ARGS TIMEOUT", pack.eventName, context.computingSession.remoteEndpoint());
             }
         } catch (Exception ex) {

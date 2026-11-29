@@ -61,7 +61,7 @@ public class TestAgent extends AbstractTester {
     static void fjp() throws Throwable {
         ThreadPool.onTraceIdChanged.add((s, e) -> MDC.put("rx-traceId", e));
 
-        ForkJoinPoolWrapper.transform();
+        AsyncTraceAgent.installForkJoin();
         ForkJoinPool pool = ForkJoinPool.commonPool();
         ThreadPool.startTrace(null);
         pool.execute(() -> {

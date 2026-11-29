@@ -39,7 +39,7 @@ public interface EventPublisher<TSender extends EventPublisher<TSender>> extends
 
     @NonNull
     default ThreadPool asyncScheduler() {
-        return Tasks.nextPool();
+        return Tasks.pool();
     }
 
     default <TEvent> void attachEvent(String eventName, TripleAction<TSender, TEvent> eventDelegate) {

@@ -54,7 +54,6 @@ import org.rx.net.socks.upstream.UdpClientUpstream;
 import org.rx.net.socks.upstream.Upstream;
 import org.rx.net.support.IpGeolocation;
 import org.rx.net.support.UpstreamSupport;
-import org.rx.net.transport.TcpServer;
 import org.rx.net.transport.TcpServerConfig;
 import org.rx.util.function.TripleAction;
 

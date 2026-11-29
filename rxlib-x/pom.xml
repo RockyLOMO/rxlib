@@ -105,7 +105,6 @@
                     <systemPropertyVariables>
                         <app.diagnostic.enabled>false</app.diagnostic.enabled>
                         <app.trace.keepDays>0</app.trace.keepDays>
-                        <app.threadPool.replicas>1</app.threadPool.replicas>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>

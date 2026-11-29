@@ -1,13 +1,17 @@
 package org.rx.net.rpc;
 
+import org.rx.core.ObjectPool;
 import org.rx.net.transport.core.TransportClient;
 
 import java.util.function.Consumer;
 
 public interface RpcTransportClientPool extends AutoCloseable {
-    TransportClient borrowClient();
-
-    TransportClient returnClient(TransportClient client);
+    /**
+     * Borrows a generation-safe {@link ObjectPool.Lease} for a ready {@link TransportClient}.
+     * Callers hold this lease across the request lifecycle and call {@link ObjectPool.Lease#recycle()}
+     * or {@link ObjectPool.Lease#discard()}; stale duplicate calls are idempotent no-ops.
+     */
+    ObjectPool.Lease<TransportClient> borrowLease();
 
     default boolean isHealthy() {
         return true;

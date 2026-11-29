@@ -70,6 +70,7 @@ import org.rx.net.udp.UdpMtuProbeDatagramPacket;
 import org.rx.net.udp.UdpPeerAttributes;
 import org.rx.net.udp.UdpResilience;
 import org.rx.net.udp.UdpResilienceAttributes;
+import org.rx.util.function.Action;
 import org.rx.util.function.BiAction;
 import org.rx.util.function.BiFunc;
 import org.slf4j.Logger;
@@ -86,6 +87,8 @@ import java.security.KeyStore;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -600,10 +603,71 @@ public final class Sockets {
         });
     }
 
-    public static ThreadPool newRpcScheduler() {
-        int threads = Math.max(4, Constants.CPU_THREADS * 2);
-        int queueCapacity = Math.max(1024, Constants.CPU_THREADS * 256);
-        return ThreadPool.fixed(ReactorNames.RPC, threads, queueCapacity);
+    private static final class NetPoolHolder {
+        static final ThreadPool SCHEDULER = ThreadPool.createNetPool();
+        static final ExecutorService EXECUTOR = ThreadPool.nonOwningWrapper(SCHEDULER, "Sockets.executor()");
+    }
+
+    public static ThreadPool scheduler() {
+        return NetPoolHolder.SCHEDULER;
+    }
+
+    /**
+     * Returns {@code true} if the current thread is one of the Netty EventLoop threads managed by {@link Sockets}.
+     * Fast path for non-FastThreadLocal / ThreadPool / WheelTimer threads is a single instanceof check (~1 ns).
+     */
+    public static boolean isEventLoopThread() {
+        Thread cur = Thread.currentThread();
+        if (!(cur instanceof io.netty.util.concurrent.FastThreadLocalThread)
+                || ThreadPool.isPoolWorkerThread()
+                || org.rx.core.WheelTimer.isTimerThread()) {
+            return false;
+        }
+        for (EventLoopGroup group : reactors.values()) {
+            for (io.netty.util.concurrent.EventExecutor exec : group) {
+                if (exec.inEventLoop(cur)) {
+                    return true;
+                }
+            }
+        }
+        for (EventLoopGroup group : localReactors.values()) {
+            for (io.netty.util.concurrent.EventExecutor exec : group) {
+                if (exec.inEventLoop(cur)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static ExecutorService executor() {
+        return NetPoolHolder.EXECUTOR;
+    }
+
+    public static TimeoutFuture<?> setTimeout(@NonNull Action task, long delay) {
+        return Tasks.timer().setTimeout(task, delay, scheduler());
+    }
+
+    public static TimeoutFuture<?> setTimeout(@NonNull Action task, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags) {
+        return Tasks.timer().setTimeout(task, delay, taskId, flags, scheduler());
+    }
+
+    public static TimeoutFuture<?> setPriorityTimeout(@NonNull Action task, long delay) {
+        return Tasks.timer().setPriorityTimeout(task, delay, null, null, scheduler(), null);
+    }
+
+    public static TimeoutFuture<?> setPriorityTimeout(@NonNull Action task, long delay, Object taskId, FlagsEnum<TimeoutFlag> flags,
+            java.util.function.Consumer<Throwable> onFinalFailure) {
+        return Tasks.timer().setPriorityTimeout(task, delay, taskId, flags, scheduler(), onFinalFailure);
+    }
+
+    public static ScheduledFuture<?> schedulePeriod(@NonNull Action task, long period) {
+        return schedulePeriod(task, period, period);
+    }
+
+    public static ScheduledFuture<?> schedulePeriod(@NonNull Action task, long initialDelay, long period) {
+        long init = initialDelay == 0 ? 1 : initialDelay;
+        return Tasks.timer().setTimeout(task, d -> d == 0 ? init : period, null, Constants.TIMER_PERIOD_FLAG, scheduler());
     }
 
     // Don't use executor

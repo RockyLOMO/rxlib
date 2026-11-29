@@ -586,7 +586,7 @@ public class SSUdpProxyHandler extends SimpleChannelInboundHandler<DatagramPacke
             ConcurrentMap<RouteKey, RouteInitState> routeInitMap) {
         try {
             SocksContext context = SocksContext.getCtx(routeKey.source, routeKey.destination);
-            Tasks.runAsync(() -> {
+            Sockets.scheduler().tryRunAsync(() -> {
                 server.publishEvent(server.onUdpRoute, context);
                 return context;
             }).whenComplete((routeContext, routeError) -> runOnExecutor(routeExecutor, () -> {

@@ -52,10 +52,14 @@ SOCKS5 客户端实现，支持 CONNECT 和 UDP_ASSOCIATE。
 
 | 特性 | 说明 |
 |------|------|
-| **双模式 UDP** | `udpAssociateAsync()` 自动创建 UDP 通道；支持外部传入已绑定通道复用 |
-| **会话生命周期管理** | `Socks5UdpSession` 自动关联 TCP 控制通道与 UDP 中继通道，任一关闭则整体关闭 |
+| **双模式 UDP** | `udpAssociateAsync()` 自动创建 UDP 通道；支持外部传入已绑定通道复用；`udpAssociateLeaseAsync(timeoutMillis)` 支持显式握手超时与取消即刻中止 |
+| **会话生命周期管理** | `Socks5UdpSession` 自动关联 TCP 控制通道与 UDP 中继通道，任一关闭则整体关闭；握手挂起取消、超时或迟到应答时直接 `ch.close()`（绕过 `ProxyHandler` 握手期对 `writeAndFlush(EMPTY_BUFFER)` 的写缓冲阻塞）消除 TCP 控制连接泄漏（R5-01） |
 | **SOCKS5 UDP 编解码** | `UdpManager.socks5Encode/socks5Decode` 自动处理 SOCKS5 UDP 头部封装 |
 | **Wildcard 地址解析** | 代理返回 `0.0.0.0` 时自动替换为代理服务器实际 IP |
+
+### Socks5UpstreamPoolManager（V4 收口与有界池管理）
+- **`UdpLeasePool`**：基于 `org.rx.net.NetObjectPool<Socks5UdpLease>`（原子 `ObjectPool.Config`，`closeObjectOnLeak = false`、`leakDetectionThreshold = 0`、`releaseObserver`），直接暴露 `ObjectPool.Lease<Socks5UdpLease> borrowLease()`（已移除 `BorrowedLease`、`borrowedLeases` 及旧裸 `borrow/recycle/discard` 接口）；引入 `borrowGate` 原子活跃租约保护防止空闲驱逐误关在用池；全局池表上限 `DEFAULT_MAX_UDP_POOLS = 64`（受 `udpRegistryLock` 保护，超限驱逐最久闲置无活跃借用的池），纳入统一 `maintainPools()` 周期维护并在空表时自动停止共享定时器（R5-03）。
+- **`TcpWarmPool`**：经 Phase 4 最小原型 A/B 实测（64 key 零 per-key 定时器、单次交接 `20.44M ops/s / 0 B/op` vs `ObjectPool` `1.95M ops/s / 224 B/op`），**保留专用一次性预热队列实现**，同时复用 `NetObjectPool.awaitAsync(...)` + `channelDestroyer()` 与直接 `ch.close()` 中止逻辑，严格保证单截止时间、挂起握手关闭、`queueLock`/`queueClosed` 与 `tcpRegistryLock` 下的精确全局预算（`64 pool / 64 ready / 8 in-flight`）（R5-02）。
 
 ### SocksContext
 代理会话上下文，贯穿连接生命周期。

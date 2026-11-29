@@ -1,211 +1,192 @@
-# ThreadPool 线程池组件
+# ThreadPool 线程池组件（Adaptive ThreadPool V4 与 JDK 8 AsyncTrace）
 
-## 1. 核心设计理念
+## 1. 核心架构：Global + Net 双动态业务池与有界离线终结器
 
-在传统的 JDK 线程池中，开发者往往面临核心线程数（CoreSize）难以确定的困境：
-- **核心线程过少**：无法充分利用多核性能，IO 等待时吞吐量急剧下降。
-- **核心线程过多**：上下文切换开销巨大，甚至可能导致系统响应变慢。
+`rxlib` 移除了旧版静态 `replicas` 多副本 + P2C 随机分发，以及分散在旧传输类与 `TransportClient` / `TransportServer` 中的独立静态 RPC 池，统一收口为 **Global + Net 两个默认自适应动态业务线程池**，共享统一的整机/进程线程硬预算（`CpuWatchman.SHARED_BUDGET`）：
 
-RXlib 的 `ThreadPool` 采用**基于负载的自适应动态调整策略**：
-> **核心公式**：`最佳线程数 = CPU 线程数 * (1 + CPU 等待时间 / CPU 执行时间)`
+| 线程池入口 | 名称 | 默认职责 | 控制保留通道 |
+| :--- | :--- | :--- | :--- |
+| `Tasks.pool()` / `Tasks.executor()` | `GLOBAL` | 通用业务异步任务、非网络定时回调、事件分发（`EventPublisher`）、GeoIP / 数据库异步刷盘等 | 无（`controlReserve = 0`） |
+| `Sockets.scheduler()` / `Sockets.executor()` | `NET` | Transport Core / RPC 服务端调用与客户端事件回调、`COMPUTE_ARGS`、SOCKS5/Shadowsocks/UDP/RRP/DNS/Rendezvous/Nameserver 异步任务、`NetObjectPool` 维护及网络定时器（`Sockets.setTimeout` / `Sockets.setPriorityTimeout` / `Sockets.schedulePeriod`） | 有（默认 `netControlReserve = 16`，保护 `RunFlag.PRIORITY` 控制任务免受普通流量洪峰阻塞） |
 
-### 动态扩缩容逻辑
-1. **负载监控**：实时监控 CPU 使用率与任务队列深度。
-2. **动态调优**：
-   - `app.threadPool.cpuWaterMark` 默认 low 40、high 70。队列非空且 CPU 低于 low，连续 `samplingTimes`（默认 2）次后调整 core。不是队列一满就增加 `maxThreads`。
-   - CPU 高于 high 时收缩，避免线程过多。
-3. **阻塞反馈**：当达到最大线程数且队列依然撑爆时，会产生背压（Back-pressure）。默认 `BLOCK` 模式保持旧行为，提交线程会等待队列释放 slot；也可以切换为超时拒绝或 caller-runs。
+- **I/O 与专属池隔离**：Netty `EventLoop`、`WheelTimer` 单线程时间轮、`HttpServer.ownedBusinessExecutor`、`HttpTunnelClient.clientExecutor`、`ShadowsocksServer.SHARED_CRYPTO_GROUP` 及用户自定义的 `RpcServerConfig.executor` 均保持隔离。新增 `WheelTimer.isTimerThread()`、`ThreadPool.isPoolWorkerThread()` 与 `Sockets.isEventLoopThread()` 统一线程角色识别。
+- **有界离线终结器与准入预留（V4 R5-05，`Tasks.FinalizationPermit` / `Tasks.dispatchCriticalFinalization`，非通用业务池）**：
+  - 严格维持固定上限 **`0..2` 懒加载守护线程 / 30s 空闲回收 / `1024` 有界总容量**（不变式：`EXECUTOR.getQueue().size() + activePermits <= occupiedSlots <= 1024`），绝不扩张为第三个业务池。
+  - 关键调用方（`ThreadPool` `SerialChain`、`NtpClient`、`PeerUdpPuncher`、`Remoting.dispatchPublishComputeAsync`、`AbstractTcpReconnectClient`）在接纳请求前调用 `Tasks.tryReserveFinalization()` 预留 `FinalizationPermit`，在 `Tasks.isFinalizerSaturated()` 时对新请求快速拒绝以保护已接纳请求；终结时先立即执行 O(1) 内部状态清理，再通过 `Tasks.dispatchCriticalFinalization(permit, internalCleanup, userDelivery, context)` 消费预留槽投递用户回调，永不在 `WheelTimer` 线程内联用户同步回调；无预留且瞬时拥堵时通过 `WheelTimer` 执行严格有界非阻塞重投退避（`MAX_PENDING_RETRIES = 256`、`MAX_RETRY_ATTEMPTS = 25`），统一消费布尔返回值并通过 `finalizerOccupiedSlots()` / `finalizerActivePermits()` / `finalizerQueueSize()` / `finalizerPendingRetries()` / `finalizerDroppedCount()` / `finalizerRetriedCount()` / `finalizerExhaustedCount()` 暴露只读观测。
+  - 若外部用户回调自身永久阻塞占满全部 2 个终结器线程，系统保证内部状态清理完成、时间轮/EventLoop 不被阻塞、新关键请求可感知饱和并被拒绝，同时明确无法保证任意阻塞用户代码自身进度。
+- **共享池防误关闭**：`Tasks.pool()` 与 `Sockets.scheduler()` 标记为 `sharedManaged = true`，外部直接调用 `shutdown()` / `shutdownNow()` 仅打印告警并忽略；`Tasks.executor()` / `Sockets.executor()` 返回非持有包装器。
 
 ---
 
-## 2. 核心功能特性
+## 2. 自适应扩缩容模型（CpuWatchman V2）
 
-### 2.1 多维运行标志 (RunFlag)
-`rxlib` 的线程池通过扩展 `RunFlag` 枚举，提供了比原生 JDK 更精细的任务控制流。
+`CpuWatchman` 使用单一独立守护控制线程（`℞Threads-watchman`，优先级 `NORM_PRIORITY + 1`）配合 `LockSupport.parkNanos` / `unpark` 合并唤醒，取代旧版 800ms 固定轮询：
 
+### 2.1 双级采样与延迟保护
+- **空闲低频采样**：无积压/依赖阻塞时按 `idleSamplingMillis`（默认 `3000ms`）采样。
+- **积压高频采样**：存在队列积压或依赖等待时按 `activeSamplingMillis`（默认 `200ms`）采样。
+- **事件即时唤醒**：队列首次出现积压（`queued > idle + starting`）、队列满载信号或 Worker 进入 `Managed Blocking` 时，通过 O(1) CAS 合并信号直接 `unpark` 控制线程，首次扩容与补偿不等待采样周期或任务完成。
+- **慢 OS MXBean 保护**：Phase 0 先执行无须 CPU 指标的 `Managed Blocking` 即时补偿，再采样 OS CPU；若平台 `OperatingSystemMXBean` 调用耗时超过 5ms 预算（如 Windows PDH），动态退避 CPU 采样间隔，紧急唤醒先用缓存 CPU 扩容后再刷新采样。
+
+### 2.2 Worker CPU Time 在线估算、共享预留与真实许可证
+- **每 Worker CPU 占比 `R`**：按需采样活跃且非 `Managed Blocking` Worker 的 `ThreadMXBean.getThreadCpuTime(id)` 与有效墙钟增量（排除空闲与受管阻塞时长），经双速 EWMA（稳态 `0.35` / 负载突变 `0.60`）收敛为 `workerCpuRatioEwma`。当池完全空闲（`active == 0`）、`ThreadMXBean` 不可用或历史采样超过陈旧阈值时，自动重置 `R` 与 `ratioConfident`，防止负载类型切换后误用陈旧画像。
+- **需求扩容公式**：
+  - `H_cpu = effectiveCores * max(0, U_target - U_cpu)`（扣减同一有效 CPU 采样周期内跨池已预留的 `pendingCpuReservation`；无效 CPU `-1` 不提前释放未验证预留，超时后自动过期避免永久冻结）
+  - `cpuGrowth = floor(H_cpu / max(R, minWorkerCpuRatio))`
+  - `step = min(maxGrowthStep, max(1, ceil(effectiveWorkers * growthFactor)))`
+  - `normalGrowth = min(demand, cpuGrowth, step, normalRemaining, poolHardRemaining, globalRemaining)`
+- **统一 `+1` 探测与安全护栏**：
+  - **迟滞回差**：CPU 达到 `targetCpu` 触发限流，回落 10% 后恢复；整机 CPU `>= 90%` 强制触发整机保护。
+  - **锁竞争抑制**：半数以上活跃 Worker 处于 `Thread.State.BLOCKED` 时抑制常规扩容。
+  - **受控 `+1` 探测**：CPU/MXBean 不可用或 `R` 尚未收敛时，按 `BudgetGroup` 全局节流并扣减 `pendingCpuReservation` 做保守 `+1` 探测，杜绝多池同周期重复消费 CPU 余量。
+- **真实 Worker 生命周期 5 态原子许可协议（`BudgetGroup.activePermits`）**：
+  - `PoolWorkerThread` 采用单次不可逆 5 态原子状态机（`ALLOCATED -> STARTING -> STARTED -> EXITED` 与 `ALLOCATED -> RECLAIMED`）：`PoolThreadFactory.newThread()` 构造或注册异常即时回滚许可；`reclaimUnstartedWorkers` 原子回收未启动线程后，若延迟 `start()` 发生，必须重新获取有效许可（预算耗尽则抛 `IllegalThreadStateException` 禁止无证启动 OS 线程）；线程真正退出时精确释放一次；已 `shutdown()` 但仍有存活线程的池持续计入总预算。
+  - `SHARED_BUDGET` 在总上限 `>= 2` 时为无控制保留通道的 `GLOBAL` 池保底至少 1 个线程许可——即便 `Tasks.pool()` 尚未懒加载初始化也预留该保底槽，防止启动期网络突发长期饿死 Global。
+  - `applyCoreTarget` 在扩容预启动被许可完全拒绝时回滚逻辑 `corePoolSize` 并返回 `false`，释放虚假 CPU 预留待许可恢复后重试。
+  - 继承的 `setCorePoolSize`、`setMaximumPoolSize`、`setThreadFactory`、`setRejectedExecutionHandler` 均显式禁用（抛 `UnsupportedOperationException`），杜绝绕过 `CpuWatchman` 与许可协议。
+- **慢缩容**：持续无队列积压且无依赖阻塞超过 `shrinkIdleSeconds`（默认 `60s`）后，按步长 `1` 缓慢降低 `normalTarget`，实际线程空闲满 `keepAliveSeconds` 后自然回收。
+
+### 2.3 Managed Blocking 依赖补偿与防死锁
+- `ThreadPool.beforeManagedBlock(BlockReason, targetPool)` / `afterManagedBlock(token)` / `managedBlock(...)` 为 rxlib `PoolWorkerThread` 提供零分配受管阻塞登记（非 Worker 线程直接返回 `0` 零开销，嵌套调用仅外层计数一次）。
+- **已接入点**：`FutureTaskAdapter` / `PoolCompletableFuture` / `SerialFuture` 的 `get`/`join`（已完成 fast-path 跳过）、`Tasks.await` / `awaitQuietly`、`ResetEventWait.waitOne`、`ObjectPool` 借用等待（`BlockReason.RESOURCE`，不触发依赖补偿）、`NetObjectPool.awaitAsync`、`TransportClient.awaitReady`、`Remoting.awaitComputedArgs`。
+- **精准补偿**：仅当目标池存在可执行积压（`queued > idle + starting`）且存在 `DEPENDENCY` 阻塞（本池或跨池 `incomingDependencyWaiters`）时，在 `compensationMax` 与全局硬预算内立即增加 `compensationTarget`（不受 CPU 水位阻塞）；`BlockReason.RESOURCE` 与锁竞争绝不触发依赖补偿。
+- **快速失败**：同 Future 自等待与 `SERIAL` 同 `taskId` 后继自等待直接抛 `IllegalStateException`，不消耗线程预算。
+
+---
+
+## 3. 核心功能特性
+
+### 3.1 工厂方法与便利 API
+- `ThreadPool.adaptive(...)`：自适应动态池（支持指定 `minIdleSize`、`normalMaxPoolSize`、`compensationMax`、`hardMaxPoolSize`、`controlReserve` 及 `BudgetGroup`）。
+- `ThreadPool.fixed(name, size, queueCapacity)`：固定容量池，保持固定上限语义，不自动动态扩缩。
+- **批量聚合与容量估算便利 API（V3 恢复保留）**：
+  - `runAllAsync(Iterable<Func<T>>)` / `runAnyAsync(Iterable<Func<T>>)` 返回 `MultiTaskFuture<T, TS>`（暴露 `getFuture()` 与 `getSubFutures()`）：子任务通过当前池 `submitAsyncTask` 派发，底层使用 JDK 8 原生 `CompletableFuture.allOf` / `anyOf` 并通过非阻塞回调桥接到带正确 `targetPool` 的 `PoolCompletableFuture`，**Worker 内同步等待聚合 Future 自动触发 `Managed Blocking` 防饥饿**；空集合立即以 `null` 完成（规避 JDK 8 `anyOf(empty)` 永不完成问题），部分提交拒绝时自动取消已入队子 Future，聚合 Future `cancel(...)` 级联取消未完成子 Future，异常自动解包一层 `CompletionException`。`runAnyAsync` 遵循 JDK `anyOf` 首次完成语义（不等于首次成功）。
+  - `newCompletionService()`：返回 `new ExecutorCompletionService<>(this)` 轻量包装；注意其 `take()` / `poll(timeout)` **不会自动触发 Managed Blocking**，若在池 Worker 内等待需显式包裹 `ThreadPool.managedBlock(BlockReason.DEPENDENCY, pool, () -> cs.take())`。
+  - `ThreadPool.computeThreads(double cpuUtilization, long waitTime, long cpuTime)`：独立离线容量估算工具（不参与 `CpuWatchman` 在线控制），公式 `max(CPU_THREADS, floor(CPU_THREADS * cpuUtilization * (1 + waitTime / cpuTime)))`；严格校验有限 `cpuUtilization ∈ [0, 1]`、`waitTime >= 0`、`cpuTime > 0`（非法参数经 `Extends.require` 抛 `ApplicationException`），溢出时安全夹紧至 `Integer.MAX_VALUE`。
+
+### 3.2 多维运行标志 (RunFlag)
 | 运行标志 | 功能描述 | 适用场景 |
 | :--- | :--- | :--- |
-| **`SINGLE`** | **唯一执行**：基于 `taskId` 检查。若已有相同 ID 的任务在运行，则当前任务直接跳过。 | 重复触发的刷新操作、互斥逻辑。 |
-| **`SERIAL`** | **串行分发**：基于 `taskId` 进行串行队列化。采用无锁 `CompletableFuture` 生成任务链，不会阻塞物理线程。 | 需要严格顺序处理的会话消息、日志记录。 |
-| **`TRANSFER`** | **移交执行**：阻塞提交线程，直到任务被工作线程接手或成功存入队列。 | 关键任务流控，防止生产速度失控。 |
-| **`PRIORITY`** | **优先执行**：若当前无空闲线程且队列已满，强制新建一个临时线程处理。 | 紧急状态上报、高优监控。 |
-| **`INHERIT_FAST_THREAD_LOCALS`** | **环境继承**：任务执行时复制父线程 `FastThreadLocal` 环境，结束后恢复旧 map。 | 链路参数透传、用户权限上下文传递。 |
-| **`THREAD_TRACE`** | **链路追踪**：开启异步 Trace，关联后续的所有异步调用流。 | 复杂异步系统全链路排障。 |
+| **`SINGLE`** | **唯一执行**：基于 `taskId`（提交时强制非空校验）互斥，重复提交直接跳过。 | 去重刷新、互斥后台任务。 |
+| **`SERIAL`** | **串行分发**：按 `taskId` 使用单一 `SerialChain` 原子队列顺序执行，不阻塞物理线程；支持取消隔离（带 `hasCancelledNodes` 脏标记按需清理，消除 O(N²) 扫描）、完整 `RunFlag` 生命周期、`queue.remove/clear/shutdownNow` 链式失败回收（含正在时间轮重试中的队首）、以及瞬时满队列非阻塞 `WheelTimer` 有界接力重试；重试耗尽或池关闭时均离线终结用户回调，绝不阻塞时间轮或拖住后续串行节点。 | 有序会话消息、单 key 状态机。 |
+| **`PRIORITY`** | **高优/控制通道**：提交时立刻通知 `CpuWatchman`；在启用 `controlReserve > 0` 的池（如 Net 池）中准入独立控制保留槽并按 4:1 公平突发上限优先出队；底层 `CONTROL_WAKEUP` 唤醒标记通过 `AtomicBoolean` + Dekker 内存序严格合并至最多 1 个节点，杜绝纯控制洪峰下内部节点堆积与丢唤醒。 | RPC `COMPUTE_ARGS`、高优超时回调与紧急控制。 |
+| **`THREAD_TRACE`** | **链路追踪**：经统一 `AsyncTrace` 核心跨 `ThreadPool`、`WheelTimer` 及 JDK 8 透明 Trace Agent 透传异步 `traceId`。 | 全链路排障。 |
+
+> **V2/V3/V4 精简边界说明**：保持删除 `ThreadPoolQueueOfferMode`、`RunFlag.TRANSFER`、`RunFlag.INHERIT_FAST_THREAD_LOCALS`、`ThreadPool.completionReturnedValue()`、`patchCompletableFutureAsyncPool`、JDK `AsynchronousCompletionTask.fn` 反射与 `taskMap` 侧表以及 `fixedWithCompensation`；V4 进一步删除旧 facade `org.rx.core.ForkJoinPoolWrapper`（统一改用 `AsyncTraceAgent.installForkJoin()`）、`Constants.ADVICE_SHARE_FORK_JOIN_FUNC_INDEX` 与内部无效的 `runSerialAsync(..., boolean reuse)` 重载（公共 `runSerial`/`runSerialAsync` 签名及 5 项便利 API 全部保留）。原生 `CompletableFuture` 与 `parallelStream` 跨线程 Trace 透传由统一 `AsyncTrace` 与 JDK 8 ByteBuddy Agent 解决，绝不篡改默认执行器。
+
+### 3.3 唯一有界入队语义、队列丢弃终结与自定义 Reject Handler
+`ThreadPool.ThreadQueue` 基于 `LinkedTransferQueue + Semaphore`（可选 `ordinarySlots` + `controlQueue` 控制保留通道），采用**唯一内建有界入队策略**：
+
+1. **普通外部生产者**：满队列时发送扩容信号并按 `app.threadPool.queueOfferTimeoutMillis`（默认 **`100` ms**；`0` 表示立即拒绝；负值自动钳位为 `0` 并告警）分片有界等待，超时仍满则触发拒绝路径。
+2. **强制非阻塞调用方**（立即拒绝，绝不阻塞等待，且绝不调用自定义 `RejectHandler`）：
+   - Netty `EventLoop` 线程
+   - `WheelTimer.TimerWorkerThread` 线程
+   - 任意 rxlib `PoolWorkerThread`（无论同池还是跨 Global/Net 池）
+   - 显式调用 `tryExecute` / `trySubmit` / `tryRunAsync` 或 `Tasks.try*`
+3. **队列真实丢弃与 `shutdownNow` Future 终结**：
+   - `ThreadQueue.remove`、`clear` 与 `shutdownNow` 在锁外显式终结被丢弃的普通 `AsyncTaskRunnable`、`FutureTaskAdapter` 与 `SerialRunnable`（含 `SerialChain` 正在重试的节点），杜绝框架返回的 `Future` / `CompletableFuture` 永久 pending；`drainTo` 仅转移任务不误取消，`shutdownNow` 仍按 JDK 契约返回未执行任务列表。
+4. **可选每池自定义 Reject Handler**：
+   ```java
+   pool.setRejectHandler((ThreadPool p, Runnable rejectedTask) -> {
+       // 返回 true 表示已安全接管（例如转交备用降级执行器或落盘重试）；
+       // 返回 false 或未设置（默认 null）时，原提交立即抛出 RejectedExecutionException。
+       fallbackExecutor.execute(rejectedTask);
+       return true;
+   });
+   ```
+   **安全契约**：
+   - 仅在普通外部生产者因**容量满载超时**被拒且池仍在运行、调用线程未中断、未处于重入 `RejectHandler` 内、且任务非 `SERIAL` 时触发。
+   - `shutdown` / 中断 / `Worker` / `EventLoop` / `WheelTimer` / `try*` / `SERIAL` **一律不触发**，直接按既有拒绝语义快速失败。
+   - 交出前自动剥离 `PoolCompletableFuture` / `FutureTaskAdapter` 的 `targetPool`（`detachTargetPool()`），防止外部接管后原池发生错误 `Managed Blocking` 补偿；`ExternalRejectedTask` 保证原 Future 终结、保留 `SINGLE` 与 `AsyncTrace` 上下文恢复、至多执行一次（即使错误实现的 handler 执行后返回 `false` 也不会二次运行）。
 
 ---
 
-## 3. 使用示例
+## 4. 统一 AsyncTrace 与 JDK 8 透明链路追踪 Agent
 
-### 3.1 基础提交与分流控制
-```java
-ThreadPool pool = Tasks.nextPool();
-AtomicInteger counter = new AtomicInteger();
+### 4.1 统一上下文核心（`org.rx.core.AsyncTrace`，无 Agent 依赖）
+- 取代旧 `ThreadPool` 内散落的 `CTX_TRACE_ID` 逻辑，统一服务 `ThreadPool`、`WheelTimer` 与字节码 Agent：
+  - **零分配空读与单层直存**：无 Trace 时直接返回 `null`（不创建集合）；单层 Trace 直接保存不可变 `String`，嵌套时才升格 `ArrayDeque`；子线程继承只读快照 `Tuple(top, 0)`，杜绝父子共享可变栈。
+  - **精确上下文与 MDC 恢复**：`attach(captured)` / `restore(scope)` 在 `finally` 中严格恢复执行线程原有的完整栈与 `ThreadPool.onTraceIdChanged`（MDC）状态，而非无条件 `clearTrace()`；修复旧 `endTrace()` 通知 MDC 时误传已弹出 `tid` 的缺陷；同 `traceId` 快速路径返回 `Scope.NOOP` 零分配。
+  - **无 Trace 严格隔离**：明确区分“未捕获 Trace (`null`)”与“无需传播”——无 Trace 注册的回调若由带 Trace 的线程同步完成，执行期可见 `null`（不错误继承完成者 Trace），退出后精确恢复完成者 Trace。
 
-// 1. SINGLE 模式：确保同一时间只有一个执行，避免冗余
-pool.run(() -> {
-    log.info("Do unique task...");
-    sleep(1000);
-}, "task-unique-id", RunFlag.SINGLE.flags());
+### 4.2 JDK 8 ByteBuddy 透明 Agent（`org.rx.core.AsyncTraceAgent`）
+- **仅面向 JDK 8**：通过 `Instrumentation.appendToBootstrapClassLoaderSearch` 将零外部依赖的 `org.rx.core.trace.AsyncTraceBridge` 注入 Bootstrap ClassLoader，隔离应用与 JDK 类加载器，绝不污染 `System.getProperties()`，亦不篡改 `CompletableFuture.asyncPool` / `ForkJoinPool.commonPool` 或用户指定执行器。
+- **CompletableFuture Agent（默认随 Trace 自动启用：`app.trace.asyncPropagation: true`）**：
+  - 精准插桩 JDK 8 全部 15 个内部 `*Stage` 汇流方法（覆盖全部 43 个 public/`CompletionStage` 重载），在回调注册边界包装用户函数接口并附带防重复标记 `TracedCallback`；保持 `null` 参数 `NullPointerException`、异常、取消、顺序与执行器语义 100% 不变。
+- **ForkJoin / `parallelStream` Agent（默认按需开启：`app.trace.forkJoinAsyncPropagation: false`）**：
+  - 精准插桩 JDK 8 `ForkJoinPool.externalPush` 与 `ForkJoinTask.{fork, doExec, reinitialize, cancel}`（5 个方法），使用 16 分片弱身份表（`StripedWeakIdentityMap`）并在 `doExec()` 入口原子弹出（`removeAndGet`），保持 `ForkJoinTask` 原对象身份不变（删除旧 `ForkJoinTask.adapt` 替换），`CountedCompleter` / `parallelStream` 执行完即刻零残留，彻底解决与 `LoggingAgent`（`Sys.transformedFlags` bit=2）的标志位冲突（CF 用 bit=4，ForkJoin 用 bit=8）。
+- **可控部署与优雅降级**：支持运行期随 `RWebConfig.enableTrace(...)` / `RxConfig` 动态 attach，亦支持 JVM 启动参数 `-javaagent:rxlib-<ver>.jar[=cf|forkjoin|all]`；安装前验证 JDK 8 与方法匹配数（CF=15、FJ=5），失败时自动降级回 rxlib 原生 `ThreadPool`/`WheelTimer` 传播并记录 `last*Error()`，绝不阻断业务启动。
 
-// 2. SERIAL 模式：非阻塞串行队列，任务按序执行
-for (int i = 0; i < 5; i++) {
-    int seq = i;
-    pool.runAsync(() -> {
-        log.info("Batch seq: {}", seq);
-        sleep(500);
-        return null;
-    }, "serial-id", RunFlag.SERIAL.flags());
-}
-```
+---
 
-### 3.2 队列背压配置
-
-`ThreadPool.ThreadQueue` 使用 `LinkedTransferQueue + Semaphore` 控制容量。默认配置保留历史阻塞语义：
+## 5. 关键配置（`rx.yml` -> `app.threadPool` & `app.trace`）
 
 ```yaml
 app:
+  trace:
+    asyncPropagation: true           # JDK 8 CompletableFuture 透明异步 Trace（随 traceName/enableTrace 启用）
+    forkJoinAsyncPropagation: false  # JDK 8 ForkJoinPool / parallelStream 透明异步 Trace（按需开启）
   threadPool:
-    queueOfferMode: BLOCK
-    queueOfferTimeoutMillis: 0
-```
-
-可选模式：
-
-| 模式 | 行为 | 建议场景 |
-| :--- | :--- | :--- |
-| `BLOCK` | 队列满时一直等待 slot，形成强背压。 | 后台批处理、允许提交线程阻塞的场景。 |
-| `TIMEOUT_REJECT` | 队列满后等待 `queueOfferTimeoutMillis`，超时抛 `RejectedExecutionException`。 | Netty EventLoop、低延迟入口、不可无限阻塞的链路。 |
-| `CALLER_RUNS` | 队列满且等待超时后由提交线程执行溢出任务。 | 希望快速消化突发但能接受提交线程承担执行成本的场景。 |
-
-高性能网络链路中，避免在 Netty `EventLoop` 上使用可能无限阻塞的提交路径；如果必须从 I/O 线程提交任务，优先配置 `TIMEOUT_REJECT` 并在上层做限流、降级或丢弃策略。
-
-`CALLER_RUNS` 会把执行成本转移到提交线程；当前实现会走与 worker 线程一致的 `beforeExecute/afterExecute` 生命周期，覆盖 `SINGLE`、`THREAD_TRACE`、`INHERIT_FAST_THREAD_LOCALS` 和 `taskMap` 清理。`INHERIT_FAST_THREAD_LOCALS` 使用复制后的 `InternalThreadLocalMap.indexedVariables` 执行，任务内修改 `FastThreadLocal` 不会污染提交线程后续上下文。
-
-### 3.3 SERIAL 容量
-
-`SERIAL` 按 `taskId` 使用 `CompletableFuture` 链串行，不占用工作线程等待。每个 `taskId` 的链长度受以下配置限制：
-
-```yaml
-app:
-  threadPool:
+    initSize: 0                # <=0 默认按 minIdleSize 起步
+    minIdleSize: 1
+    maxPoolSize: 1000          # 自定义池默认硬上限
+    keepAliveSeconds: 60
+    queueCapacity: 0           # <=0 自动计算有界容量
+    queueOfferTimeoutMillis: 100  # 默认 100ms 有界等待；0 = 立即拒绝；<0 钳位为 0
     serialQueueCapacity: 4096
     serialQueueHardLimit: 100000
+    # Adaptive V2/V3 参数
+    targetCpu: 70
+    growthFactor: 0.5
+    maxGrowthStep: 8
+    minWorkerCpuRatio: 0.01
+    activeSamplingMillis: 200
+    idleSamplingMillis: 3000
+    shrinkIdleSeconds: 60
+    resizeCooldownMillis: 200
+    managedBlocking: true
+    effectiveCpuCores: 0       # <=0 自动取 CPU 核数
+    globalMaxThreads: 0        # <=0 自动取 max(24, C * 24)
+    globalNormalMax: 0         # <=0 自动取 max(4, C * 4)
+    globalCompensationMax: 0   # <=0 自动取 max(4, C * 4)
+    netNormalMax: 0            # <=0 自动取 max(8, C * 8)
+    netCompensationMax: 0      # <=0 自动取 max(8, C * 8)
+    netQueueCapacity: 0        # <=0 自动取 max(1024, C * 256)
+    netControlReserve: 16
 ```
 
-超过容量会快速抛 `RejectedExecutionException`，避免单个热 key 积压大量 `CompletableFuture` 对象。`serialQueueHardLimit` 是最终保护上限，`serialQueueCapacity` 不会超过该值。
-
-单个 `SERIAL` 任务异常只影响自己的 `Future`，不会阻断后续同 `taskId` 任务；链尾完成后会清理 `taskSerialMap / taskSerialCountMap`。
-
-### 3.4 生命周期语义
-
-`Tasks.executor()` 是全局共享入口，`Tasks.shutdown()` / `Tasks.shutdownNow()` 以及 `Tasks.executor().shutdown()` / `shutdownNow()` 均为 no-op 包装语义，不承担释放底层共享线程池、timer 或 watchman 的职责。
-
-独立创建的 `new ThreadPool(...)` / `ThreadPool.fixed(...)` 自己管理生命周期：`shutdown()` 和 `shutdownNow()` 会先从 `CpuWatchman` 注销，再进入 JDK 线程池关闭流程；关闭后再次 `execute()` / `submit()` / `run()` / `runAsync()` 会抛 `RejectedExecutionException`，调用方不能依赖 warn + ignore 语义。
-
-全局入口和独立实例的生命周期必须区分：`Tasks.executor()` 只是共享线程池包装器，关闭方法不会释放共享资源；standalone `ThreadPool` 是资源拥有者，关闭后即进入拒绝新任务状态。
-
-`ThreadQueue` 的 `drainTo()` / `clear()` / `shutdownNow()` 路径会按实际移除数量释放 slot，并清理未执行任务的 `taskMap` 映射，避免 `counter` 与 `availableSlots` 不一致。
-
-### 3.5 批量任务处理 (WaitAll / WaitAny)
-```java
-List<Func<Integer>> tasks = Arrays.asList(
-    () -> { sleep(500); return 1; },
-    () -> { sleep(200); return 2; }
-);
-
-// 异步等待所有结束
-ThreadPool.MultiTaskFuture<Void, Integer> mf = pool.runAllAsync(tasks);
-mf.getFuture().join(); // 阻塞至全链路结束
-```
+1 vCPU / 768 MiB 基线默认预算：Global（`minIdle=1, normalMax=4, compMax=4, hardMax=8`）+ Net（`minIdle=1, normalMax=8, compMax=8, hardMax=16, queueCap=1024, controlReserve=16`），共享总预算上限 `24`；多核环境按 `effectiveCpuCores` 线性扩展。
 
 ---
 
-## 4. 全链路异步追踪 (Async Trace)
+## 6. 定时任务调度（WheelTimer V2/V3）
 
-RXlib 线程池不仅支持上下文传递，还深度集成了异步 Trace 功能，支持跨越 `Executor`、`WheelTimer` 的链路追踪。
-
-无 executor 参数的 `CompletableFuture.xxAsync()` 默认会由 RXlib 尝试 patch 到 `Tasks.executor()`，以继承并清理 traceId。该能力会修改 JDK 全局静态字段，如需禁用可配置 `app.threadPool.patchCompletableFutureAsyncPool=false`；新代码仍建议显式传入 `Tasks.executor()` 或使用 `ThreadPool.runAsync()`。
-
-Spring 管理的 `ThreadPoolTaskExecutor` 会自动套用 trace 任务装饰器；确需使用非 RXlib、非 Spring 管理的原生线程池时，可用 `ThreadPool.Task` 做一次轻量包装：
-
-```java
-ExecutorService executor = Executors.newFixedThreadPool(4);
-executor.execute((Runnable) ThreadPool.Task.adapt((Runnable) () -> doWork()));
-Future<String> future = executor.submit((Callable<String>) ThreadPool.Task.adapt((Callable<String>) () -> query()));
-```
-
-```java
-// 初始化 Trace 配置
-RxConfig.INSTANCE.getThreadPool().setTraceName("rx-traceId");
-ThreadPool.traceIdGenerator = () -> UUID.randomUUID().toString().replace("-", "");
-
-// 开启追踪
-ThreadPool.startTrace(null);
-pool.runAsync(() -> {
-    log.info("Step 1 (Main Process)");
-    pool.runAsync(() -> {
-        log.info("Step 2 (Self-contained callback)");
-    });
-});
-ThreadPool.endTrace();
-```
+`Tasks.timer()` 复用单一 `HashedWheelTimer` 实例，支持按任务路由目标执行器：
+- **通用定时**：`Tasks.setTimeout(...)` / `Tasks.schedulePeriod(...)` 路由至 `Tasks.pool()`（Global）。
+- **网络定时**：`Sockets.setTimeout(...)` / `Sockets.schedulePeriod(...)` 路由至 `Sockets.scheduler()`（Net）。
+- **高优控制定时（`Sockets.setPriorityTimeout` / `WheelTimer.setPriorityTimeout`）**：以 `RunFlag.PRIORITY` 派发至目标池控制保留通道，支持 `Consumer<Throwable> onFinalFailure` 兜底回调；NTP 超时、RPC `COMPUTE_ARGS` 超时、UDP 打洞状态机与 TCP 断线重连均已迁移至此路径，并在饱和耗尽时将内部 O(1) 清理与用户回调终结分离（直投有界离线终结器 `Tasks.dispatchFinalization`），彻底杜绝阻塞同步回调卡死时间轮线程或被 Global 满队列饿死。
+- **一次性任务瞬时饱和重试**：遇到目标池瞬时饱和拒绝（非 shutdown）时，执行有界指数退避重试（默认最多 4 次，25ms 起步、上限 200ms、总预算 600ms），耗尽后触发 `onFinalFailure` 并显式失败 Future；若目标池已关闭则立即失败。
+- **内部直接超时信号**：`WheelTimer.setDirectTimeout(...)` 保持包内私有（package-private），仅供核心框架内部严格 O(1) 非阻塞信号使用。
 
 ---
 
-## 5. 定时任务调度
+## 7. 监控指标
 
-### 5.1 增强型 ScheduledExecutorService
-相比 JDK 默认固定大小的线程模型，RXlib 的定时线程池支持**自适应 CoreSize 调整**。当定时任务中存在大量阻塞 IO 时，它能伸缩其线程规模，保证其他定时任务不会因前面的阻塞而延期执行。
-
-### 5.2 时间轮算法 (Netty WheelTimer)
-RXlib 对 Netty 的 `HashedWheelTimer` 进行了封装，核心点在于：**只做调度，不做执行**。
-- **调度效率**：时间轮算法在具有大量定时器时通过单线程调度极其高效。
-- **并发执行**：所有触发的任务都会立即异步移交给 `ThreadPool` 执行，避免了传统时间轮“一处任务阻塞，整体调度停滞”的顽疾。
-- **关闭语义**：`WheelTimer.shutdown()` 会拒绝新任务，并取消未执行 timeout task、带 taskId 的 holder task 以及 periodic task，同时停止底层 Netty `HashedWheelTimer`；`awaitTermination()` 在底层 timer 已停止且 holder、active timeout、periodic 集合清空后返回 true。更多 shutdown 语义及与外部 executor running task 的边界见 [WheelTimerShutdown.md](./WheelTimerShutdown.md)。
-
-```java
-Tasks.schedulePeriod(() -> log.info("Heartbeat..."), 1000);
-```
-
-周期任务靠 `TimeoutFlag.PERIOD` 继续，不是靠回调返回值。没有 `asyncContinue`。
-
----
-
-## 6. 监控指标
-
-`DiagnosticMetrics` 开启后，线程池会输出核心指标：
+`DiagnosticMetrics` 开启后，线程池与时间轮输出以下核心指标（按 `pool=<name>` 区分 `GLOBAL` / `NET` / 自定义池）：
 
 | 指标 | 含义 |
 | :--- | :--- |
-| `rx.thread_pool.core.count` | 当前 corePoolSize。 |
-| `rx.thread_pool.size.count` | 当前线程池线程数。 |
-| `rx.thread_pool.active.count` | 正在执行任务的线程数。 |
-| `rx.thread_pool.queue.count` | 当前队列长度。 |
-| `rx.thread_pool.queue.capacity` | 队列容量。 |
-| `rx.thread_pool.queue.remaining` | 队列剩余 slot。 |
-| `rx.thread_pool.completed.count` | 已完成任务数。 |
-| `rx.thread_pool.task.rejected.count` | 线程池拒绝任务数。 |
-| `rx.thread_pool.queue.offer.block.count` | 提交线程遇到满队列并等待的次数。 |
-| `rx.thread_pool.queue.offer.block.millis` | 提交线程累计等待耗时。 |
-| `rx.thread_pool.queue.offer.block.max.millis` | 单次最大等待耗时。 |
-| `rx.thread_pool.queue.offer.rejected.count` | 队列 offer 超时拒绝次数。 |
-| `rx.thread_pool.queue.offer.caller_runs.count` | caller-runs 溢出执行次数。 |
-| `rx.thread_pool.serial.chain.count` | 当前串行 taskId 链数量。 |
-| `rx.thread_pool.serial.rejected.count` | SERIAL 容量拒绝次数。 |
-| `rx.thread_pool.single.skip.count` | SINGLE 重复任务跳过次数。 |
-| `rx.thread_pool.config.invalid.count` | 线程池配置解析失败次数，当前用于 `queueOfferMode` 未知值。 |
-| `rx.thread_pool.cpu_load.invalid.count` | CPU load 采样为 NaN 或负数时跳过 resize 的次数。 |
-| `rx.thread_pool.resize.cooldown.skipped.count` | resize 因 cooldown 被跳过的次数。 |
-| `rx.wheel_timer.active.count` | 当前 active timeout task 数量。 |
-| `rx.wheel_timer.holder.count` | 当前带 taskId 的 holder 数量。 |
-| `rx.wheel_timer.periodic.count` | 当前 periodic task 数量。 |
-| `rx.wheel_timer.pending.count` | Netty 时间轮 pending timeout 数量。 |
+| `rx.thread_pool.core.count` / `size.count` / `largest.count` | 当前 corePoolSize（与 JDK maximumPoolSize 同步）、池大小、历史峰值 |
+| `rx.thread_pool.normal_target.count` / `compensation_target.count` | 常规目标线程数 / Managed Blocking 补偿目标线程数 |
+| `rx.thread_pool.live.count` / `starting.count` / `active.count` | 存活 / 启动中 / 执行中 Worker 数（受 `BudgetGroup.activePermits` 5 态硬预算约束） |
+| `rx.thread_pool.blocked.dependency.count` / `blocked.io.count` / `blocked.resource.count` | 受管阻塞计数（按依赖 / I/O / 资源分类） |
+| `rx.thread_pool.worker.cpu_ratio` / `queue.age.millis` | Worker CPU Time EWMA 占比 / 队首等待时长（自动跳过控制唤醒标记） |
+| `rx.thread_pool.queue.count` / `queue.control.count` / `queue.capacity` / `queue.remaining` | 总队列深度 / 控制保留通道深度 / 容量 / 剩余槽位 |
+| `rx.thread_pool.demand.growth.count` / `compensation.growth.count` / `shrink.count` | 需求扩容 / 依赖补偿扩容 / 空闲缩容累计次数 |
+| `rx.thread_pool.worker.start_fail.count` / `managed_block.count` | 线程启动失败（如 OOME / 许可回收重试失败）次数 / 受管阻塞进入次数 |
+| `rx.thread_pool.finalizer.dropped.count` | 有界离线终结器（`Tasks.dispatchFinalization`）满载丢弃计数（正常应为 `0`） |
+| `rx.thread_pool.task.rejected.count` / `queue.offer.*` / `serial.*` / `single.skip.count` | 拒绝、有界等待耗时、非阻塞/重入绕过、SERIAL 接力重试与容量统计、SINGLE 跳过统计 |
+| `rx.thread_pool.resize.count` / `cpu_load.invalid.count` | 扩缩容明细事件（带 `action`/`reason`/`before`/`after`）/ 无效 CPU 采样次数 |
+| `rx.wheel_timer.active.count` / `holder.count` / `periodic.count` / `pending.count` / `rejected.count` / `retry.count` | 时间轮活跃数、拒绝数与一次性任务饱和重试次数 |
 
-网络项目还必须同时关注 JVM 堆外内存和 Netty allocator 指标，尤其是 direct memory 使用量、连接数、吞吐、P99/P999 延迟、写队列水位与拒绝/降级次数。
-
-## 7. 技术特性总结
-
-- **基于 Netty `FastThreadLocal`**：显著优于 JDK 原生 `ThreadLocal` 的访问性能。
-- **自研 `IntWaterMark` 负载算法**：默认水位是 low 40、high 70。
-- **无锁化串行逻辑**：`SERIAL` 用 `CompletableFuture` 串起同一 `taskId`。对象池见 [ObjectPool.md](./ObjectPool.md)。`FastThreadLocal` 只在 `minIdleSize <= 0` 时保存 hint，借还仍走共享 idle 队列。
-- **背压一致性设计**：通过任务队列和借用超时反馈，天然支持流量整形。
+> **高性能网络运行必看指标**：除上述线程池指标外，生产环境必须同时监控 **JVM 堆外内存（Direct Memory）与 Netty `PooledByteBufAllocator` 指标**（`usedDirectMemory`、`usedHeapMemory`、线程栈 RSS、直接缓冲区池化碎片）、活跃连接数、吞吐量、P99/P999 延迟、EventLoop 调度延迟、有界离线终结器丢弃率以及 RPC 过载拒绝率。

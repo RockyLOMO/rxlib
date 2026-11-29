@@ -10,6 +10,7 @@ import org.rx.core.Disposable;
 import org.rx.core.Tasks;
 import org.rx.exception.InvalidException;
 import org.rx.net.Sockets;
+import org.slf4j.LoggerFactory;
 
 import java.net.SocketAddress;
 import java.util.concurrent.CancellationException;
@@ -22,6 +23,7 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
     protected volatile ChannelFuture connectingFuture;
     private volatile CompletableFuture<Void> connectPromise;
     private volatile long reconnectDelayMs;
+    private volatile Tasks.FinalizationPermit pendingReconnectPermit;
 
     public boolean isConnected() {
         Channel c = channel;
@@ -32,7 +34,35 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
         return connectPromise;
     }
 
+    private Tasks.FinalizationPermit replaceReconnectPermit() {
+        Tasks.FinalizationPermit prev = pendingReconnectPermit;
+        Tasks.FinalizationPermit next = Tasks.tryReserveFinalization();
+        pendingReconnectPermit = next;
+        if (prev != null) {
+            prev.release();
+        }
+        return next;
+    }
+
+    private void releaseReconnectPermit(Tasks.FinalizationPermit permit) {
+        if (permit != null) {
+            if (pendingReconnectPermit == permit) {
+                pendingReconnectPermit = null;
+            }
+            permit.release();
+        }
+    }
+
+    private void releaseAnyReconnectPermit() {
+        Tasks.FinalizationPermit prev = pendingReconnectPermit;
+        if (prev != null) {
+            pendingReconnectPermit = null;
+            prev.release();
+        }
+    }
+
     protected final void cancelPendingConnect(Throwable cause) {
+        releaseAnyReconnectPermit();
         CompletableFuture<Void> promise = connectPromise;
         if (promise == null || promise.isDone()) {
             return;
@@ -65,7 +95,7 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
                 if (!cancelled) {
                     return false;
                 }
-
+                releaseAnyReconnectPermit();
                 ChannelFuture f = connectingFuture;
                 if (f != null) {
                     f.cancel(mayInterruptIfRunning);
@@ -149,7 +179,29 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
         if (bootstrap == null) {
             return;
         }
-        Tasks.setTimeout(() -> doConnect(true), 1000, this, Constants.TIMER_SINGLE_FLAG);
+        final Tasks.FinalizationPermit permit = replaceReconnectPermit();
+        Sockets.setPriorityTimeout(() -> {
+            releaseReconnectPermit(permit);
+            doConnect(true);
+        }, 1000, this, Constants.TIMER_SINGLE_FLAG, err -> {
+            if (!Tasks.pool().getQueue().isEmpty() || !Tasks.tryExecute(() -> {
+                releaseReconnectPermit(permit);
+                doConnect(true);
+            })) {
+                if (pendingReconnectPermit == permit) {
+                    pendingReconnectPermit = null;
+                }
+                boolean handedOff = Tasks.dispatchCriticalFinalization(
+                        permit,
+                        null,
+                        () -> completeConnectFailure(err),
+                        "tcp-reconnect:" + this);
+                if (!handedOff) {
+                    LoggerFactory.getLogger(AbstractTcpReconnectClient.class)
+                            .error("Reconnect finalization exhausted for {}: {}", this, err.toString());
+                }
+            }
+        });
     }
 
     private void scheduleRetry(SocketAddress endpoint, Throwable cause) {
@@ -157,7 +209,32 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
         long delay = previous >= 5000 ? 5000 : Math.max(previous * 2, 100);
         reconnectDelayMs = delay;
         onReconnectRetry(endpoint, delay, cause);
-        Tasks.setTimeout(() -> doConnect(true), delay, this, Constants.TIMER_REPLACE_FLAG);
+        final Tasks.FinalizationPermit permit = replaceReconnectPermit();
+        Sockets.setPriorityTimeout(() -> {
+            releaseReconnectPermit(permit);
+            doConnect(true);
+        }, delay, this, Constants.TIMER_REPLACE_FLAG, err -> {
+            if (!Tasks.pool().getQueue().isEmpty() || !Tasks.tryExecute(() -> {
+                releaseReconnectPermit(permit);
+                doConnect(true);
+            })) {
+                if (pendingReconnectPermit == permit) {
+                    pendingReconnectPermit = null;
+                }
+                boolean handedOff = Tasks.dispatchCriticalFinalization(
+                        permit,
+                        null,
+                        () -> {
+                            onConnectFailure(endpoint, true, err);
+                            completeConnectFailure(err);
+                        },
+                        "tcp-retry:" + endpoint);
+                if (!handedOff) {
+                    LoggerFactory.getLogger(AbstractTcpReconnectClient.class)
+                            .error("Reconnect retry finalization exhausted for {}: {}", endpoint, err.toString());
+                }
+            }
+        });
     }
 
     private boolean canRetryConnect() {
@@ -170,6 +247,7 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
     }
 
     private void completeConnectSuccess() {
+        releaseAnyReconnectPermit();
         CompletableFuture<Void> promise = connectPromise;
         if (promise != null && !promise.isDone()) {
             promise.complete(null);
@@ -177,6 +255,7 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
     }
 
     private void completeConnectFailure(Throwable cause) {
+        releaseAnyReconnectPermit();
         CompletableFuture<Void> promise = connectPromise;
         if (promise != null && !promise.isDone()) {
             promise.completeExceptionally(cause);

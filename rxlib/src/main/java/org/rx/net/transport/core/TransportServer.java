@@ -93,7 +93,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
 
     @Override
     public ThreadPool asyncScheduler() {
-        return TransportClient.SCHEDULER;
+        return Sockets.scheduler();
     }
 
     public void setReceiveHandler(BiConsumer<TransportSession, ByteBuf> handler) {

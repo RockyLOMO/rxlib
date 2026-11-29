@@ -40,6 +40,8 @@ public final class RxConfig {
         String TRACE_SLOW_METHOD_ELAPSED_MICROS = "app.trace.slowMethodElapsedMicros";
         String TRACE_WATCH_THREAD_FLAGS = "app.trace.watchThreadFlags";
         String TRACE_SAMPLING_CPU_PERIOD = "app.trace.samplingCpuPeriod";
+        String TRACE_ASYNC_PROPAGATION = "app.trace.asyncPropagation";
+        String TRACE_FORK_JOIN_ASYNC_PROPAGATION = "app.trace.forkJoinAsyncPropagation";
         String THREAD_POOL_CPU_LOAD_WARNING = "app.threadPool.cpuLoadWarningThreshold";
         String THREAD_POOL_INIT_SIZE = "app.threadPool.initSize";
         String THREAD_POOL_KEEP_ALIVE_SECONDS = "app.threadPool.keepAliveSeconds";
@@ -47,7 +49,6 @@ public final class RxConfig {
         String THREAD_POOL_CPU_WATER_MARK_LOW = "app.threadPool.cpuWaterMark.low";
         String THREAD_POOL_CPU_WATER_MARK_HIGH = "app.threadPool.cpuWaterMark.high";
         String THREAD_POOL_WATCH_SYSTEM_CPU = "app.threadPool.watchSystemCpu";
-        String THREAD_POOL_REPLICAS = "app.threadPool.replicas";
         String THREAD_POOL_TRACE_NAME = "app.threadPool.traceName";
         String THREAD_POOL_SLOW_METHOD_SAMPLING_PERCENT = "app.threadPool.slowMethodSamplingPercent";
         String THREAD_POOL_MAX_TRACE_DEPTH = "app.threadPool.maxTraceDepth";
@@ -55,13 +56,26 @@ public final class RxConfig {
         String THREAD_POOL_SAMPLING_TIMES = "app.threadPool.samplingTimes";
         String THREAD_POOL_MIN_IDLE_SIZE = "app.threadPool.minIdleSize";
         String THREAD_POOL_MAX_POOL_SIZE = "app.threadPool.maxPoolSize";
-        String THREAD_POOL_RESIZE_STEP = "app.threadPool.resizeStep";
-        String THREAD_POOL_QUEUE_OFFER_MODE = "app.threadPool.queueOfferMode";
         String THREAD_POOL_QUEUE_OFFER_TIMEOUT_MILLIS = "app.threadPool.queueOfferTimeoutMillis";
         String THREAD_POOL_SERIAL_QUEUE_CAPACITY = "app.threadPool.serialQueueCapacity";
         String THREAD_POOL_SERIAL_QUEUE_HARD_LIMIT = "app.threadPool.serialQueueHardLimit";
-        String THREAD_POOL_PATCH_COMPLETABLE_FUTURE_ASYNC_POOL = "app.threadPool.patchCompletableFutureAsyncPool";
         String THREAD_POOL_RESIZE_COOLDOWN_MILLIS = "app.threadPool.resizeCooldownMillis";
+        String THREAD_POOL_TARGET_CPU = "app.threadPool.targetCpu";
+        String THREAD_POOL_GROWTH_FACTOR = "app.threadPool.growthFactor";
+        String THREAD_POOL_MAX_GROWTH_STEP = "app.threadPool.maxGrowthStep";
+        String THREAD_POOL_MIN_WORKER_CPU_RATIO = "app.threadPool.minWorkerCpuRatio";
+        String THREAD_POOL_ACTIVE_SAMPLING_MILLIS = "app.threadPool.activeSamplingMillis";
+        String THREAD_POOL_IDLE_SAMPLING_MILLIS = "app.threadPool.idleSamplingMillis";
+        String THREAD_POOL_SHRINK_IDLE_SECONDS = "app.threadPool.shrinkIdleSeconds";
+        String THREAD_POOL_MANAGED_BLOCKING = "app.threadPool.managedBlocking";
+        String THREAD_POOL_EFFECTIVE_CPU_CORES = "app.threadPool.effectiveCpuCores";
+        String THREAD_POOL_GLOBAL_MAX_THREADS = "app.threadPool.globalMaxThreads";
+        String THREAD_POOL_GLOBAL_NORMAL_MAX = "app.threadPool.globalNormalMax";
+        String THREAD_POOL_GLOBAL_COMPENSATION_MAX = "app.threadPool.globalCompensationMax";
+        String THREAD_POOL_NET_NORMAL_MAX = "app.threadPool.netNormalMax";
+        String THREAD_POOL_NET_COMPENSATION_MAX = "app.threadPool.netCompensationMax";
+        String THREAD_POOL_NET_QUEUE_CAPACITY = "app.threadPool.netQueueCapacity";
+        String THREAD_POOL_NET_CONTROL_RESERVE = "app.threadPool.netControlReserve";
 
         String PHYSICAL_MEMORY_USAGE_WARNING = "app.cache.physicalMemoryUsageWarningThreshold";
         String CACHE_PROVIDER = "app.cache.provider";
@@ -218,6 +232,8 @@ public final class RxConfig {
         //1 Lock, 2 UserTime
         int watchThreadFlags;
         long samplingCpuPeriod;
+        boolean asyncPropagation = true;
+        boolean forkJoinAsyncPropagation;
     }
 
     @Getter
@@ -225,28 +241,50 @@ public final class RxConfig {
     @ToString
     public static class ThreadPoolConfig {
         int initSize;
-        int keepAliveSeconds;
+        int keepAliveSeconds = 60;
         int queueCapacity;
-        IntWaterMark cpuWaterMark = new IntWaterMark();
+        IntWaterMark cpuWaterMark = new IntWaterMark(40, 70);
         boolean watchSystemCpu;
-        int replicas;
         String traceName;
-        int maxTraceDepth;
+        int maxTraceDepth = 5;
         int slowMethodSamplingPercent;
         final List<String> slowMethodAutoSampleTime = newConcurrentList(true);
 
-        int cpuLoadWarningThreshold;
-        long samplingPeriod;
-        int samplingTimes;
-        int minIdleSize;
-        int maxPoolSize;
-        int resizeStep;
-        ThreadPoolQueueOfferMode queueOfferMode = ThreadPoolQueueOfferMode.BLOCK;
-        long queueOfferTimeoutMillis;
+        int cpuLoadWarningThreshold = 80;
+        long samplingPeriod = 3000L;
+        int samplingTimes = 2;
+        int minIdleSize = 1;
+        int maxPoolSize = 1000;
+        long queueOfferTimeoutMillis = 100L;
         int serialQueueCapacity = 4096;
         int serialQueueHardLimit = 100000;
-        boolean patchCompletableFutureAsyncPool;
-        long resizeCooldownMillis = 1000L;
+        long resizeCooldownMillis = 200L;
+
+        int targetCpu = 70;
+        double growthFactor = 0.5D;
+        int maxGrowthStep = 8;
+        double minWorkerCpuRatio = 0.01D;
+        long activeSamplingMillis = 200L;
+        long idleSamplingMillis = 3000L;
+        int shrinkIdleSeconds = 60;
+        boolean managedBlocking = true;
+        int effectiveCpuCores;
+        int globalMaxThreads;
+        int globalNormalMax;
+        int globalCompensationMax;
+        int netNormalMax;
+        int netCompensationMax;
+        int netQueueCapacity;
+        int netControlReserve = 16;
+
+        public int resolveEffectiveCpuCores() {
+            return effectiveCpuCores > 0 ? effectiveCpuCores : Math.max(1, Constants.CPU_THREADS);
+        }
+
+        public int resolveGlobalMaxThreads() {
+            int cores = resolveEffectiveCpuCores();
+            return globalMaxThreads > 0 ? Math.max(2, globalMaxThreads) : Math.max(24, cores * 24);
+        }
     }
 
     @Getter
@@ -666,12 +704,7 @@ public final class RxConfig {
 
     public void refreshFrom(Map<String, Object> props, byte flags) {
         Linq.from(Reflects.getFieldMap(ConfigNames.class).values()).select(p -> p.get(null)).join(props.entrySet(), (p, x) -> eq(p, x.getKey()), (p, x) -> {
-            if (ConfigNames.THREAD_POOL_QUEUE_OFFER_MODE.equals(x.getKey())) {
-                Object value = x.getValue();
-                threadPool.queueOfferMode = ThreadPoolQueueOfferMode.parse(value == null ? null : value.toString(), threadPool.queueOfferMode);
-            } else {
-                Reflects.writeFieldByPath(this, ConfigNames.getWithoutPrefix(x.getKey()), x.getValue(), flags);
-            }
+            Reflects.writeFieldByPath(this, ConfigNames.getWithoutPrefix(x.getKey()), x.getValue(), flags);
             return null;
         });
 
@@ -687,18 +720,41 @@ public final class RxConfig {
     }
 
     void afterSet() {
-        threadPool.replicas = Math.max(1, threadPool.replicas);
+        threadPool.keepAliveSeconds = Math.max(1, threadPool.keepAliveSeconds);
         threadPool.minIdleSize = Math.max(1, threadPool.minIdleSize);
         threadPool.maxPoolSize = Math.max(threadPool.minIdleSize, threadPool.maxPoolSize);
-        threadPool.resizeStep = Math.max(1, threadPool.resizeStep);
         threadPool.maxTraceDepth = Math.max(1, threadPool.maxTraceDepth);
-        if (threadPool.queueOfferMode == null) {
-            threadPool.queueOfferMode = ThreadPoolQueueOfferMode.BLOCK;
+        if (threadPool.queueOfferTimeoutMillis < 0L) {
+            log.warn("Invalid app.threadPool.queueOfferTimeoutMillis {}, clamp to 0", threadPool.queueOfferTimeoutMillis);
+            threadPool.queueOfferTimeoutMillis = 0L;
         }
-        threadPool.queueOfferTimeoutMillis = Math.max(0L, threadPool.queueOfferTimeoutMillis);
         threadPool.serialQueueHardLimit = Math.max(1, threadPool.serialQueueHardLimit);
         threadPool.serialQueueCapacity = Math.max(1, Math.min(threadPool.serialQueueCapacity, threadPool.serialQueueHardLimit));
         threadPool.resizeCooldownMillis = Math.max(0L, threadPool.resizeCooldownMillis);
+        threadPool.targetCpu = Math.max(10, Math.min(99, threadPool.targetCpu));
+        if (Double.isNaN(threadPool.growthFactor) || threadPool.growthFactor <= 0D) {
+            threadPool.growthFactor = 0.5D;
+        } else if (threadPool.growthFactor > 4D) {
+            threadPool.growthFactor = 4D;
+        }
+        threadPool.maxGrowthStep = Math.max(1, threadPool.maxGrowthStep);
+        if (Double.isNaN(threadPool.minWorkerCpuRatio) || threadPool.minWorkerCpuRatio <= 0D) {
+            threadPool.minWorkerCpuRatio = 0.01D;
+        } else if (threadPool.minWorkerCpuRatio > 1D) {
+            threadPool.minWorkerCpuRatio = 1D;
+        }
+        threadPool.activeSamplingMillis = Math.max(20L, threadPool.activeSamplingMillis);
+        threadPool.idleSamplingMillis = Math.max(threadPool.activeSamplingMillis,
+                threadPool.idleSamplingMillis > 0L ? threadPool.idleSamplingMillis : Math.max(1000L, threadPool.samplingPeriod));
+        threadPool.shrinkIdleSeconds = Math.max(1, threadPool.shrinkIdleSeconds);
+        threadPool.effectiveCpuCores = Math.max(0, threadPool.effectiveCpuCores);
+        threadPool.globalMaxThreads = Math.max(0, threadPool.globalMaxThreads);
+        threadPool.globalNormalMax = Math.max(0, threadPool.globalNormalMax);
+        threadPool.globalCompensationMax = Math.max(0, threadPool.globalCompensationMax);
+        threadPool.netNormalMax = Math.max(0, threadPool.netNormalMax);
+        threadPool.netCompensationMax = Math.max(0, threadPool.netCompensationMax);
+        threadPool.netQueueCapacity = Math.max(0, threadPool.netQueueCapacity);
+        threadPool.netControlReserve = Math.max(0, threadPool.netControlReserve);
         if (net.poolMaxSize <= 0) {
             net.poolMaxSize = Math.max(10, Constants.CPU_THREADS * 2);
         }
@@ -750,13 +806,14 @@ public final class RxConfig {
         trace.slowMethodElapsedMicros = SystemPropertyUtil.getLong(ConfigNames.TRACE_SLOW_METHOD_ELAPSED_MICROS, trace.slowMethodElapsedMicros);
         trace.watchThreadFlags = SystemPropertyUtil.getInt(ConfigNames.TRACE_WATCH_THREAD_FLAGS, trace.watchThreadFlags);
         trace.samplingCpuPeriod = SystemPropertyUtil.getLong(ConfigNames.TRACE_SAMPLING_CPU_PERIOD, trace.samplingCpuPeriod);
+        trace.asyncPropagation = SystemPropertyUtil.getBoolean(ConfigNames.TRACE_ASYNC_PROPAGATION, trace.asyncPropagation);
+        trace.forkJoinAsyncPropagation = SystemPropertyUtil.getBoolean(ConfigNames.TRACE_FORK_JOIN_ASYNC_PROPAGATION, trace.forkJoinAsyncPropagation);
         threadPool.initSize = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_INIT_SIZE, threadPool.initSize);
         threadPool.keepAliveSeconds = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_KEEP_ALIVE_SECONDS, threadPool.keepAliveSeconds);
         threadPool.queueCapacity = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_QUEUE_CAPACITY, threadPool.queueCapacity);
         threadPool.cpuWaterMark.setLow(SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_CPU_WATER_MARK_LOW, threadPool.cpuWaterMark.getLow()));
         threadPool.cpuWaterMark.setHigh(SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_CPU_WATER_MARK_HIGH, threadPool.cpuWaterMark.getHigh()));
         threadPool.watchSystemCpu = SystemPropertyUtil.getBoolean(ConfigNames.THREAD_POOL_WATCH_SYSTEM_CPU, threadPool.watchSystemCpu);
-        threadPool.replicas = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_REPLICAS, threadPool.replicas);
         threadPool.traceName = SystemPropertyUtil.get(ConfigNames.THREAD_POOL_TRACE_NAME, threadPool.traceName);
         threadPool.maxTraceDepth = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_MAX_TRACE_DEPTH, threadPool.maxTraceDepth);
         threadPool.slowMethodSamplingPercent = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_SLOW_METHOD_SAMPLING_PERCENT, threadPool.slowMethodSamplingPercent);
@@ -765,19 +822,30 @@ public final class RxConfig {
         threadPool.samplingTimes = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_SAMPLING_TIMES, threadPool.samplingTimes);
         threadPool.minIdleSize = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_MIN_IDLE_SIZE, threadPool.minIdleSize);
         threadPool.maxPoolSize = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_MAX_POOL_SIZE, threadPool.maxPoolSize);
-        threadPool.resizeStep = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_RESIZE_STEP, threadPool.resizeStep);
-        threadPool.queueOfferMode = ThreadPoolQueueOfferMode.parse(
-                SystemPropertyUtil.get(ConfigNames.THREAD_POOL_QUEUE_OFFER_MODE), threadPool.queueOfferMode);
         threadPool.queueOfferTimeoutMillis = SystemPropertyUtil.getLong(
                 ConfigNames.THREAD_POOL_QUEUE_OFFER_TIMEOUT_MILLIS, threadPool.queueOfferTimeoutMillis);
         threadPool.serialQueueCapacity = SystemPropertyUtil.getInt(
                 ConfigNames.THREAD_POOL_SERIAL_QUEUE_CAPACITY, threadPool.serialQueueCapacity);
         threadPool.serialQueueHardLimit = SystemPropertyUtil.getInt(
                 ConfigNames.THREAD_POOL_SERIAL_QUEUE_HARD_LIMIT, threadPool.serialQueueHardLimit);
-        threadPool.patchCompletableFutureAsyncPool = SystemPropertyUtil.getBoolean(
-                ConfigNames.THREAD_POOL_PATCH_COMPLETABLE_FUTURE_ASYNC_POOL, threadPool.patchCompletableFutureAsyncPool);
         threadPool.resizeCooldownMillis = SystemPropertyUtil.getLong(
                 ConfigNames.THREAD_POOL_RESIZE_COOLDOWN_MILLIS, threadPool.resizeCooldownMillis);
+        threadPool.targetCpu = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_TARGET_CPU, threadPool.targetCpu);
+        threadPool.growthFactor = getDouble(ConfigNames.THREAD_POOL_GROWTH_FACTOR, threadPool.growthFactor);
+        threadPool.maxGrowthStep = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_MAX_GROWTH_STEP, threadPool.maxGrowthStep);
+        threadPool.minWorkerCpuRatio = getDouble(ConfigNames.THREAD_POOL_MIN_WORKER_CPU_RATIO, threadPool.minWorkerCpuRatio);
+        threadPool.activeSamplingMillis = SystemPropertyUtil.getLong(ConfigNames.THREAD_POOL_ACTIVE_SAMPLING_MILLIS, threadPool.activeSamplingMillis);
+        threadPool.idleSamplingMillis = SystemPropertyUtil.getLong(ConfigNames.THREAD_POOL_IDLE_SAMPLING_MILLIS, threadPool.idleSamplingMillis);
+        threadPool.shrinkIdleSeconds = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_SHRINK_IDLE_SECONDS, threadPool.shrinkIdleSeconds);
+        threadPool.managedBlocking = SystemPropertyUtil.getBoolean(ConfigNames.THREAD_POOL_MANAGED_BLOCKING, threadPool.managedBlocking);
+        threadPool.effectiveCpuCores = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_EFFECTIVE_CPU_CORES, threadPool.effectiveCpuCores);
+        threadPool.globalMaxThreads = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_GLOBAL_MAX_THREADS, threadPool.globalMaxThreads);
+        threadPool.globalNormalMax = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_GLOBAL_NORMAL_MAX, threadPool.globalNormalMax);
+        threadPool.globalCompensationMax = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_GLOBAL_COMPENSATION_MAX, threadPool.globalCompensationMax);
+        threadPool.netNormalMax = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_NET_NORMAL_MAX, threadPool.netNormalMax);
+        threadPool.netCompensationMax = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_NET_COMPENSATION_MAX, threadPool.netCompensationMax);
+        threadPool.netQueueCapacity = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_NET_QUEUE_CAPACITY, threadPool.netQueueCapacity);
+        threadPool.netControlReserve = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_NET_CONTROL_RESERVE, threadPool.netControlReserve);
 
         cache.physicalMemoryUsageWarningThreshold = SystemPropertyUtil.getInt(ConfigNames.PHYSICAL_MEMORY_USAGE_WARNING, cache.physicalMemoryUsageWarningThreshold);
         String v = SystemPropertyUtil.get(ConfigNames.CACHE_PROVIDER);

@@ -2,25 +2,25 @@ package org.rx.core;
 
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Method;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 public class TasksCompatibilityTest {
     @Test
-    void completableFutureAsyncPoolPatchDisabledByDefault() throws Exception {
-        RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
-            conf.setPatchCompletableFutureAsyncPool(false);
-            Method method = Tasks.class.getDeclaredMethod("initCompletableFutureAsyncPool");
-            method.setAccessible(true);
-            Boolean patched = (Boolean) method.invoke(null);
-            assertFalse(patched);
-        }
+    void globalExecutorIsNonOwningAndSupportsExplicitCompletableFuture() throws Exception {
+        Tasks.executor().shutdown();
+        Tasks.executor().shutdownNow();
+        assertFalse(Tasks.pool().isShutdown());
 
-        CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+        String result = CompletableFuture.supplyAsync(() -> "explicit-exec", Tasks.executor())
+                .get(3, TimeUnit.SECONDS);
+        assertEquals("explicit-exec", result);
+
+        CompletableFuture<Void> defaultPoolFuture = CompletableFuture.runAsync(() -> {
         });
-        future.join();
+        defaultPoolFuture.get(3, TimeUnit.SECONDS);
     }
 }

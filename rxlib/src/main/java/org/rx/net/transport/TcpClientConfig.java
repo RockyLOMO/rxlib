@@ -21,5 +21,4 @@ public class TcpClientConfig extends SocketConfig {
     private volatile boolean enableReconnect;
     private int waitConnectMillis = 4000;
     private int heartbeatTimeout = 60;
-    private TcpChannelCodec codec;
 }

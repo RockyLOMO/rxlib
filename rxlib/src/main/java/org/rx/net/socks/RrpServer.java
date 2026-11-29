@@ -797,8 +797,8 @@ public class RrpServer extends Disposable {
         final String trimmedNodeId = nodeId.trim();
         final Set<String> immutableServices = Collections.unmodifiableSet(services);
 
-        // Run PBKDF2 + H2 authentication strictly off-EventLoop.
-        Tasks.run(() -> {
+        // Run PBKDF2 + H2 authentication strictly off-EventLoop on the Net pool.
+        if (!Sockets.scheduler().tryExecute(() -> {
             NodeRegistry.OnlineNode onlineNode;
             try {
                 onlineNode = nodeRegistry.authenticateAndAttachSession(trimmedNodeId, secret, SUBSYSTEM_RRP_RELAY, rpClient, null);
@@ -826,7 +826,10 @@ public class RrpServer extends Disposable {
             sendRawAuthAck(rpClient, RAW_STATUS_OK, "");
             log.info("RrpServer RAW node authenticated nodeId={} tenant={} services={}",
                     onlineNode.getNodeId(), onlineNode.getTenant(), immutableServices.size());
-        });
+        })) {
+            log.warn("RrpServer RAW auth rejected due to scheduler overload nodeId={}", trimmedNodeId);
+            sendRawAuthAck(rpClient, RAW_STATUS_REJECTED, "server overloaded");
+        }
     }
 
     private void handleRawOpen(RpClient initiator, ByteBuf buf) {

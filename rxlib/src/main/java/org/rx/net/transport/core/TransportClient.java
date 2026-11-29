@@ -59,8 +59,6 @@ import static org.rx.core.Extends.quietly;
  */
 @Slf4j
 public final class TransportClient extends AbstractTcpReconnectClient implements EventPublisher<TransportClient> {
-    static final ThreadPool SCHEDULER = Sockets.newRpcScheduler();
-
     public final Delegate<TransportClient, EventArgs> onConnected = Delegate.create();
     public final Delegate<TransportClient, EventArgs> onDisconnected = Delegate.create();
     public final Delegate<TransportClient, NEventArgs<InetSocketAddress>> onReconnecting = Delegate.create();
@@ -76,6 +74,8 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     private volatile DefaultTransportSession session;
     private volatile CompletableFuture<TransportSession> handshakePromise;
     private volatile InetSocketAddress connectingEp;
+    private volatile boolean currentAttemptReconnect;
+    private volatile boolean hasEstablishedSession;
     private volatile SocketAddress localCarrierTarget;
     private volatile BiConsumer<TransportSession, ByteBuf> receiveHandler;
 
@@ -89,7 +89,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
 
     @Override
     public ThreadPool asyncScheduler() {
-        return SCHEDULER;
+        return Sockets.scheduler();
     }
 
     public void setReceiveHandler(BiConsumer<TransportSession, ByteBuf> handler) {
@@ -121,12 +121,22 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     }
 
     public void connect(@NonNull InetSocketAddress remoteEp) throws TimeoutException {
-        awaitReady(connectAsync(remoteEp), remoteEp);
+        awaitReady(connectAsync(remoteEp), remoteEp, Math.max(500L, config.getTcpClientConfig().getConnectTimeoutMillis()));
+    }
+
+    public void connect(@NonNull InetSocketAddress remoteEp, long timeoutMillis) throws TimeoutException {
+        long bounded = Math.max(1L, timeoutMillis);
+        awaitReady(connectAsync(remoteEp), remoteEp, bounded);
     }
 
     /** Connects over an in-process Netty {@link LocalAddress} virtual carrier (e.g. RRP RAW Relay stream). */
     public void connectLocal(@NonNull LocalAddress localAddress) throws TimeoutException {
-        awaitReady(connectLocalAsync(localAddress), localAddress);
+        awaitReady(connectLocalAsync(localAddress), localAddress, Math.max(500L, config.getTcpClientConfig().getConnectTimeoutMillis()));
+    }
+
+    public void connectLocal(@NonNull LocalAddress localAddress, long timeoutMillis) throws TimeoutException {
+        long bounded = Math.max(1L, timeoutMillis);
+        awaitReady(connectLocalAsync(localAddress), localAddress, bounded);
     }
 
     public Future<Void> connectLocalAsync(@NonNull LocalAddress localAddress) {
@@ -141,9 +151,11 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         return chainHandshakeReady(tcpFuture, remoteEp);
     }
 
-    private void awaitReady(Future<Void> future, SocketAddress target) throws TimeoutException {
+    private void awaitReady(Future<Void> future, SocketAddress target, long timeoutMillis) throws TimeoutException {
+        int blockToken = future.isDone() ? 0
+                : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, asyncScheduler());
         try {
-            future.get(Math.max(500, config.getTcpClientConfig().getConnectTimeoutMillis()), TimeUnit.MILLISECONDS);
+            future.get(Math.max(1L, timeoutMillis), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw InvalidException.sneaky(e);
@@ -159,6 +171,8 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             TimeoutException ex = new TimeoutException(MessageFormatter.format("{} connect {} cancelled", this, target).getMessage());
             ex.initCause(e);
             throw ex;
+        } finally {
+            ThreadPool.afterManagedBlock(blockToken);
         }
     }
 
@@ -314,6 +328,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
 
     @Override
     protected SocketAddress resolveConnectEndpoint(boolean reconnect) {
+        currentAttemptReconnect = reconnect;
         if (localCarrierTarget != null) {
             return localCarrierTarget;
         }
@@ -529,7 +544,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                 p.addLast("coreZipEncoder", ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, negotiatedCompLevel));
             }
 
-            boolean wasReconnect = session != null || connectingEp != null;
+            boolean wasReconnect = currentAttemptReconnect || hasEstablishedSession;
+            hasEstablishedSession = true;
+            currentAttemptReconnect = false;
             DefaultTransportSession created = new DefaultTransportSession(ack.sessionId, localPeerId,
                     ack.peerId, ch, config.getMaxFrameBytes(), adaptive || deferredAdaptive, adaptiveHandler,
                     adaptiveKey, useAead, useCompress, egressCodec);

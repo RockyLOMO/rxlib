@@ -248,7 +248,12 @@ public final class Socks5WarmupHandler extends ChannelDuplexHandler {
         ctx.pipeline().replace(decoderName, decoderName, new Socks5CommandResponseDecoder());
         state = State.READY;
         readyAtMillis = System.currentTimeMillis();
-        readyFuture.complete(ctx.channel());
+        if (!readyFuture.complete(ctx.channel())) {
+            // Cancelled or failed concurrently before handshake completed; close channel immediately to prevent leak.
+            if (ctx.channel().isOpen()) {
+                ctx.channel().close();
+            }
+        }
     }
 
     private void handleCommand(ChannelHandlerContext ctx, Socks5CommandResponse res) throws Exception {

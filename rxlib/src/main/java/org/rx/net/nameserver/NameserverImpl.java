@@ -185,7 +185,7 @@ public class NameserverImpl implements Nameserver {
             if (!flushing.compareAndSet(false, true)) {
                 return;
             }
-            Tasks.run(this::drainLoop);
+            Sockets.scheduler().run(this::drainLoop);
         }
 
         private void scheduleRetry(long delayMillis) {
@@ -199,7 +199,7 @@ public class NameserverImpl implements Nameserver {
                 if (retryTask != null && !retryTask.isDone()) {
                     return;
                 }
-                retryTask = Tasks.setTimeout(() -> {
+                retryTask = Sockets.setTimeout(() -> {
                     synchronized (queueLock) {
                         retryTask = null;
                     }
@@ -477,10 +477,10 @@ public class NameserverImpl implements Nameserver {
 
         long fullSyncPeriodMillis = config.getReplicaFullSyncPeriodMillis();
         if (fullSyncPeriodMillis > 0) {
-            replicaFullSyncTask = Tasks.schedulePeriod(this::syncFullSnapshot, fullSyncPeriodMillis);
+            replicaFullSyncTask = Sockets.schedulePeriod(this::syncFullSnapshot, fullSyncPeriodMillis);
         }
         if (config.getReplicaSourceLeaseMillis() > 0L && config.getReplicaLeaseSweepPeriodMillis() > 0L) {
-            replicaLeaseSweepTask = Tasks.schedulePeriod(this::sweepExpiredRemotePartitions, config.getReplicaLeaseSweepPeriodMillis());
+            replicaLeaseSweepTask = Sockets.schedulePeriod(this::sweepExpiredRemotePartitions, config.getReplicaLeaseSweepPeriodMillis());
         }
         registerHttpPage();
     }

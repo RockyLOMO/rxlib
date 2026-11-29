@@ -119,7 +119,9 @@ public class WheelTimerTraceIdTest {
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setTraceName("rx-traceId");
             conf.setMaxTraceDepth(5);
-            ThreadPool.traceIdGenerator = () -> "timer-auto-" + autoTraceSeq.incrementAndGet();
+            ThreadPool.traceIdGenerator = () -> Thread.currentThread().getName().contains("WT-TRACE-AUTO")
+                    ? "timer-auto-" + autoTraceSeq.incrementAndGet()
+                    : "bg-" + UUID.randomUUID();
             pool = ThreadPool.fixed("WT-TRACE-AUTO", 1, 8);
             timer = new WheelTimer(pool);
 

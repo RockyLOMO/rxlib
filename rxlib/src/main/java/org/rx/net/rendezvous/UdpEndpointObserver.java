@@ -454,7 +454,7 @@ public final class UdpEndpointObserver {
             };
 
             sendOne.run();
-            pending.retryTask = org.rx.core.Tasks.schedulePeriod(() -> {
+            pending.retryTask = org.rx.net.Sockets.schedulePeriod(() -> {
                 if (pending.future.isDone()) {
                     pending.cancelRetry();
                     return;

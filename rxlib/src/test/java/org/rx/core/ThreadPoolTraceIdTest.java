@@ -97,7 +97,7 @@ public class ThreadPoolTraceIdTest {
     }
 
     @Test
-    void callerRunsTraceUsesCapturedTraceAndRestoresCallerTrace() throws Exception {
+    void rejectHandlerTraceUsesCapturedTraceAndRestoresCallerTrace() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         CountDownLatch blocking = new CountDownLatch(1);
         AtomicReference<String> traceInTask = new AtomicReference<>();
@@ -106,9 +106,12 @@ public class ThreadPoolTraceIdTest {
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setTraceName(null);
             conf.setMaxTraceDepth(5);
-            conf.setQueueOfferMode(ThreadPoolQueueOfferMode.CALLER_RUNS);
             conf.setQueueOfferTimeoutMillis(0);
-            pool = ThreadPool.fixed("TRACE-CALLER-RUNS", 1, 1);
+            pool = ThreadPool.fixed("TRACE-REJECT-HANDLER", 1, 1);
+            pool.setRejectHandler((p, r) -> {
+                r.run();
+                return true;
+            });
 
             CompletableFuture<Void> running = pool.runAsync(() -> {
                 blocking.await(5, TimeUnit.SECONDS);
@@ -163,12 +166,12 @@ public class ThreadPoolTraceIdTest {
         String traceId = "main-trace-" + UUID.randomUUID();
         AtomicReference<String> threadTrace = new AtomicReference<>();
         AtomicReference<String> poolTrace = new AtomicReference<>();
-        
+
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setTraceName("rx-traceId");
             conf.setMaxTraceDepth(5);
             pool = ThreadPool.fixed("TRACE-INHERIT", 1, 8);
-            
+
             ThreadPool.startTrace(traceId);
             try {
                 // 1. 原生 Thread 应该继承 traceId (用户期望的原生继承行为)
@@ -177,12 +180,12 @@ public class ThreadPoolTraceIdTest {
                 });
                 t.start();
                 t.join();
-                
+
                 // 2. ThreadPool 正常继承 traceId，但是它的 worker 线程启动时应该是干净的
                 pool.runAsync(() -> {
                     poolTrace.set(ThreadPool.traceId());
                 }).get(5, TimeUnit.SECONDS);
-                
+
                 assertEquals(traceId, threadTrace.get(), "Native Thread MUST inherit traceId");
                 assertEquals(traceId, poolTrace.get(), "ThreadPool MUST inherit traceId from task");
             } finally {

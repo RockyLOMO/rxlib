@@ -115,6 +115,11 @@ public interface Nameserver extends EventPublisher<Nameserver>, AutoCloseable {
         throw new UnsupportedOperationException("Replication is not supported");
     }
 
+    @Override
+    default org.rx.core.ThreadPool asyncScheduler() {
+        return org.rx.net.Sockets.scheduler();
+    }
+
     default void close() {
     }
 }
