@@ -189,6 +189,6 @@ class SocksUdpUpstreamPortHoppingTest {
     private static SocksUdpUpstream.SessionHolder holder(InetSocketAddress relayAddr, boolean closed) {
         Socks5Client.Socks5UdpSession session = mock(Socks5Client.Socks5UdpSession.class);
         when(session.isClosed()).thenReturn(closed);
-        return new SocksUdpUpstream.SessionHolder(null, session, null, null, relayAddr, false);
+        return new SocksUdpUpstream.SessionHolder(null, session, null, null, null, relayAddr, false);
     }
 }

@@ -81,7 +81,7 @@ public class CpuWatchman {
                     return false;
                 }
                 if (this == SHARED_BUDGET && cap >= 2 && requester != null && requester.controlReserve() > 0 && cur >= cap - 1) {
-                    if (hasZeroPermitGlobalMember()) {
+                    if (reservesSlotForGlobal()) {
                         return false;
                     }
                 }
@@ -93,9 +93,20 @@ public class CpuWatchman {
 
         void releasePermit() {
             activePermits.updateAndGet(v -> Math.max(0, v - 1));
+            for (ThreadPool member : members) {
+                if (member != null && !member.isShutdown() && member.runnableQueuedCount() > 0) {
+                    CpuWatchman.INSTANCE.signal(member);
+                }
+            }
         }
 
-        private boolean hasZeroPermitGlobalMember() {
+        boolean reservesSlotForGlobal() {
+            if (this != SHARED_BUDGET) {
+                return false;
+            }
+            if (!Tasks.isGlobalPoolInitialized()) {
+                return true;
+            }
             for (ThreadPool p : members) {
                 if (p != null && !p.isShutdown() && p.controlReserve() == 0 && p.workerPermitCount() == 0) {
                     return true;
@@ -687,7 +698,7 @@ public class CpuWatchman {
                         ? Math.max(0, group.effectiveMaxThreads() - group.totalFootprint() - blockGrowth)
                         : Integer.MAX_VALUE;
                 // Keep at least 1 slot for Global when Net tries to consume the very last shared slot.
-                if (group == SHARED_BUDGET && pool.controlReserve() > 0 && globalRemaining == 1 && group.hasZeroPermitGlobalMember()) {
+                if (group == SHARED_BUDGET && pool.controlReserve() > 0 && globalRemaining == 1 && group.reservesSlotForGlobal()) {
                     globalRemaining = 0;
                 }
                 int capacityCap = Math.min(normalRemaining, Math.min(poolHardRemaining, globalRemaining));

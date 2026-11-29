@@ -7,6 +7,8 @@ app:
     slowMethodElapsedMicros: 1000000
     watchThreadFlags: 1
     samplingCpuPeriod: 30000
+    asyncPropagation: true
+    forkJoinAsyncPropagation: false
   threadPool:
     initSize: 0
     keepAliveSeconds: 60

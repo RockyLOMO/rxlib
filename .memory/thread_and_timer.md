@@ -1321,3 +1321,56 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 </details>
 
 ---
+
+<details>
+<summary><b>[2026-11-29] ThreadPool / WheelTimer V3 Review 修复、5 项便利 API 恢复与 JDK 8 AsyncTrace（R4-TP-01 ~ R4-TP-06）</b></summary>
+
+> **设计文档**: `docs/threadpool-objectpool-v3-asynctrace-plan.md`
+> **落盘日期**: 2026-11-29
+> **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504），基于 `eaa1003b` / `bdb09105`
+
+### 核心架构演进
+
+1. **R4-TP-01 / R4-TP-02（有界离线终结器与双池饱和终结保障）**：
+   - `Tasks` 新增严格有界内部离线终结器 `CompletionFinalizerHolder`（`Tasks.dispatchFinalization`，`0..2` 懒加载守护线程、30s 空闲回收、`1024` 有界队列、`rx.thread_pool.finalizer.dropped.count` + 5s 限频告警，非通用业务池）。
+   - `ThreadPool` `SerialChain` 跟踪 `retryingRunnable`/`retryTimeout` + `tickClaimed` 原子防重入；取消/关闭/重试耗尽一律离线推进与终结，`advanceSerialChain` 对关闭/拒绝后继采用 `completeSerialFailureOffThread`，`SerialRunnable.failAndAdvance` 先推进后继再触发当前节点用户回调，彻底杜绝时间轮阻塞与单节点阻塞回调拖死整条串行链。
+   - `NtpClient`、`PeerUdpPuncher`（deadline/settle + linger cleanup）、`Remoting`（`COMPUTE_ARGS` timeout）与 `AbstractTcpReconnectClient` 在 `onFinalFailure` 中将 O(1) 内部状态清理保留在时间轮，将用户回调/Future 终结直投 `Tasks.dispatchFinalization`（避免塞入拥堵的 Global 业务队尾饥饿）。
+2. **R4-TP-03 / R4-TP-04 / R4-TP-05 / R4-TP-06（5 态原子许可、普通 Future 终结、RejectHandler 归属与扩容回滚）**：
+   - `PoolWorkerThread` 改用 5 态原子状态机（`ALLOCATED / STARTING / STARTED / EXITED / RECLAIMED`），`PoolThreadFactory.newThread` 异常回滚、`reclaimUnstartedWorkers` 与 `onWorkerStarting` 原子协调（已回收线程启动必须重新获取有效许可）；显式禁用继承的 `setCorePoolSize`/`setThreadFactory`；`CpuWatchman.BudgetGroup.reservesSlotForGlobal()` 在 `Tasks.pool()` 尚未懒加载初始化前即在 `SHARED_BUDGET`（`cap >= 2`）预留 `>= 1` 保底槽。
+   - `ThreadQueue.remove`/`clear` 与 `shutdownNowManaged` 在锁外显式终结被丢弃的普通 `AsyncTaskRunnable`/`FutureTaskAdapter` 及 `SerialRunnable`（含时间轮重试中的 `SerialChain` 队首），`drainTo` 仅转移不误终结，`shutdownNow` 保持返回排空任务列表。
+   - `FutureTaskAdapter` / `PoolCompletableFuture` 新增 `volatile targetPool` + `detachTargetPool()`，交给自定义 `RejectHandler` 前剥离原池归属防止错误 `Managed Blocking` 补偿；`applyCoreTarget` 在扩容预启动被许可完全阻塞时回滚逻辑 core 并返回 `false`。
+3. **恢复 5 项便利 API（保持其他 V2 精简删除）**：
+   - 从 `5be460b4` 原签名恢复 `MultiTaskFuture<T, TS>`、`runAllAsync(Iterable<Func<T>>)`、`runAnyAsync(Iterable<Func<T>>)`、`newCompletionService()`、`computeThreads(double, long, long)`；
+   - `runAllAsync`/`runAnyAsync` 通过非阻塞回调桥接到带正确 `targetPool` 的 `PoolCompletableFuture`（Worker 内等待自动触发 `Managed Blocking`），空集合均立即以 `null` 完成（规避 JDK 8 `anyOf(empty)` 永不完成）、支持部分拒绝自动取消已提交子任务、聚合取消级联子 Future、单层 `CompletionException` 解包；`computeThreads` 保持 `max(CPU_THREADS, floor(...))` 下限并校验有限 `[0,1]`、`waitTime >= 0`、`cpuTime > 0`（非法抛 `ApplicationException`）与 `Integer.MAX_VALUE` 防溢出夹紧。
+4. **统一 `AsyncTrace` 核心与 JDK 8 透明 ByteBuddy Trace Agent**：
+   - 新增 `org.rx.core.AsyncTrace`（零分配空读、单层直存 `String`、嵌套 `ArrayDeque`、子线程不可变快照 `Tuple(top, 0)`、同 ID `Scope.NOOP` 快速路径、`attach`/`restore` 精确恢复外层栈与 MDC、`null` 无 Trace 严格隔离），统一服务 `ThreadPool`（删 ~159 行重复代码，新建 Worker 启动清继承 Trace）、`WheelTimer`（修复双重 attach 与外部 Executor 脏 Trace 隔离）及字节码 Agent。
+   - 新增零外部依赖 Bootstrap 桥 `org.rx.core.trace.AsyncTraceBridge`、隔离 Advice 类 `org.rx.core.AsyncTraceAdvices` 与安装器/`-javaagent` 入口 `org.rx.core.AsyncTraceAgent`（打包写入 `Premain-Class`/`Agent-Class`）：注入 Bootstrap ClassLoader（`getClassLoader() == null`），摒弃 `System.getProperties("")` 跨加载器 hack，不篡改 `CompletableFuture.asyncPool` / `ForkJoinPool.commonPool`；`Sys.transformedFlags` 分配独立 bit=4（CF）与 bit=8（ForkJoin），修复与 `LoggingAgent`（bit=2）的冲突。
+   - **CF Agent（默认随 Trace 启用 `app.trace.asyncPropagation: true`）**：插桩 JDK 8 全部 15 个 `*Stage` 汇流方法覆盖全部 43 个 public/`CompletionStage` 重载；**ForkJoin / `parallelStream` Agent（默认按需 `app.trace.forkJoinAsyncPropagation: false`）**：插桩 `ForkJoinPool.externalPush` 与 `ForkJoinTask.{fork, doExec, reinitialize, cancel}`（5 方法），16 分片弱身份表在 `doExec()` 入口原子弹出（`removeAndGet`），保留原任务对象身份且 `CountedCompleter` / `parallelStream` 零残留（`trackedTasks = 0`）。
+
+### JDK 8 实测验证与 A/B 基准数据（OpenJDK `1.8.0_504`）
+
+- **编译**：`mvn -pl rxlib,rxlib-x -DskipTests=false -Dmaven.test.skip=false test-compile` 全部 `BUILD SUCCESS`（`rxlib` 494 主源 + 197 测试源，`rxlib-x` 35 主源 + 2 测试源）。
+- **核心/ObjectPool/AsyncTrace（非 Agent 独立 JVM，12 类）**：`AdaptiveThreadPoolV2Test`、`CpuWatchmanResizeTest`、`ThreadPoolRejectHandlerTest`、`ThreadPoolHardeningTest`、`ThreadPoolWheelTimerRegressionTest`、`ThreadPoolTraceIdTest`、`WheelTimerTraceIdTest`、`ObjectPoolHardeningTest`、`ObjectPoolRecycleOwnershipTest`、`ThreadPoolTest`、`TasksCompatibilityTest`、`AsyncTraceTest` 合计 **161/161 通过（0 failed, 0 errors, 0 skipped）**。
+- **独立 JVM Agent 测试 + `-javaagent` 冒烟**：
+  - `CompletableFutureTraceAgentTest`：**7/7 通过**（`bootstrapCL=null, matchedMethods=15`，全 43 重载 + 跨 Trace 完成 + 无 Trace 隔离 + 64 链并发无串线 + 开关旁路）。
+  - `ForkJoinTraceAgentTest`：**4/4 通过**（`bootstrapCL=null, matchedMethods=5`，`parallelStream` + 嵌套并行 + 自定义池全 API + 原任务身份 `==` + `reinitialize` + 取消/异常 + `trackedTasks = 0`，与 `LoggingAgent` / CF Agent 零标志冲突）。
+  - `-javaagent:rxlib-2.22.8-SNAPSHOT.jar=all` 启动冒烟：`JAVAAGENT_SMOKE_OK`（`bootstrapCL=null, cf=true(15), fj=true(5), psAllMatch=true, trackedFjTasks=0`）。
+- **网络回归（29 类，含修复后的 Windows UDP 端口分配 `DnsServerIntegrationTest` 10/10 与 `DnsTcpPortMuxHandlerTest` 4/4）**：Remoting/RPC（37）、Socks5（85，含 2 原有 skipped）、NTP（25）、Rendezvous（11）、TCP/Transport/RSS（57）、DNS（60）合计 **275 用例（273 passed, 2 skipped, 0 failed, 0 errors）**；同 JVM 顺序 `RemotingTest -> RpcLeaseAbaAndDualSaturationTest -> SocksUdpLeasePoolAbaTest` **26/26 通过**。
+- **ThreadPool / ObjectPool V3 JDK 8 基准（WARN 日志，对比 V2 `bdb09105`）**：
+  - 首次需求唤醒延迟（50 轮）：**P50 = 0.325 ms / P95 = 0.565 ms / P99 = 0.776 ms**（V2：`0.48 / 1.85 / 3.79 ms`）。
+  - `Managed Blocking` 补偿延迟（50 轮）：**P50 = 0.878 ms / P95 = 1.503 ms / P99 = 2.245 ms**（V2：`0.75 / 1.24 / 5.59 ms`）。
+  - 短任务热路径吞吐（500k 任务 / 4 Worker）：**615,810 ops/s**（0.812s，V2：475.7k ops/s）。
+  - 控制通道洪峰峰值底层节点：**`peakRawBackingNodes = 1`**（严格 O(1)）。
+  - `ObjectPool` 2M 次借还：**raw `2.34M ops/s`，`borrowLease()` `2.46M ops/s`**（V2：`2.29M / 2.12M ops/s`）。
+- **JDK 8 AsyncTrace Agent 四档 A/B 基准（每档独立 JVM，预热 `Sys` 后测纯 attach+transform 耗时）**：
+  - **CompletableFuture Agent（纯安装 `608–678 ms`）**：
+    - 独立已完成 stage（200k ops）：`DISABLED` `57.9 ns/op, 24.1 B/op`（vs `BASELINE` `24.1 B/op`，0 额外分配）；`NO_TRACE` `81.4 ns/op, 27.5 B/op`；`WITH_TRACE` `99.1 ns/op, 38.8 B/op`。
+    - 3 阶段自定义池异步链（20k chains）：`BASELINE` `45.4k chains/s (P50 19.6us, P95 32.7us)`；`DISABLED` `49.6k chains/s (P50 18.3us, P95 28.3us, 249.6 B/chain, 0 GC)`；`NO_TRACE` `47.3k chains/s (P50 19.4us, P95 30.3us, 321.6 B/chain, 0 GC)`；`WITH_TRACE` `45.5k chains/s (P50 20.2us, P95 31.6us, 321.7 B/chain, 0 GC)`（+24 B/stage，吞吐差异约 1–8%）。
+    - 默认 `commonPool` 2 阶段异步链（10k chains）：`DISABLED` `100.8k/s (P50 4.6us)`、`NO_TRACE` `87.3k/s (P50 7.1us)`、`WITH_TRACE` `70.0k/s (P50 16.5us, P95 28.0us)`。
+  - **ForkJoin / `parallelStream` Agent（纯安装 `620–650 ms`，2048 元素 × 2000 次）**：
+    - 串行 `stream()` 零插桩（`47k–54.6k ops/s`）；`parallelStream()`：`DISABLED` `30.5k ops/s (P50 26.9us, P95 60.3us, 0 GC, tracked=0)`、`NO_TRACE` `13.8k ops/s (P50 48.8us, P95 196.0us, 0 GC, tracked=0)`、`WITH_TRACE` `14.9k ops/s (P50 45.0us, P95 173.9us, 0 GC, tracked=0)`。因微粒度并行拆分存在约 20us/次弱表开销，保持 `forkJoinAsyncPropagation` 默认 `false` 按需开启。
+- **监控与待独立验收边界**：持续联动监控 `rx.thread_pool.*`（含新增 `rx.thread_pool.finalizer.dropped.count`）、`rx.wheel_timer.*` 及 **JVM 堆外内存（Direct Memory）与 Netty `PooledByteBufAllocator` 占用**、线程栈 RSS、EventLoop 延迟；真实 1 vCPU / 768 MiB RSS Server 整机压测待独立部署环境验收，其他 JDK 版本 Agent 适配不在本阶段范围。
+
+</details>
+
+---

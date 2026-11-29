@@ -1,6 +1,6 @@
 # ThreadPool / ObjectPool V3 Review 修复与 AsyncTrace（JDK 8）计划
 
-- 状态：待实施。本次仅提交计划。
+- 状态：已在 `master`（OpenJDK `1.8.0_504`）完成 Stages 1–7 全部代码实施、JDK 8 单元/独立 JVM Agent/网络回归及 A/B 性能基准验证并更新 Reference 与 ADR（待独立 1 vCPU / 768 MiB 真机 RSS Server 压测验收）。
 - Review 基准：master `bdb09105302d1d64ae02a2fba25459be6697961e`（up threadpool）。
 - 前置：[V2 架构计划](adaptive-threadpool-v2-plan.md)、[V2 精简加固计划](threadpool-objectpool-v2-hardening-plan.md)、[ThreadPool ADR](../.memory/thread_and_timer.md)、[ObjectPool ADR](../.memory/memory_and_pool.md)。
 - 保持 Global + Net 两个默认动态业务池、严格 Java 8、有限提交等待、低分配、低锁竞争；RSS Server 按 1 vCPU / 768 MiB 整机（含 OS）验收。

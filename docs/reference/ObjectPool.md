@@ -21,8 +21,8 @@
 *   **代次化原子状态机与发布前元数据可见性 (`AtomicLong stateAndGen`)**：
     内部 `ObjectConf` 使用单 `AtomicLong` 打包 `(generation << 3) | state`（`IDLE`, `BORROWED`, `RETIRED`, `VALIDATING`, `CREATING`, `ACQUIRING`），每次进入 `BORROWED` 自动递增代次 `generation`，从根源上消除跨代次 ABA 问题。
     所有发布为 `IDLE` / `BORROWED` 的迁移均先独占状态（`CREATING` / `VALIDATING` / `ACQUIRING`）并**在发布 CAS 之前写入 `idleSinceTime` / `borrowTime` / `t` / `stateTime`**，通过 happens-before 保证并发扫描器（`validNow()`）绝不读到旧时间戳导致误回收或误报泄漏（零额外分配）。
-*   **推荐租约句柄 `Lease<T>` (`borrowLease()`)**：
-    提供 `try (ObjectPool.Lease<T> lease = pool.borrowLease())` 语义，支持幂等 `close()` / `recycle()` / `discard()` 与跨线程安全归还；旧代次句柄的延迟归还或关闭不会破坏新借用者。`RpcTransportClientPoolImpl` 与 `Socks5UpstreamPoolManager.UdpLeasePool` 等高风险网络池均已迁移至 `Lease`。原有 `borrow()` / `recycle(T)` 仍保留供低分配同步且严格单次归还场景使用。
+*   **推荐租约句柄 `Lease<T>` (`borrowLease()`) 与零 ABA 凭证迁移（V3）**：
+    提供 `try (ObjectPool.Lease<T> lease = pool.borrowLease())` 语义，支持幂等 `close()` / `recycle()` / `discard()` 与跨线程安全归还；旧代次句柄的延迟归还或关闭不会破坏新借用者。`RpcTransportClientPool`（`borrowLease() -> ClientLease` + `Remoting` 全请求路径持有）与 `Socks5UpstreamPoolManager.UdpLeasePool`（`borrowLease() -> BorrowedLease` + `SocksUdpUpstream.SessionHolder` 持有）均已彻底移除 `identity -> Lease` 映射表与裸对象回退，实现真正的跨代次 ABA 免疫。原有裸 `borrow()` / `recycle(T)` 仅保留供同步、单次严格归还的低分配调用方使用（裸路径无法防止延迟重复归还引起的 ABA）。
 *   **共享 LIFO 空闲栈 + 全局静态 `lookupKey`**：
     采用共享 LIFO 双向链表保证热点对象局部性；归还查找键采用全 JVM 共享的 `static final FastThreadLocal<IdentityWrapper<Object>> lookupKey`，归还后立即清零引用。
 *   **精确所有权、借出线性化与关闭竞态消除**：
@@ -38,8 +38,8 @@
 
 *   **独立语义时间戳**：
     拆分 `createTime`、`idleSinceTime`、`borrowTime` 与 `stateTime`。后台 `validNow()` 健康检查将健康对象放回空闲时**不刷新 `idleSinceTime`**，确保 `validationPeriod < idleTimeout` 时 `idleTimeout` 依然准确生效；`validNow()` 先 CAS 切入 `VALIDATING` 并摘离空闲链后再重判 `maxLifetime`（优先于 `minIdleSize`）与 `idleTimeout`。
-*   **统一单调纳秒超时与回调剩余预算**：
-    `borrowTimeout` 入口一次性计算 `deadlineNanos`，`doPollNanos` / `pollSharedIdleNanos` 全程纳秒推进，并通过 `ObjectPool.currentBorrowRemainingMillis()` 向同步创建/握手/校验回调暴露剩余超时预算；若健康对象在校验返回时已超过 `deadlineNanos`，自动归还空闲队列并抛出 `TimeoutException`。
+*   **统一单调纳秒超时与精确剩余预算契约（V3）**：
+    `borrowTimeout` 入口一次性计算 `deadlineNanos`，`doPollNanos` / `pollSharedIdleNanos` 全程纳秒推进，并通过 `ObjectPool.currentBorrowRemainingMillis()` 向同步创建/握手/校验回调暴露精确三态剩余预算：`-1L` 表示未设置借用超时（允许使用默认连接时限）、`0L` 表示预算已耗尽（工厂必须立即失败，绝不回退完整默认连接超时）、`>= 1L` 表示按剩余纳秒向上取整的最小允许毫秒数。`RpcTransportClientPoolImpl`（`TransportClient.connect/connectLocal(ep, timeoutMs)`）与 `Socks5UpstreamPoolManager` UDP associate 均已接入该精确契约，并在超时/异常时关闭或取消迟到完成的底层连接。若健康对象在校验返回时已超过 `deadlineNanos`，自动归还空闲队列并抛出 `TimeoutException`。
 *   **内存泄漏观测 (Leak Detection)**：
     通过 `leakDetectionThreshold` 设定；扫描采用双读 `stateAndGen` + `borrowTime`，命中时上报 `OBJECT_POOL_LEAK` 指标并按 30s 限频输出告警日志。**V2 精简说明**：已移除破坏性 `closeObjectOnLeak` 强制关闭选项，避免后台误杀仍在执行合法长操作的在借连接；异常资源由调用方通过 `Lease.discard()` 显式销毁，正常老化由 `maxLifetime` / `idleTimeout` 负责。
 *   **生命周期回调 (Handlers)**：

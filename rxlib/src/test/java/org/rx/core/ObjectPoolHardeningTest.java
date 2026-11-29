@@ -692,6 +692,140 @@ public class ObjectPoolHardeningTest {
         }
     }
 
+    // ========== R4-OP-02: currentBorrowRemainingMillis() exact -1 / 0 / ceiling >=1 contract ==========
+
+    @Test
+    void r4Op02CurrentBorrowRemainingMillisDistinguishesUnsetExpiredAndCeiling() throws Exception {
+        // Outside borrow(), must return -1L
+        assertEquals(-1L, ObjectPool.currentBorrowRemainingMillis());
+
+        // Inside borrow with positive timeout -> remaining > 0L and <= borrowTimeout
+        java.util.concurrent.atomic.AtomicLong observedInFactory = new java.util.concurrent.atomic.AtomicLong(-99L);
+        ObjectPool<TrackedResource> pool1 = new ObjectPool<>(0, 1, () -> {
+            observedInFactory.set(ObjectPool.currentBorrowRemainingMillis());
+            return new TrackedResource(1);
+        }, x -> !x.closed.get());
+        try {
+            pool1.setBorrowTimeout(500);
+            TrackedResource r = pool1.borrow();
+            assertTrue(observedInFactory.get() >= 1L && observedInFactory.get() <= 500L,
+                    "expected remaining in [1, 500], got: " + observedInFactory.get());
+            pool1.recycle(r);
+        } finally {
+            pool1.close();
+        }
+
+        // Expired deadline MUST return exact 0L (never -1L fallback!)
+        java.util.concurrent.atomic.AtomicLong observedAfterExpiry = new java.util.concurrent.atomic.AtomicLong(-99L);
+        ObjectPool<TrackedResource> pool2 = new ObjectPool<>(0, 1, () -> {
+            Thread.sleep(90);
+            observedAfterExpiry.set(ObjectPool.currentBorrowRemainingMillis());
+            throw new TimeoutException("expired");
+        }, x -> true);
+        try {
+            pool2.setBorrowTimeout(50);
+            assertThrows(TimeoutException.class, pool2::borrow);
+            assertEquals(0L, observedAfterExpiry.get(),
+                    "expired borrow deadline MUST report exact 0L, not -1L");
+        } finally {
+            pool2.close();
+        }
+
+        // Must be cleared after borrow returns
+        assertEquals(-1L, ObjectPool.currentBorrowRemainingMillis());
+    }
+
+    // ========== R4-OP-03: close vs exclusive CAS, interrupt flag preservation after validate, minIdle retry cancel ==========
+
+    @Test
+    void r4Op03CloseRaceInterruptPreservationAndMinIdleRetryCancel() throws Exception {
+        // 1. Validate handler succeeds even when caller thread already carries interrupt flag -> flag preserved cleanly
+        ObjectPool<TrackedResource> pool1 = new ObjectPool<>(0, 2,
+                () -> new TrackedResource(1),
+                x -> !x.closed.get());
+        try {
+            TrackedResource r = pool1.borrow();
+            pool1.recycle(r);
+
+            // Recycle with interrupted thread must not swallow/break state
+            TrackedResource r2 = pool1.borrow();
+            Thread.currentThread().interrupt();
+            try {
+                pool1.recycle(r2);
+                assertTrue(Thread.currentThread().isInterrupted(), "recycle must preserve caller interrupt flag");
+            } finally {
+                Thread.interrupted(); // clear
+            }
+            assertEquals(0, pool1.borrowedSize());
+            assertEquals(1, pool1.idleSize());
+        } finally {
+            pool1.close();
+        }
+
+        // 2. Concurrent borrow vs close leaves zero leaked or unclosed objects
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            for (int round = 0; round < 10; round++) {
+                List<TrackedResource> created = java.util.Collections.synchronizedList(new ArrayList<TrackedResource>());
+                AtomicInteger seq = new AtomicInteger();
+                ObjectPool<TrackedResource> p = new ObjectPool<>(0, 4, () -> {
+                    TrackedResource tr = new TrackedResource(seq.incrementAndGet());
+                    created.add(tr);
+                    return tr;
+                }, x -> !x.closed.get());
+                CountDownLatch start = new CountDownLatch(1);
+                List<Future<?>> futs = new ArrayList<>();
+                for (int t = 0; t < 3; t++) {
+                    futs.add(exec.submit(() -> {
+                        try {
+                            start.await(2, TimeUnit.SECONDS);
+                            ObjectPool.Lease<TrackedResource> lease = p.borrowLease();
+                            try {
+                                Thread.yield();
+                            } finally {
+                                lease.close();
+                            }
+                        } catch (Throwable ignored) {
+                            // Expected when racing with close()
+                        }
+                    }));
+                }
+                Future<?> closer = exec.submit(() -> {
+                    try {
+                        start.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                    }
+                    p.close();
+                });
+                start.countDown();
+                closer.get(5, TimeUnit.SECONDS);
+                for (Future<?> f : futs) {
+                    f.get(5, TimeUnit.SECONDS);
+                }
+                assertEquals(0, p.size());
+                assertEquals(0, p.borrowedSize());
+                for (TrackedResource tr : created) {
+                    assertTrue(tr.closed.get(), "every created resource must be closed after pool.close()");
+                }
+            }
+        } finally {
+            exec.shutdownNow();
+        }
+
+        // 3. minIdle retry scheduling + immediate close cancels cleanly without throwing or leaking
+        AtomicInteger createAttempts = new AtomicInteger();
+        ObjectPool<TrackedResource> retryPool = new ObjectPool<>(2, 4, () -> {
+            createAttempts.incrementAndGet();
+            throw new IllegalStateException("backend down");
+        }, x -> true);
+        retryPool.validNow();
+        assertTrue(createAttempts.get() >= 1);
+        retryPool.close();
+        int afterClose = createAttempts.get();
+        Thread.sleep(150);
+        assertTrue(createAttempts.get() <= afterClose + 1, "closed pool must not keep retrying minIdle");
+    }
+
     private void waitUntil(Condition condition, long timeoutMillis) throws Exception {
         long deadline = System.currentTimeMillis() + timeoutMillis;
         while (!condition.ok() && System.currentTimeMillis() < deadline) {

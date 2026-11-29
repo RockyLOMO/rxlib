@@ -150,8 +150,8 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
             return;
         }
         Sockets.setPriorityTimeout(() -> doConnect(true), 1000, this, Constants.TIMER_SINGLE_FLAG, err -> {
-            if (!Tasks.tryExecute(() -> doConnect(true))) {
-                completeConnectFailure(err);
+            if (!Tasks.pool().getQueue().isEmpty() || !Tasks.tryExecute(() -> doConnect(true))) {
+                Tasks.dispatchFinalization(() -> completeConnectFailure(err));
             }
         });
     }
@@ -162,9 +162,11 @@ public abstract class AbstractTcpReconnectClient extends Disposable {
         reconnectDelayMs = delay;
         onReconnectRetry(endpoint, delay, cause);
         Sockets.setPriorityTimeout(() -> doConnect(true), delay, this, Constants.TIMER_REPLACE_FLAG, err -> {
-            if (!Tasks.tryExecute(() -> doConnect(true))) {
-                onConnectFailure(endpoint, true, err);
-                completeConnectFailure(err);
+            if (!Tasks.pool().getQueue().isEmpty() || !Tasks.tryExecute(() -> doConnect(true))) {
+                Tasks.dispatchFinalization(() -> {
+                    onConnectFailure(endpoint, true, err);
+                    completeConnectFailure(err);
+                });
             }
         });
     }

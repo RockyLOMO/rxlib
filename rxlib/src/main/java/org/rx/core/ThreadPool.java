@@ -7,6 +7,7 @@ import io.netty.util.concurrent.FastThreadLocalThread;
 import io.netty.util.internal.ThreadExecutorMap;
 import lombok.Getter;
 import lombok.NonNull;
+import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.bean.*;
@@ -35,6 +36,7 @@ import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
 import static org.rx.core.Constants.NON_UNCHECKED;
+import static org.rx.core.Extends.require;
 
 @SuppressWarnings(NON_UNCHECKED)
 @Slf4j
@@ -50,12 +52,41 @@ public class ThreadPool extends ThreadPoolExecutor {
         ThreadPool targetPool();
     }
 
+    @RequiredArgsConstructor
+    @Getter
+    public static class MultiTaskFuture<T, TS> {
+        final CompletableFuture<T> future;
+        final CompletableFuture<TS>[] subFutures;
+    }
+
+    /**
+     * Standalone thread count sizing calculator (not used by CpuWatchman online adaptive control).
+     * Requires finite {@code cpuUtilization} in {@code [0, 1]}, {@code waitTime >= 0}, and {@code cpuTime > 0}.
+     */
+    public static int computeThreads(double cpuUtilization, long waitTime, long cpuTime) {
+        require(cpuUtilization, Double.isFinite(cpuUtilization) && 0 <= cpuUtilization && cpuUtilization <= 1);
+        require(waitTime, waitTime >= 0);
+        require(cpuTime, cpuTime > 0);
+
+        double raw = Math.floor(Constants.CPU_THREADS * cpuUtilization * (1.0D + (double) waitTime / (double) cpuTime));
+        if (!Double.isFinite(raw) || raw >= Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        return (int) Math.max(Constants.CPU_THREADS, raw);
+    }
+
     static final class PoolWorkerThread extends FastThreadLocalThread {
+        static final int STATE_ALLOCATED = 0;
+        static final int STATE_STARTING = 1;
+        static final int STATE_STARTED = 2;
+        static final int STATE_EXITED = 3;
+        static final int STATE_RECLAIMED = 4;
+
         final ThreadPool ownerPool;
         volatile CpuWatchman.BudgetGroup permitGroup;
         final long threadId;
         final long createdNanos = System.nanoTime();
-        final AtomicBoolean permitReleased = new AtomicBoolean();
+        final AtomicInteger lifecycleState = new AtomicInteger(STATE_ALLOCATED);
         int executionDepth;
         volatile boolean executing;
         volatile long taskEpoch;
@@ -99,6 +130,7 @@ public class ThreadPool extends ThreadPoolExecutor {
 
         @Override
         public void run() {
+            AsyncTrace.clearWorkerStartupTrace();
             ThreadPool pool = ownerPool;
             if (pool != null) {
                 pool.onWorkerStarted(this);
@@ -128,9 +160,15 @@ public class ThreadPool extends ThreadPoolExecutor {
                 if (acquiredGroup == PERMIT_DENIED) {
                     return null;
                 }
-                PoolWorkerThread worker = (PoolWorkerThread) super.newThread(r);
-                worker.permitGroup = acquiredGroup;
-                pool.onWorkerAllocated(worker);
+                PoolWorkerThread worker;
+                try {
+                    worker = (PoolWorkerThread) super.newThread(r);
+                    worker.permitGroup = acquiredGroup;
+                    pool.onWorkerAllocated(worker);
+                } catch (Throwable t) {
+                    pool.releaseRawWorkerPermit(acquiredGroup);
+                    throw t;
+                }
                 return worker;
             }
             return super.newThread(r);
@@ -937,17 +975,17 @@ public class ThreadPool extends ThreadPoolExecutor {
 
         @Override
         public void clear() {
-            List<Runnable> discardedSerials = null;
+            List<Runnable> discarded = null;
             if (controlQueue != null) {
                 Runnable r;
                 while ((r = controlQueue.poll()) != null) {
                     controlQueuedCount.decrementAndGet();
                     doNotify(true);
-                    if (r instanceof SerialRunnable) {
-                        if (discardedSerials == null) {
-                            discardedSerials = new ArrayList<>(4);
+                    if (isDiscardTrackable(r)) {
+                        if (discarded == null) {
+                            discarded = new ArrayList<>(4);
                         }
-                        discardedSerials.add(r);
+                        discarded.add(r);
                     }
                 }
             }
@@ -961,24 +999,51 @@ public class ThreadPool extends ThreadPoolExecutor {
                     continue;
                 }
                 doNotify(false);
-                if (r instanceof SerialRunnable) {
-                    if (discardedSerials == null) {
-                        discardedSerials = new ArrayList<>(4);
+                if (isDiscardTrackable(r)) {
+                    if (discarded == null) {
+                        discarded = new ArrayList<>(4);
                     }
-                    discardedSerials.add(r);
+                    discarded.add(r);
                 }
             }
-            if (discardedSerials != null) {
-                CancellationException ex = new CancellationException("Serial task cleared from queue");
-                for (Runnable sr : discardedSerials) {
-                    ((SerialRunnable<?>) sr).failAndAdvance(ex);
+            if (discarded != null) {
+                Throwable ex = (pool != null && pool.isShutdown())
+                        ? new RejectedExecutionException("ThreadPool " + pool.poolName + " is shutdown")
+                        : new CancellationException("Task cleared from queue");
+                for (Runnable r : discarded) {
+                    failDiscardedTask(r, ex);
                 }
             }
         }
 
+        private static boolean isDiscardTrackable(Runnable r) {
+            return r instanceof SerialRunnable || r instanceof AsyncTaskRunnable || r instanceof FutureTaskAdapter;
+        }
+
         private void onTaskDiscarded(Object o) {
-            if (o instanceof SerialRunnable) {
-                ((SerialRunnable<?>) o).failAndAdvance(new CancellationException("Serial task removed from queue"));
+            if (!(o instanceof Runnable) || !isDiscardTrackable((Runnable) o)) {
+                return;
+            }
+            Throwable ex = (pool != null && pool.isShutdown())
+                    ? new RejectedExecutionException("ThreadPool " + pool.poolName + " is shutdown")
+                    : new CancellationException("Task removed from queue");
+            failDiscardedTask((Runnable) o, ex);
+        }
+
+        private static void failDiscardedTask(Runnable r, Throwable ex) {
+            if (r instanceof SerialRunnable) {
+                ((SerialRunnable<?>) r).failAndAdvance(ex);
+            } else if (r instanceof AsyncTaskRunnable) {
+                ((AsyncTaskRunnable<?>) r).fail(ex);
+            } else if (r instanceof FutureTaskAdapter) {
+                FutureTaskAdapter<?> fta = (FutureTaskAdapter<?>) r;
+                if (!fta.isDone()) {
+                    if (ex instanceof CancellationException) {
+                        fta.cancel(false);
+                    } else {
+                        fta.fail(ex);
+                    }
+                }
             }
         }
 
@@ -1072,7 +1137,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         final StackTraceElement[] stackTrace;
         volatile boolean skipExecution;
         volatile boolean singleLockAcquired;
-        volatile boolean threadTraceStarted;
+        volatile AsyncTrace.Scope traceScope;
         volatile boolean poolManaged;
         volatile long enqueueNanos;
 
@@ -1116,26 +1181,20 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
 
         public static void runWithTrace(String traceId, Runnable task) {
-            clearTrace();
+            AsyncTrace.Scope scope = AsyncTrace.attach(Strings.isNotEmpty(traceId) ? traceId : null);
             try {
-                if (Strings.isNotEmpty(traceId)) {
-                    startTrace(traceId);
-                }
                 task.run();
             } finally {
-                clearTrace();
+                AsyncTrace.restore(scope);
             }
         }
 
         public static <T> T callWithTrace(String traceId, Callable<T> task) throws Exception {
-            clearTrace();
+            AsyncTrace.Scope scope = AsyncTrace.attach(Strings.isNotEmpty(traceId) ? traceId : null);
             try {
-                if (Strings.isNotEmpty(traceId)) {
-                    startTrace(traceId);
-                }
                 return task.call();
             } finally {
-                clearTrace();
+                AsyncTrace.restore(scope);
             }
         }
 
@@ -1145,19 +1204,15 @@ public class ThreadPool extends ThreadPoolExecutor {
             if (skipExecution) {
                 return null;
             }
-            boolean cleanupTrace = false;
+            AsyncTrace.Scope scope = null;
             if (!poolManaged) {
-                clearTrace();
-                cleanupTrace = true;
-                if (Strings.isNotEmpty(traceId)) {
-                    startTrace(traceId);
-                }
+                scope = AsyncTrace.attachForTask(traceId, flags.has(RunFlag.THREAD_TRACE));
             }
             try {
                 return callCore();
             } finally {
-                if (cleanupTrace) {
-                    clearTrace();
+                if (scope != null) {
+                    AsyncTrace.restore(scope);
                 }
             }
         }
@@ -1212,7 +1267,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     static class FutureTaskAdapter<T> extends FutureTask<T> implements PoolFuture {
-        final ThreadPool targetPool;
+        volatile ThreadPool targetPool;
         final Task<T> task;
         volatile Thread runningThread;
 
@@ -1231,6 +1286,10 @@ public class ThreadPool extends ThreadPoolExecutor {
         @Override
         public ThreadPool targetPool() {
             return targetPool;
+        }
+
+        void detachTargetPool() {
+            this.targetPool = null;
         }
 
         @Override
@@ -1281,7 +1340,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     static class PoolCompletableFuture<T> extends CompletableFuture<T> implements PoolFuture {
-        final ThreadPool targetPool;
+        volatile ThreadPool targetPool;
         volatile Thread runningThread;
 
         PoolCompletableFuture(ThreadPool targetPool) {
@@ -1291,6 +1350,10 @@ public class ThreadPool extends ThreadPoolExecutor {
         @Override
         public ThreadPool targetPool() {
             return targetPool;
+        }
+
+        void detachTargetPool() {
+            this.targetPool = null;
         }
 
         protected void checkWaitDeadlock() {
@@ -1377,6 +1440,8 @@ public class ThreadPool extends ThreadPoolExecutor {
         boolean running;
         int pendingCount;
         volatile boolean hasCancelledNodes;
+        volatile SerialRunnable<?> retryingRunnable;
+        volatile TimeoutFuture<?> retryTimeout;
 
         SerialChain(Object taskId) {
             this.taskId = taskId;
@@ -1498,8 +1563,12 @@ public class ThreadPool extends ThreadPoolExecutor {
 
         void failAndAdvance(Throwable error) {
             node.task = null;
-            node.userFuture.completeExceptionally(error);
-            advanceOnce();
+            node.state.compareAndSet(SerialNode.QUEUED, SerialNode.CANCELLED);
+            try {
+                advanceOnce();
+            } finally {
+                node.userFuture.completeExceptionally(error);
+            }
         }
 
         void advanceOnce() {
@@ -1534,7 +1603,7 @@ public class ThreadPool extends ThreadPoolExecutor {
                 return;
             }
             boolean acquiredSingle = false;
-            boolean traceStarted = false;
+            AsyncTrace.Scope traceScope = null;
             try {
                 if (task.flags.has(RunFlag.SINGLE)) {
                     Object id = task.id;
@@ -1549,15 +1618,11 @@ public class ThreadPool extends ThreadPoolExecutor {
                     acquiredSingle = true;
                 }
                 task.poolManaged = true;
-                if (task.flags.has(RunFlag.THREAD_TRACE) || Strings.isNotEmpty(task.traceId)) {
-                    traceStarted = startTaskTrace(task.traceId);
-                }
+                traceScope = AsyncTrace.attachForTask(task.traceId, task.flags.has(RunFlag.THREAD_TRACE));
                 delegate.run();
             } finally {
                 task.poolManaged = false;
-                if (traceStarted) {
-                    endTrace();
-                }
+                AsyncTrace.restore(traceScope);
                 if (acquiredSingle && task.id != null) {
                     runningSingleTasks.remove(task.id);
                 }
@@ -1568,25 +1633,19 @@ public class ThreadPool extends ThreadPoolExecutor {
     // region static members
     public static volatile Func<String> traceIdGenerator;
     public static final Delegate<EventPublisher.StaticEventPublisher, String> onTraceIdChanged = Delegate.create();
-    static final ThreadLocal<LinkedList<Object>> CTX_TRACE_ID = new InheritableThreadLocal<LinkedList<Object>>() {
-        @Override
-        protected LinkedList<Object> initialValue() {
-            return new LinkedList<>();
-        }
+    /**
+     * Compatibility shim kept for tests calling {@code CTX_TRACE_ID.get().clear()};
+     * production trace state is owned directly by {@link AsyncTrace}.
+     */
+    static final ThreadLocal<LinkedList<Object>> CTX_TRACE_ID = ThreadLocal.withInitial(() -> new LinkedList<Object>() {
+        private static final long serialVersionUID = 1L;
 
         @Override
-        protected LinkedList<Object> childValue(LinkedList<Object> parentValue) {
-            // Thread.currentThread()是parent线程
-            LinkedList<Object> c = new LinkedList<>();
-            Object peek = parentValue.peek();
-            if (peek != null) {
-                String tid = peek instanceof Tuple ? ((Tuple<String, Integer>) peek).left : (String) peek;
-                // log.debug("inherit {}", tid);
-                c.add(Tuple.of(tid, 0));
-            }
-            return c;
+        public void clear() {
+            super.clear();
+            AsyncTrace.clear();
         }
-    };
+    });
     static final FastThreadLocal<Object> CTX_STACK_TRACE = new FastThreadLocal<>();
     static final FastThreadLocal<Boolean> CONTINUE_FLAG = new FastThreadLocal<>();
     private static final FastThreadLocal<Boolean> NON_BLOCKING_SUBMIT = new FastThreadLocal<>();
@@ -1823,7 +1882,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         return startTrace(traceId, false);
     }
 
-    private static String newTraceId() {
+    static String newTraceId() {
         String tid = null;
         if (traceIdGenerator != null) {
             try {
@@ -1838,171 +1897,20 @@ public class ThreadPool extends ThreadPoolExecutor {
         return tid;
     }
 
-    private static boolean traceDepthExceeded(LinkedList<Object> queue) {
-        return queue.size() > RxConfig.INSTANCE.threadPool.maxTraceDepth;
-    }
-
-    @SneakyThrows
     public static String startTrace(String traceId, boolean requiresNew) {
-        LinkedList<Object> queue = CTX_TRACE_ID.get();
-
-        Object peek = queue.peek();
-        Tuple<String, Integer> nestTid = null;
-        String tid = peek instanceof Tuple ? (nestTid = (Tuple<String, Integer>) peek).left : (String) peek;
-        byte f = 0;
-        if (tid == null) {
-            if (traceId != null) {
-                tid = traceId;
-            } else {
-                tid = newTraceId();
-            }
-            queue.addFirst(tid);
-            f = 1;
-        } else {
-            if (traceId != null && !traceId.equals(tid)) {
-                if (!requiresNew) {
-                    log.warn("RTrace - The traceId already mapped to {} and can not set to {}", peek, traceId);
-                } else {
-                    log.info("RTrace - Trace requires new to {} with parent {}", traceId, peek);
-                    if (traceDepthExceeded(queue)) {
-                        log.warn("RTrace - Discard traceId {}", traceId);
-                    } else {
-                        queue.addFirst(tid = traceId);
-                    }
-                    f = 3;
-                }
-            } else {
-                if (traceDepthExceeded(queue)) {
-                    log.warn("RTrace - Discard traceId {}", peek);
-                } else {
-                    queue.poll();
-                    if (nestTid == null) {
-                        nestTid = Tuple.of(tid, 1);
-                    }
-                    nestTid.right++;
-                    queue.addFirst(nestTid);
-                }
-                f = 2;
-            }
-        }
-
-        onTraceIdChanged.invoke(EventPublisher.STATIC_QUIETLY_EVENT_INSTANCE, tid);
-        if (log.isDebugEnabled()) {
-            switch (f) {
-                case 1:
-                    log.debug("RTrace - start new {}", queue);
-                    break;
-                case 2:
-                    log.debug("RTrace - start nest {}", queue);
-                    break;
-                case 3:
-                    log.debug("RTrace - start requires new {}", queue);
-                    break;
-            }
-        }
-        return tid;
-    }
-
-    @SneakyThrows
-    static boolean startTaskTrace(String traceId) {
-        LinkedList<Object> queue = CTX_TRACE_ID.get();
-        Object peek = queue.peek();
-        Tuple<String, Integer> nestTid = null;
-        String current = peek instanceof Tuple ? (nestTid = (Tuple<String, Integer>) peek).left : (String) peek;
-        String tid = traceId;
-        byte f;
-
-        if (current == null) {
-            if (tid == null) {
-                tid = newTraceId();
-            }
-            queue.addFirst(tid);
-            f = 1;
-        } else if (tid != null && tid.equals(current)) {
-            if (traceDepthExceeded(queue)) {
-                log.warn("RTrace - Discard traceId {}", peek);
-                onTraceIdChanged.invoke(EventPublisher.STATIC_QUIETLY_EVENT_INSTANCE, current);
-                return false;
-            }
-            queue.poll();
-            if (nestTid == null) {
-                nestTid = Tuple.of(current, 1);
-            }
-            nestTid.right++;
-            queue.addFirst(nestTid);
-            tid = current;
-            f = 2;
-        } else {
-            if (tid == null) {
-                tid = newTraceId();
-            }
-            log.info("RTrace - Trace requires new to {} with parent {}", tid, peek);
-            if (traceDepthExceeded(queue)) {
-                log.warn("RTrace - Discard traceId {}", tid);
-                onTraceIdChanged.invoke(EventPublisher.STATIC_QUIETLY_EVENT_INSTANCE, current);
-                return false;
-            }
-            queue.addFirst(tid);
-            f = 3;
-        }
-
-        onTraceIdChanged.invoke(EventPublisher.STATIC_QUIETLY_EVENT_INSTANCE, tid);
-        if (log.isDebugEnabled()) {
-            switch (f) {
-                case 1:
-                    log.debug("RTrace - start new {}", queue);
-                    break;
-                case 2:
-                    log.debug("RTrace - start nest {}", queue);
-                    break;
-                case 3:
-                    log.debug("RTrace - start requires new {}", queue);
-                    break;
-            }
-        }
-        return true;
+        return AsyncTrace.startTrace(traceId, requiresNew);
     }
 
     public static String traceId() {
-        Object peek = CTX_TRACE_ID.get().peek();
-        return peek instanceof Tuple ? ((Tuple<String, Integer>) peek).left : (String) peek;
+        return AsyncTrace.currentTraceId();
     }
 
-    @SneakyThrows
     public static void clearTrace() {
-        CTX_TRACE_ID.remove();
-        onTraceIdChanged.invoke(EventPublisher.STATIC_QUIETLY_EVENT_INSTANCE, null);
+        AsyncTrace.clear();
     }
 
-    @SneakyThrows
     public static void endTrace() {
-        LinkedList<Object> queue = CTX_TRACE_ID.get();
-        if (queue.isEmpty()) {
-            log.debug("RTrace - not started");
-            return;
-        }
-
-        boolean next = false;
-        Object peek = queue.peek();
-        Tuple<String, Integer> nestTid = null;
-        String tid = peek instanceof Tuple ? (nestTid = (Tuple<String, Integer>) peek).left : (String) peek;
-        if (nestTid == null || --nestTid.right <= 0) {
-            queue.poll();
-            next = true;
-        }
-        log.debug("RTrace - end {} -> {}", queue, peek);
-
-        while (next) {
-            peek = queue.peek();
-            nestTid = null;
-            tid = peek instanceof Tuple ? (nestTid = (Tuple<String, Integer>) peek).left : (String) peek;
-            if (nestTid != null && nestTid.right == 0) {
-                queue.poll();
-            } else {
-                next = false;
-            }
-        }
-        onTraceIdChanged.invoke(EventPublisher.STATIC_QUIETLY_EVENT_INSTANCE, tid);
+        AsyncTrace.endTrace();
     }
 
     static ThreadFactory newThreadFactory(String name, int priority) {
@@ -2075,7 +1983,17 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     @Override
+    public void setCorePoolSize(int corePoolSize) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void setMaximumPoolSize(int maximumPoolSize) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setThreadFactory(ThreadFactory threadFactory) {
         throw new UnsupportedOperationException();
     }
 
@@ -2170,14 +2088,29 @@ public class ThreadPool extends ThreadPoolExecutor {
         return group;
     }
 
+    void releaseRawWorkerPermit(CpuWatchman.BudgetGroup group) {
+        workerPermits.updateAndGet(v -> Math.max(0, v - 1));
+        if (group != null) {
+            group.releasePermit();
+        }
+    }
+
     void releaseWorkerPermit(PoolWorkerThread worker) {
-        if (worker == null || !worker.permitReleased.compareAndSet(false, true)) {
+        if (worker == null) {
             return;
         }
-        pendingUnstartedWorkers.remove(worker);
-        workerPermits.updateAndGet(v -> Math.max(0, v - 1));
-        if (worker.permitGroup != null) {
-            worker.permitGroup.releasePermit();
+        for (;;) {
+            int st = worker.lifecycleState.get();
+            if (st == PoolWorkerThread.STATE_EXITED || st == PoolWorkerThread.STATE_RECLAIMED) {
+                return;
+            }
+            if (worker.lifecycleState.compareAndSet(st, PoolWorkerThread.STATE_EXITED)) {
+                pendingUnstartedWorkers.remove(worker);
+                CpuWatchman.BudgetGroup grp = worker.permitGroup;
+                worker.permitGroup = null;
+                releaseRawWorkerPermit(grp);
+                return;
+            }
         }
     }
 
@@ -2191,31 +2124,69 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
         long now = System.nanoTime();
         for (PoolWorkerThread w : pendingUnstartedWorkers) {
-            if (w.getState() != Thread.State.NEW) {
+            int st = w.lifecycleState.get();
+            if (st != PoolWorkerThread.STATE_ALLOCATED) {
                 pendingUnstartedWorkers.remove(w);
                 continue;
             }
             if (forceShutdown || isShutdown() || (now - w.createdNanos >= UNSTARTED_WORKER_GRACE_NANOS)) {
-                releaseWorkerPermit(w);
+                if (w.lifecycleState.compareAndSet(PoolWorkerThread.STATE_ALLOCATED, PoolWorkerThread.STATE_RECLAIMED)) {
+                    pendingUnstartedWorkers.remove(w);
+                    CpuWatchman.BudgetGroup grp = w.permitGroup;
+                    w.permitGroup = null;
+                    releaseRawWorkerPermit(grp);
+                }
             }
         }
     }
 
     void onWorkerStarting(PoolWorkerThread worker) {
         pendingUnstartedWorkers.remove(worker);
-        startingWorkers.incrementAndGet();
+        for (;;) {
+            int st = worker.lifecycleState.get();
+            if (st == PoolWorkerThread.STATE_ALLOCATED) {
+                if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_ALLOCATED, PoolWorkerThread.STATE_STARTING)) {
+                    startingWorkers.incrementAndGet();
+                    return;
+                }
+                continue;
+            }
+            if (st == PoolWorkerThread.STATE_RECLAIMED) {
+                // Worker was reclaimed while unstarted: MUST re-acquire a valid permit before starting OS thread.
+                CpuWatchman.BudgetGroup reacquired = tryAcquireWorkerPermit();
+                if (reacquired == PERMIT_DENIED) {
+                    workerStartFailCount.increment();
+                    throw new IllegalThreadStateException("Worker permit reclaimed and pool/group budget exhausted in " + poolName);
+                }
+                worker.permitGroup = reacquired;
+                if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_RECLAIMED, PoolWorkerThread.STATE_STARTING)) {
+                    startingWorkers.incrementAndGet();
+                    return;
+                }
+                worker.permitGroup = null;
+                releaseRawWorkerPermit(reacquired);
+                continue;
+            }
+            throw new IllegalThreadStateException("Unexpected worker lifecycle state " + st + " on start in " + poolName);
+        }
     }
 
     void onWorkerStartFailed(PoolWorkerThread worker) {
-        startingWorkers.updateAndGet(v -> Math.max(0, v - 1));
-        workerStartFailCount.increment();
-        releaseWorkerPermit(worker);
-        CpuWatchman.INSTANCE.signal(this);
+        if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_STARTING, PoolWorkerThread.STATE_EXITED)) {
+            startingWorkers.updateAndGet(v -> Math.max(0, v - 1));
+            workerStartFailCount.increment();
+            CpuWatchman.BudgetGroup grp = worker.permitGroup;
+            worker.permitGroup = null;
+            releaseRawWorkerPermit(grp);
+            CpuWatchman.INSTANCE.signal(this);
+        }
     }
 
     void onWorkerStarted(PoolWorkerThread worker) {
         pendingUnstartedWorkers.remove(worker);
-        startingWorkers.updateAndGet(v -> Math.max(0, v - 1));
+        if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_STARTING, PoolWorkerThread.STATE_STARTED)) {
+            startingWorkers.updateAndGet(v -> Math.max(0, v - 1));
+        }
         liveWorkers.incrementAndGet();
         workers.add(worker);
     }
@@ -2317,14 +2288,29 @@ public class ThreadPool extends ThreadPoolExecutor {
                     super.setCorePoolSize(bounded);
                     super.setMaximumPoolSize(bounded);
                 }
+                int wantedPrestarts = 0;
+                int actualPrestarts = 0;
                 if (hasQueued && !isShutdown()) {
                     int queued = runnableQueuedCount();
                     int needed = Math.min(queued, bounded - (liveWorkers.get() + startingWorkers.get()));
+                    wantedPrestarts = Math.max(0, needed);
                     while (needed-- > 0 && !getQueue().isEmpty() && !isShutdown()) {
                         if (!prestartCoreThread()) {
                             break;
                         }
+                        actualPrestarts++;
                     }
+                }
+                if (bounded > currentCore && hasQueued && wantedPrestarts > 0 && actualPrestarts == 0
+                        && (liveWorkers.get() + startingWorkers.get()) < bounded) {
+                    // Growth prestart was completely blocked by worker/group permits: roll back logical core target
+                    // so CpuWatchman releases phantom CPU reservation and retries once permits free up.
+                    int fallbackCore = Math.max(minIdleSize, Math.min(currentCore, bounded));
+                    if (fallbackCore < getCorePoolSize()) {
+                        super.setCorePoolSize(fallbackCore);
+                        super.setMaximumPoolSize(fallbackCore);
+                    }
+                    return false;
                 }
                 return true;
             } catch (Throwable e) {
@@ -2619,6 +2605,15 @@ public class ThreadPool extends ThreadPoolExecutor {
         List<Callable<T>> callables = Linq.from(tasks).select(p -> (Callable<T>) Task.adapt(p, null, null)).toList();
         return timeoutMillis > 0 ? super.invokeAll(callables, timeoutMillis, TimeUnit.MILLISECONDS) : super.invokeAll(callables);
     }
+
+    /**
+     * Returns a standard JDK {@link ExecutorCompletionService} backed by this pool.
+     * Note: {@code take()}/{@code poll(timeout)} do not automatically trigger Managed Blocking;
+     * callers waiting inside a pool worker should wrap waits with {@link #managedBlock(BlockReason, ThreadPool, Callable)} if needed.
+     */
+    public <T> CompletionService<T> newCompletionService() {
+        return new ExecutorCompletionService<>(this);
+    }
     // endregion
 
     // region v2
@@ -2644,6 +2639,93 @@ public class ThreadPool extends ThreadPoolExecutor {
             return runSerialAsync(t, t.id, t.flags, false);
         }
         return submitAsyncTask(t);
+    }
+
+    /**
+     * Submits all tasks to this pool and returns a {@link MultiTaskFuture} whose aggregate future completes
+     * when ANY subtask completes (matching JDK {@link CompletableFuture#anyOf}, i.e., first completion, not necessarily first success).
+     * Waiting on the aggregate future inside a worker triggers Managed Blocking against this pool.
+     */
+    public <T> MultiTaskFuture<T, T> runAnyAsync(@NonNull Iterable<Func<T>> tasks) {
+        CompletableFuture<T>[] futures = submitBatchAsyncTasks(tasks);
+        if (futures.length == 0) {
+            PoolCompletableFuture<T> done = new PoolCompletableFuture<>(this);
+            done.complete(null);
+            return new MultiTaskFuture<>(done, futures);
+        }
+        CompletableFuture<T> nativeAny = (CompletableFuture<T>) CompletableFuture.anyOf(futures);
+        return new MultiTaskFuture<>(bridgeAggregateFuture(nativeAny, futures), futures);
+    }
+
+    /**
+     * Submits all tasks to this pool and returns a {@link MultiTaskFuture} whose aggregate future completes
+     * when ALL subtasks complete (matching JDK {@link CompletableFuture#allOf}).
+     * Waiting on the aggregate future inside a worker triggers Managed Blocking against this pool.
+     */
+    public <T> MultiTaskFuture<Void, T> runAllAsync(@NonNull Iterable<Func<T>> tasks) {
+        CompletableFuture<T>[] futures = submitBatchAsyncTasks(tasks);
+        CompletableFuture<Void> nativeAll = CompletableFuture.allOf(futures);
+        return new MultiTaskFuture<>(bridgeAggregateFuture(nativeAll, futures), futures);
+    }
+
+    private <T> CompletableFuture<T>[] submitBatchAsyncTasks(Iterable<Func<T>> tasks) {
+        List<CompletableFuture<T>> submitted = new ArrayList<>();
+        try {
+            for (Func<T> task : tasks) {
+                Task<T> t = Task.adapt(task, null, null);
+                submitted.add(submitAsyncTask(t));
+            }
+        } catch (Throwable e) {
+            for (CompletableFuture<T> f : submitted) {
+                if (f != null && !f.isDone()) {
+                    f.cancel(false);
+                }
+            }
+            throw sneakyThrow(e);
+        }
+        return submitted.toArray(new CompletableFuture[0]);
+    }
+
+    private <R> PoolCompletableFuture<R> bridgeAggregateFuture(CompletableFuture<R> nativeAggregate,
+                                                               CompletableFuture<?>[] subFutures) {
+        PoolCompletableFuture<R> bridged = new PoolCompletableFuture<R>(this) {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                boolean cancelled = super.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    nativeAggregate.cancel(mayInterruptIfRunning);
+                    for (CompletableFuture<?> sf : subFutures) {
+                        if (sf != null && !sf.isDone()) {
+                            sf.cancel(mayInterruptIfRunning);
+                        }
+                    }
+                }
+                return cancelled;
+            }
+        };
+        if (nativeAggregate.isDone()) {
+            completeBridgedAggregate(bridged, nativeAggregate);
+        } else {
+            nativeAggregate.whenComplete((res, ex) -> {
+                if (ex != null) {
+                    Throwable unwrapped = (ex instanceof CompletionException && ex.getCause() != null) ? ex.getCause() : ex;
+                    bridged.completeExceptionally(unwrapped);
+                } else {
+                    bridged.complete(res);
+                }
+            });
+        }
+        return bridged;
+    }
+
+    private static <R> void completeBridgedAggregate(PoolCompletableFuture<R> bridged, CompletableFuture<R> nativeAggregate) {
+        try {
+            bridged.complete(nativeAggregate.getNow(null));
+        } catch (CompletionException ce) {
+            bridged.completeExceptionally(ce.getCause() != null ? ce.getCause() : ce);
+        } catch (Throwable e) {
+            bridged.completeExceptionally(e);
+        }
     }
 
     private <T> CompletableFuture<T> submitAsyncTask(Task<T> t) {
@@ -2795,7 +2877,8 @@ public class ThreadPool extends ThreadPoolExecutor {
             if (targetPool.isShutdown()) {
                 RejectedExecutionException ex = new RejectedExecutionException("ThreadPool " + targetPool.poolName + " is shutdown");
                 next.node.task = null;
-                next.node.userFuture.completeExceptionally(ex);
+                next.node.state.compareAndSet(SerialNode.QUEUED, SerialNode.CANCELLED);
+                targetPool.completeSerialFailureOffThread(next.node, ex);
                 continue;
             }
             if (targetPool.trySubmitSerialContinuation(next)) {
@@ -2807,7 +2890,8 @@ public class ThreadPool extends ThreadPoolExecutor {
             }
             RejectedExecutionException ex = new RejectedExecutionException("ThreadPool " + targetPool.poolName + " rejected serial continuation");
             next.node.task = null;
-            next.node.userFuture.completeExceptionally(ex);
+            next.node.state.compareAndSet(SerialNode.QUEUED, SerialNode.CANCELLED);
+            targetPool.completeSerialFailureOffThread(next.node, ex);
         }
     }
 
@@ -2832,39 +2916,96 @@ public class ThreadPool extends ThreadPoolExecutor {
             return false;
         }
         long delayMs = SERIAL_CONTINUATION_RETRY_BASE_MS << Math.min(4, attempt - 1);
+        final SerialChain chain = next.node.chain;
+        final AtomicBoolean tickClaimed = new AtomicBoolean();
+        if (chain != null) {
+            chain.retryingRunnable = next;
+        }
         try {
-            Tasks.timer.setDirectTimeout(() -> {
+            TimeoutFuture<?> retryFuture = Tasks.timer.setDirectTimeout(() -> {
+                if (!tickClaimed.compareAndSet(false, true)) {
+                    return;
+                }
+                if (chain != null && chain.retryingRunnable == next) {
+                    chain.retryTimeout = null;
+                }
                 if (next.isCancelledBeforeStart()) {
                     next.node.markCancelledIfQueued();
-                    next.advanceOnce();
+                    clearRetryingRunnable(chain, next);
+                    dispatchSerialControlOffTimer(next::advanceOnce);
                     return;
                 }
                 if (isShutdown()) {
+                    clearRetryingRunnable(chain, next);
                     failSerialContinuationOffTimer(next, new RejectedExecutionException("ThreadPool " + poolName + " is shutdown"));
                     return;
                 }
                 if (trySubmitSerialContinuation(next)) {
+                    clearRetryingRunnable(chain, next);
                     return;
                 }
                 if (attempt < SERIAL_CONTINUATION_MAX_RETRIES && scheduleSerialContinuationRetry(next, attempt + 1)) {
                     return;
                 }
+                clearRetryingRunnable(chain, next);
                 failSerialContinuationOffTimer(next,
                         new RejectedExecutionException("ThreadPool " + poolName + " saturated for serial continuation after " + attempt + " retries"));
             }, delayMs);
+            if (chain != null && chain.retryingRunnable == next) {
+                chain.retryTimeout = retryFuture;
+                if (isShutdown()) {
+                    retryFuture.cancel(false);
+                    if (tickClaimed.compareAndSet(false, true)) {
+                        clearRetryingRunnable(chain, next);
+                        return false;
+                    }
+                }
+            }
             return true;
         } catch (Throwable e) {
+            clearRetryingRunnable(chain, next);
             return false;
         }
     }
 
-    private void failSerialContinuationOffTimer(SerialRunnable<?> next, RejectedExecutionException ex) {
-        // Offload completion (which may run user CompletableFuture continuations) off WheelTimer thread.
-        ThreadPool fallback = this != Tasks.pool() ? Tasks.pool() : null;
-        if (fallback != null && fallback.tryExecute(() -> next.failAndAdvance(ex))) {
+    private static void clearRetryingRunnable(SerialChain chain, SerialRunnable<?> next) {
+        if (chain != null && chain.retryingRunnable == next) {
+            chain.retryingRunnable = null;
+            chain.retryTimeout = null;
+        }
+    }
+
+    private void dispatchSerialControlOffTimer(Runnable action) {
+        if (!isShutdown() && tryExecute(action)) {
             return;
         }
-        next.failAndAdvance(ex);
+        ThreadPool fallback = this != Tasks.pool() ? Tasks.pool() : null;
+        if (fallback != null && fallback.tryExecute(action)) {
+            return;
+        }
+        Tasks.dispatchFinalization(action);
+    }
+
+    private void failSerialContinuationOffTimer(SerialRunnable<?> next, RejectedExecutionException ex) {
+        // NEVER invoke user CompletableFuture continuations or bulk chain drains on WheelTimer thread.
+        Runnable action = () -> next.failAndAdvance(ex);
+        ThreadPool fallback = this != Tasks.pool() ? Tasks.pool() : null;
+        if (fallback != null && fallback.tryExecute(action)) {
+            return;
+        }
+        Tasks.dispatchFinalization(action);
+    }
+
+    private void completeSerialFailureOffThread(SerialNode<?> node, RejectedExecutionException ex) {
+        Runnable action = () -> node.userFuture.completeExceptionally(ex);
+        ThreadPool fallback = this != Tasks.pool() ? Tasks.pool() : null;
+        if (fallback != null && fallback.tryExecute(action)) {
+            return;
+        }
+        if (Tasks.dispatchFinalization(action)) {
+            return;
+        }
+        node.userFuture.completeExceptionally(ex);
     }
     // endregion
 
@@ -2885,8 +3026,6 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
         task.poolManaged = true;
         try {
-            clearTrace();
-
             FlagsEnum<RunFlag> flags = task.flags;
             if (flags.has(RunFlag.SINGLE)) {
                 Object id = task.id;
@@ -2904,9 +3043,7 @@ public class ThreadPool extends ThreadPoolExecutor {
                     log.debug("CTX acquire {} -> {}", id, flags.name());
                 }
             }
-            if (flags.has(RunFlag.THREAD_TRACE) || Strings.isNotEmpty(task.traceId)) {
-                task.threadTraceStarted = startTaskTrace(task.traceId);
-            }
+            task.traceScope = AsyncTrace.attachForTask(task.traceId, flags.has(RunFlag.THREAD_TRACE));
             afterBeforeExecuteSetup(t, r, task);
         } catch (Throwable ex) {
             if (worker != null) {
@@ -2961,12 +3098,15 @@ public class ThreadPool extends ThreadPoolExecutor {
                     log.debug("CTX release {} -> {}", task.id, task.flags.name());
                 }
             }
-            if (task.threadTraceStarted) {
-                endTrace();
-                task.threadTraceStarted = false;
+            AsyncTrace.Scope scope = task.traceScope;
+            task.traceScope = null;
+            if (scope != null) {
+                AsyncTrace.restore(scope);
             }
         } finally {
-            clearTrace();
+            if (Thread.currentThread() instanceof PoolWorkerThread) {
+                AsyncTrace.clear();
+            }
             task.poolManaged = false;
         }
     }
@@ -3013,6 +3153,8 @@ public class ThreadPool extends ThreadPoolExecutor {
         BiPredicate<ThreadPool, Runnable> handler = eligibleForHandler ? this.rejectHandler : null;
         if (handler != null) {
             ExternalRejectedTask wrapped = new ExternalRejectedTask(r, peekTask(r));
+            // Detach targetPool before external handoff so Managed Blocking never compensates the original saturated pool.
+            detachTargetPool(r);
             IN_REJECT_HANDLER.set(Boolean.TRUE);
             boolean handled = false;
             try {
@@ -3029,6 +3171,9 @@ public class ThreadPool extends ThreadPoolExecutor {
                 rejectedHandledCount.increment();
                 return;
             }
+            if (wrapped.executed.get()) {
+                log.warn("Custom RejectHandler executed task on {} but returned false", poolName);
+            }
         }
 
         RejectedExecutionException error = new RejectedExecutionException("ThreadPool " + poolName + " rejected task");
@@ -3036,10 +3181,25 @@ public class ThreadPool extends ThreadPoolExecutor {
         throw error;
     }
 
+    private static void detachTargetPool(Runnable r) {
+        if (r instanceof AsyncTaskRunnable) {
+            ((AsyncTaskRunnable<?>) r).future.detachTargetPool();
+        } else if (r instanceof FutureTaskAdapter) {
+            ((FutureTaskAdapter<?>) r).detachTargetPool();
+        }
+    }
+
     private void rejectTask(Runnable r, Throwable error) {
         taskRejectedCount.increment();
-        if (error != null && r instanceof AsyncTaskRunnable) {
-            ((AsyncTaskRunnable<?>) r).fail(error);
+        if (error != null) {
+            if (r instanceof AsyncTaskRunnable) {
+                ((AsyncTaskRunnable<?>) r).fail(error);
+            } else if (r instanceof FutureTaskAdapter) {
+                FutureTaskAdapter<?> fta = (FutureTaskAdapter<?>) r;
+                if (!fta.isDone()) {
+                    fta.fail(error);
+                }
+            }
         }
     }
 
@@ -3094,17 +3254,20 @@ public class ThreadPool extends ThreadPoolExecutor {
         CpuWatchman.INSTANCE.unregister(this);
         List<Runnable> queued = super.shutdownNow();
         reclaimUnstartedWorkers(true);
-        RejectedExecutionException shutdownEx = null;
+        RejectedExecutionException shutdownEx = new RejectedExecutionException("ThreadPool " + poolName + " shutdownNow");
         for (Runnable runnable : queued) {
             if (runnable instanceof SerialRunnable) {
-                if (shutdownEx == null) {
-                    shutdownEx = new RejectedExecutionException("ThreadPool " + poolName + " shutdownNow");
-                }
                 ((SerialRunnable<?>) runnable).failAndAdvance(shutdownEx);
+            } else if (runnable instanceof AsyncTaskRunnable) {
+                ((AsyncTaskRunnable<?>) runnable).fail(shutdownEx);
+            } else if (runnable instanceof FutureTaskAdapter) {
+                FutureTaskAdapter<?> fta = (FutureTaskAdapter<?>) runnable;
+                if (!fta.isDone()) {
+                    fta.fail(shutdownEx);
+                }
             }
         }
-        failQueuedSerialNodesOwnedByPool(shutdownEx != null ? shutdownEx
-                : new RejectedExecutionException("ThreadPool " + poolName + " shutdownNow"));
+        failQueuedSerialNodesOwnedByPool(shutdownEx);
         return queued;
     }
 
@@ -3113,25 +3276,43 @@ public class ThreadPool extends ThreadPoolExecutor {
             return;
         }
         List<SerialNode<?>> toFail = null;
+        List<SerialRunnable<?>> retryingToFail = null;
         for (Object key : new ArrayList<>(taskSerialMap.keySet())) {
             final List<SerialNode<?>> removed = new ArrayList<>();
+            final SerialRunnable<?>[] retryingHolder = new SerialRunnable<?>[1];
+            final TimeoutFuture<?>[] retryTimeoutHolder = new TimeoutFuture<?>[1];
             taskSerialMap.computeIfPresent(key, (k, chain) -> {
-                if (chain.queue.isEmpty()) {
-                    return chain;
+                SerialRunnable<?> retrying = chain.retryingRunnable;
+                if (retrying != null && retrying.node.targetPool == this) {
+                    retryingHolder[0] = retrying;
+                    retryTimeoutHolder[0] = chain.retryTimeout;
+                    chain.retryingRunnable = null;
+                    chain.retryTimeout = null;
                 }
-                int size = chain.queue.size();
-                for (int i = 0; i < size; i++) {
-                    SerialNode<?> n = chain.queue.pollFirst();
-                    if (n.targetPool == this) {
-                        n.markCancelledIfQueued();
-                        chain.pendingCount--;
-                        removed.add(n);
-                    } else {
-                        chain.queue.addLast(n);
+                if (!chain.queue.isEmpty()) {
+                    int size = chain.queue.size();
+                    for (int i = 0; i < size; i++) {
+                        SerialNode<?> n = chain.queue.pollFirst();
+                        if (n.targetPool == this) {
+                            n.markCancelledIfQueued();
+                            chain.pendingCount--;
+                            removed.add(n);
+                        } else {
+                            chain.queue.addLast(n);
+                        }
                     }
                 }
                 return (!chain.running && chain.queue.isEmpty() && chain.pendingCount <= 0) ? null : chain;
             });
+            if (retryTimeoutHolder[0] != null) {
+                retryTimeoutHolder[0].cancel(false);
+            }
+            if (retryingHolder[0] != null) {
+                if (retryingToFail == null) {
+                    retryingToFail = new ArrayList<>(2);
+                }
+                retryingToFail.add(retryingHolder[0]);
+            }
             if (!removed.isEmpty()) {
                 if (toFail == null) {
                     toFail = removed;
@@ -3143,6 +3324,11 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (toFail != null) {
             for (SerialNode<?> n : toFail) {
                 n.userFuture.completeExceptionally(shutdownEx);
+            }
+        }
+        if (retryingToFail != null) {
+            for (SerialRunnable<?> sr : retryingToFail) {
+                sr.failAndAdvance(shutdownEx);
             }
         }
     }

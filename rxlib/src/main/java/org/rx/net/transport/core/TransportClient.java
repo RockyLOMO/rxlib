@@ -119,12 +119,22 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     }
 
     public void connect(@NonNull InetSocketAddress remoteEp) throws TimeoutException {
-        awaitReady(connectAsync(remoteEp), remoteEp);
+        awaitReady(connectAsync(remoteEp), remoteEp, Math.max(500L, config.getTcpClientConfig().getConnectTimeoutMillis()));
+    }
+
+    public void connect(@NonNull InetSocketAddress remoteEp, long timeoutMillis) throws TimeoutException {
+        long bounded = Math.max(1L, timeoutMillis);
+        awaitReady(connectAsync(remoteEp), remoteEp, bounded);
     }
 
     /** Connects over an in-process Netty {@link LocalAddress} virtual carrier (e.g. RRP RAW Relay stream). */
     public void connectLocal(@NonNull LocalAddress localAddress) throws TimeoutException {
-        awaitReady(connectLocalAsync(localAddress), localAddress);
+        awaitReady(connectLocalAsync(localAddress), localAddress, Math.max(500L, config.getTcpClientConfig().getConnectTimeoutMillis()));
+    }
+
+    public void connectLocal(@NonNull LocalAddress localAddress, long timeoutMillis) throws TimeoutException {
+        long bounded = Math.max(1L, timeoutMillis);
+        awaitReady(connectLocalAsync(localAddress), localAddress, bounded);
     }
 
     public Future<Void> connectLocalAsync(@NonNull LocalAddress localAddress) {
@@ -139,11 +149,11 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         return chainHandshakeReady(tcpFuture, remoteEp);
     }
 
-    private void awaitReady(Future<Void> future, SocketAddress target) throws TimeoutException {
+    private void awaitReady(Future<Void> future, SocketAddress target, long timeoutMillis) throws TimeoutException {
         int blockToken = future.isDone() ? 0
                 : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, asyncScheduler());
         try {
-            future.get(Math.max(500, config.getTcpClientConfig().getConnectTimeoutMillis()), TimeUnit.MILLISECONDS);
+            future.get(Math.max(1L, timeoutMillis), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw InvalidException.sneaky(e);

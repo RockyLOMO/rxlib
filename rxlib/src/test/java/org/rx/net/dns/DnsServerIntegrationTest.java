@@ -32,10 +32,11 @@ import static org.junit.jupiter.api.Assertions.*;
 public class DnsServerIntegrationTest extends AbstractTester {
 
     static int freeDnsPort() throws Exception {
-        for (int i = 0; i < 16; i++) {
-            try (ServerSocket tcp = new ServerSocket(0)) {
-                int port = tcp.getLocalPort();
-                try (DatagramSocket udp = new DatagramSocket(port)) {
+        for (int i = 0; i < 64; i++) {
+            // Bind UDP first so Windows Hyper-V UDP excluded port ranges are skipped by the OS ephemeral allocator.
+            try (DatagramSocket udp = new DatagramSocket(0)) {
+                int port = udp.getLocalPort();
+                try (ServerSocket tcp = new ServerSocket(port)) {
                     return port;
                 }
             } catch (Exception e) {

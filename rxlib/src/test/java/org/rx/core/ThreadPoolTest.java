@@ -63,6 +63,13 @@ public class ThreadPoolTest extends AbstractTester {
     }
 
     @Test
+    public void testSetCorePoolSizeAndThreadFactoryThrow() {
+        ThreadPool p = createPool(2, 64);
+        assertThrows(UnsupportedOperationException.class, () -> p.setCorePoolSize(4));
+        assertThrows(UnsupportedOperationException.class, () -> p.setThreadFactory(Thread::new));
+    }
+
+    @Test
     public void testSetRejectedHandlerThrows() {
         ThreadPool p = createPool(2, 64);
         assertThrows(UnsupportedOperationException.class,
@@ -327,6 +334,97 @@ public class ThreadPoolTest extends AbstractTester {
                 .thenApplyAsync(v -> "result=" + v);
         String result = cf.get(5, TimeUnit.SECONDS);
         assertEquals("result=10", result);
+    }
+
+    // ===== V3 Restored 5 Convenience APIs =====
+
+    @Test
+    public void testComputeThreadsAndValidation() {
+        int cpus = Constants.CPU_THREADS;
+        // Formula clamps lower bound to Constants.CPU_THREADS (original 5be460b4 contract)
+        assertEquals(cpus, ThreadPool.computeThreads(0D, 0L, 10L));
+        // Standard Little's-law formula: max(cpus, floor(cpus * util * (1 + wait/cpu)))
+        assertEquals(Math.max(cpus, (int) Math.floor(cpus * 0.5D * (1D + 30D / 10D))),
+                ThreadPool.computeThreads(0.5D, 30L, 10L));
+        assertEquals(Math.max(cpus, (int) Math.floor(cpus * 1.0D * (1D + 0D / 10L))),
+                ThreadPool.computeThreads(1.0D, 0L, 10L));
+        // Extreme wait/cpu ratio clamps cleanly to Integer.MAX_VALUE instead of overflowing negative
+        assertEquals(Integer.MAX_VALUE, ThreadPool.computeThreads(1.0D, Long.MAX_VALUE, 1L));
+
+        // Invalid arguments throw ApplicationException (via Extends.require) cleanly (no div-by-zero / NaN)
+        assertThrows(org.rx.exception.ApplicationException.class, () -> ThreadPool.computeThreads(Double.NaN, 10L, 10L));
+        assertThrows(org.rx.exception.ApplicationException.class, () -> ThreadPool.computeThreads(Double.POSITIVE_INFINITY, 10L, 10L));
+        assertThrows(org.rx.exception.ApplicationException.class, () -> ThreadPool.computeThreads(-0.1D, 10L, 10L));
+        assertThrows(org.rx.exception.ApplicationException.class, () -> ThreadPool.computeThreads(1.1D, 10L, 10L));
+        assertThrows(org.rx.exception.ApplicationException.class, () -> ThreadPool.computeThreads(0.5D, -1L, 10L));
+        assertThrows(org.rx.exception.ApplicationException.class, () -> ThreadPool.computeThreads(0.5D, 10L, 0L));
+        assertThrows(org.rx.exception.ApplicationException.class, () -> ThreadPool.computeThreads(0.5D, 10L, -5L));
+    }
+
+    @SneakyThrows
+    @Test
+    public void testRunAllAsync() {
+        ThreadPool p = createPool(4, 64);
+        List<Func<Integer>> tasks = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            final int v = i + 1;
+            tasks.add(() -> v * 10);
+        }
+        ThreadPool.MultiTaskFuture<Void, Integer> mf = p.runAllAsync(tasks);
+        assertEquals(4, mf.getSubFutures().length);
+        assertNull(mf.getFuture().get(5, TimeUnit.SECONDS));
+        int sum = 0;
+        for (CompletableFuture<Integer> sf : mf.getSubFutures()) {
+            sum += sf.get(5, TimeUnit.SECONDS);
+        }
+        assertEquals(100, sum);
+
+        // Empty iterable completes immediately
+        ThreadPool.MultiTaskFuture<Void, Integer> empty = p.runAllAsync(java.util.Collections.emptyList());
+        assertEquals(0, empty.getSubFutures().length);
+        assertTrue(empty.getFuture().isDone());
+        assertNull(empty.getFuture().get(1, TimeUnit.SECONDS));
+    }
+
+    @SneakyThrows
+    @Test
+    public void testRunAnyAsync() {
+        ThreadPool p = createPool(4, 64);
+        CountDownLatch slowGate = new CountDownLatch(1);
+        List<Func<String>> tasks = new ArrayList<>();
+        tasks.add(() -> {
+            slowGate.await(5, TimeUnit.SECONDS);
+            return "slow";
+        });
+        tasks.add(() -> "fast");
+        try {
+            ThreadPool.MultiTaskFuture<String, String> mf = p.runAnyAsync(tasks);
+            assertEquals(2, mf.getSubFutures().length);
+            assertEquals("fast", mf.getFuture().get(5, TimeUnit.SECONDS));
+        } finally {
+            slowGate.countDown();
+        }
+
+        // Empty iterable completes immediately with null
+        ThreadPool.MultiTaskFuture<String, String> empty = p.runAnyAsync(java.util.Collections.emptyList());
+        assertEquals(0, empty.getSubFutures().length);
+        assertTrue(empty.getFuture().isDone());
+        assertNull(empty.getFuture().get(1, TimeUnit.SECONDS));
+    }
+
+    @SneakyThrows
+    @Test
+    public void testNewCompletionService() {
+        ThreadPool p = createPool(3, 64);
+        CompletionService<Integer> cs = p.newCompletionService();
+        cs.submit(() -> {
+            Thread.sleep(60);
+            return 2;
+        });
+        cs.submit(() -> 1);
+        int first = cs.take().get(5, TimeUnit.SECONDS);
+        int second = cs.take().get(5, TimeUnit.SECONDS);
+        assertEquals(3, first + second);
     }
 
     // ===== RunFlag.SINGLE =====

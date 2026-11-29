@@ -40,6 +40,8 @@ public final class RxConfig {
         String TRACE_SLOW_METHOD_ELAPSED_MICROS = "app.trace.slowMethodElapsedMicros";
         String TRACE_WATCH_THREAD_FLAGS = "app.trace.watchThreadFlags";
         String TRACE_SAMPLING_CPU_PERIOD = "app.trace.samplingCpuPeriod";
+        String TRACE_ASYNC_PROPAGATION = "app.trace.asyncPropagation";
+        String TRACE_FORK_JOIN_ASYNC_PROPAGATION = "app.trace.forkJoinAsyncPropagation";
         String THREAD_POOL_CPU_LOAD_WARNING = "app.threadPool.cpuLoadWarningThreshold";
         String THREAD_POOL_INIT_SIZE = "app.threadPool.initSize";
         String THREAD_POOL_KEEP_ALIVE_SECONDS = "app.threadPool.keepAliveSeconds";
@@ -230,6 +232,8 @@ public final class RxConfig {
         //1 Lock, 2 UserTime
         int watchThreadFlags;
         long samplingCpuPeriod;
+        boolean asyncPropagation = true;
+        boolean forkJoinAsyncPropagation;
     }
 
     @Getter
@@ -802,6 +806,8 @@ public final class RxConfig {
         trace.slowMethodElapsedMicros = SystemPropertyUtil.getLong(ConfigNames.TRACE_SLOW_METHOD_ELAPSED_MICROS, trace.slowMethodElapsedMicros);
         trace.watchThreadFlags = SystemPropertyUtil.getInt(ConfigNames.TRACE_WATCH_THREAD_FLAGS, trace.watchThreadFlags);
         trace.samplingCpuPeriod = SystemPropertyUtil.getLong(ConfigNames.TRACE_SAMPLING_CPU_PERIOD, trace.samplingCpuPeriod);
+        trace.asyncPropagation = SystemPropertyUtil.getBoolean(ConfigNames.TRACE_ASYNC_PROPAGATION, trace.asyncPropagation);
+        trace.forkJoinAsyncPropagation = SystemPropertyUtil.getBoolean(ConfigNames.TRACE_FORK_JOIN_ASYNC_PROPAGATION, trace.forkJoinAsyncPropagation);
         threadPool.initSize = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_INIT_SIZE, threadPool.initSize);
         threadPool.keepAliveSeconds = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_KEEP_ALIVE_SECONDS, threadPool.keepAliveSeconds);
         threadPool.queueCapacity = SystemPropertyUtil.getInt(ConfigNames.THREAD_POOL_QUEUE_CAPACITY, threadPool.queueCapacity);

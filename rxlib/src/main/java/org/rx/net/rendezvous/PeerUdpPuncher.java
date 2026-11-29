@@ -254,6 +254,25 @@ public final class PeerUdpPuncher extends Disposable {
             }
             cancelTimers();
             VerifiedUdpPath best = selectBestVerified();
+            deliverCompletionAndScheduleLinger(best);
+        }
+
+        void completeBestOffTimer() {
+            if (!settled.compareAndSet(false, true)) {
+                return;
+            }
+            cancelTimers();
+            final VerifiedUdpPath best = selectBestVerified();
+            Runnable deliver = () -> deliverCompletionAndScheduleLinger(best);
+            if (!Tasks.dispatchFinalization(deliver)) {
+                if (activeSessions.remove(punchSessionId, this)) {
+                    releaseTrackedPairs();
+                }
+                log.warn("PeerUdpPuncher completion delivery dropped for session={}", punchSessionId);
+            }
+        }
+
+        private void deliverCompletionAndScheduleLinger(VerifiedUdpPath best) {
             bestPathFuture.complete(best);
             if (best != null && onVerifiedCallback != null) {
                 try {
@@ -271,7 +290,7 @@ public final class PeerUdpPuncher extends Disposable {
                 }
             };
             lingerTask = org.rx.net.Sockets.setPriorityTimeout(lingerCleanup::run, lingerMs, null, null, err -> {
-                if (!Tasks.tryExecute(lingerCleanup)) {
+                if (!Tasks.dispatchFinalization(lingerCleanup)) {
                     lingerCleanup.run();
                 }
             });
@@ -460,9 +479,7 @@ public final class PeerUdpPuncher extends Disposable {
             state.pumpTask = org.rx.net.Sockets.schedulePeriod(pump::run, interval);
             long remainingMs = Math.max(50L, effectiveDeadline - System.currentTimeMillis());
             state.deadlineTask = org.rx.net.Sockets.setPriorityTimeout(state::completeBest, remainingMs, null, null, err -> {
-                if (!Tasks.tryExecute(state::completeBest)) {
-                    log.warn("PeerUdpPuncher deadline dispatch exhausted for session={}: {}", punchSessionId, err.toString());
-                }
+                state.completeBestOffTimer();
             });
         }
         return state.bestPathFuture;
@@ -674,9 +691,7 @@ public final class PeerUdpPuncher extends Disposable {
             state.completeBest();
         } else if (state.settleTask == null && !state.settled.get()) {
             state.settleTask = org.rx.net.Sockets.setPriorityTimeout(state::completeBest, state.settleWindowMillis, null, null, err -> {
-                if (!Tasks.tryExecute(state::completeBest)) {
-                    log.warn("PeerUdpPuncher settle dispatch exhausted for session={}: {}", state.punchSessionId, err.toString());
-                }
+                state.completeBestOffTimer();
             });
         }
     }

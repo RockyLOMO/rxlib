@@ -35,6 +35,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -1297,6 +1299,420 @@ public class AdaptiveThreadPoolV2Test {
             waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(id2), 3000);
         } finally {
             releaseHold.countDown();
+        }
+    }
+
+    // ===== V3 Tests: R4-TP-01 / R4-TP-03 / R4-TP-04 / R4-TP-05 / R4-TP-06 / 5 Restored APIs =====
+
+    @Test
+    void r4Tp01SerialFailureOffloadsBlockingUserCallbackWithoutStallingWheelTimer() throws Exception {
+        ThreadPool pool = track(ThreadPool.fixed("V3-TP01-SER", 1, 1));
+        String serialId = "v3-tp01-" + UUID.randomUUID();
+        CountDownLatch headStarted = new CountDownLatch(1);
+        CountDownLatch releaseHead = new CountDownLatch(1);
+        CountDownLatch cbEntered = new CountDownLatch(1);
+        CountDownLatch releaseCb = new CountDownLatch(1);
+        try {
+            // Occupy the single worker with a SERIAL head task
+            CompletableFuture<String> head = pool.runSerialAsync(() -> {
+                headStarted.countDown();
+                releaseHead.await(5, TimeUnit.SECONDS);
+                return "head";
+            }, serialId);
+            assertTrue(headStarted.await(3, TimeUnit.SECONDS));
+
+            // Queue successor s2 and s3 on the same serial chain; attach an intentionally blocking failure callback on s2
+            CompletableFuture<String> s2 = pool.runSerialAsync(() -> "s2", serialId);
+            CompletableFuture<String> s3 = pool.runSerialAsync(() -> "s3", serialId);
+            s2.whenComplete((v, ex) -> {
+                if (ex != null) {
+                    cbEntered.countDown();
+                    try {
+                        releaseCb.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            // Fill the single queue slot and shut down the pool BEFORE releasing head -> s2/s3 fail via off-timer path
+            pool.shutdown();
+            releaseHead.countDown();
+            assertEquals("head", head.get(3, TimeUnit.SECONDS));
+
+            // Wait until the blocking user failure callback is actively running & blocked
+            assertTrue(cbEntered.await(3, TimeUnit.SECONDS));
+
+            // WheelTimer MUST NOT be stalled while user failure callback is blocked!
+            CountDownLatch timerTick = new CountDownLatch(1);
+            long t0 = System.nanoTime();
+            Tasks.timer().setTimeout(timerTick::countDown, 20);
+            assertTrue(timerTick.await(1, TimeUnit.SECONDS), "WheelTimer must keep advancing while SERIAL failure callback blocks");
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertTrue(elapsedMs < 800, "WheelTimer latency must stay low despite blocked SERIAL callback, got " + elapsedMs + "ms");
+
+            // Both s2 and s3 must terminate cleanly (no stranded futures)
+            assertThrows(ExecutionException.class, () -> s2.get(3, TimeUnit.SECONDS));
+            assertThrows(ExecutionException.class, () -> s3.get(3, TimeUnit.SECONDS));
+            waitUntil(() -> !ThreadPool.taskSerialMap.containsKey(serialId), 3000);
+        } finally {
+            releaseHead.countDown();
+            releaseCb.countDown();
+        }
+    }
+
+    @Test
+    void r4Tp03WorkerPermitLifecycleReclaimVsStartAndBudgetGroupFairness() throws Exception {
+        // 1. Atomic ALLOCATED -> RECLAIMED -> onWorkerStarting re-acquire (both success and exhausted budget)
+        CpuWatchman.BudgetGroup group = new CpuWatchman.BudgetGroup("V3-TP03-GRP", 1);
+        ThreadPool pool = track(ThreadPool.adaptive("V3-TP03", 1, 1, 1, 1, 1, 8, 0, group));
+
+        CpuWatchman.BudgetGroup acquired = pool.tryAcquireWorkerPermit();
+        assertSame(group, acquired);
+        assertEquals(1, pool.workerPermits.get());
+        assertEquals(1, group.activePermitCount());
+
+        ThreadPool.PoolWorkerThread worker = new ThreadPool.PoolWorkerThread(null, () -> {}, "v3-worker-sim", pool);
+        worker.permitGroup = acquired;
+        pool.onWorkerAllocated(worker);
+
+        // Force reclaim unstarted worker -> permit atomically released
+        pool.reclaimUnstartedWorkers(true);
+        assertEquals(ThreadPool.PoolWorkerThread.STATE_RECLAIMED, worker.lifecycleState.get());
+        assertEquals(0, pool.workerPermits.get());
+        assertEquals(0, group.activePermitCount());
+
+        // Consume the single group permit elsewhere so re-acquisition MUST be denied
+        CpuWatchman.BudgetGroup occupied = pool.tryAcquireWorkerPermit();
+        assertSame(group, occupied);
+        assertThrows(IllegalThreadStateException.class, () -> pool.onWorkerStarting(worker),
+                "reclaimed worker MUST NOT start when permit budget is exhausted");
+        assertEquals(1, pool.workerPermits.get());
+        assertEquals(1, group.activePermitCount());
+
+        // Release occupied permit -> now reclaimed worker re-acquires validly on start and cleans up on start failure
+        pool.releaseRawWorkerPermit(occupied);
+        assertEquals(0, pool.workerPermits.get());
+        pool.onWorkerStarting(worker);
+        assertEquals(ThreadPool.PoolWorkerThread.STATE_STARTING, worker.lifecycleState.get());
+        assertEquals(1, pool.workerPermits.get());
+        assertEquals(1, group.activePermitCount());
+
+        // Simulate start failure rollback -> single release, idempotent second release
+        pool.onWorkerStartFailed(worker);
+        pool.releaseWorkerPermit(worker);
+        assertEquals(ThreadPool.PoolWorkerThread.STATE_EXITED, worker.lifecycleState.get());
+        assertEquals(0, pool.workerPermits.get());
+        assertEquals(0, group.activePermitCount());
+
+        // 2. BudgetGroup cap=2 reserves 1 slot for GLOBAL on SHARED_BUDGET
+        CpuWatchman.BudgetGroup cap2 = new CpuWatchman.BudgetGroup("V3-CAP2", 2);
+        ThreadPool netLike = track(ThreadPool.adaptive("V3-NET", 1, 1, 1, 2, 2, 8, 2, cap2));
+        ThreadPool globalLike = track(ThreadPool.adaptive("V3-GLOB", 1, 1, 1, 2, 2, 8, 0, cap2));
+        assertTrue(cap2.tryAcquirePermit(netLike));
+        assertTrue(cap2.tryAcquirePermit(globalLike));
+        assertFalse(cap2.tryAcquirePermit(netLike));
+        cap2.releasePermit();
+        cap2.releasePermit();
+        assertEquals(0, cap2.activePermitCount());
+    }
+
+    @Test
+    void r4Tp04OrdinaryFuturesDiscardAndShutdownNowTerminateCleanly() throws Exception {
+        // 1. queue.remove() and queue.clear() terminate ordinary runAsync & submit futures (zero permanently pending)
+        ThreadPool pool1 = track(ThreadPool.fixed("V3-TP04-REM", 1, 8));
+        CountDownLatch holdStart = new CountDownLatch(1);
+        CountDownLatch holdRelease = new CountDownLatch(1);
+        try {
+            Future<?> blocker = pool1.submit(() -> {
+                holdStart.countDown();
+                try {
+                    holdRelease.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(holdStart.await(3, TimeUnit.SECONDS));
+
+            CompletableFuture<String> asyncF = pool1.runAsync(() -> "async-val");
+            Future<String> submitF = pool1.submit(() -> "submit-val");
+            waitUntil(() -> pool1.getQueue().size() == 2, 3000);
+
+            // Clear queue directly -> both framework futures MUST terminate immediately!
+            pool1.getQueue().clear();
+            assertThrows(CancellationException.class, () -> asyncF.get(2, TimeUnit.SECONDS));
+            assertTrue(submitF.isCancelled() || submitF.isDone(), "cleared submit Future must terminate");
+
+            holdRelease.countDown();
+            blocker.get(3, TimeUnit.SECONDS);
+        } finally {
+            holdRelease.countDown();
+        }
+
+        // 2. shutdownNow() returns drained runnables AND fails drained ordinary runAsync / submit futures
+        ThreadPool pool2 = track(ThreadPool.fixed("V3-TP04-SHUT", 1, 8));
+        CountDownLatch holdStart2 = new CountDownLatch(1);
+        pool2.submit(() -> {
+            holdStart2.countDown();
+            try {
+                Thread.sleep(5000L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(holdStart2.await(3, TimeUnit.SECONDS));
+
+        CompletableFuture<String> qAsync = pool2.runAsync(() -> "never");
+        Future<String> qSubmit = pool2.submit(() -> "never2");
+        waitUntil(() -> pool2.getQueue().size() == 2, 3000);
+
+        List<Runnable> drained = pool2.shutdownNow();
+        assertEquals(2, drained.size(), "shutdownNow must still return drained runnable list");
+        assertThrows(ExecutionException.class, () -> qAsync.get(2, TimeUnit.SECONDS));
+        assertTrue(qAsync.isCompletedExceptionally());
+        assertThrows(ExecutionException.class, () -> qSubmit.get(2, TimeUnit.SECONDS));
+        assertTrue(pool2.awaitTermination(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void r4Tp05RejectHandlerDetachesTargetPoolAndRunsTaskAtMostOnce() throws Exception {
+        ExecutorService external = Executors.newSingleThreadExecutor();
+        CountDownLatch holdStart = new CountDownLatch(1);
+        CountDownLatch holdRelease = new CountDownLatch(1);
+        CountDownLatch extStart = new CountDownLatch(1);
+        CountDownLatch extRelease = new CountDownLatch(1);
+        try {
+            // 1. External handoff detaches targetPool so awaiting handed-off future from original pool does NOT falsely compensate
+            ThreadPool satPool = track(ThreadPool.adaptive("V3-TP05-SAT", 1, 1, 1, 1, 2, 1, 0, null));
+            satPool.setRejectHandler((p, r) -> {
+                external.execute(r);
+                return true;
+            });
+
+            Future<?> workerBlocker = satPool.submit(() -> {
+                holdStart.countDown();
+                try {
+                    holdRelease.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(holdStart.await(3, TimeUnit.SECONDS));
+            // Fill the single queue slot
+            Future<?> queueFiller = satPool.submit(() -> {});
+
+            // Next runAsync saturates satPool -> handed off to external executor
+            CompletableFuture<String> handedOff = satPool.runAsync(() -> {
+                extStart.countDown();
+                extRelease.await(5, TimeUnit.SECONDS);
+                return "from-external";
+            });
+            assertTrue(extStart.await(3, TimeUnit.SECONDS));
+            assertTrue(handedOff instanceof ThreadPool.PoolCompletableFuture);
+            assertNull(((ThreadPool.PoolCompletableFuture<?>) handedOff).targetPool,
+                    "handed-off future MUST detach targetPool so Managed Blocking does not falsely compensate saturated pool");
+
+            extRelease.countDown();
+            assertEquals("from-external", handedOff.get(3, TimeUnit.SECONDS));
+            holdRelease.countDown();
+            workerBlocker.get(3, TimeUnit.SECONDS);
+            queueFiller.get(3, TimeUnit.SECONDS);
+
+            // 2. Handler executing task then returning false runs task AT MOST ONCE
+            AtomicInteger execCount = new AtomicInteger();
+            CountDownLatch h2Start = new CountDownLatch(1);
+            CountDownLatch h2Release = new CountDownLatch(1);
+            ThreadPool satPool2 = track(ThreadPool.fixed("V3-TP05-ONCE", 1, 1));
+            satPool2.setRejectHandler((p, r) -> {
+                r.run();
+                return false;
+            });
+            try {
+                Future<?> b2 = satPool2.submit(() -> {
+                    h2Start.countDown();
+                    try {
+                        h2Release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                assertTrue(h2Start.await(3, TimeUnit.SECONDS));
+                satPool2.submit(() -> {});
+                assertThrows(RejectedExecutionException.class, () -> satPool2.runAsync(() -> execCount.incrementAndGet()));
+                assertEquals(1, execCount.get(), "misbehaving reject handler returning false after run must execute task at most once");
+                h2Release.countDown();
+                b2.get(3, TimeUnit.SECONDS);
+            } finally {
+                h2Release.countDown();
+            }
+        } finally {
+            holdRelease.countDown();
+            extRelease.countDown();
+            external.shutdownNow();
+        }
+    }
+
+    @Test
+    void r4Tp06ApplyCoreTargetPermitRollbackAndControlWakeupBounded() throws Exception {
+        // 1. applyCoreTarget rolls back logical target & returns false when prestart is completely permit-denied
+        CpuWatchman.BudgetGroup tightGroup = new CpuWatchman.BudgetGroup("V3-TP06-GRP", 2);
+        ThreadPool poolA = track(ThreadPool.adaptive("V3-TP06-A", 2, 2, 2, 2, 2, 8, 0, tightGroup));
+        ThreadPool poolB = track(ThreadPool.adaptive("V3-TP06-B", 1, 1, 1, 2, 2, 8, 0, tightGroup));
+
+        CountDownLatch aHeld = new CountDownLatch(2);
+        CountDownLatch aRelease = new CountDownLatch(1);
+        try {
+            Future<?> aTask1 = poolA.submit(() -> {
+                aHeld.countDown();
+                try {
+                    aRelease.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            Future<?> aTask2 = poolA.submit(() -> {
+                aHeld.countDown();
+                try {
+                    aRelease.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(aHeld.await(3, TimeUnit.SECONDS));
+            assertEquals(2, tightGroup.activePermitCount());
+
+            // Enqueue a real task onto poolB while tightGroup is full (2/2): worker start is permit-denied so task waits in queue.
+            CompletableFuture<String> bPending = poolB.runAsync(() -> "b-recovered");
+            assertEquals(1, poolB.runnableQueuedCount());
+
+            // poolB has queued work and 0 workers, budgetGroup is full (2/2) -> growing core from 1 to 2 cannot prestart any worker -> must return false & roll back!
+            assertFalse(poolB.applyCoreTarget(2, true),
+                    "applyCoreTarget must return false when growth prestart is completely blocked by permits");
+            assertEquals(1, poolB.getCorePoolSize(), "logical core must roll back on blocked growth prestart");
+
+            // Release poolA and shut it down so both permits return -> poolB can now grow to 2 and drain bPending cleanly!
+            aRelease.countDown();
+            aTask1.get(3, TimeUnit.SECONDS);
+            aTask2.get(3, TimeUnit.SECONDS);
+            poolA.shutdown();
+            assertTrue(poolA.awaitTermination(3, TimeUnit.SECONDS));
+            waitUntil(() -> tightGroup.activePermitCount() <= 1, 3000);
+
+            assertTrue(poolB.applyCoreTarget(2, true), "applyCoreTarget must succeed once budget permits release");
+            assertEquals("b-recovered", bPending.get(3, TimeUnit.SECONDS));
+        } finally {
+            aRelease.countDown();
+        }
+
+        // 2. Priority offers trigger coalesced CONTROL_WAKEUP and keep raw backing nodes strictly bounded
+        ThreadPool ctrlPool = track(ThreadPool.adaptive("V3-TP06-CTRL", 1, 1, 1, 1, 1, 64, 8, null));
+        ThreadPool.ThreadQueue q = (ThreadPool.ThreadQueue) ctrlPool.getQueue();
+        for (int i = 0; i < 8; i++) {
+            ThreadPool.Task<Void> pt = ThreadPool.Task.adapt((Runnable) () -> {}, RunFlag.PRIORITY.flags(), null);
+            assertTrue(q.offer(new ThreadPool.AsyncTaskRunnable<>(pt, new ThreadPool.PoolCompletableFuture<Void>(ctrlPool))));
+        }
+        assertTrue(q.rawBackingNodeCountForTest() <= 1,
+                "coalesced control wakeup must stay <= 1 raw node in normal queue, got " + q.rawBackingNodeCountForTest());
+        List<Runnable> drained = new ArrayList<>();
+        q.drainTo(drained);
+        assertEquals(8, drained.size(), "drainTo must strip CONTROL_WAKEUP marker and return only the 8 real tasks");
+        assertEquals(0, q.rawBackingNodeCountForTest());
+    }
+
+    @Test
+    void v3RestoredApisSupportManagedBlockingPartialRejectAndCancelPropagation() throws Exception {
+        RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
+        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        metrics.processCpu = 1.0D;
+        metrics.systemCpu = 1.0D;
+        try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
+            conf.setTargetCpu(70);
+            conf.setActiveSamplingMillis(5000L);
+            conf.setIdleSamplingMillis(60000L);
+            conf.setManagedBlocking(true);
+            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+
+            // 1. Inside 1-worker pool under 100% CPU, awaiting runAllAsync & runAnyAsync MUST trigger Managed Blocking (no deadlock!)
+            ThreadPool pool = track(ThreadPool.adaptive("V3-AGG-MB", 1, 1, 1, 3, 4, 16, 0, null));
+            long t0 = System.nanoTime();
+            CompletableFuture<String> parentAll = pool.runAsync(() -> {
+                List<org.rx.util.function.Func<Integer>> subs = new ArrayList<>();
+                subs.add(() -> 10);
+                subs.add(() -> 20);
+                ThreadPool.MultiTaskFuture<Void, Integer> all = pool.runAllAsync(subs);
+                all.getFuture().get(3, TimeUnit.SECONDS);
+                return "sum=" + (all.getSubFutures()[0].get() + all.getSubFutures()[1].get());
+            });
+            assertEquals("sum=30", parentAll.get(3, TimeUnit.SECONDS));
+            long allMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertTrue(allMs < 1500, "runAllAsync Managed Blocking should avoid starvation, took " + allMs + "ms");
+
+            CompletableFuture<String> parentAny = pool.runAsync(() -> {
+                List<org.rx.util.function.Func<String>> subs = new ArrayList<>();
+                subs.add(() -> "winner");
+                ThreadPool.MultiTaskFuture<String, String> any = pool.runAnyAsync(subs);
+                return any.getFuture().get(3, TimeUnit.SECONDS);
+            });
+            assertEquals("winner", parentAny.get(3, TimeUnit.SECONDS));
+
+            // 2. newCompletionService() explicit managedBlock inside 1-worker pool avoids starvation
+            CompletableFuture<String> parentCs = pool.runAsync(() -> {
+                java.util.concurrent.CompletionService<String> cs = pool.newCompletionService();
+                cs.submit(() -> "cs-ok");
+                return ThreadPool.managedBlock(ThreadPool.BlockReason.DEPENDENCY, pool, () -> cs.take().get(3, TimeUnit.SECONDS));
+            });
+            assertEquals("cs-ok", parentCs.get(3, TimeUnit.SECONDS));
+
+            // 3. Aggregate future.cancel(true) propagates cancellation to subFutures
+            ThreadPool cancelPool = track(ThreadPool.fixed("V3-AGG-CAN", 1, 8));
+            CountDownLatch gate = new CountDownLatch(1);
+            try {
+                List<org.rx.util.function.Func<String>> subs = new ArrayList<>();
+                subs.add(() -> {
+                    gate.await(5, TimeUnit.SECONDS);
+                    return "a";
+                });
+                subs.add(() -> "b");
+                ThreadPool.MultiTaskFuture<Void, String> mf = cancelPool.runAllAsync(subs);
+                assertTrue(mf.getFuture().cancel(true));
+                assertTrue(mf.getSubFutures()[1].isCancelled(), "aggregate cancel must propagate to pending subFutures");
+            } finally {
+                gate.countDown();
+            }
+
+            // 4. Partial rejection cancels already-submitted subFutures cleanly
+            ThreadPool tinyPool = track(ThreadPool.fixed("V3-AGG-REJ", 1, 1));
+            CountDownLatch bStart = new CountDownLatch(1);
+            CountDownLatch bRel = new CountDownLatch(1);
+            AtomicInteger executed = new AtomicInteger();
+            try {
+                Future<?> blocker = tinyPool.submit(() -> {
+                    bStart.countDown();
+                    try {
+                        bRel.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                assertTrue(bStart.await(3, TimeUnit.SECONDS));
+
+                List<org.rx.util.function.Func<String>> tooMany = new ArrayList<>();
+                tooMany.add(() -> {
+                    executed.incrementAndGet();
+                    return "first";
+                });
+                tooMany.add(() -> {
+                    executed.incrementAndGet();
+                    return "second";
+                });
+                assertThrows(RejectedExecutionException.class, () -> tinyPool.runAllAsync(tooMany));
+                bRel.countDown();
+                blocker.get(3, TimeUnit.SECONDS);
+                Thread.sleep(80);
+                assertEquals(0, executed.get(), "partial rejection must cancel already-submitted subFuture before execution");
+            } finally {
+                bRel.countDown();
+            }
         }
     }
 

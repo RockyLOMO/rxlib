@@ -442,3 +442,31 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 </details>
 
 ---
+
+<details>
+<summary><b>[2026-11-29] ObjectPool V3 真实租约凭证防 ABA 与借用截止时间全链路收敛（R4-OP-01 ~ R4-OP-03）</b></summary>
+
+> **设计文档**: `docs/threadpool-objectpool-v3-asynctrace-plan.md`
+> **落盘日期**: 2026-11-29
+> **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
+
+### 核心架构演进
+
+1. **R4-OP-01（移除 identity-map 伪迁移，改为每借用真实租约凭证防 ABA）**：
+   - `RpcTransportClientPool` 新增 `ClientLease`（`client()` / `recycle()` / `discard()` / `close()`）与 `borrowLease()`，`RpcTransportClientPoolImpl` 删除 `borrowedLeases` 身份映射表及裸对象回退；`Remoting` 全请求/Facade/Ping 生命周期持有并归还精确的 `ClientLease`，彻底消除“A 借用 gen1 -> 归还 -> B 借用 gen2 -> A 迟到重复归还误摘除 B”的 ABA 风险。
+   - `Socks5UpstreamPoolManager.UdpLeasePool` 删除 `activeLeases` 身份映射表，新增幂等 `BorrowedLease`（`AtomicBoolean released` 直接封装 `ObjectPool.Lease<Socks5UdpLease>`，无裸回退）；`SocksUdpUpstream.SessionHolder` 持有 `BorrowedLease` 贯穿异步会话生命周期与关闭回调（同时修复 `tryExecute` 拒绝路径的租约丢弃闭环）。
+2. **R4-OP-02（精确三态剩余 deadline 传递与底层建连收敛）**：
+   - `ObjectPool.currentBorrowRemainingMillis()` 精确区分三态：`-1L`（未设置借用超时）、`0L`（预算已耗尽，禁止回退默认完整连接超时）、`>= 1L`（剩余纳秒向上取整 `(remainingNanos + 999_999L) / 1_000_000L`）。
+   - `TransportClient` 新增带超时的 `connect(ep, timeoutMs)` 与 `connectLocal(addr, timeoutMs)`；`RpcTransportClientPoolImpl` 与 `Socks5UpstreamPoolManager` 工厂均在 `remaining == 0L` 时快速失败、在 `remaining > 0L` 时以 `min(configured, remaining)` 约束连接/握手并在超时/异常时立即关闭/取消迟到完成的底层连接。
+3. **R4-OP-03（并发关闭、中断标记保留与维护重试取消回归）**：
+   - 补充并发 `borrowLease()` 与 `close()` 竞争零残留、校验/归还路径中断标记保留及 `minIdle` 重试取消确定性回归测试。
+
+### JDK 8 验证与热路径基准
+
+- **单测与集成**：`ObjectPoolHardeningTest`（含 R4-OP-02/03）、`ObjectPoolRecycleOwnershipTest`、`RpcLeaseAbaAndDualSaturationTest`（RPC `ClientLease` 跨代 ABA 与紧借用 deadline）、`SocksUdpLeasePoolAbaTest`（SOCKS `UdpLeasePool.BorrowedLease` 跨代 ABA）及全量 `Remoting` / `Socks5` 回归 **100% 通过**。
+- **JDK 8 热路径基准（2,000,000 次借还）**：`borrow()` + `recycle()` **`2.34M ops/s`**，`borrowLease()` + `close()` **`2.46M ops/s`**（相对 V2 无回退）。
+- **监控建议**：持续联动观测 `rx.object_pool.*` 与 **JVM 堆外内存（Direct Memory）及 Netty `PooledByteBufAllocator` 占用**、活跃连接/Channel 数量、借用超时率及 `discard` 销毁速率。
+
+</details>
+
+---

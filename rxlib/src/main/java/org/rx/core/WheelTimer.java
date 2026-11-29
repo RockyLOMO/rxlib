@@ -138,10 +138,10 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                     executionStarted = true;
                     executedCount.increment();
                     recordDiagnosticMetrics(false);
-                    boolean traceStarted = false;
+                    AsyncTrace.Scope traceScope = null;
                     boolean doContinue = false;
                     try {
-                        traceStarted = beginTrace(traceId, stackTrace);
+                        traceScope = beginTrace(traceId, stackTrace);
                         doContinue = flags.has(TimeoutFlag.PERIOD);
                         T value = fn.get();
                         result = value;
@@ -156,13 +156,13 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                             onExecutionFinished(ThreadPool.continueFlag(doContinue), timeout.timer());
                         } finally {
                             try {
-                                endTrace(traceStarted);
+                                endTrace(traceScope);
                             } finally {
                                 runningTaskCount.decrementAndGet();
                             }
                         }
                     }
-                }, traceId, priority ? RunFlag.PRIORITY.flags() : null), target);
+                }, traceId, priority ? RunFlag.PRIORITY.flags(RunFlag.THREAD_TRACE) : RunFlag.THREAD_TRACE.flags()), target);
                 transientRejectionRetries = 0;
                 firstRejectionNanos = 0L;
                 future = submitted;
@@ -543,9 +543,9 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                     executionRunning = true;
                     executedCount.increment();
                     recordDiagnosticMetrics(false);
-                    boolean traceStarted = false;
+                    AsyncTrace.Scope traceScope = null;
                     try {
-                        traceStarted = beginTrace(traceId, stackTrace);
+                        traceScope = beginTrace(traceId, stackTrace);
                         command.run();
                         scheduleNext();
                     } catch (Throwable e) {
@@ -556,14 +556,14 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
                         throw e;
                     } finally {
                         try {
-                            endTrace(traceStarted);
+                            endTrace(traceScope);
                         } finally {
                             executionRunning = false;
                             runningTaskCount.decrementAndGet();
                         }
                     }
                     return null;
-                }, traceId), target);
+                }, traceId, RunFlag.THREAD_TRACE.flags()), target);
                 future = submitted;
                 if (cancelled && submitted.cancel(cancelMayInterruptIfRunning)) {
                     signalComplete();
@@ -986,19 +986,23 @@ public class WheelTimer extends AbstractExecutorService implements ScheduledExec
         return new Throwable().getStackTrace();
     }
 
-    private boolean beginTrace(String traceId, StackTraceElement[] stackTrace) {
-        String current = ThreadPool.traceId();
-        boolean traceStarted = current != null && (traceId == null || traceId.equals(current))
-                ? false : ThreadPool.startTaskTrace(traceId);
+    private AsyncTrace.Scope beginTrace(String traceId, StackTraceElement[] stackTrace) {
+        String current = AsyncTrace.currentTraceId();
+        AsyncTrace.Scope scope;
+        if (Thread.currentThread() instanceof ThreadPool.PoolWorkerThread
+                && current != null && (traceId == null || traceId.equals(current))) {
+            // Already attached by ThreadPool.beforeExecute — avoid double attach/restore or duplicate ID generation
+            scope = AsyncTrace.Scope.NOOP;
+        } else {
+            scope = AsyncTrace.attachForTask(traceId, true);
+        }
         ThreadPool.CTX_STACK_TRACE.set(stackTrace != null ? stackTrace : Boolean.TRUE);
-        return traceStarted;
+        return scope;
     }
 
-    private void endTrace(boolean traceStarted) {
+    private void endTrace(AsyncTrace.Scope scope) {
         ThreadPool.CTX_STACK_TRACE.remove();
-        if (traceStarted) {
-            ThreadPool.endTrace();
-        }
+        AsyncTrace.restore(scope);
     }
 
     private void ensureRunning() {

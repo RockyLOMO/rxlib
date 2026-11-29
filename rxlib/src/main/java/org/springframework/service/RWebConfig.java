@@ -64,6 +64,13 @@ public class RWebConfig implements WebMvcConfigurer {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
         conf.setTraceName(traceName);
         ThreadPool.onTraceIdChanged.add(Delegate.Order.First, (s, e) -> logCtx(conf.getTraceName(), e));
+        RxConfig.TraceConfig traceConf = RxConfig.INSTANCE.getTrace();
+        if (traceConf.isAsyncPropagation()) {
+            org.rx.core.AsyncTraceAgent.installCompletableFuture();
+        }
+        if (traceConf.isForkJoinAsyncPropagation()) {
+            org.rx.core.AsyncTraceAgent.installForkJoin();
+        }
     }
 
     public static void beginTrace(HttpServletRequest request, HttpServletResponse response) {

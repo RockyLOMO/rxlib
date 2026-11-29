@@ -14,12 +14,55 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 @Slf4j
 public final class Tasks {
+    private static volatile boolean globalPoolInitialized;
+
     private static final class GlobalPoolHolder {
-        static final ThreadPool POOL = ThreadPool.createGlobalPool();
+        static final ThreadPool POOL = initGlobalPool();
+
+        private static ThreadPool initGlobalPool() {
+            ThreadPool p = ThreadPool.createGlobalPool();
+            globalPoolInitialized = true;
+            return p;
+        }
     }
+
+    /**
+     * Strictly bounded internal off-timer / off-EventLoop finalization dispatcher.
+     * Used ONLY for delivering timeout failures, SERIAL off-timer cleanup, and critical control completions
+     * when both Net (priority) and Global pools are saturated simultaneously.
+     * Lazy 0..2 daemon threads with 30s idle expiry and 1024-slot bounded queue — NOT a general business pool.
+     */
+    private static final class CompletionFinalizerHolder {
+        static final int QUEUE_CAPACITY = 1024;
+        static final AtomicInteger THREAD_SEQ = new AtomicInteger();
+        static final ThreadPoolExecutor EXECUTOR = createExecutor();
+
+        private static ThreadPoolExecutor createExecutor() {
+            ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                    2, 2, 30L, TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<>(QUEUE_CAPACITY),
+                    r -> {
+                        Thread t = new Thread(r, ThreadPool.POOL_NAME_PREFIX + "finalizer-" + THREAD_SEQ.incrementAndGet());
+                        t.setDaemon(true);
+                        t.setPriority(Thread.NORM_PRIORITY);
+                        return t;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
+            exec.allowCoreThreadTimeOut(true);
+            return exec;
+        }
+    }
+
+    static final LongAdder finalizerDispatchedCount = new LongAdder();
+    static final LongAdder finalizerDroppedCount = new LongAdder();
+    private static final AtomicLong lastFinalizerDropWarnNanos = new AtomicLong();
+    private static final long FINALIZER_DROP_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5L);
 
     static final ExecutorService executor;
     static final WheelTimer timer;
@@ -91,6 +134,42 @@ public final class Tasks {
 
     public static ThreadPool pool() {
         return GlobalPoolHolder.POOL;
+    }
+
+    static boolean isGlobalPoolInitialized() {
+        return globalPoolInitialized;
+    }
+
+    /**
+     * Dispatches a critical finalization or timeout-completion task off the WheelTimer / EventLoop thread
+     * into the fixed bounded internal finalizer (max 2 lazy daemon threads, 1024 queue slots).
+     * Never blocks the caller; returns false and records a dropped metric only if the bounded queue overflows.
+     */
+    public static boolean dispatchFinalization(@NonNull Runnable task) {
+        try {
+            CompletionFinalizerHolder.EXECUTOR.execute(() -> {
+                try {
+                    task.run();
+                } catch (Throwable e) {
+                    log.warn("Bounded completion finalizer task error", e);
+                }
+            });
+            finalizerDispatchedCount.increment();
+            return true;
+        } catch (RejectedExecutionException e) {
+            finalizerDroppedCount.increment();
+            if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                org.rx.diagnostic.DiagnosticMetrics.record("rx.thread_pool.finalizer.dropped.count", 1D);
+            }
+            long now = System.nanoTime();
+            long prev = lastFinalizerDropWarnNanos.get();
+            if ((prev == 0L || now - prev >= FINALIZER_DROP_WARN_INTERVAL_NANOS)
+                    && lastFinalizerDropWarnNanos.compareAndSet(prev, now)) {
+                log.warn("Bounded completion finalizer queue full (cap={}), dropped={}",
+                        CompletionFinalizerHolder.QUEUE_CAPACITY, finalizerDroppedCount.sum());
+            }
+            return false;
+        }
     }
 
     public static ExecutorService executor() {

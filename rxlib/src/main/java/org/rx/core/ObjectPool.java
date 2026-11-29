@@ -311,15 +311,23 @@ public class ObjectPool<T> extends Disposable {
     private static final int MIN_IDLE_MAX_RETRY_ATTEMPTS = 4;
 
     /**
-     * Returns remaining milliseconds for the active {@link #borrow()} / {@link #borrowLease()} call on this thread,
-     * or {@code -1L} when called outside a borrow operation. Useful for network factories to bound handshake waits.
+     * Returns remaining milliseconds for the active {@link #borrow()} / {@link #borrowLease()} call on this thread:
+     * <ul>
+     *     <li>{@code -1L}: called outside an active borrow (e.g. background prewarm) — use default connect timeout.</li>
+     *     <li>{@code 0L}: borrow deadline is already exhausted — callers must fail fast rather than falling back to default timeout.</li>
+     *     <li>{@code > 0L}: ceiling of remaining milliseconds ({@code >= 1L}).</li>
+     * </ul>
      */
     public static long currentBorrowRemainingMillis() {
         Long deadline = CURRENT_BORROW_DEADLINE_NANOS.getIfExists();
         if (deadline == null) {
             return -1L;
         }
-        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+        long remainingNanos = deadline - System.nanoTime();
+        if (remainingNanos <= 0L) {
+            return 0L;
+        }
+        return (remainingNanos + 999_999L) / 1_000_000L;
     }
 
     final Func<T> createHandler;

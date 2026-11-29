@@ -306,14 +306,89 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         final AuthenticEndpoint serverEndpoint;
         final long effectiveIdleMillis;
         final ObjectPool<Socks5UdpLease> delegate;
-        final ConcurrentHashMap<org.rx.core.IdentityWrapper<Socks5UdpLease>, ObjectPool.Lease<Socks5UdpLease>> activeLeases = new ConcurrentHashMap<>();
         final AtomicInteger borrowedLeases = new AtomicInteger();
 
-        public Socks5UdpLease borrow() {
+        /**
+         * Generation-safe per-borrow credential backed directly by {@link ObjectPool.Lease}.
+         * Eliminates identity-map ABA: late or duplicate {@link #recycle()} / {@link #discard()}
+         * on an older generation is an idempotent no-op and never affects a newer borrower.
+         */
+        public static final class BorrowedLease implements AutoCloseable {
+            final UdpLeasePool pool;
+            final ObjectPool.Lease<Socks5UdpLease> poolLease;
+            final Socks5UdpLease lease;
+            final AtomicBoolean released = new AtomicBoolean();
+
+            BorrowedLease(UdpLeasePool pool, ObjectPool.Lease<Socks5UdpLease> poolLease, Socks5UdpLease lease) {
+                this.pool = pool;
+                this.poolLease = poolLease;
+                this.lease = lease;
+            }
+
+            public Socks5UdpLease get() {
+                return lease;
+            }
+
+            public boolean isReleased() {
+                return released.get() || poolLease.isReleased();
+            }
+
+            public void recycle() {
+                if (!released.compareAndSet(false, true)) {
+                    return;
+                }
+                pool.borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                if (pool.isClosed()) {
+                    poolLease.discard();
+                } else {
+                    poolLease.recycle();
+                }
+                DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D, "result=success");
+                pool.recordState("recycle");
+            }
+
+            public void discard() {
+                if (!released.compareAndSet(false, true)) {
+                    return;
+                }
+                pool.borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                try {
+                    poolLease.discard();
+                } catch (Throwable e) {
+                    log.warn("discard udp lease fail {}", pool.key, e);
+                }
+                DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D, "result=discard");
+                pool.recordState("discard");
+            }
+
+            @Override
+            public void close() {
+                recycle();
+            }
+        }
+
+        public BorrowedLease borrowLease() {
             try {
                 ObjectPool.Lease<Socks5UdpLease> poolLease = delegate.borrowLease();
                 Socks5UdpLease lease = poolLease.get();
-                activeLeases.put(new org.rx.core.IdentityWrapper<>(lease), poolLease);
+                borrowedLeases.incrementAndGet();
+                DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D, "result=hit");
+                recordState("borrow-hit");
+                return new BorrowedLease(this, poolLease, lease);
+            } catch (TimeoutException e) {
+                DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D, "result=miss");
+                recordState("borrow-miss");
+                return null;
+            }
+        }
+
+        /**
+         * Legacy raw borrow API (cannot protect against cross-generation ABA on duplicate raw returns).
+         * Internal callers must use {@link #borrowLease()}.
+         */
+        public Socks5UdpLease borrow() {
+            try {
+                Socks5UdpLease lease = delegate.borrow();
                 borrowedLeases.incrementAndGet();
                 DiagnosticMetrics.record("socks.udp.lease.pool.borrow.count", 1D,
                         "result=hit");
@@ -331,14 +406,8 @@ public final class Socks5UpstreamPoolManager extends Disposable {
             if (lease == null) {
                 return;
             }
-            ObjectPool.Lease<Socks5UdpLease> poolLease = activeLeases.remove(new org.rx.core.IdentityWrapper<>(lease));
-            if (poolLease != null) {
-                borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-                poolLease.recycle();
-            } else {
-                borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
-                delegate.recycle(lease);
-            }
+            borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
+            delegate.recycle(lease);
             DiagnosticMetrics.record("socks.udp.lease.pool.recycle.count", 1D,
                     "result=success");
             recordState("recycle");
@@ -348,15 +417,10 @@ public final class Socks5UpstreamPoolManager extends Disposable {
             if (lease == null) {
                 return;
             }
-            ObjectPool.Lease<Socks5UdpLease> poolLease = activeLeases.remove(new org.rx.core.IdentityWrapper<>(lease));
             borrowedLeases.updateAndGet(v -> v > 0 ? v - 1 : 0);
             try {
-                if (poolLease != null) {
-                    poolLease.discard();
-                } else {
-                    lease.close();
-                    delegate.recycle(lease);
-                }
+                lease.close();
+                delegate.recycle(lease);
             } catch (Throwable e) {
                 log.warn("discard udp lease fail {}", key, e);
             }
@@ -374,7 +438,6 @@ public final class Socks5UpstreamPoolManager extends Disposable {
 
         @Override
         protected void dispose() {
-            activeLeases.clear();
             delegate.close();
         }
     }
@@ -520,13 +583,27 @@ public final class Socks5UpstreamPoolManager extends Disposable {
         return udpPools.computeIfAbsent(key, k -> {
             ObjectPool<Socks5UdpLease> pool = new ObjectPool<>(config.getUdpLeasePoolMinSize(), config.getUdpLeasePoolMaxSize(),
                     () -> {
-                        Socks5Client client = new Socks5Client(upstream.getServerEndpoint(), config);
                         long remaining = ObjectPool.currentBorrowRemainingMillis();
-                        long timeout = Math.max(config.getConnectTimeoutMillis(), 1000);
-                        if (remaining > 0L) {
-                            timeout = Math.min(timeout, remaining);
+                        if (remaining == 0L) {
+                            throw new TimeoutException("UDP lease borrow deadline exceeded before associate");
                         }
-                        return client.udpAssociateLeaseAsync().get(Math.max(1L, timeout), TimeUnit.MILLISECONDS);
+                        long timeout = Math.max(config.getConnectTimeoutMillis(), 1000L);
+                        if (remaining > 0L) {
+                            timeout = Math.max(1L, Math.min(timeout, remaining));
+                        }
+                        Socks5Client client = new Socks5Client(upstream.getServerEndpoint(), config);
+                        java.util.concurrent.CompletableFuture<Socks5UdpLease> future = client.udpAssociateLeaseAsync();
+                        try {
+                            return future.get(timeout, TimeUnit.MILLISECONDS);
+                        } catch (Throwable e) {
+                            future.cancel(true);
+                            future.whenComplete((lateLease, ignoredErr) -> {
+                                if (lateLease != null) {
+                                    lateLease.close();
+                                }
+                            });
+                            throw e;
+                        }
                     },
                     lease -> lease != null && !lease.isClosed() && lease.getTcpControl().isActive(),
                     Sockets.scheduler());

@@ -228,7 +228,8 @@ public class NtpClient implements AutoCloseable {
         });
 
         // Dispatch timeout via Net control-reserve lane so blocking user continuations on req.future
-        // never stall the shared WheelTimer thread; fallback to Global pool if Net retries are exhausted.
+        // never stall the shared WheelTimer thread; on dual-pool saturation, clean internal state O(1)
+        // and deliver user-visible TimeoutException via bounded off-timer finalizer.
         final Runnable completeTimeout = () -> {
             PendingRequest removed = pendingRequests.remove(xmitNtp);
             if (removed != null) {
@@ -237,8 +238,14 @@ public class NtpClient implements AutoCloseable {
             }
         };
         req.timeoutTask = Sockets.setPriorityTimeout(completeTimeout::run, timeoutMillis, null, null, err -> {
-            if (!Tasks.tryExecute(completeTimeout)) {
-                log.warn("NTP timeout dispatch exhausted for {} after {}ms: {}", server, timeoutMillis, err.toString());
+            final PendingRequest removed = pendingRequests.remove(xmitNtp);
+            if (removed == null) {
+                return;
+            }
+            final Runnable deliver = () -> removed.future.completeExceptionally(
+                    new TimeoutException("NTP request to " + server + " timed out after " + timeoutMillis + "ms"));
+            if (!Tasks.dispatchFinalization(deliver)) {
+                log.warn("NTP timeout finalization dropped for {} after {}ms: {}", server, timeoutMillis, err.toString());
             }
         });
 
