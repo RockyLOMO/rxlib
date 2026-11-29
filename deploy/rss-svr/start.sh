@@ -344,10 +344,81 @@ wait_for_startup() {
 }
 
 # 用法提示
+UNIT_NAME="rss-svr.service"
+
+install_supervisor() {
+    local unit="/etc/systemd/system/${UNIT_NAME}"
+    local source="${SCRIPT_DIR}/rss-svr.service"
+    if [ "$(id -u)" -ne 0 ] || ! command -v systemctl >/dev/null 2>&1; then
+        echo "RSS 保活需要 root 和 systemd" >&2
+        return 1
+    fi
+    if [ ! -f "${source}" ]; then
+        echo "缺少 ${source}" >&2
+        return 1
+    fi
+    if [ ! -f "${unit}" ] || ! cmp -s "${source}" "${unit}"; then
+        cp -f "${source}" "${unit}"
+        chmod 644 "${unit}"
+        systemctl daemon-reload
+    fi
+    systemctl enable "${UNIT_NAME}" >/dev/null
+}
+
+retire_watchdog() {
+    local current filtered
+    current="$(crontab -l 2>/dev/null || true)"
+    if printf '%s\n' "${current}" | grep -q 'rss-svr-watchdog'; then
+        filtered="$(printf '%s\n' "${current}" | grep -v 'rss-svr-watchdog' | sed '/^$/d')"
+        printf '%s\n' "${filtered}" | crontab -
+        echo "${YELLOW}[${LOCAL_TIME}] 已去掉每分钟 rss-svr-watchdog，改由 systemd 保活"
+    fi
+}
+
+launch_foreground() {
+    local fixed_udp_arg=""
+    rotate_app_out
+    install_app_log_cron
+    if [ -n "${FIXED_UDP_PORT}" ]; then
+        fixed_udp_arg="-fixedUdpPort=${FIXED_UDP_PORT}"
+    fi
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
+    exec java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${fixed_udp_arg} "-tcpEgressCodec=${TCP_EGRESS_CODEC}" -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20127" >>"${APP_LOG_FILE}" 2>&1
+    echo "无法前台启动 java" >&2
+    exit 1
+}
+
+wait_until_listening() {
+    local waited=0
+    while [ "${waited}" -lt 120 ]; do
+        if port_in_use "${PORT}" && port_in_use "${HTTP_SERVER_PORT}" && process_exists; then
+            echo "${GREEN}[${LOCAL_TIME}] 启动成功！PID: $(get_process_pid)，端口 ${PORT}/tcp 与 ${HTTP_SERVER_PORT}/tcp 均已绑定"
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo "${RED}[${LOCAL_TIME}] 启动超时！进程未在 120 秒内绑定必需端口"
+    print_required_port_status
+    return 1
+}
+
+start_service() {
+    systemctl reset-failed "${UNIT_NAME}" >/dev/null 2>&1 || true
+    systemctl start "${UNIT_NAME}"
+    if ! wait_until_listening; then
+        systemctl stop "${UNIT_NAME}" >/dev/null 2>&1 || true
+        return 1
+    fi
+    retire_watchdog
+}
+
 usage() {
-    echo "用法: $0 [publish|start|rotate-logs]"
-    echo "  publish : 发布模式（会先终止端口 ${PORT} 的旧进程，然后启动）"
-    echo "  start   : 启动模式（不终止端口 ${PORT} 的进程，不存在则启动）"
+    echo "用法: $0 [publish|start|supervise|run|rotate-logs]"
+    echo "  publish   : 发布模式（会先终止端口 ${PORT} 的旧进程，然后由 systemd 启动）"
+    echo "  start     : 未运行时由 systemd 启动；已运行则不动进程"
+    echo "  supervise : 安装 systemd 开机与崩溃拉起，并把当前进程交给 systemd"
+    echo "  run       : 前台运行，仅供 systemd 调用"
     echo "  rotate-logs : 按大小轮转/截断 ${APP_LOG_FILE}，不重启进程"
     exit 1
 }
@@ -363,11 +434,16 @@ if [ "$ACTION" = "rotate-logs" ]; then
     exit 0
 fi
 
-# 根据参数决定是否 kill 端口
+if [ "$ACTION" = "run" ]; then
+    launch_foreground
+fi
+
+install_supervisor || exit 1
+
 if [ "$ACTION" = "publish" ]; then
     echo "${RED}[${LOCAL_TIME}] 发布模式：正在终止端口 ${PORT}/tcp 与 ${HTTP_SERVER_PORT}/tcp 的旧进程..."
+    systemctl stop "${UNIT_NAME}" >/dev/null 2>&1 || true
     stop_old_process || exit 1
-
     if [ -f "app.jar.publish" ]; then
         rotate_latest_jar
         if [ -f "app.jar" ]; then
@@ -375,32 +451,34 @@ if [ "$ACTION" = "publish" ]; then
         fi
         mv "app.jar.publish" "app.jar"
     fi
+    echo "${YELLOW}[${LOCAL_TIME}] 正在由 systemd 启动 ${PORT}/tcp，HttpServer 端口 ${HTTP_SERVER_PORT}/tcp..."
+    start_service || exit 1
+elif [ "$ACTION" = "supervise" ]; then
+    if systemctl is-active --quiet "${UNIT_NAME}" && process_exists && port_in_use "${PORT}" && port_in_use "${HTTP_SERVER_PORT}"; then
+        echo "${GREEN}[${LOCAL_TIME}] systemd 已在保活，PID: $(get_process_pid)"
+        exit 0
+    fi
+    echo "${YELLOW}[${LOCAL_TIME}] 把现有进程交给 systemd..."
+    systemctl stop "${UNIT_NAME}" >/dev/null 2>&1 || true
+    stop_old_process || exit 1
+    start_service || exit 1
 elif [ "$ACTION" = "start" ]; then
     echo "${RED}[${LOCAL_TIME}] 启动模式：正在检测端口 ${PORT}/tcp 与 ${HTTP_SERVER_PORT}/tcp 的进程..."
-    if any_required_port_in_use || process_exists; then
+    if systemctl is-active --quiet "${UNIT_NAME}" || process_exists; then
         PID=$(get_process_pid)
         print_required_port_status
         if [ -n "${PID}" ]; then
             echo "${GREEN}[${LOCAL_TIME}] ${PORT}/tcp 已运行，PID: ${PID}"
             exit 0
         fi
+    fi
+    if any_required_port_in_use && ! process_exists; then
         echo "${RED}[${LOCAL_TIME}] 必需端口被占用，但未找到匹配进程，请手动检查 ${HTTP_SERVER_PORT}/${PORT} 占用者"
         exit 1
     fi
+    echo "${YELLOW}[${LOCAL_TIME}] 正在由 systemd 启动 ${PORT}/tcp，HttpServer 端口 ${HTTP_SERVER_PORT}/tcp..."
+    start_service || exit 1
 else
     echo "错误：无效参数 '$ACTION'"
     usage
 fi
-
-echo "${YELLOW}[${LOCAL_TIME}] 正在启动 ${PORT}/tcp 的进程，HttpServer 端口 ${HTTP_SERVER_PORT}/tcp..."
-rotate_app_out
-install_app_log_cron
-FIXED_UDP_ARG=""
-if [ -n "${FIXED_UDP_PORT}" ]; then
-  FIXED_UDP_ARG="-fixedUdpPort=${FIXED_UDP_PORT}"
-fi
-# Bound glibc arena retention for this Java process; allow an explicit environment override.
-MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}" \
-nohup java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${FIXED_UDP_ARG} "-tcpEgressCodec=${TCP_EGRESS_CODEC}" -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20127" >>"${APP_LOG_FILE}" 2>&1 &
-APP_PID=$!
-wait_for_startup "${APP_PID}" || exit 1

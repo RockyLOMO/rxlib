@@ -240,6 +240,9 @@ wait_for_startup() {
 }
 
 echo "${RED}[${LOCAL_TIME}] 回滚模式：正在终止端口 ${PORT}/tcp 与 ${HTTP_SERVER_PORT}/tcp 的旧进程..."
+if [ -f /etc/systemd/system/rss-svr.service ]; then
+    systemctl stop rss-svr.service >/dev/null 2>&1 || true
+fi
 stop_old_process || exit 1
 restore_latest_jar || exit 1
 
