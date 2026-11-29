@@ -42,6 +42,43 @@ def reachable(host, port):
     return False
 
 
+def ensure_dir(sftp, path):
+    try:
+        sftp.stat(path)
+    except OSError:
+        sftp.mkdir(path, mode=0o700)
+
+
+def server_targets(bundle, selected):
+    """Pick RSS server hosts. An empty selection stays on main."""
+    selected = "".join((selected or "").split())
+    listed = bundle.get("servers")
+    if not listed:
+        if selected not in ("", "main", "all"):
+            raise ValueError("RSS_DEPLOY has no server list")
+        return [bundle["server"]]
+    by_id = {}
+    for item in listed:
+        if not isinstance(item, dict):
+            raise ValueError("RSS server entry must be an object")
+        sid = str(item.get("id", "")).strip()
+        if not sid or sid in by_id:
+            raise ValueError("RSS server id missing or duplicated")
+        for field in ("host", "port", "user", "password", "hostKey"):
+            if item.get(field) in (None, ""):
+                raise ValueError("RSS server %s missing %s" % (sid, field))
+        by_id[sid] = item
+    if selected in ("", "main"):
+        if "main" not in by_id:
+            raise ValueError("RSS server id main is missing")
+        return [by_id["main"]]
+    ids = list(by_id) if selected == "all" else [part for part in selected.split(",") if part]
+    unknown = [sid for sid in ids if sid not in by_id]
+    if unknown or not ids:
+        raise ValueError("Unknown RSS server id: " + ",".join(unknown or ["<empty>"]))
+    return [by_id[sid] for sid in ids]
+
+
 def main():
     role = os.environ["ROLE"]
     mode = os.environ["MODE"]
@@ -49,7 +86,7 @@ def main():
     if role not in ("client", "server") or mode not in ("replace", "coexist") or fallback not in ("0", "1"):
         raise ValueError("Invalid deployment inputs")
     bundle = json.loads(os.environ.pop("RSS_DEPLOY"))
-    target = bundle[role]
+    targets = [bundle["client"]] if role == "client" else server_targets(bundle, os.environ.get("SERVERS", ""))
     directory = "rss" if role == "client" else "rss-svr"
     root = "/home/" + directory
     release = f".release-{int(os.environ['GITHUB_RUN_ID'])}-{int(os.environ['GITHUB_RUN_ATTEMPT'])}"
@@ -68,29 +105,33 @@ def main():
         secrets["shadow-user"] = bundle["shadowUser"]
         if bundle.get("tlsCert") or bundle.get("tlsKey"):
             secrets.update({"cert.pem": bundle["tlsCert"], "key.pem": bundle["tlsKey"]})
-    with connect(target) as ssh:
-        with ssh.open_sftp() as sftp:
-            sftp.mkdir(stage, mode=0o700)
-            sftp.chdir(stage)
-            sftp.mkdir("keys", mode=0o700)
-            for name, value in secrets.items():
-                sftp.putfo(io.BytesIO(value.encode()), "keys/" + name)
-                sftp.chmod("keys/" + name, 0o600)
-            for name in ("start.sh", "rollback.sh"):
-                sftp.put(f"deploy/{directory}/{name}", name)
-            for name in ("rss-remote.sh", "rss-java21.sh"):
-                sftp.put("deploy/" + name, name)
-            if role == "server":
-                sftp.put("deploy/rss-hops.sh", "rss-hops.sh")
-            sftp.put(str(jar), "app.jar")
-        args = shlex.join([stage + "/rss-remote.sh", role, mode, fallback, digest])
-        print("Release uploaded. Checking package and remote prerequisites.", flush=True)
-        command(ssh, "bash " + args)
-        if not reachable(target.get("healthHost", target["host"]), 6899 if role == "client" else 9900):
-            if mode == "replace":
-                command(ssh, "bash " + args + " recover")
-            raise RuntimeError("Public TCP health check failed")
-        print("Public TCP listener verified")
+    for target in targets:
+        label = target.get("id") or target["host"]
+        print("Publishing %s %s to %s:%s" % (role, label, target["host"], target["port"]), flush=True)
+        with connect(target) as ssh:
+            with ssh.open_sftp() as sftp:
+                ensure_dir(sftp, root)
+                sftp.mkdir(stage, mode=0o700)
+                sftp.chdir(stage)
+                sftp.mkdir("keys", mode=0o700)
+                for name, value in secrets.items():
+                    sftp.putfo(io.BytesIO(value.encode()), "keys/" + name)
+                    sftp.chmod("keys/" + name, 0o600)
+                for name in ("start.sh", "rollback.sh"):
+                    sftp.put(f"deploy/{directory}/{name}", name)
+                for name in ("rss-remote.sh", "rss-java21.sh"):
+                    sftp.put("deploy/" + name, name)
+                if role == "server":
+                    sftp.put("deploy/rss-hops.sh", "rss-hops.sh")
+                sftp.put(str(jar), "app.jar")
+            args = shlex.join([stage + "/rss-remote.sh", role, mode, fallback, digest])
+            print("Release uploaded. Checking package and remote prerequisites.", flush=True)
+            command(ssh, "bash " + args)
+            if not reachable(target.get("healthHost", target["host"]), 6899 if role == "client" else 9900):
+                if mode == "replace":
+                    command(ssh, "bash " + args + " recover")
+                raise RuntimeError("Public TCP health check failed")
+            print("Public TCP listener verified for %s" % label, flush=True)
 
 
 if __name__ == "__main__":

@@ -3,12 +3,13 @@ on:
   workflow_dispatch:    # 支持手动触发
     inputs:
       servers:
-        description: "部署目标。new104 灰度机已于 2026-09-08 彻底关闭，默认只打 main。"
+        description: "部署目标。main=202.91.34.9，vps247=182.255.85.247。默认只打 main。"
         required: true
         type: choice
         default: "main"
         options:
           - main
+          - vps247
           - all
 
 permissions:
@@ -18,5 +19,6 @@ jobs:
     uses: ./.github/workflows/rss-publish.yml
     with:
       role: server
+      servers: ${{ inputs.servers }}
     secrets:
       deploy: ${{ secrets.RSS_DEPLOY }}
