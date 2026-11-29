@@ -12,7 +12,7 @@
 | 模块 | 决策 |
 |---|---|
 | Global / Net ThreadPool | 两个共享动态业务池，保持 CPU + demand 控制，禁止外部 shutdown/shutdownNow |
-| ResourceWatchman / ResourcePressure | CpuWatchman 重命名演进为唯一资源采样与控制入口；ResourcePressure 仅为只读缓存快照，无独立线程或控制器 |
+| ResourceWatchman / ResourcePressure | CpuWatchman 重命名演进为唯一资源采样与控制入口；ResourcePressure 为各 Pool 统一的只读资源压力访问接口及缓存快照，无独立线程或控制器；不兼容旧 Watchman API |
 | ObjectPool | 并发需求 + 内存压力，动态目标，保留安全硬上限 |
 | NetObjectPool | 薄组合层，复用 ObjectPool；附加 CPU/内存压力、网络创建反馈及可选跨池预算 |
 | TCP WarmPool | 保留专用一次性交付队列，复用 NetObjectPool 的网络创建；不强行模拟 Lease |
@@ -133,7 +133,7 @@ PoolLease.isReleased 目前只代表句柄自身已释放；get 也可能返回�
 
 ### 6.2 合并采样入口，保留各 Pool 独立容量决策（已确认）
 
-基线 CpuWatchman.java L271–442、L527–575 已有单例、独立控制线程、LockSupport 唤醒、活跃/空闲采样周期、CPU 缓存和采样成本反馈。将 CpuWatchman 重命名并演进为 org.rx.core.ResourceWatchman，复用现有线程、唤醒、CPU 采样及调度机制；不并存两个 Watchman，不新增独立采样线程、线程池、每池 timer 或第三方依赖。ResourcePressure 是只读资源压力快照，不是另一个控制器。
+基线 CpuWatchman.java L271–442、L527–575 已有单例、独立控制线程、LockSupport 唤醒、活跃/空闲采样周期、CPU 缓存和采样成本反馈。将 CpuWatchman 重命名并演进为 org.rx.core.ResourceWatchman，复用现有线程、唤醒、CPU 采样及调度机制；不并存两个 Watchman，不新增独立采样线程、线程池、每池 timer 或第三方依赖。ResourcePressure 是面向各 Pool 的统一资源压力读取接口及只读快照，不是另一个控制器。Pool 消费资源指标时通过 ResourcePressure，不直接调用底层采样方法；现有 ThreadPool 与 Watchman 的内部需求唤醒/调度通信不经过快照。
 
 ```text
 ResourceWatchman（原 CpuWatchman；唯一控制线程）
@@ -149,7 +149,7 @@ ResourceWatchman（原 CpuWatchman；唯一控制线程）
 - ObjectPool 仍自行计算 target、执行借还/退休及维护；NetObjectPool 仍负责连接创建反馈和可选共享网络资源预算。Watchman 不注册、不扫描、不持有 ObjectPool / NetObjectPool 实例，不执行网络工厂、销毁或业务回调。
 - 通过轻量只读访问器或 volatile 快照发布；按采样周期更新，不在每次控制循环或借还分配新快照。各指标具有独立采样时间和有效性，快速 CPU 采样不刷新旧内存数据的时间戳。普通资源借还不读系统指标。
 - ObjectPool 可在未初始化 Global/Net 时使用快照；启动 Watchman 不得强制初始化两个业务池。尚未有样本则 UNKNOWN/fallback；不要因没有 ThreadPool 注册就永久停止内存采样，按真实消费者需求懒启/低频采样即可。
-- 重命名前全仓库检查 CpuWatchman、内部类、BudgetGroup、测试、配置、反射与外部公开 API 引用。迁移现有调用和测试；若外部兼容确有必要，仅保留无状态转发 facade，不能产生第二套实例或采样线程。既有 CPU 配置键默认不改，不顺带改变公开行为。
+- 用户明确不需要兼容旧方法：直接将 CpuWatchman 及相关旧监控方法迁移至 ResourceWatchman / ResourcePressure，删除旧类、旧方法、旧签名及无用途的包装，不保留 deprecated facade、转发 alias 或双套 API。全仓库迁移调用、内部类、BudgetGroup、测试、配置引用、反射及文档，JDK8 全量编译确认无旧引用；仓外调用者自行迁移，明确记录破坏性变更。既有 CPU 调度算法及仍有实际用途的配置不因重命名而改动；不影响此前明确保留的五个 ThreadPool 便利 API。
 
 ### 6.3 独立采样频率与低开销约束
 
@@ -257,4 +257,4 @@ NetObjectPool 继续薄组合 ObjectPool，不重复状态机。网络资源包�
 
 ## 11. 本次边界
 
-基于固定 SHA 静态 Review、源码差异与仓库 ADR。V4 ADR 自报核心 199/199、独立 Agent 7/7 与 4/4、网络回归无失败（2 个既有 skipped）；SNAPSHOT Actions 46265824639 成功，但发布 workflow 跳过测试。本次未独立执行 Java 8 编译、测试、benchmark 或真实容器压测。ResourceWatchman 合并采样入口与 ResourcePressure 只读快照已确认；采样落点、各指标周期、压力阈值、共享预算默认值、tryBorrowLease 具体实现及外部 API 兼容性均待验证；Finalizer 简化是用户明确认可的保障范围调整，不代表已解决所有永久 pending 风险。仅修改计划文档。
+基于固定 SHA 静态 Review、源码差异与仓库 ADR。V4 ADR 自报核心 199/199、独立 Agent 7/7 与 4/4、网络回归无失败（2 个既有 skipped）；SNAPSHOT Actions 46265824639 成功，但发布 workflow 跳过测试。本次未独立执行 Java 8 编译、测试、benchmark 或真实容器压测。ResourceWatchman 合并采样入口与 ResourcePressure 统一只读访问接口已确认，旧 Watchman 类及方法不保留兼容层；采样落点、各指标周期、压力阈值、共享预算默认值、tryBorrowLease 具体实现均待验证；Finalizer 简化是用户明确认可的保障范围调整，不代表已解决所有永久 pending 风险。仅修改计划文档。
