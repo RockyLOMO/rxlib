@@ -34,72 +34,18 @@ public final class Tasks {
     }
 
     /**
-     * Pre-reserved slot in the bounded internal completion finalizer.
-     * Ensures an already-admitted critical operation keeps a guaranteed slot inside the 1024-slot
-     * finalizer queue even when unreserved/general traffic saturates the remaining capacity.
-     */
-    public static final class FinalizationPermit {
-        private final AtomicBoolean consumed = new AtomicBoolean();
-
-        FinalizationPermit() {
-        }
-
-        public boolean isConsumed() {
-            return consumed.get();
-        }
-
-        /**
-         * Dispatches the critical finalization task using this pre-reserved slot.
-         * Returns false only if this permit was already released or dispatched.
-         */
-        public boolean dispatch(@NonNull Runnable task) {
-            if (!consumed.compareAndSet(false, true)) {
-                return false;
-            }
-            CompletionFinalizerHolder.activePermits.decrementAndGet();
-            try {
-                CompletionFinalizerHolder.EXECUTOR.execute(() -> {
-                    CompletionFinalizerHolder.occupiedSlots.decrementAndGet();
-                    runFinalizerSafely(task);
-                });
-                finalizerDispatchedCount.increment();
-                finalizerReservedDispatchedCount.increment();
-                return true;
-            } catch (RejectedExecutionException e) {
-                CompletionFinalizerHolder.occupiedSlots.decrementAndGet();
-                recordFinalizerDrop();
-                return false;
-            }
-        }
-
-        /**
-         * Releases an unused pre-reserved slot when the operation finishes normally without needing finalization.
-         */
-        public void release() {
-            if (consumed.compareAndSet(false, true)) {
-                CompletionFinalizerHolder.activePermits.decrementAndGet();
-                CompletionFinalizerHolder.occupiedSlots.decrementAndGet();
-            }
-        }
-    }
-
-    /**
      * Strictly bounded internal off-timer / off-EventLoop finalization dispatcher.
      * Used ONLY for delivering timeout failures, SERIAL off-timer cleanup, and critical control completions
-     * when both Net (priority) and Global pools are saturated simultaneously.
-     * Lazy 0..2 daemon threads with 30s idle expiry and 1024-slot bounded queue — NOT a general business pool.
-     * Invariant: {@code EXECUTOR.getQueue().size() + activePermits <= occupiedSlots <= QUEUE_CAPACITY}.
+     * when shared business pools are saturated simultaneously.
+     * Lazy 0..2 daemon threads with 30s idle expiry and 1024-slot JDK bounded queue — NOT a general business pool.
      */
     private static final class CompletionFinalizerHolder {
         static final int QUEUE_CAPACITY = 1024;
-        static final int MAX_RESERVED_PERMITS = 512;
         static final int MAX_PENDING_RETRIES = 256;
-        static final int MAX_RETRY_ATTEMPTS = 25;
+        static final int MAX_RETRY_ATTEMPTS = 10;
         static final long RETRY_BASE_DELAY_MS = 20L;
         static final long RETRY_MAX_DELAY_MS = 200L;
         static final AtomicInteger THREAD_SEQ = new AtomicInteger();
-        static final AtomicInteger occupiedSlots = new AtomicInteger();
-        static final AtomicInteger activePermits = new AtomicInteger();
         static final AtomicInteger pendingRetries = new AtomicInteger();
         static final ThreadPoolExecutor EXECUTOR = createExecutor();
 
@@ -120,7 +66,6 @@ public final class Tasks {
     }
 
     static final LongAdder finalizerDispatchedCount = new LongAdder();
-    static final LongAdder finalizerReservedDispatchedCount = new LongAdder();
     static final LongAdder finalizerDroppedCount = new LongAdder();
     static final LongAdder finalizerRetriedCount = new LongAdder();
     static final LongAdder finalizerExhaustedCount = new LongAdder();
@@ -205,86 +150,34 @@ public final class Tasks {
     }
 
     /**
-     * Atomically reserves a pre-allocated slot inside the bounded 1024-slot completion finalizer
-     * for a critical operation (e.g., NTP timeout, UDP punch deadline, RPC COMPUTE_ARGS, reconnect, SERIAL).
-     * Returns {@code null} when reservation cap ({@code 512}) or total capacity ({@code 1024}) is reached.
-     * Callers MUST invoke either {@link FinalizationPermit#release()} on normal completion or
-     * {@link FinalizationPermit#dispatch(Runnable)} on finalization failure.
-     */
-    public static FinalizationPermit tryReserveFinalization() {
-        while (true) {
-            int curPermits = CompletionFinalizerHolder.activePermits.get();
-            if (curPermits >= CompletionFinalizerHolder.MAX_RESERVED_PERMITS) {
-                return null;
-            }
-            if (CompletionFinalizerHolder.activePermits.compareAndSet(curPermits, curPermits + 1)) {
-                break;
-            }
-        }
-        while (true) {
-            int curSlots = CompletionFinalizerHolder.occupiedSlots.get();
-            if (curSlots >= CompletionFinalizerHolder.QUEUE_CAPACITY) {
-                CompletionFinalizerHolder.activePermits.decrementAndGet();
-                return null;
-            }
-            if (CompletionFinalizerHolder.occupiedSlots.compareAndSet(curSlots, curSlots + 1)) {
-                return new FinalizationPermit();
-            }
-        }
-    }
-
-    /**
-     * Returns {@code true} when all 1024 bounded finalizer slots are occupied (queued tasks + active reservations).
-     * Admission-controlled critical operations should reject/fast-path new work rather than starving admitted work.
-     */
-    public static boolean isFinalizerSaturated() {
-        return CompletionFinalizerHolder.occupiedSlots.get() >= CompletionFinalizerHolder.QUEUE_CAPACITY
-                || CompletionFinalizerHolder.EXECUTOR.getQueue().remainingCapacity() == 0;
-    }
-
-    /**
      * Dispatches a critical finalization or timeout-completion task off the WheelTimer / EventLoop thread
-     * into the fixed bounded internal finalizer (max 2 lazy daemon threads, 1024 queue slots).
-     * Never blocks the caller; returns false and records a dropped metric only if the bounded queue overflows.
+     * into the fixed bounded internal finalizer (max 2 lazy daemon threads, 1024 JDK bounded queue).
+     * Never blocks the caller; returns {@code false} and records a dropped metric if the bounded queue overflows.
      */
     public static boolean dispatchFinalization(@NonNull Runnable task) {
-        while (true) {
-            int cur = CompletionFinalizerHolder.occupiedSlots.get();
-            if (cur >= CompletionFinalizerHolder.QUEUE_CAPACITY) {
-                recordFinalizerDrop();
-                return false;
-            }
-            if (CompletionFinalizerHolder.occupiedSlots.compareAndSet(cur, cur + 1)) {
-                break;
-            }
-        }
         try {
-            CompletionFinalizerHolder.EXECUTOR.execute(() -> {
-                CompletionFinalizerHolder.occupiedSlots.decrementAndGet();
-                runFinalizerSafely(task);
-            });
+            CompletionFinalizerHolder.EXECUTOR.execute(() -> runFinalizerSafely(task));
             finalizerDispatchedCount.increment();
             return true;
         } catch (RejectedExecutionException e) {
-            CompletionFinalizerHolder.occupiedSlots.decrementAndGet();
             recordFinalizerDrop();
             return false;
         }
     }
 
     /**
-     * Unified critical finalization handoff:
+     * Simplified V5 critical finalization handoff (no reservation permits, zero normal-path overhead):
      * <ol>
      *     <li>Always executes {@code internalCleanup} immediately (must be O(1) non-blocking internal state cleanup;
-     *         never arbitrary user callbacks).</li>
-     *     <li>Delivers {@code userDelivery} off WheelTimer / EventLoop via the pre-reserved {@code permit} first
-     *         (guaranteed slot inside the 1024-slot queue), falling back to {@link #dispatchFinalization(Runnable)}
-     *         and finally bounded non-blocking WheelTimer re-offer retries (never running user callbacks on WheelTimer).</li>
-     *     <li>If bounded retries cannot be scheduled or exhaust (e.g. finalizer workers permanently deadlocked by
-     *         untrusted user callbacks), records explicit exhaustion metrics and returns {@code false}.</li>
+     *         never arbitrary user callbacks or {@code CompletableFuture.complete*}).</li>
+     *     <li>Delivers {@code userDelivery} at most once off WheelTimer / EventLoop via the bounded finalizer,
+     *         falling back to bounded non-blocking WheelTimer re-offer retries when the finalizer queue is full.</li>
+     *     <li>If retries cannot be scheduled or exhaust (e.g. finalizer workers permanently deadlocked by
+     *         blocking user callbacks), records explicit exhaustion metrics and returns {@code false} — internal state
+     *         has already been cleaned, while caller-facing futures may remain incomplete under permanent deadlock.</li>
      * </ol>
      */
-    public static boolean dispatchCriticalFinalization(FinalizationPermit permit, Runnable internalCleanup,
+    public static boolean dispatchCriticalFinalization(Runnable internalCleanup,
                                                        Runnable userDelivery, String context) {
         if (internalCleanup != null) {
             try {
@@ -294,18 +187,18 @@ public final class Tasks {
             }
         }
         if (userDelivery == null) {
-            if (permit != null) {
-                permit.release();
+            return true;
+        }
+        final AtomicBoolean claimed = new AtomicBoolean();
+        final Runnable singleOwnerDelivery = () -> {
+            if (claimed.compareAndSet(false, true)) {
+                userDelivery.run();
             }
+        };
+        if (dispatchFinalization(singleOwnerDelivery)) {
             return true;
         }
-        if (permit != null && permit.dispatch(userDelivery)) {
-            return true;
-        }
-        if (dispatchFinalization(userDelivery)) {
-            return true;
-        }
-        return tryScheduleFinalizationRetry(userDelivery, context);
+        return tryScheduleFinalizationRetry(singleOwnerDelivery, context);
     }
 
     private static boolean tryScheduleFinalizationRetry(Runnable userDelivery, String context) {
@@ -368,9 +261,8 @@ public final class Tasks {
         long prev = lastFinalizerDropWarnNanos.get();
         if ((prev == 0L || now - prev >= FINALIZER_DROP_WARN_INTERVAL_NANOS)
                 && lastFinalizerDropWarnNanos.compareAndSet(prev, now)) {
-            log.warn("Bounded completion finalizer queue full (cap={}, activePermits={}), dropped={}",
+            log.warn("Bounded completion finalizer queue full (cap={}), dropped={}",
                     CompletionFinalizerHolder.QUEUE_CAPACITY,
-                    CompletionFinalizerHolder.activePermits.get(),
                     finalizerDroppedCount.sum());
         }
     }
@@ -385,21 +277,12 @@ public final class Tasks {
         long prev = lastFinalizerExhaustWarnNanos.get();
         if ((prev == 0L || now - prev >= FINALIZER_DROP_WARN_INTERVAL_NANOS)
                 && lastFinalizerExhaustWarnNanos.compareAndSet(prev, now)) {
-            log.error("Critical completion finalization exhausted ({}, reason={}, occupied={}, permits={}, retries={}, exhausted={})",
+            log.error("Critical completion finalization exhausted ({}, reason={}, queue={}, retries={}, exhausted={})",
                     context, reason,
-                    CompletionFinalizerHolder.occupiedSlots.get(),
-                    CompletionFinalizerHolder.activePermits.get(),
+                    CompletionFinalizerHolder.EXECUTOR.getQueue().size(),
                     CompletionFinalizerHolder.pendingRetries.get(),
                     finalizerExhaustedCount.sum());
         }
-    }
-
-    public static int finalizerOccupiedSlots() {
-        return CompletionFinalizerHolder.occupiedSlots.get();
-    }
-
-    public static int finalizerActivePermits() {
-        return CompletionFinalizerHolder.activePermits.get();
     }
 
     public static int finalizerQueueSize() {

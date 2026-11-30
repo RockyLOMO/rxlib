@@ -278,12 +278,16 @@ public final class RxConfig {
         int netControlReserve = 16;
 
         public int resolveEffectiveCpuCores() {
-            return effectiveCpuCores > 0 ? effectiveCpuCores : Math.max(1, Constants.CPU_THREADS);
+            return effectiveCpuCores > 0 ? Math.min(effectiveCpuCores, 1024) : Math.max(1, Constants.CPU_THREADS);
         }
 
         public int resolveGlobalMaxThreads() {
             int cores = resolveEffectiveCpuCores();
-            return globalMaxThreads > 0 ? Math.max(2, globalMaxThreads) : Math.max(24, cores * 24);
+            if (globalMaxThreads > 0) {
+                return Math.max(2, globalMaxThreads);
+            }
+            long computed = (long) cores * 24L;
+            return (int) Math.min(Integer.MAX_VALUE, Math.max(24L, computed));
         }
     }
 

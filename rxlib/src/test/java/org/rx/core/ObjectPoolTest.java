@@ -370,7 +370,7 @@ public class ObjectPoolTest {
 
         assertEquals(1, pool.size());
         assertEquals(1, passivated.get());
-        pool.insureTargetSize(2);
+        pool.setMinIdleSize(2);
 
         assertFalse(shared.closed.get(), "doCreateIdle 重复对象分支不得关闭已在池中的 idle 对象");
         assertEquals(0, shared.closeCount.get());
@@ -647,9 +647,9 @@ public class ObjectPoolTest {
     }
 
     /**
-     * 高并发负载：并发需求峰值高时，pool 应预热到 targetSize。
-     * SAMPLE_COUNT=12，每格峰值 8 → avgPeak=8 → target=ceil(8*2.0)=16，上限 maxPoolSize=20。
+     * V5 动态容量：历史样本高但无真实借用时不得主动填满池；真实借用按需扩大 capacity 与创建对象。
      */
+    @SneakyThrows
     @Test
     public void testAdaptiveRefillHighLoad() {
         ObjectPool<Object> pool = new ObjectPool<>(2, 20, Object::new, x -> true);
@@ -658,17 +658,28 @@ public class ObjectPoolTest {
 
             Arrays.fill(pool.peakDemandSamples, 8);
             pool.validNow();
+            assertEquals(2, pool.size(), "V5 无真实借用需求时不得通过历史峰值主动填满池");
 
-            assertTrue(pool.size() >= 10,
-                    "高并发负载时 pool 应被预热到 targetSize，actual: " + pool.size());
+            Object[] borrowed = new Object[8];
+            for (int i = 0; i < borrowed.length; i++) {
+                borrowed[i] = pool.borrow();
+            }
+            assertTrue(pool.capacity() >= 8 && pool.capacity() <= 20,
+                    "真实需求应按需扩大 capacity，actual: " + pool.capacity());
+            assertTrue(pool.size() >= 8 && pool.size() <= pool.capacity(),
+                    "实际创建数应受 capacity 约束，actual size=" + pool.size() + ", capacity=" + pool.capacity());
+            for (Object o : borrowed) {
+                pool.recycle(o);
+            }
         } finally {
             pool.close();
         }
     }
 
     /**
-     * 上限保护：target 超过 maxPoolSize 时，pool size 不得超过 maxPoolSize。
+     * 上限保护：demandFactor 很大时，capacity 与 pool size 均不得超过 maxPoolSize。
      */
+    @SneakyThrows
     @Test
     public void testAdaptiveRefillMaxPoolSizeBound() {
         int maxPoolSize = 5;
@@ -676,18 +687,24 @@ public class ObjectPoolTest {
         try {
             pool.setDemandFactor(10.0);
 
-            Arrays.fill(pool.peakDemandSamples, 10);
+            Object[] borrowed = new Object[maxPoolSize];
+            for (int i = 0; i < maxPoolSize; i++) {
+                borrowed[i] = pool.borrow();
+            }
             pool.validNow();
 
+            assertEquals(maxPoolSize, pool.capacity(), "capacity 不应超过 maxPoolSize");
             assertEquals(maxPoolSize, pool.size(), "pool size 不应超过 maxPoolSize");
+            for (Object o : borrowed) {
+                pool.recycle(o);
+            }
         } finally {
             pool.close();
         }
     }
 
     /**
-     * 负载回落：并发需求样本清零后 targetSize 回落到 minIdleSize，idleTimeout 淘汰多余对象。
-     * 直接写入 package-private 字段 idleTimeout 绕过 setter 的最小值限制。
+     * 负载回落：真实高负载归还后，随着低需求周期与 idleTimeout 到期，capacity 与 size 逐步回落到 minIdleSize。
      */
     @SneakyThrows
     @Test
@@ -697,22 +714,31 @@ public class ObjectPoolTest {
         ObjectPool<Object> pool = new ObjectPool<>(minIdleSize, maxPoolSize, Object::new, x -> true);
         try {
             pool.setDemandFactor(2.0);
-            pool.idleTimeout = 100; // 直接设置，绕过 setter 的 max(10000,...) 限制
+            pool.setIdleTimeout(100);
 
-            // Phase 1：注入高并发需求采样 → 预热到高水位
-            Arrays.fill(pool.peakDemandSamples, 10);
-            pool.validNow();
+            // Phase 1：真实并发借用 8 个对象后归还 → capacity 与 size 升高
+            Object[] borrowed = new Object[8];
+            for (int i = 0; i < borrowed.length; i++) {
+                borrowed[i] = pool.borrow();
+            }
             int highSize = pool.size();
-            assertTrue(highSize > minIdleSize, "预热后 size 应大于 minIdleSize，actual: " + highSize);
+            assertTrue(highSize >= 8 && pool.capacity() >= 8,
+                    "真实高负载后 size/capacity 应大于 minIdleSize，size=" + highSize + ", cap=" + pool.capacity());
+            for (Object o : borrowed) {
+                pool.recycle(o);
+            }
 
-            // Phase 2：等待 idleTimeout 到期，再清空采样
+            // Phase 2：等待 idleTimeout 到期，持续低需求周期 → 逐步缩容回 minIdleSize
             Thread.sleep(200);
             Arrays.fill(pool.peakDemandSamples, 0);
+            pool.periodPeakDemand.set(0);
 
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < 12; i++) {
                 pool.validNow();
             }
 
+            assertTrue(pool.capacity() <= minIdleSize,
+                    "持续空闲后 capacity 应回落至 minIdleSize，actual: " + pool.capacity());
             assertTrue(pool.size() <= minIdleSize,
                     "负载回落后 pool size 应回落至 minIdleSize，actual: " + pool.size());
         } finally {

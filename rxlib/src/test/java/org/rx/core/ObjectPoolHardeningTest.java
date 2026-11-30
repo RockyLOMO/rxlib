@@ -183,14 +183,16 @@ public class ObjectPoolHardeningTest {
             assertTrue(pool.size() <= 2,
                     "200 serial borrow/recycle calls should not pre-warm to maxPoolSize, actual: " + pool.size());
 
-            // Now hold 4 concurrent borrows -> peak concurrency is 4 -> ceil(4 * 2.0) = 8
+            // Now hold 4 concurrent borrows -> capacity scales up on demand without proactively pre-creating idle extras.
             List<TrackedResource> held = new ArrayList<>();
             for (int i = 0; i < 4; i++) {
                 held.add(pool.borrow());
             }
             assertEquals(4, pool.borrowedSize());
             pool.validNow();
-            assertTrue(pool.size() >= 8, "real 4x concurrency should scale pool up, actual: " + pool.size());
+            assertEquals(4, pool.size(), "V5 must not proactively fill unrequested idle objects beyond real demand");
+            assertTrue(pool.capacity() >= 4 && pool.capacity() <= 10,
+                    "real 4x concurrency should scale dynamic capacity up, actual: " + pool.capacity());
 
             for (TrackedResource r : held) {
                 pool.recycle(r);
@@ -579,24 +581,25 @@ public class ObjectPoolHardeningTest {
         List<TrackedResource> created = new ArrayList<>();
         AtomicInteger idGen = new AtomicInteger();
 
-        ObjectPool<TrackedResource> pool = new ObjectPool<>(0, 2,
-                () -> {
-                    TrackedResource r = new TrackedResource(idGen.incrementAndGet());
-                    synchronized (created) {
-                        created.add(r);
-                    }
-                    return r;
-                },
-                x -> !x.closed.get(),
-                null,
-                x -> {
+        ObjectPool<TrackedResource> pool = new ObjectPool<>(ObjectPool.Config
+                .of(1, 2,
+                        () -> {
+                            TrackedResource r = new TrackedResource(idGen.incrementAndGet());
+                            synchronized (created) {
+                                created.add(r);
+                            }
+                            return r;
+                        },
+                        x -> !x.closed.get())
+                .deferInitialPrewarm(true)
+                .passivateHandler(x -> {
                     passivateEntered.countDown();
                     try {
                         releasePassivate.await(5, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
-                });
+                }));
 
         ExecutorService exec = Executors.newSingleThreadExecutor();
         try {

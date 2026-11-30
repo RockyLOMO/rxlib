@@ -177,7 +177,7 @@ public class RpcLeaseAbaAndDualSaturationTest {
 
         int prevGlobalMax = org.rx.core.RxConfig.INSTANCE.getThreadPool().getGlobalMaxThreads();
         try {
-            // Cap globalMaxThreads so CpuWatchman cannot expand Net/Global out of saturation mid-test,
+            // Cap globalMaxThreads so ResourceWatchman cannot expand Net/Global out of saturation mid-test,
             // guaranteeing deterministic dual-pool rejection into Tasks.dispatchFinalization.
             org.rx.core.RxConfig.INSTANCE.getThreadPool().setGlobalMaxThreads(4);
             // Saturate BOTH Net (workers + normal + priority queue) and Global (workers + normal queue)

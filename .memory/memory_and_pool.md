@@ -517,3 +517,49 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 </details>
 
 ---
+
+
+<details>
+<summary><b>[2026-11-30] V5 Pool 资源感知、ObjectPool 动态准入容量与网络生命周期加固（R6-02~R6-10）</b></summary>
+
+> **设计文档**: `docs/pool-v5-resource-pressure-hardening-plan.md` + `docs/objectpool-v5-dynamic-capacity-plan.md`
+> **落盘日期**: 2026-11-30
+> **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`，对比基线 V4 `d890e85`）
+
+### 核心架构演进
+
+1. **R6-02 / R6-05 / R6-06（网络所有权、非阻塞借用与真实短空闲超时）**：
+   - `Socks5Client.udpAssociateLeaseAsync` 与 `Socks5UpstreamPoolManager.TcpWarmPool.createWarmChannel` 的迟到 connect 监听器改用 `isCompletedExceptionally()` 替代 `isDone()`，彻底消除握手先于 connect 回调完成时误关存活通道；`NetObjectPool.awaitAsync` 强制严格单调截止时间拒绝超时后迟到交付，采用单所有权清理（`future` 正常交付后仅经 `destroyer` 销毁一次不重复 `abort()`），并将 Managed Blocking 标记由 `DEPENDENCY(Sockets.scheduler())` 修正为 `BlockReason.IO`。
+   - `Sockets.isEventLoopThread()` 优先检查 `ThreadExecutorMap.currentExecutor() instanceof EventLoop`，覆盖内部及外部 Netty EventLoop；`NetObjectPool.borrowLease()` / `borrow()` / `awaitAsync()` 均启用 EventLoop/WheelTimer 非阻塞守卫；`ObjectPool` 与 `NetObjectPool` 新增非阻塞空闲借用 `tryBorrowLease()`（经 `idleLock.tryLock()`，零等待、零新建）。
+   - `ObjectPool` 移除 `idleTimeout` 强制 `10s` 下限（拒绝 `< 0`，允许 `0` 或任意正毫秒）；`Socks5UdpLease` 新增 `lastActiveAtMillis` / `touch()` 并在 `UdpLeasePool` passivate 与 borrow 校验中强制执行远端 `effectiveIdleMillis`。
+2. **R6-03 / R6-04 / R6-07（UDP/TCP Registry 硬上限与锁外创建）**：
+   - `Socks5UpstreamPoolManager` 强制 `maxUdpPools`（默认 `64`）硬上限覆盖 `udpPools.size() + udpInFlightCreates.size()`，工厂构建（配合 `Config.deferInitialPrewarm(true)`）与淘汰池 `close()` 均移至 `udpRegistryLock` 锁外；全活跃超限时返回 `null` 触发非池化回退而不误杀活跃会话；EventLoop/WheelTimer 不阻塞等待同 key 在途占位；区分递增代次允许复用的 `closeAll()` 与永久失效的 `dispose()`；动态降配通过 `maintainUdpPools()` / `maintainTcpPools()` 渐进回收空闲池。
+3. **`ObjectPool` 动态准入窗口 `capacity` 与 R6-08 租约可见性（破坏性清理）**：
+   - **删除 `insureTargetSize()` 主动全量预热**及构造 `Math.max(minIdle, maxPool)` 反向抬高硬上限；构造与 `setMinIdleSize` 严格校验 `0 <= minIdleSize <= maxPoolSize`、`estimatedObjectBytes >= 0`、有限非负 `demandFactor`；`setMaxPoolSize` 在 `capacityLock` 下原子夹紧 `minIdleSize` 与 `capacity`。
+   - 全部创建路径（`doCreate`/`doCreateIdle`/`insureMinIdle`/`runMinIdleMaintain`）收口至单一线性化 `reserveSlot(boolean forIdleWarmup)`：按需增长（`capacity=0` 首个 borrow 微秒级即时增长至 `>= 1`）、动态步长 `clamp(1, 8, ceil(max(1, capacity) * 0.5))` + 20ms 突发合并节流、每池 `inFlightCreates` 上限（`2..8`）、读取零分配缓存 `ResourcePressure.Snapshot`（`CRITICAL` 禁新建但保留已有 idle 复用与在借保护；`HIGH` 抑预热；`UNKNOWN`/过期 `0.50` 保守回退）、可选 `estimatedObjectBytes` 与可选 `AdmissionBudget`（仅慢创建/销毁路径计费）。
+   - `ObjectPool.Lease<T>` 新增 `isValid()` / `isRetired()`（零新增字段，可实时观测 `closeObjectOnLeak` 强退与池关闭）。
+4. **`NetObjectPool` 共享资源预算与 `TcpWarmPool` 压力适配**：
+   - 静态注册 Netty `PlatformDependent` `DirectMemoryProvider` 到 `ResourceWatchman`（保持 `org.rx.core` 零 Netty 依赖）；默认开启 `cpuAwareWarmup(true)`；新增 `NetObjectPool.ResourceBudget`（支持多池总上限 + 并发在途上限 + 动态降配不杀活）并接入 `Socks5UpstreamPoolManager.udpLeaseBudget()`（默认 `256` 总量 / `16` 在途）；新增网络创建耗时 EWMA 与失败计数观测；`TcpWarmPool` 保留专用一次性队列（零 per-key 定时器、零 `Lease` 分配）并在高内存/高 CPU 压力下抑制主动拨号、严重内存压力下回收未用预热通道。
+
+### JDK 8 实测验证与 10 轮交替 A/B（OpenJDK `1.8.0_504` vs V4 `d890e85`）
+
+- **编译与全量测试矩阵（41 类，0 failures, 0 errors）**：
+  - `rxlib`（489 主源 + 202 测试源）与 `rxlib-x`（35 主源）JDK 8 `test-compile` 全部通过。
+  - Core/Pool/Watchman/ThreadPool/AsyncTrace（16 类）：**222/222 通过**（含 `ObjectPoolV5DynamicCapacityTest` 8、`ResourceWatchmanTest` 10、`ObjectPoolTest` 35、`ObjectPoolHardeningTest` 18、`ObjectPoolV4HardeningTest` 6、`AdaptiveThreadPoolV2Test` 28、`ThreadPoolTest` 56 等）。
+  - 独立 Agent JVM：`CompletableFutureTraceAgentTest` **7/7**、`ForkJoinTraceAgentTest` **4/4**。
+  - Network/Transport/RPC/SOCKS/NTP/Rendezvous/Nameserver/DNS（23 类）：**213 run（211 passed, 2 pre-existing skipped, 0 failed）**（含 `NetObjectPoolV5HardeningTest` 5、`NetObjectPoolAndSocksV4Test` 5、`FinalizerSaturationV4Test` 3、`SocksUdpLeasePoolAbaTest` 2、`RpcLeaseAbaAndDualSaturationTest` 3、`TransportCoreTest` 10、`TcpTransportTest` 8、`RemotingTest` 22、`NameserverImplTest` 19、`DnsServerIntegrationTest` 10 等）。
+- **R6-10 TransportCore 10 轮同 JAR 交替 A/B（`-Xms128m -Xmx256m`, WARN 日志, 3000 预热 + 5000 稳态 264B TCP 回环）**：
+  - V4 (`v4-classes.jar`)：median **`7,870.0 req/s`**（IQR `7,731..8,897`, `7,436..9,274`），P50 `113.0 us`，P95 `194.6 us`，P99 `258.6 us`，connect `109.5 ms`，`0 GC`，direct `12,582,912 B`。
+  - V5 (`v5-classes.jar`)：median **`7,687.5 req/s`**（**-2.3%**，IQR `7,473..8,835`, `7,101..9,048`），P50 `120.5 us`，P95 **`194.2 us`**，P99 **`252.6 us`**，connect `112.5 ms`，`0 GC`，direct `12,582,912 B`。
+  - **结论**：V4 ADR 原记录 `-8.1%` 属单轮宿主调度抖动（同 V4 字节码单轮自然波动 `7,436..9,274 req/s`）；10 轮交替中位数差异仅 `-2.3%`（低于 5% 触发阈值）且 V5 P95/P99 更低、0 GC；同时调优 `ResourceWatchman` 空闲唤醒间隔为 `2s`（Direct `3s`、Physical `5s`、FD `10s`）避免背景采样干扰稳态 EventLoop。
+- **ObjectPool 5 轮同 JAR 交替 A/B & 1-vCPU 低堆受限验证（`-XX:ActiveProcessorCount=1 -Xms64m -Xmx192m`）**：
+  - `ObjectPool raw`：V4 median `2.46M ops/s (0.0 B/op)` vs V5 median **`2.47M ops/s (0.0 B/op)`**（1-vCPU：`2.45M ops/s, 0.0 B/op`）。
+  - `ObjectPool lease`：V4 median `2.43M ops/s` vs V5 median **`2.39M ops/s`**（1-vCPU：`2.42M ops/s, 19.3 B/op`）。
+  - `tryBorrowLease()`：**`3.24M ops/s`（`309.0 ns/op`）**；首次扩容（`capacity 0 -> 1`，60s `validationPeriod`）：**P50 `12.6 us` / P95 `40.1 us` / P99 `99.1 us`**。
+  - 1-vCPU 低堆 `NetObjectPool + ResourceBudget`：**`2.28M ops/s, 19.9 B/op, budgetActive=1, heapUsed=11.8 MiB, direct=0 B, threads=3`**；`TransportCore TCP`：**`7,439 req/s, connect=95 ms, P50=120.8 us, P95=218.4 us, P99=287.6 us, 0 GC, direct=8,388,608 B`**。
+  - *验收边界*：上述 1-vCPU 低堆测试运行于 Windows 开发机受限 JVM 参数，**不替代真实 Linux 1 vCPU / 768 MiB 整机（含 OS/RSS/cgroup）容器验收**。
+- **核心监控建议**：持续联动观测 `rx.object_pool.{size,capacity,idle,borrowed,waiting,budget.rejected,pressure.suppressed}.count`、`ResourceWatchman.pressure()`（`memoryLevel`/`memorySource`/`directRatio`/`fdRatio`）、`socks.udp.lease.pool.cap.fallback.count`、`socks.tcp.warm.*` 与 **JVM 堆外内存（`PlatformDependent.usedDirectMemory()`）及 Netty `PooledByteBufAllocator.DEFAULT.metric().usedDirectMemory()`**、活跃 Socket/FD 数及 P95/P99 延迟。
+
+</details>
+
+---

@@ -130,11 +130,21 @@ public class Socks5Client extends Disposable {
         final InetSocketAddress relayAddress;
         @Getter
         final int relayPort;
+        private volatile long lastActiveAtMillis;
 
         Socks5UdpLease(Channel tcpControl, InetSocketAddress relayAddress) {
             this.tcpControl = tcpControl;
             this.relayAddress = relayAddress;
             this.relayPort = relayAddress.getPort();
+            this.lastActiveAtMillis = System.currentTimeMillis();
+        }
+
+        public long getLastActiveAtMillis() {
+            return lastActiveAtMillis;
+        }
+
+        public void touch() {
+            this.lastActiveAtMillis = System.currentTimeMillis();
         }
 
         @Override
@@ -403,7 +413,7 @@ public class Socks5Client extends Disposable {
                 tcpControl = channelRef.get();
             }
             try {
-                if (aborted.get() || result.isDone()) {
+                if (aborted.get() || result.isCompletedExceptionally()) {
                     if (tcpControl != null && tcpControl.isOpen()) {
                         tcpControl.close();
                     }
@@ -413,15 +423,16 @@ public class Socks5Client extends Disposable {
                 InetSocketAddress relayAddr = validateRelayAddress(resolveRelayAddress(bindAddr, tcpControl.remoteAddress()));
                 log.debug("socks5 UDP_ASSOCIATE relay address: {}", relayAddr);
                 Socks5UdpLease lease = new Socks5UdpLease(tcpControl, relayAddr);
-                // Ownership boundary: if caller already timed out / cancelled, destroy the late lease immediately.
+                // Ownership boundary: producer confirms handoff via complete(lease); only destroy if rejected.
                 if (!result.complete(lease)) {
                     lease.close();
                 }
             } catch (Throwable t) {
-                if (tcpControl != null && tcpControl.isOpen()) {
+                if (tcpControl != null && tcpControl.isOpen() && (aborted.get() || result.completeExceptionally(t) || result.isCompletedExceptionally())) {
                     tcpControl.close();
+                } else {
+                    result.completeExceptionally(t);
                 }
-                result.completeExceptionally(t);
             }
         });
 
@@ -431,7 +442,7 @@ public class Socks5Client extends Disposable {
         // sendCommand() when commandType == UDP_ASSOCIATE.
         ChannelFuture cf = Sockets.bootstrap(config, proxyServer.getConnectEndpoint(), ch -> {
             channelRef.set(ch);
-            if (aborted.get() || result.isDone()) {
+            if (aborted.get() || result.isCompletedExceptionally()) {
                 if (ch.isOpen()) {
                     ch.close();
                 }
@@ -457,7 +468,7 @@ public class Socks5Client extends Disposable {
             ch.pipeline().addLast(handler);
         }).connect(proxyServer.getConnectEndpoint());
         connectFutureRef.set(cf);
-        if (aborted.get() || result.isDone()) {
+        if (aborted.get() || result.isCompletedExceptionally()) {
             cf.cancel(false);
             if (cf.channel() != null && cf.channel().isOpen()) {
                 cf.channel().close();
@@ -465,11 +476,13 @@ public class Socks5Client extends Disposable {
         }
         cf.addListener((ChannelFutureListener) f -> {
             if (!f.isSuccess()) {
-                if (f.channel() != null && f.channel().isOpen()) {
-                    f.channel().close();
+                if (aborted.get() || result.completeExceptionally(f.cause()) || result.isCompletedExceptionally()) {
+                    if (f.channel() != null && f.channel().isOpen()) {
+                        f.channel().close();
+                    }
                 }
-                result.completeExceptionally(f.cause());
-            } else if (aborted.get() || result.isDone()) {
+            } else if (aborted.get() || result.isCompletedExceptionally()) {
+                // Only close on abort/cancel/failure — NEVER close if handshake already succeeded normally!
                 if (f.channel() != null && f.channel().isOpen()) {
                     f.channel().close();
                 }
@@ -477,14 +490,15 @@ public class Socks5Client extends Disposable {
         });
         handler.connectFuture().addListener(f -> {
             if (!f.isSuccess()) {
-                Channel ch = handler.getChannel();
-                if (ch == null) {
-                    ch = channelRef.get();
+                if (aborted.get() || result.completeExceptionally(f.cause()) || result.isCompletedExceptionally()) {
+                    Channel ch = handler.getChannel();
+                    if (ch == null) {
+                        ch = channelRef.get();
+                    }
+                    if (ch != null && ch.isOpen()) {
+                        ch.close();
+                    }
                 }
-                if (ch != null && ch.isOpen()) {
-                    ch.close();
-                }
-                result.completeExceptionally(f.cause());
             }
         });
 

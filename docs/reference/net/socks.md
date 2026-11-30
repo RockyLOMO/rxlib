@@ -57,9 +57,9 @@ SOCKS5 客户端实现，支持 CONNECT 和 UDP_ASSOCIATE。
 | **SOCKS5 UDP 编解码** | `UdpManager.socks5Encode/socks5Decode` 自动处理 SOCKS5 UDP 头部封装 |
 | **Wildcard 地址解析** | 代理返回 `0.0.0.0` 时自动替换为代理服务器实际 IP |
 
-### Socks5UpstreamPoolManager（V4 收口与有界池管理）
-- **`UdpLeasePool`**：基于 `org.rx.net.NetObjectPool<Socks5UdpLease>`（原子 `ObjectPool.Config`，`closeObjectOnLeak = false`、`leakDetectionThreshold = 0`、`releaseObserver`），直接暴露 `ObjectPool.Lease<Socks5UdpLease> borrowLease()`（已移除 `BorrowedLease`、`borrowedLeases` 及旧裸 `borrow/recycle/discard` 接口）；引入 `borrowGate` 原子活跃租约保护防止空闲驱逐误关在用池；全局池表上限 `DEFAULT_MAX_UDP_POOLS = 64`（受 `udpRegistryLock` 保护，超限驱逐最久闲置无活跃借用的池），纳入统一 `maintainPools()` 周期维护并在空表时自动停止共享定时器（R5-03）。
-- **`TcpWarmPool`**：经 Phase 4 最小原型 A/B 实测（64 key 零 per-key 定时器、单次交接 `20.44M ops/s / 0 B/op` vs `ObjectPool` `1.95M ops/s / 224 B/op`），**保留专用一次性预热队列实现**，同时复用 `NetObjectPool.awaitAsync(...)` + `channelDestroyer()` 与直接 `ch.close()` 中止逻辑，严格保证单截止时间、挂起握手关闭、`queueLock`/`queueClosed` 与 `tcpRegistryLock` 下的精确全局预算（`64 pool / 64 ready / 8 in-flight`）（R5-02）。
+### Socks5UpstreamPoolManager（V4/V5 收口、硬上限与资源压力感知）
+- **`UdpLeasePool`**：基于 `org.rx.net.NetObjectPool<Socks5UdpLease>`（原子 `ObjectPool.Config`，`deferInitialPrewarm = true`、`closeObjectOnLeak = false`、`leakDetectionThreshold = 0`、`releaseObserver`），直接暴露 `ObjectPool.Lease<Socks5UdpLease> borrowLease()`；V5 修复 R6-02（仅在 `isCompletedExceptionally()` / abort 时关闭连接，杜绝迟到 connect listener 误关已成功会话）、R6-06（`Socks5UdpLease.touch()` + 校验远端 `effectiveIdleMillis`，移除 `ObjectPool` 10s 下限使短远端超时在借用期即生效）、R6-03/04/07（`maxUdpPools` 默认 `64` 严格硬上限覆盖已发布 + 在途占位 `udpInFlightCreates`，工厂构造与淘汰关闭全部移出 `udpRegistryLock` 锁外，全活跃超限时返回 `null` 安全回退非池化路径，区分可复用代次 `closeAll()` 与永久失效 `dispose()`）并接入分组共享 `NetObjectPool.ResourceBudget`（`udpLeaseBudget()`，默认 `256` 总租约 / `16` 并发在途创建）。
+- **`TcpWarmPool`**：经 Phase 4 最小原型 A/B 实测保留专用一次性预热队列与跨 key 共享预算（`64 pool / 64 ready / 8 in-flight`），复用 `NetObjectPool.awaitAsync(...)` + R6-02 `isCompletedExceptionally()` 保护；V5 接入 `ResourceWatchman.pressure()` 在 `HIGH`/`CRITICAL` 内存或 CPU 压力下抑制主动拨号并在 `CRITICAL` 内存压力下主动回收未用预热通道，保持零每 key 定时器与零 `Lease` 分配。
 
 ### SocksContext
 代理会话上下文，贯穿连接生命周期。

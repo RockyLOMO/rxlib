@@ -1,6 +1,7 @@
 package org.rx.core;
 
 import com.sun.management.OperatingSystemMXBean;
+import com.sun.management.UnixOperatingSystemMXBean;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.map.AbstractReferenceMap;
@@ -10,6 +11,10 @@ import org.rx.bean.IntWaterMark;
 import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.exception.InvalidException;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
 import java.util.ArrayList;
@@ -26,8 +31,20 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 
+/**
+ * Single shared resource sampling and ThreadPool scheduling controller (evolved from {@code CpuWatchman}).
+ * <ul>
+ *     <li>Preserves the exact ThreadPool adaptive CPU / Worker-EWMA / Managed Blocking / {@link BudgetGroup}
+ *         scheduling algorithm on its single daemon thread ({@code ℞Threads-watchman}).</li>
+ *     <li>Samples JVM Heap, Direct Memory, Container (cgroup v1/v2) memory, auxiliary Host Physical memory,
+ *         and optional Unix FD counts at independent low-frequency cadences without delaying urgent ThreadPool
+ *         demand wakeups and without forcing Global/Net pool initialization.</li>
+ *     <li>Publishes a read-only immutable {@link ResourcePressure.Snapshot} via volatile reference so
+ *         {@link ObjectPool} and network pools consume cached pressure with zero hot-path allocation or I/O.</li>
+ * </ul>
+ */
 @Slf4j
-public class CpuWatchman {
+public class ResourceWatchman implements ResourcePressure {
     public static final class BudgetGroup {
         final String name;
         volatile int maxThreads;
@@ -95,7 +112,7 @@ public class CpuWatchman {
             activePermits.updateAndGet(v -> Math.max(0, v - 1));
             for (ThreadPool member : members) {
                 if (member != null && !member.isShutdown() && member.runnableQueuedCount() > 0) {
-                    CpuWatchman.INSTANCE.signal(member);
+                    ResourceWatchman.INSTANCE.signal(member);
                 }
             }
         }
@@ -127,7 +144,7 @@ public class CpuWatchman {
         }
     }
 
-    interface CpuMetricsProvider {
+    interface MetricsProvider {
         double systemCpuLoad();
 
         double processCpuLoad();
@@ -139,16 +156,69 @@ public class CpuWatchman {
         long nanoTime();
 
         long currentTimeMillis();
+
+        default long heapUsedBytes() {
+            Runtime rt = Runtime.getRuntime();
+            return Math.max(0L, rt.totalMemory() - rt.freeMemory());
+        }
+
+        default long heapMaxBytes() {
+            long max = Runtime.getRuntime().maxMemory();
+            return (max <= 0L || max == Long.MAX_VALUE) ? -1L : max;
+        }
+
+        default long containerLimitBytes() {
+            return -1L;
+        }
+
+        default long containerUsedBytes() {
+            return -1L;
+        }
+
+        default long physicalFreeBytes() {
+            return -1L;
+        }
+
+        default long physicalTotalBytes() {
+            return -1L;
+        }
+
+        default long directUsedBytes() {
+            return -1L;
+        }
+
+        default long directMaxBytes() {
+            return -1L;
+        }
+
+        default long openFdCount() {
+            return -1L;
+        }
+
+        default long maxFdCount() {
+            return -1L;
+        }
     }
 
-    static final class JvmCpuMetricsProvider implements CpuMetricsProvider {
+    static final class JvmMetricsProvider implements MetricsProvider {
+        private static final long UNLIMITED_CGROUP_BYTES = 1L << 50; // >= 1 PiB treated as unlimited
         private final OperatingSystemMXBean osMx;
+        private final UnixOperatingSystemMXBean unixOsMx;
         private final ThreadMXBean threadMx;
+        private final BufferPoolMXBean directBufferPool;
+        private final long jvmMaxDirectBytes;
         private volatile boolean cpuTimeSupported;
 
-        JvmCpuMetricsProvider() {
+        // Cached cgroup layout probed once at construction (zero repeated file stats on non-Linux/non-container hosts).
+        private final File cgroupLimitFile;
+        private final File cgroupUsageFile;
+        private final File cgroupStatFile;
+        private final boolean cgroupV2;
+
+        JvmMetricsProvider() {
             java.lang.management.OperatingSystemMXBean bean = ManagementFactory.getOperatingSystemMXBean();
             this.osMx = bean instanceof OperatingSystemMXBean ? (OperatingSystemMXBean) bean : null;
+            this.unixOsMx = bean instanceof UnixOperatingSystemMXBean ? (UnixOperatingSystemMXBean) bean : null;
             this.threadMx = ManagementFactory.getThreadMXBean();
             boolean supported = false;
             if (threadMx != null && threadMx.isThreadCpuTimeSupported()) {
@@ -162,6 +232,59 @@ public class CpuWatchman {
                 }
             }
             this.cpuTimeSupported = supported;
+
+            BufferPoolMXBean direct = null;
+            try {
+                for (BufferPoolMXBean bp : ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)) {
+                    if ("direct".equals(bp.getName())) {
+                        direct = bp;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            this.directBufferPool = direct;
+            this.jvmMaxDirectBytes = resolveMaxDirectMemory();
+
+            // Probe cgroup v2 then cgroup v1 once (zero cost on Windows).
+            File v2Limit = new File("/sys/fs/cgroup/memory.max");
+            File v2Usage = new File("/sys/fs/cgroup/memory.current");
+            File v2Stat = new File("/sys/fs/cgroup/memory.stat");
+            File v1Limit = new File("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+            File v1Usage = new File("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+            File v1Stat = new File("/sys/fs/cgroup/memory/memory.stat");
+            if (v2Limit.isFile() && v2Usage.isFile()) {
+                this.cgroupLimitFile = v2Limit;
+                this.cgroupUsageFile = v2Usage;
+                this.cgroupStatFile = v2Stat.isFile() ? v2Stat : null;
+                this.cgroupV2 = true;
+            } else if (v1Limit.isFile() && v1Usage.isFile()) {
+                this.cgroupLimitFile = v1Limit;
+                this.cgroupUsageFile = v1Usage;
+                this.cgroupStatFile = v1Stat.isFile() ? v1Stat : null;
+                this.cgroupV2 = false;
+            } else {
+                this.cgroupLimitFile = null;
+                this.cgroupUsageFile = null;
+                this.cgroupStatFile = null;
+                this.cgroupV2 = false;
+            }
+        }
+
+        private static long resolveMaxDirectMemory() {
+            try {
+                Class<?> vm = Class.forName("sun.misc.VM");
+                Object val = vm.getMethod("maxDirectMemory").invoke(null);
+                if (val instanceof Number) {
+                    long max = ((Number) val).longValue();
+                    if (max > 0L && max < Long.MAX_VALUE) {
+                        return max;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            long heapMax = Runtime.getRuntime().maxMemory();
+            return (heapMax > 0L && heapMax < Long.MAX_VALUE) ? heapMax : -1L;
         }
 
         @Override
@@ -199,6 +322,123 @@ public class CpuWatchman {
         @Override
         public long currentTimeMillis() {
             return System.currentTimeMillis();
+        }
+
+        @Override
+        public long containerLimitBytes() {
+            if (cgroupLimitFile == null) {
+                return -1L;
+            }
+            long raw = readSingleLongFile(cgroupLimitFile);
+            if (raw <= 0L || raw >= UNLIMITED_CGROUP_BYTES) {
+                return -1L;
+            }
+            long hostTotal = physicalTotalBytes();
+            if (hostTotal > 0L && raw >= hostTotal) {
+                // Cgroup limit >= host physical RAM is effectively uncapped relative to host.
+                return -1L;
+            }
+            return raw;
+        }
+
+        @Override
+        public long containerUsedBytes() {
+            if (cgroupUsageFile == null) {
+                return -1L;
+            }
+            long usage = readSingleLongFile(cgroupUsageFile);
+            if (usage < 0L) {
+                return -1L;
+            }
+            // Subtract reclaimable inactive page cache when stat file is present to avoid false pressure spikes.
+            if (cgroupStatFile != null) {
+                long inactiveFile = readStatKey(cgroupStatFile, cgroupV2 ? "inactive_file" : "total_inactive_file");
+                if (inactiveFile > 0L && inactiveFile < usage) {
+                    return usage - inactiveFile;
+                }
+            }
+            return usage;
+        }
+
+        @Override
+        public long physicalFreeBytes() {
+            return osMx == null ? -1L : osMx.getFreePhysicalMemorySize();
+        }
+
+        @Override
+        public long physicalTotalBytes() {
+            return osMx == null ? -1L : osMx.getTotalPhysicalMemorySize();
+        }
+
+        @Override
+        public long directUsedBytes() {
+            long jdkUsed = directBufferPool != null ? directBufferPool.getMemoryUsed() : -1L;
+            DirectMemoryProvider hook = ResourceWatchman.directMemoryProvider;
+            if (hook != null) {
+                try {
+                    long netUsed = hook.usedBytes();
+                    if (netUsed >= 0L) {
+                        return Math.max(jdkUsed, netUsed);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return jdkUsed;
+        }
+
+        @Override
+        public long directMaxBytes() {
+            DirectMemoryProvider hook = ResourceWatchman.directMemoryProvider;
+            if (hook != null) {
+                try {
+                    long netMax = hook.maxBytes();
+                    if (netMax > 0L) {
+                        return netMax;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return jvmMaxDirectBytes;
+        }
+
+        @Override
+        public long openFdCount() {
+            return unixOsMx == null ? -1L : unixOsMx.getOpenFileDescriptorCount();
+        }
+
+        @Override
+        public long maxFdCount() {
+            return unixOsMx == null ? -1L : unixOsMx.getMaxFileDescriptorCount();
+        }
+
+        private static long readSingleLongFile(File file) {
+            try (BufferedReader br = new BufferedReader(new FileReader(file), 64)) {
+                String line = br.readLine();
+                if (line == null) {
+                    return -1L;
+                }
+                line = line.trim();
+                if (line.isEmpty() || "max".equals(line)) {
+                    return -1L;
+                }
+                return Long.parseLong(line);
+            } catch (Throwable e) {
+                return -1L;
+            }
+        }
+
+        private static long readStatKey(File file, String key) {
+            String prefix = key + " ";
+            try (BufferedReader br = new BufferedReader(new FileReader(file), 512)) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith(prefix)) {
+                        return Long.parseLong(line.substring(prefix.length()).trim());
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return -1L;
         }
     }
 
@@ -267,8 +507,25 @@ public class CpuWatchman {
     private static final double CPU_HYSTERESIS_BAND = 0.10D;
     private static final double WHOLE_HOST_PROTECT_THRESHOLD = 0.90D;
 
+    // Independent resource pressure sampling intervals (V5 §6.3)
+    private static final long HEAP_SAMPLE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1L);
+    private static final long DIRECT_SAMPLE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(3L);
+    private static final long CONTAINER_USAGE_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(2500L);
+    private static final long CONTAINER_LIMIT_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30L);
+    private static final long PHYSICAL_SAMPLE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    private static final long FD_SAMPLE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10L);
+    private static final long IDLE_PRESSURE_SLEEP_NANOS = TimeUnit.SECONDS.toNanos(2L);
+
+    // Memory pressure thresholds & hysteresis band
+    private static final double MEM_MODERATE_THRESHOLD = 0.65D;
+    private static final double MEM_HIGH_THRESHOLD = 0.80D;
+    private static final double MEM_CRITICAL_THRESHOLD = 0.90D;
+    private static final double MEM_HYSTERESIS_BAND = 0.05D;
+    private static final int MEM_ESCALATION_CONFIRM_SAMPLES = 2;
+
     static final BudgetGroup SHARED_BUDGET = new BudgetGroup("shared", 0);
-    static final CpuWatchman INSTANCE = new CpuWatchman();
+    public static final ResourceWatchman INSTANCE = new ResourceWatchman();
+    static volatile DirectMemoryProvider directMemoryProvider;
 
     final Map<ThreadPoolExecutor, PoolEntry> holder = Collections.synchronizedMap(
             new ReferenceIdentityMap<>(AbstractReferenceMap.ReferenceStrength.WEAK, AbstractReferenceMap.ReferenceStrength.HARD, 8, 0.75F));
@@ -279,9 +536,12 @@ public class CpuWatchman {
     final LongAdder invalidCpuSampleCount = new LongAdder();
     final LongAdder samplingOverBudgetCount = new LongAdder();
 
-    volatile CpuMetricsProvider metricsProvider = new JvmCpuMetricsProvider();
+    volatile MetricsProvider metricsProvider = new JvmMetricsProvider();
     volatile boolean shutdown;
     volatile boolean autoControlPaused;
+    volatile boolean pressureConsumersActive;
+
+    // CPU sampling state (preserved from CpuWatchman)
     volatile double cachedCpuUtil = -1D;
     volatile boolean cachedCpuValid;
     volatile boolean cpuThrottled;
@@ -291,13 +551,90 @@ public class CpuWatchman {
     volatile long cpuSampleAttemptEpoch;
     volatile long validCpuSampleEpoch;
 
+    // Independent resource sampling caches (mutated only under controlCycleLock)
+    private long lastHeapSampleNanos;
+    private long cachedHeapUsed = -1L;
+    private long cachedHeapMax = -1L;
+    private double cachedHeapRatio = -1D;
+    private boolean cachedHeapValid;
+
+    private long lastContainerLimitSampleNanos;
+    private long cachedContainerLimit = -1L;
+    private long lastContainerUsageSampleNanos;
+    private long cachedContainerUsed = -1L;
+    private double cachedContainerRatio = -1D;
+    private boolean cachedContainerValid;
+
+    private long lastPhysicalSampleNanos;
+    private long cachedPhysicalFree = -1L;
+    private long cachedPhysicalTotal = -1L;
+    private double cachedPhysicalRatio = -1D;
+    private boolean cachedPhysicalValid;
+
+    private long lastDirectSampleNanos;
+    private long cachedDirectUsed = -1L;
+    private long cachedDirectMax = -1L;
+    private double cachedDirectRatio = -1D;
+    private boolean cachedDirectValid;
+
+    private long lastFdSampleNanos;
+    private long cachedOpenFd = -1L;
+    private long cachedMaxFd = -1L;
+    private double cachedFdRatio = -1D;
+    private boolean cachedFdValid;
+
+    private Level currentMemoryLevel = Level.UNKNOWN;
+    private int consecutiveHighMemorySamples;
+    private int consecutiveCriticalMemorySamples;
+
+    private volatile Snapshot currentSnapshot = Snapshot.UNKNOWN_SNAPSHOT;
     private final Thread controlThread;
 
-    private CpuWatchman() {
+    private ResourceWatchman() {
         int priority = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
         Thread t = ThreadPool.newThreadFactory("watchman", priority).newThread(this::controlLoop);
         this.controlThread = t;
         t.start();
+    }
+
+    /**
+     * Unified read-only {@link ResourcePressure} access point for all pools.
+     * Activates low-frequency memory sampling lazily without initializing Global/Net ThreadPools.
+     */
+    public static ResourcePressure pressure() {
+        INSTANCE.activatePressureSampling();
+        return INSTANCE;
+    }
+
+    /**
+     * Registers an optional network-layer direct memory provider (e.g. Netty {@code PooledByteBufAllocator} /
+     * {@code PlatformDependent}) without introducing Netty dependencies into {@code org.rx.core}.
+     */
+    public static void registerDirectMemoryProvider(DirectMemoryProvider provider) {
+        directMemoryProvider = provider;
+    }
+
+    private void activatePressureSampling() {
+        if (!pressureConsumersActive) {
+            pressureConsumersActive = true;
+            if (!autoControlPaused && currentSnapshot.memorySampleNanos == 0L) {
+                synchronized (controlCycleLock) {
+                    if (!shutdown && !autoControlPaused && currentSnapshot.memorySampleNanos == 0L) {
+                        MetricsProvider provider = this.metricsProvider;
+                        long nowNanos = provider.nanoTime();
+                        sampleHeapOnly(provider, nowNanos);
+                        publishSnapshot(RxConfig.INSTANCE.threadPool, nowNanos);
+                    }
+                }
+                wakeController();
+            }
+        }
+    }
+
+    @Override
+    public Snapshot snapshot() {
+        activatePressureSampling();
+        return currentSnapshot;
     }
 
     void signal(ThreadPool pool) {
@@ -341,7 +678,7 @@ public class CpuWatchman {
                 }
             } catch (Throwable e) {
                 if (!shutdown) {
-                    log.warn("CpuWatchman control cycle error", e);
+                    log.warn("ResourceWatchman control cycle error", e);
                 }
             }
         }
@@ -354,7 +691,7 @@ public class CpuWatchman {
                 return 0L;
             }
             RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.threadPool;
-            CpuMetricsProvider provider = this.metricsProvider;
+            MetricsProvider provider = this.metricsProvider;
             long nowNanos = provider.nanoTime();
             long nowMillis = provider.currentTimeMillis();
             long activeSamplingNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(20L, conf.activeSamplingMillis));
@@ -390,7 +727,7 @@ public class CpuWatchman {
                 }
             }
 
-            // Phase 0: Fast Managed Blocking compensation before any potentially slow OS CPU MXBean query.
+            // Phase 0: Fast Managed Blocking compensation before any potentially slow OS MXBean / cgroup query.
             if (anyUrgentCompensation) {
                 for (SnapshotItem item : snapshot) {
                     if (!item.pool.isShutdown()) {
@@ -399,12 +736,14 @@ public class CpuWatchman {
                 }
             }
 
+            boolean cpuRefreshed = false;
             long baseCpuIntervalNanos = anyActive ? activeSamplingNanos : idleSamplingNanos;
             long costBackedIntervalNanos = lastCpuSampleCostNanos > MAX_SAMPLE_OVERHEAD_NANOS
                     ? Math.min(idleSamplingNanos, lastCpuSampleCostNanos * 4L)
                     : baseCpuIntervalNanos;
             long cpuIntervalNanos = Math.max(baseCpuIntervalNanos, costBackedIntervalNanos);
-            boolean cpuSampleDue = lastCpuSampleNanos == 0L || nowNanos - lastCpuSampleNanos >= cpuIntervalNanos;
+            boolean cpuSampleDue = (!snapshot.isEmpty() || pressureConsumersActive)
+                    && (lastCpuSampleNanos == 0L || nowNanos - lastCpuSampleNanos >= cpuIntervalNanos);
             boolean deferSlowCpuSample = cpuSampleDue
                     && lastCpuSampleNanos > 0L
                     && lastCpuSampleCostNanos > MAX_SAMPLE_OVERHEAD_NANOS
@@ -412,6 +751,7 @@ public class CpuWatchman {
 
             if (cpuSampleDue && !deferSlowCpuSample) {
                 sampleCpuUtilization(provider, conf, activeSamplingNanos);
+                cpuRefreshed = true;
                 nowNanos = provider.nanoTime();
                 nowMillis = provider.currentTimeMillis();
             }
@@ -434,15 +774,327 @@ public class CpuWatchman {
 
             if (deferSlowCpuSample && !shutdown) {
                 sampleCpuUtilization(provider, conf, activeSamplingNanos);
+                cpuRefreshed = true;
+                nowNanos = provider.nanoTime();
             }
 
-            long nextSleepNanos = (stillActive || unknownTargetDependencyWaiters.get() > 0) ? activeSamplingNanos : idleSamplingNanos;
+            // Phase 2: Independent low-frequency resource pressure sampling AFTER urgent ThreadPool scaling!
+            // Demand wakeups never force full memory/cgroup sampling; only due metrics refresh.
+            boolean resourceRefreshed = false;
+            if (!shutdown && (pressureConsumersActive || !snapshot.isEmpty()) && !anyUrgentSignal) {
+                resourceRefreshed = sampleResourceMetricsIfDue(provider, nowNanos);
+            } else if (!shutdown && pressureConsumersActive && lastHeapSampleNanos == 0L) {
+                // First lazy sample for pressure consumers (fast in-process heap check only, zero file I/O).
+                resourceRefreshed = sampleHeapOnly(provider, nowNanos);
+            }
+
+            if (cpuRefreshed || resourceRefreshed) {
+                publishSnapshot(conf, nowNanos);
+            }
+
+            long nextSleepNanos;
+            if (stillActive || unknownTargetDependencyWaiters.get() > 0) {
+                nextSleepNanos = activeSamplingNanos;
+            } else if (pressureConsumersActive) {
+                nextSleepNanos = Math.min(idleSamplingNanos, IDLE_PRESSURE_SLEEP_NANOS);
+            } else {
+                nextSleepNanos = idleSamplingNanos;
+            }
             if (samplingOverheadNanos > MAX_SAMPLE_OVERHEAD_NANOS) {
                 samplingOverBudgetCount.increment();
                 nextSleepNanos = Math.min(idleSamplingNanos, nextSleepNanos * 2L);
             }
             return nextSleepNanos;
         }
+    }
+
+    private boolean sampleHeapOnly(MetricsProvider provider, long nowNanos) {
+        long used = provider.heapUsedBytes();
+        long max = provider.heapMaxBytes();
+        lastHeapSampleNanos = nowNanos;
+        if (used >= 0L && max > 0L) {
+            cachedHeapUsed = used;
+            cachedHeapMax = max;
+            cachedHeapRatio = clampUnit((double) used / (double) max);
+            cachedHeapValid = true;
+        } else {
+            cachedHeapValid = false;
+            cachedHeapRatio = -1D;
+        }
+        recomputeMemoryLevel();
+        return true;
+    }
+
+    private boolean sampleResourceMetricsIfDue(MetricsProvider provider, long nowNanos) {
+        boolean changed = false;
+
+        // 1. JVM Heap (~1s)
+        if (lastHeapSampleNanos == 0L || nowNanos - lastHeapSampleNanos >= HEAP_SAMPLE_INTERVAL_NANOS) {
+            long used = provider.heapUsedBytes();
+            long max = provider.heapMaxBytes();
+            lastHeapSampleNanos = nowNanos;
+            if (used >= 0L && max > 0L) {
+                cachedHeapUsed = used;
+                cachedHeapMax = max;
+                cachedHeapRatio = clampUnit((double) used / (double) max);
+                cachedHeapValid = true;
+            } else {
+                cachedHeapValid = false;
+                cachedHeapRatio = -1D;
+            }
+            changed = true;
+        }
+
+        // 2. Direct Memory (~2s)
+        if (lastDirectSampleNanos == 0L || nowNanos - lastDirectSampleNanos >= DIRECT_SAMPLE_INTERVAL_NANOS) {
+            long used = provider.directUsedBytes();
+            long max = provider.directMaxBytes();
+            lastDirectSampleNanos = nowNanos;
+            if (used >= 0L && max > 0L) {
+                cachedDirectUsed = used;
+                cachedDirectMax = max;
+                cachedDirectRatio = clampUnit((double) used / (double) max);
+                cachedDirectValid = true;
+            } else {
+                cachedDirectUsed = used;
+                cachedDirectMax = max;
+                cachedDirectValid = false;
+                cachedDirectRatio = -1D;
+            }
+            changed = true;
+        }
+
+        // 3. Container cgroup memory limit (~30s) & usage (~2.5s)
+        if (lastContainerLimitSampleNanos == 0L || nowNanos - lastContainerLimitSampleNanos >= CONTAINER_LIMIT_INTERVAL_NANOS) {
+            cachedContainerLimit = provider.containerLimitBytes();
+            lastContainerLimitSampleNanos = nowNanos;
+            changed = true;
+        }
+        if (lastContainerUsageSampleNanos == 0L || nowNanos - lastContainerUsageSampleNanos >= CONTAINER_USAGE_INTERVAL_NANOS) {
+            long used = provider.containerUsedBytes();
+            lastContainerUsageSampleNanos = nowNanos;
+            if (used >= 0L && cachedContainerLimit > 0L) {
+                cachedContainerUsed = used;
+                cachedContainerRatio = clampUnit((double) used / (double) cachedContainerLimit);
+                cachedContainerValid = true;
+            } else {
+                cachedContainerUsed = -1L;
+                cachedContainerRatio = -1D;
+                cachedContainerValid = false;
+            }
+            changed = true;
+        }
+
+        // 4. Host physical memory auxiliary (~3s)
+        if (lastPhysicalSampleNanos == 0L || nowNanos - lastPhysicalSampleNanos >= PHYSICAL_SAMPLE_INTERVAL_NANOS) {
+            long free = provider.physicalFreeBytes();
+            long total = provider.physicalTotalBytes();
+            lastPhysicalSampleNanos = nowNanos;
+            if (free >= 0L && total > 0L && free <= total) {
+                cachedPhysicalFree = free;
+                cachedPhysicalTotal = total;
+                cachedPhysicalRatio = clampUnit((double) (total - free) / (double) total);
+                cachedPhysicalValid = true;
+            } else {
+                cachedPhysicalValid = false;
+                cachedPhysicalRatio = -1D;
+            }
+            changed = true;
+        }
+
+        // 5. Optional Unix FD count (~5s)
+        if (lastFdSampleNanos == 0L || nowNanos - lastFdSampleNanos >= FD_SAMPLE_INTERVAL_NANOS) {
+            long open = provider.openFdCount();
+            long max = provider.maxFdCount();
+            lastFdSampleNanos = nowNanos;
+            if (open >= 0L && max > 0L) {
+                cachedOpenFd = open;
+                cachedMaxFd = max;
+                cachedFdRatio = clampUnit((double) open / (double) max);
+                cachedFdValid = true;
+            } else {
+                cachedFdValid = false;
+                cachedFdRatio = -1D;
+            }
+            changed = true;
+        }
+
+        if (changed) {
+            recomputeMemoryLevel();
+        }
+        return changed;
+    }
+
+    private void recomputeMemoryLevel() {
+        double ratio = -1D;
+        if (cachedContainerValid) {
+            // Container RSS already includes heap + direct + native: take max(container, heap, direct), NEVER sum!
+            ratio = cachedContainerRatio;
+            if (cachedHeapValid) {
+                ratio = Math.max(ratio, cachedHeapRatio);
+            }
+            if (cachedDirectValid) {
+                ratio = Math.max(ratio, cachedDirectRatio);
+            }
+        } else if (cachedHeapValid || cachedDirectValid) {
+            ratio = Math.max(cachedHeapValid ? cachedHeapRatio : -1D, cachedDirectValid ? cachedDirectRatio : -1D);
+            // Host physical memory is auxiliary safety ceiling only when host itself is critically low.
+            if (cachedPhysicalValid && cachedPhysicalRatio >= MEM_CRITICAL_THRESHOLD) {
+                ratio = Math.max(ratio, cachedPhysicalRatio);
+            }
+        } else if (cachedPhysicalValid) {
+            ratio = cachedPhysicalRatio;
+        }
+
+        if (ratio < 0D) {
+            currentMemoryLevel = Level.UNKNOWN;
+            consecutiveHighMemorySamples = 0;
+            consecutiveCriticalMemorySamples = 0;
+            return;
+        }
+
+        // Consecutive-sample confirmation for escalating into HIGH/CRITICAL avoids transient pre-GC spikes flapping.
+        if (ratio >= MEM_CRITICAL_THRESHOLD) {
+            consecutiveCriticalMemorySamples++;
+            consecutiveHighMemorySamples++;
+        } else if (ratio >= MEM_HIGH_THRESHOLD) {
+            consecutiveCriticalMemorySamples = 0;
+            consecutiveHighMemorySamples++;
+        } else {
+            consecutiveCriticalMemorySamples = 0;
+            consecutiveHighMemorySamples = 0;
+        }
+
+        Level prev = currentMemoryLevel;
+        if (prev == Level.UNKNOWN) {
+            if (ratio >= MEM_CRITICAL_THRESHOLD && consecutiveCriticalMemorySamples >= MEM_ESCALATION_CONFIRM_SAMPLES) {
+                currentMemoryLevel = Level.CRITICAL;
+            } else if (ratio >= MEM_HIGH_THRESHOLD && consecutiveHighMemorySamples >= MEM_ESCALATION_CONFIRM_SAMPLES) {
+                currentMemoryLevel = Level.HIGH;
+            } else if (ratio >= MEM_MODERATE_THRESHOLD) {
+                currentMemoryLevel = Level.MODERATE;
+            } else {
+                currentMemoryLevel = Level.NORMAL;
+            }
+            return;
+        }
+
+        // Escalation with confirmation
+        if (consecutiveCriticalMemorySamples >= MEM_ESCALATION_CONFIRM_SAMPLES) {
+            currentMemoryLevel = Level.CRITICAL;
+            return;
+        }
+        if (consecutiveHighMemorySamples >= MEM_ESCALATION_CONFIRM_SAMPLES && prev.ordinal() < Level.HIGH.ordinal()) {
+            currentMemoryLevel = Level.HIGH;
+            return;
+        }
+        if (ratio >= MEM_MODERATE_THRESHOLD && prev == Level.NORMAL) {
+            currentMemoryLevel = Level.MODERATE;
+            return;
+        }
+
+        // Hysteresis step-down
+        switch (prev) {
+            case CRITICAL:
+                if (ratio < MEM_CRITICAL_THRESHOLD - MEM_HYSTERESIS_BAND) {
+                    currentMemoryLevel = ratio >= MEM_HIGH_THRESHOLD - MEM_HYSTERESIS_BAND ? Level.HIGH
+                            : (ratio >= MEM_MODERATE_THRESHOLD - MEM_HYSTERESIS_BAND ? Level.MODERATE : Level.NORMAL);
+                }
+                break;
+            case HIGH:
+                if (ratio < MEM_HIGH_THRESHOLD - MEM_HYSTERESIS_BAND) {
+                    currentMemoryLevel = ratio >= MEM_MODERATE_THRESHOLD - MEM_HYSTERESIS_BAND ? Level.MODERATE : Level.NORMAL;
+                }
+                break;
+            case MODERATE:
+                if (ratio < MEM_MODERATE_THRESHOLD - MEM_HYSTERESIS_BAND) {
+                    currentMemoryLevel = Level.NORMAL;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void publishSnapshot(RxConfig.ThreadPoolConfig conf, long nowNanos) {
+        Level cpuLevel = Level.UNKNOWN;
+        if (cachedCpuValid && cachedCpuUtil >= 0D) {
+            double high = Math.min(0.99D, Math.max(0.10D, conf.targetCpu / 100.0D));
+            if (cachedCpuUtil >= WHOLE_HOST_PROTECT_THRESHOLD) {
+                cpuLevel = Level.CRITICAL;
+            } else if (cachedCpuUtil >= high || cpuThrottled) {
+                cpuLevel = Level.HIGH;
+            } else if (cachedCpuUtil >= high * 0.80D) {
+                cpuLevel = Level.MODERATE;
+            } else {
+                cpuLevel = Level.NORMAL;
+            }
+        }
+
+        double effectiveMemRatio = -1D;
+        String source = "unknown";
+        long poolBudgetBytes = -1L;
+        long memSampleNanos = 0L;
+        long heapTs = cachedHeapValid ? lastHeapSampleNanos : 0L;
+        long directTs = cachedDirectValid ? lastDirectSampleNanos : 0L;
+        long containerTs = cachedContainerValid ? lastContainerUsageSampleNanos : 0L;
+        long physicalTs = cachedPhysicalValid ? lastPhysicalSampleNanos : 0L;
+
+        if (cachedContainerValid) {
+            effectiveMemRatio = cachedContainerRatio;
+            source = "container";
+            if (cachedHeapValid && cachedHeapRatio > effectiveMemRatio) {
+                effectiveMemRatio = cachedHeapRatio;
+            }
+            if (cachedDirectValid && cachedDirectRatio > effectiveMemRatio) {
+                effectiveMemRatio = cachedDirectRatio;
+            }
+            // Reserve 20% headroom for OS/JVM/threads/sockets inside the container limit.
+            poolBudgetBytes = Math.max(0L, (long) (cachedContainerLimit * 0.80D) - cachedContainerUsed);
+            memSampleNanos = Math.max(containerTs, Math.max(heapTs, directTs));
+        } else if (cachedHeapValid || cachedDirectValid) {
+            if (cachedDirectValid && (!cachedHeapValid || cachedDirectRatio > cachedHeapRatio)) {
+                effectiveMemRatio = cachedDirectRatio;
+                source = "direct";
+            } else {
+                effectiveMemRatio = cachedHeapRatio;
+                source = "heap";
+            }
+            if (cachedPhysicalValid && cachedPhysicalRatio >= MEM_CRITICAL_THRESHOLD && cachedPhysicalRatio > effectiveMemRatio) {
+                effectiveMemRatio = cachedPhysicalRatio;
+                source = "physical";
+            }
+            if (cachedHeapValid) {
+                // Reserve 25% GC headroom inside max heap.
+                poolBudgetBytes = Math.max(0L, (long) (cachedHeapMax * 0.75D) - cachedHeapUsed);
+            } else if (cachedDirectValid) {
+                poolBudgetBytes = Math.max(0L, (long) (cachedDirectMax * 0.80D) - cachedDirectUsed);
+            }
+            memSampleNanos = Math.max(heapTs, directTs);
+            if ("physical".equals(source)) {
+                memSampleNanos = Math.max(memSampleNanos, physicalTs);
+            }
+        } else if (cachedPhysicalValid) {
+            effectiveMemRatio = cachedPhysicalRatio;
+            source = "physical";
+            memSampleNanos = physicalTs;
+        }
+
+        currentSnapshot = new Snapshot(
+                cachedCpuUtil, cachedCpuValid, lastValidCpuSampleNanos, cpuLevel,
+                cachedHeapUsed, cachedHeapMax, cachedHeapRatio, cachedHeapValid, heapTs,
+                cachedContainerUsed, cachedContainerLimit, cachedContainerRatio, cachedContainerValid, containerTs,
+                cachedPhysicalFree, cachedPhysicalTotal, cachedPhysicalRatio, cachedPhysicalValid, physicalTs,
+                cachedDirectUsed, cachedDirectMax, cachedDirectRatio, cachedDirectValid, directTs,
+                cachedOpenFd, cachedMaxFd, cachedFdRatio, cachedFdValid, cachedFdValid ? lastFdSampleNanos : 0L,
+                currentMemoryLevel, effectiveMemRatio, source, poolBudgetBytes, memSampleNanos);
+    }
+
+    private static double clampUnit(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v) || v < 0D) {
+            return 0D;
+        }
+        return Math.min(1D, v);
     }
 
     private void applyImmediateCompensation(ThreadPool pool, PoolEntry entry) {
@@ -524,7 +1176,7 @@ public class CpuWatchman {
         }
     }
 
-    private void sampleCpuUtilization(CpuMetricsProvider provider, RxConfig.ThreadPoolConfig conf,
+    private void sampleCpuUtilization(MetricsProvider provider, RxConfig.ThreadPoolConfig conf,
             long activeSamplingNanos) {
         long startNanos = provider.nanoTime();
         double sysRaw = provider.systemCpuLoad();
@@ -541,7 +1193,6 @@ public class CpuWatchman {
         cpuSampleAttemptEpoch++;
         lastCpuSampleNanos = afterNanos;
         if (combined < 0D) {
-            // Invalid sample: do NOT increment validCpuSampleEpoch and do NOT release unverified reservations.
             cachedCpuValid = false;
             cachedCpuUtil = -1D;
             invalidCpuSampleCount.increment();
@@ -565,7 +1216,6 @@ public class CpuWatchman {
             cpuThrottled = false;
         }
 
-        // Only fresh VALID CPU feedback absorbs previously reserved CPU headroom.
         synchronized (budgetLock) {
             if (SHARED_BUDGET.pendingCpuReservation > 0D
                     && nextValidEpoch > SHARED_BUDGET.pendingCpuValidEpoch
@@ -606,7 +1256,7 @@ public class CpuWatchman {
         return Decimal.valueOf(unit * 100D);
     }
 
-    private boolean evaluateThreadPool(ThreadPool pool, PoolEntry entry, CpuMetricsProvider provider,
+    private boolean evaluateThreadPool(ThreadPool pool, PoolEntry entry, MetricsProvider provider,
             RxConfig.ThreadPoolConfig conf, long nowNanos, long nowMillis,
             long activeSamplingNanos, long idleSamplingNanos) {
         pool.signalPending.set(false);
@@ -639,7 +1289,6 @@ public class CpuWatchman {
         } else {
             entry.lockContentionDetected = false;
             entry.lastQueueAgeMillis = 0L;
-            // Invalidate historical worker CPU ratio once pool becomes fully idle so next burst doesn't reuse stale profile.
             if (active == 0 && entry.ratioConfident && entry.lastValidRatioNanos > 0L) {
                 entry.resetRatioState(pool);
             }
@@ -697,7 +1346,6 @@ public class CpuWatchman {
                 int globalRemaining = group != null
                         ? Math.max(0, group.effectiveMaxThreads() - group.totalFootprint() - blockGrowth)
                         : Integer.MAX_VALUE;
-                // Keep at least 1 slot for Global when Net tries to consume the very last shared slot.
                 if (group == SHARED_BUDGET && pool.controlReserve() > 0 && globalRemaining == 1 && group.reservesSlotForGlobal()) {
                     globalRemaining = 0;
                 }
@@ -725,14 +1373,12 @@ public class CpuWatchman {
                                 reserveCpuHeadroomLocked(group, entry, reservedCpuDelta, nowNanos);
                             }
                         } else if (!cpuFresh || cachedCpuUtil < uTarget) {
-                            // CPU invalid/stale or R not yet confident: unified rate-limited +1 probe respecting pending reservations
                             double probeCost = Math.max(0.25D, entry.workerCpuRatioEwma > 0D ? entry.workerCpuRatioEwma : 0.25D);
                             boolean headroomAllowsProbe = !cpuFresh
                                     || (cores * Math.max(0D, uTarget - cachedCpuUtil) - pendingCpu) >= Math.min(probeCost, 0.10D);
                             long lastProbe = group != null ? group.lastProbeNanos : entry.lastProbeNanos;
                             boolean intervalOk = lastProbe == 0L || (nowNanos - lastProbe >= activeSamplingNanos);
                             if (headroomAllowsProbe && intervalOk) {
-                                // When CPU is invalid/stale, also avoid probing if an unverified reservation is still active.
                                 boolean canProbeInvalid = cpuFresh || pendingCpu <= 0D;
                                 if (canProbeInvalid) {
                                     normalGrowth = Math.max(0, Math.min(remainingDemand, Math.min(1, capacityCap)));
@@ -852,7 +1498,7 @@ public class CpuWatchman {
         }
     }
 
-    private void sampleWorkerCpuRatio(ThreadPool pool, PoolEntry entry, CpuMetricsProvider provider,
+    private void sampleWorkerCpuRatio(ThreadPool pool, PoolEntry entry, MetricsProvider provider,
             long nowNanos, long activeSamplingNanos) {
         entry.lastWorkerSampleNanos = nowNanos;
 
@@ -1004,11 +1650,11 @@ public class CpuWatchman {
         }
     }
 
-    void resetMetricsProviderForTest(CpuMetricsProvider provider) {
+    void resetMetricsProviderForTest(MetricsProvider provider) {
         synchronized (controlCycleLock) {
             synchronized (budgetLock) {
                 this.autoControlPaused = false;
-                this.metricsProvider = provider != null ? provider : new JvmCpuMetricsProvider();
+                this.metricsProvider = provider != null ? provider : new JvmMetricsProvider();
                 this.cachedCpuUtil = -1D;
                 this.cachedCpuValid = false;
                 this.cpuThrottled = false;
@@ -1017,6 +1663,36 @@ public class CpuWatchman {
                 this.lastCpuSampleCostNanos = 0L;
                 this.cpuSampleAttemptEpoch = 0L;
                 this.validCpuSampleEpoch = 0L;
+                this.lastHeapSampleNanos = 0L;
+                this.cachedHeapUsed = -1L;
+                this.cachedHeapMax = -1L;
+                this.cachedHeapRatio = -1D;
+                this.cachedHeapValid = false;
+                this.lastContainerLimitSampleNanos = 0L;
+                this.cachedContainerLimit = -1L;
+                this.lastContainerUsageSampleNanos = 0L;
+                this.cachedContainerUsed = -1L;
+                this.cachedContainerRatio = -1D;
+                this.cachedContainerValid = false;
+                this.lastPhysicalSampleNanos = 0L;
+                this.cachedPhysicalFree = -1L;
+                this.cachedPhysicalTotal = -1L;
+                this.cachedPhysicalRatio = -1D;
+                this.cachedPhysicalValid = false;
+                this.lastDirectSampleNanos = 0L;
+                this.cachedDirectUsed = -1L;
+                this.cachedDirectMax = -1L;
+                this.cachedDirectRatio = -1D;
+                this.cachedDirectValid = false;
+                this.lastFdSampleNanos = 0L;
+                this.cachedOpenFd = -1L;
+                this.cachedMaxFd = -1L;
+                this.cachedFdRatio = -1D;
+                this.cachedFdValid = false;
+                this.currentMemoryLevel = Level.UNKNOWN;
+                this.consecutiveHighMemorySamples = 0;
+                this.consecutiveCriticalMemorySamples = 0;
+                this.currentSnapshot = Snapshot.UNKNOWN_SNAPSHOT;
                 SHARED_BUDGET.pendingCpuReservation = 0D;
                 SHARED_BUDGET.pendingCpuValidEpoch = 0L;
                 SHARED_BUDGET.lastReservationNanos = 0L;

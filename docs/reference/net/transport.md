@@ -29,7 +29,7 @@
 ## 基础 I/O 组件 (org.rx.net.transport)
 
 - **`AbstractTcpReconnectClient` / `ClientDisconnectedException`**:
-  通用断线重连基类与断连异常（`TransportClient` 继承自 `AbstractTcpReconnectClient`，统一通过 `Tasks.FinalizationPermit` / `Tasks.dispatchCriticalFinalization` 保障重连与终结不丢；`TransportClient` 在重连成功握手后正确触发 `onReconnected`）。
+  通用断线重连基类与断连异常（`TransportClient` 继承自 `AbstractTcpReconnectClient`，通过 V5 精简的 `Tasks.dispatchCriticalFinalization` 保障重连与终结内部清理不阻塞时间轮；`TransportClient` 在重连成功握手后正确触发 `onReconnected`）。
 
 - **`TcpClientConfig` / `TcpServerConfig`**:
   共享 TCP 客户端/服务端基础配置（供 `TransportConfig`、`TransportClient`、`TransportServer`、`Sockets`、RPC、RSS、RRP、Rendezvous 复用；V4 已移除仅服务于旧实现的 `codec` 字段，保留 `waitConnectMillis`、`heartbeatTimeout`、`capacity` 等有效配置）。

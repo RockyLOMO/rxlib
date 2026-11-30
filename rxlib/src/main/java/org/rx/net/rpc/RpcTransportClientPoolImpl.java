@@ -8,7 +8,6 @@ import org.rx.core.ObjectPool;
 import org.rx.core.Sys;
 import org.rx.exception.InvalidException;
 import org.rx.net.NetObjectPool;
-import org.rx.net.Sockets;
 import org.rx.net.transport.core.TransportClient;
 import org.rx.net.transport.core.TransportConfig;
 import org.rx.net.transport.core.TransportSession;
@@ -22,8 +21,8 @@ class RpcTransportClientPoolImpl extends Disposable implements RpcTransportClien
     final NetObjectPool<TransportClient> pool;
 
     public RpcTransportClientPoolImpl(RpcClientConfig<?> template) {
-        int minIdleSize = Math.max(0, template.getMinPoolSize());
-        int maxSize = Math.max(Math.max(1, minIdleSize), template.getMaxPoolSize());
+        int maxSize = Math.max(1, template.getMaxPoolSize());
+        int minIdleSize = Math.max(0, Math.min(template.getMinPoolSize(), maxSize));
         int borrowTimeout = template.getTcpConfig().getConnectTimeoutMillis();
         if (template.getRequestTimeoutMillis() > 0 && (borrowTimeout <= 0 || template.getRequestTimeoutMillis() < borrowTimeout)) {
             borrowTimeout = template.getRequestTimeoutMillis();
@@ -39,7 +38,6 @@ class RpcTransportClientPoolImpl extends Disposable implements RpcTransportClien
                     client.resetHandlers();
                 })
                 .destroyHandler(TransportClient::close)
-                .maintainExecutor(Sockets.scheduler())
                 .borrowTimeout(borrowTimeout)
                 .leakDetectionThreshold(600000L)
                 .closeObjectOnLeak(false)

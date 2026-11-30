@@ -1,6 +1,6 @@
 # V5 Pool 资源感知、自适应容量与生命周期加固计划
 
-- 状态：待实施，本次仅提交计划。
+- 状态：已实施（JDK 8 编译、41 类单测/集成回归与 10 轮同 JAR A/B 实测通过；真实 Linux 1 vCPU / 768 MiB 整机容器验收与 `rss-21` 合并待独立环境/按需执行）。`ObjectPool` 容量语义以补充计划 [objectpool-v5-dynamic-capacity-plan.md](objectpool-v5-dynamic-capacity-plan.md) 的动态 `capacity` 模型为准。
 - Review 基准：master `d890e8538a361a8180ab8dde64914234d28d0cf6`（up core v4）。
 - 前置：[V4 ObjectPool / NetObjectPool](objectpool-netobjectpool-v4-refactor-plan.md)、[V3 AsyncTrace](threadpool-objectpool-v3-asynctrace-plan.md)、[ThreadPool ADR](../.memory/thread_and_timer.md)、[ObjectPool ADR](../.memory/memory_and_pool.md)。
 - 目标：低成本、按需分配、快扩慢缩、共享资源压力采样；优先消除资源所有权与关闭竞态，不重构已有双业务池架构。
@@ -243,13 +243,13 @@ NetObjectPool 继续薄组合 ObjectPool，不重复状态机。网络资源包�
 
 ## 10. 实施顺序与验收
 
-- [ ] Phase 0：固定 SHA、确认既有 JDK8 tests/benchmarks、补上述竞态的确定性复现；验证共享池 shutdown 保护。
-- [ ] Phase 1：R6-02 成功/取消所有权、R6-05 非阻塞保护、R6-06 idle hint；解决资源误关闭与超时，不等待新容量算法。
-- [ ] Phase 2：R6-03/04/07 UDP/TCP registry hard cap、锁外创建、关闭代次与 fallback。
-- [ ] Phase 3：R6-01 Finalizer 简化及内部状态终结回归；删除预留许可与重复 fallback，不扩大线程/队列。
-- [ ] Phase 4：CpuWatchman -> ResourceWatchman，保持原 ThreadPool 调度行为；共享 ResourcePressure 只读快照、独立采样频率与 UNKNOWN 回退；ObjectPool 压力感知 target/创建/缩容，保留原无压力行为。补单实例/无新增线程、未初始化共享池、指标独立过期、慢采样与即时扩容延迟回归测试。
-- [ ] Phase 5：NetObjectPool 可选共享预算、网络创建反馈与 warm 压力适配；R6-08/09 Lease 状态语义及低价值重复 API 清理。
-- [ ] Phase 6：R6-10 TransportCore A/B 复测与必要 profiling；全量 JDK8 编译、测试、低资源实测；通过后更新 docs/reference 与 .memory ADR。其他 JDK Agent 适配不在范围内。
+- [x] Phase 0：固定 SHA、确认既有 JDK8 tests/benchmarks、补上述竞态的确定性复现；验证共享池 shutdown 保护。
+- [x] Phase 1：R6-02 成功/取消所有权、R6-05 非阻塞保护、R6-06 idle hint；解决资源误关闭与超时，不等待新容量算法。
+- [x] Phase 2：R6-03/04/07 UDP/TCP registry hard cap、锁外创建、关闭代次与 fallback。
+- [x] Phase 3：R6-01 Finalizer 简化及内部状态终结回归；删除预留许可与重复 fallback，不扩大线程/队列。
+- [x] Phase 4：CpuWatchman -> ResourceWatchman，保持原 ThreadPool 调度行为；共享 ResourcePressure 只读快照、独立采样频率与 UNKNOWN 回退；ObjectPool 动态准入 `capacity` / 压力感知创建与缩容（按补充计划执行）。补单实例/无新增线程、未初始化共享池、指标独立过期、慢采样与即时扩容延迟回归测试。
+- [x] Phase 5：NetObjectPool 可选共享预算（`ResourceBudget`）、网络创建反馈与 warm 压力适配；R6-08/09 Lease 状态语义及低价值重复 API 清理。
+- [x] Phase 6（开发机 JDK 8 部分完成；真实 Linux 1 vCPU / 768 MiB 整机容器验收待独立环境执行）：R6-10 TransportCore 10 轮同 JAR 交替 A/B（V4 median `7,870 req/s` vs V5 median `7,687.5 req/s`, `-2.3%`, P95 `194.2 vs 194.6 us`, P99 `252.6 vs 258.6 us`, `0 GC`, direct `12 MiB`，调优 `ResourceWatchman` 空闲唤醒为 `2s`）；JDK 8 41 类 444 passed / 2 skipped / 0 failed；已更新 `docs/reference` 与 `.memory` ADR。其他 JDK Agent 适配不在范围内。
 
 测试重点 ObjectPoolV4HardeningTest、ObjectPoolHardeningTest、ObjectPoolRecycleOwnershipTest、NetObjectPoolAndSocksV4Test、SocksUdpLeasePoolAbaTest、FinalizerSaturationV4Test（按新保障范围改写，不仅删除断言）、RpcLeaseAbaAndDualSaturationTest、AdaptiveThreadPoolV2Test、ThreadPoolTest、ThreadPoolWheelTimerRegressionTest、TransportCoreTest、TcpTransportTest、RemotingTest、NTP/Rendezvous/RSS/SOCKS/DNS 回归；新增压力采样/预算/registry race 测试。AsyncTrace Agent 独立 JVM 验证，保持五项便利 API。
 

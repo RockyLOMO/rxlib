@@ -613,10 +613,15 @@ public final class Sockets {
     }
 
     /**
-     * Returns {@code true} if the current thread is one of the Netty EventLoop threads managed by {@link Sockets}.
-     * Fast path for non-FastThreadLocal / ThreadPool / WheelTimer threads is a single instanceof check (~1 ns).
+     * Returns {@code true} if the current thread is a Netty {@link io.netty.channel.EventLoop} thread
+     * (either an external Netty EventLoop via {@link io.netty.util.internal.ThreadExecutorMap} or one
+     * managed by {@link Sockets}).
      */
     public static boolean isEventLoopThread() {
+        io.netty.util.concurrent.EventExecutor current = io.netty.util.internal.ThreadExecutorMap.currentExecutor();
+        if (current instanceof io.netty.channel.EventLoop) {
+            return true;
+        }
         Thread cur = Thread.currentThread();
         if (!(cur instanceof io.netty.util.concurrent.FastThreadLocalThread)
                 || ThreadPool.isPoolWorkerThread()

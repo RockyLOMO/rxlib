@@ -42,6 +42,23 @@ public class ObjectPool<T> extends Disposable {
 
         boolean isReleased();
 
+        /**
+         * Returns {@code true} iff this lease has not been released and still owns its active borrowed generation
+         * in an open pool (returns {@code false} if the pool force-retired the resource via {@code closeObjectOnLeak}
+         * or closed).
+         */
+        default boolean isValid() {
+            return !isReleased();
+        }
+
+        /**
+         * Returns {@code true} iff the underlying pooled object or this borrow generation has been retired
+         * (e.g. via {@link #discard()}, {@code closeObjectOnLeak}, or pool {@code close()}).
+         */
+        default boolean isRetired() {
+            return false;
+        }
+
         void recycle();
 
         void discard();
@@ -57,6 +74,23 @@ public class ObjectPool<T> extends Disposable {
          */
         static <T> Lease<T> unpooled(T value, Runnable onRecycle, Runnable onDiscard) {
             return new UnpooledLease<>(value, onRecycle, onDiscard);
+        }
+    }
+
+    /**
+     * Optional shared admission/creation budget (e.g. group-level total resource and in-flight create cap).
+     * Invoked strictly on slow create/destroy paths — never on hot idle borrow/recycle hits.
+     */
+    public interface AdmissionBudget {
+        boolean tryAcquireCreate();
+
+        default void releaseInFlight() {
+        }
+
+        void releaseResource();
+
+        default int remainingAllowance() {
+            return Integer.MAX_VALUE;
         }
     }
 
@@ -88,6 +122,23 @@ public class ObjectPool<T> extends Disposable {
         }
 
         @Override
+        public boolean isValid() {
+            if (released.get() || pool.disposing || pool.isClosed()) {
+                return false;
+            }
+            return pool.conf.get(conf.wrapper) == conf
+                    && conf.getStateAndGen() == ObjectConf.pack(ObjectConf.BORROWED, generation);
+        }
+
+        @Override
+        public boolean isRetired() {
+            if (conf.isRetired() || pool.conf.get(conf.wrapper) != conf) {
+                return true;
+            }
+            return !released.get() && conf.getStateAndGen() != ObjectConf.pack(ObjectConf.BORROWED, generation);
+        }
+
+        @Override
         public void recycle() {
             if (!released.compareAndSet(false, true)) {
                 return;
@@ -109,6 +160,7 @@ public class ObjectPool<T> extends Disposable {
         private final Runnable onRecycle;
         private final Runnable onDiscard;
         private final AtomicBoolean released = new AtomicBoolean();
+        private volatile boolean discarded;
 
         UnpooledLease(T value, Runnable onRecycle, Runnable onDiscard) {
             this.value = value;
@@ -130,6 +182,11 @@ public class ObjectPool<T> extends Disposable {
         }
 
         @Override
+        public boolean isRetired() {
+            return discarded;
+        }
+
+        @Override
         public void recycle() {
             if (!released.compareAndSet(false, true)) {
                 return;
@@ -144,6 +201,7 @@ public class ObjectPool<T> extends Disposable {
             if (!released.compareAndSet(false, true)) {
                 return;
             }
+            discarded = true;
             if (onDiscard != null) {
                 onDiscard.run();
             } else if (onRecycle != null) {
@@ -165,9 +223,14 @@ public class ObjectPool<T> extends Disposable {
         private long maxLifetime = 0;
         private long leakDetectionThreshold = 0;
         private boolean closeObjectOnLeak = false;
+        private boolean deferInitialPrewarm = false;
+        private boolean cpuAwareWarmup = false;
+        private long estimatedObjectBytes = 0L;
         private double demandFactor = 2.0;
         private String name;
         private ThreadPool maintainExecutor;
+        private ResourcePressure resourcePressure;
+        private AdmissionBudget admissionBudget;
         private Func<T> createHandler;
         private PredicateFunc<T> validateHandler;
         private BiAction<T> activateHandler;
@@ -221,6 +284,49 @@ public class ObjectPool<T> extends Disposable {
 
         public Config<T> closeObjectOnLeak(boolean closeObjectOnLeak) {
             this.closeObjectOnLeak = closeObjectOnLeak;
+            return this;
+        }
+
+        /**
+         * When {@code true}, skips synchronous {@code insureMinIdle()} inside the constructor and
+         * defers initial warmup asynchronously onto {@code maintainExecutor}.
+         */
+        public Config<T> deferInitialPrewarm(boolean deferInitialPrewarm) {
+            this.deferInitialPrewarm = deferInitialPrewarm;
+            return this;
+        }
+
+        /**
+         * When {@code true} (enabled by {@code NetObjectPool}), suppresses proactive idle warmup
+         * when CPU pressure is {@code HIGH} or {@code CRITICAL} without blocking on-demand borrows.
+         */
+        public Config<T> cpuAwareWarmup(boolean cpuAwareWarmup) {
+            this.cpuAwareWarmup = cpuAwareWarmup;
+            return this;
+        }
+
+        /**
+         * Optional conservative per-object memory estimate in bytes ({@code 0} = unknown, default).
+         * Negative values are rejected. Never raises {@code maxPoolSize}.
+         */
+        public Config<T> estimatedObjectBytes(long estimatedObjectBytes) {
+            this.estimatedObjectBytes = estimatedObjectBytes;
+            return this;
+        }
+
+        /**
+         * Optional {@link ResourcePressure} source; defaults to {@link ResourceWatchman#pressure()}.
+         */
+        public Config<T> resourcePressure(ResourcePressure resourcePressure) {
+            this.resourcePressure = resourcePressure;
+            return this;
+        }
+
+        /**
+         * Optional shared {@link AdmissionBudget} applied strictly on create/destroy slow paths.
+         */
+        public Config<T> admissionBudget(AdmissionBudget admissionBudget) {
+            this.admissionBudget = admissionBudget;
             return this;
         }
 
@@ -507,6 +613,10 @@ public class ObjectPool<T> extends Disposable {
     };
     private static final long LEAK_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30L);
     private static final int MIN_IDLE_MAX_RETRY_ATTEMPTS = 4;
+    private static final long GROWTH_COALESCE_NANOS = TimeUnit.MILLISECONDS.toNanos(20L);
+    private static final long BLOCKED_RECHECK_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(50L);
+    private static final int MAX_IN_FLIGHT_PER_POOL_MIN = 2;
+    private static final int MAX_IN_FLIGHT_PER_POOL_MAX = 8;
 
     /**
      * Returns remaining milliseconds for the active {@link #borrow()} / {@link #borrowLease()} call on this thread:
@@ -569,16 +679,25 @@ public class ObjectPool<T> extends Disposable {
     final BiAction<T> activateHandler, passivateHandler;
     final Consumer<T> destroyHandler;
     final Consumer<Boolean> releaseObserver;
+    final ResourcePressure resourcePressure;
+    final AdmissionBudget admissionBudget;
+    final long estimatedObjectBytes;
+    final boolean cpuAwareWarmup;
     final ConcurrentHashMap<IdentityWrapper<T>, ObjectConf<T>> conf = new ConcurrentHashMap<>();
     final AtomicInteger totalCount = new AtomicInteger();
     final AtomicInteger sharedIdleCount = new AtomicInteger();
     final AtomicInteger borrowedCount = new AtomicInteger();
     final AtomicInteger waitingBorrowers = new AtomicInteger();
+    final AtomicInteger pendingBorrowDemand = new AtomicInteger();
+    final AtomicInteger inFlightCreates = new AtomicInteger();
     final LongAdder createdCount = new LongAdder();
     final LongAdder retiredCount = new LongAdder();
     final LongAdder leakedRetiredCount = new LongAdder();
     final LongAdder borrowTimeoutCount = new LongAdder();
     final LongAdder maintainRejectedCount = new LongAdder();
+    final LongAdder budgetRejectedCount = new LongAdder();
+    final LongAdder pressureSuppressedCount = new LongAdder();
+    final Object capacityLock = new Object();
     final ReentrantLock idleLock = new ReentrantLock();
     final Condition idleAvailable = idleLock.newCondition();
     final ThreadPool maintainExecutor;
@@ -591,6 +710,9 @@ public class ObjectPool<T> extends Disposable {
     volatile int maxPoolSize = 10;
     @Getter
     volatile int minIdleSize;
+    volatile int capacity;
+    long lastCapacityGrowthNanos;
+    int consecutiveLowDemandPeriods;
     @Getter
     volatile long validationPeriod = 30000;
     @Getter
@@ -622,7 +744,10 @@ public class ObjectPool<T> extends Disposable {
     volatile String name;
 
     public void setDemandFactor(double demandFactor) {
-        this.demandFactor = Math.max(0, demandFactor);
+        if (Double.isNaN(demandFactor) || Double.isInfinite(demandFactor) || demandFactor < 0D) {
+            throw new InvalidException("DemandFactor '{}' must be finite and >= 0", demandFactor);
+        }
+        this.demandFactor = demandFactor;
     }
 
     public void setName(String name) {
@@ -631,6 +756,14 @@ public class ObjectPool<T> extends Disposable {
 
     public int size() {
         return totalCount.get();
+    }
+
+    /**
+     * Current read-only dynamic admission window ({@code 0 <= capacity <= maxPoolSize}).
+     * Controls maximum allowed created/in-flight objects; does NOT represent proactively pre-created count.
+     */
+    public int capacity() {
+        return capacity;
     }
 
     public int idleSize() {
@@ -643,6 +776,10 @@ public class ObjectPool<T> extends Disposable {
 
     public int waitingSize() {
         return waitingBorrowers.get();
+    }
+
+    public int inFlightCreateCount() {
+        return inFlightCreates.get();
     }
 
     public long createdCount() {
@@ -663,6 +800,14 @@ public class ObjectPool<T> extends Disposable {
 
     public long maintainRejectedCount() {
         return maintainRejectedCount.sum();
+    }
+
+    public long budgetRejectedCount() {
+        return budgetRejectedCount.sum();
+    }
+
+    public long pressureSuppressedCount() {
+        return pressureSuppressedCount.sum();
     }
 
     public boolean anyMatch(@NonNull PredicateFunc<T> predicate) {
@@ -693,7 +838,10 @@ public class ObjectPool<T> extends Disposable {
     }
 
     public void setIdleTimeout(long idleTimeout) {
-        this.idleTimeout = idleTimeout == 0 ? 0 : Math.max(10000, idleTimeout);
+        if (idleTimeout < 0L) {
+            throw new InvalidException("IdleTimeout '{}' must be greater than or equal to 0", idleTimeout);
+        }
+        this.idleTimeout = idleTimeout;
     }
 
     public void setMaxLifetime(long maxLifetime) {
@@ -719,7 +867,15 @@ public class ObjectPool<T> extends Disposable {
         if (minIdleSize < 0) {
             throw new InvalidException("MinIdleSize '{}' must greater than or equal to 0", minIdleSize);
         }
-        this.minIdleSize = Math.min(minIdleSize, maxPoolSize);
+        synchronized (capacityLock) {
+            if (minIdleSize > this.maxPoolSize) {
+                throw new InvalidException("MinIdleSize '{}' must not exceed MaxPoolSize '{}'", minIdleSize, this.maxPoolSize);
+            }
+            this.minIdleSize = minIdleSize;
+            if (minIdleSize > this.capacity) {
+                this.capacity = minIdleSize;
+            }
+        }
         if (needsMinIdleMaintain(idleSize(), size())) {
             insureMinIdle();
             triggerMinIdleMaintain();
@@ -730,10 +886,16 @@ public class ObjectPool<T> extends Disposable {
         if (maxPoolSize < 1) {
             throw new InvalidException("MaxPoolSize '{}' must greater than or equal to 1", maxPoolSize);
         }
-        int prev = this.maxPoolSize;
-        this.maxPoolSize = maxPoolSize;
-        if (minIdleSize > maxPoolSize) {
-            minIdleSize = maxPoolSize;
+        int prev;
+        synchronized (capacityLock) {
+            prev = this.maxPoolSize;
+            this.maxPoolSize = maxPoolSize;
+            if (this.minIdleSize > maxPoolSize) {
+                this.minIdleSize = maxPoolSize;
+            }
+            if (this.capacity > maxPoolSize) {
+                this.capacity = maxPoolSize;
+            }
         }
         if (maxPoolSize > prev) {
             signalBorrowers();
@@ -749,8 +911,50 @@ public class ObjectPool<T> extends Disposable {
         return maintainExecutor;
     }
 
+    int effectiveMinIdle(ResourcePressure.Snapshot snap, long nowNanos) {
+        int min = this.minIdleSize;
+        int max = this.maxPoolSize;
+        if (min <= 0 || max <= 0) {
+            return 0;
+        }
+        ResourcePressure.Level mem = snap.effectiveMemoryLevel(nowNanos);
+        if (mem == ResourcePressure.Level.CRITICAL || mem == ResourcePressure.Level.HIGH) {
+            return 0;
+        }
+        if (cpuAwareWarmup) {
+            ResourcePressure.Level cpu = snap.effectiveCpuLevel(nowNanos);
+            if (cpu == ResourcePressure.Level.CRITICAL || cpu == ResourcePressure.Level.HIGH) {
+                return 0;
+            }
+        }
+        int effective = Math.min(min, max);
+        if (mem == ResourcePressure.Level.UNKNOWN && effective > 1) {
+            effective = Math.max(1, effective / 2);
+        }
+        if (estimatedObjectBytes > 0L) {
+            long budgetBytes = snap.effectivePoolBudgetBytes(nowNanos);
+            if (budgetBytes >= 0L) {
+                long maxByBytes = budgetBytes / estimatedObjectBytes;
+                effective = (int) Math.min(effective, maxByBytes);
+            }
+        }
+        return Math.max(0, effective);
+    }
+
     boolean needsMinIdleMaintain(int idleCount, int total) {
-        return !isClosed() && !disposing && minIdleSize > 0 && idleCount < minIdleSize && total < maxPoolSize;
+        if (isClosed() || disposing || minIdleSize <= 0 || total >= maxPoolSize) {
+            return false;
+        }
+        long nowNanos = System.nanoTime();
+        ResourcePressure.Snapshot snap = resourcePressure.snapshot();
+        int effMin = effectiveMinIdle(snap, nowNanos);
+        if (effMin <= 0 || idleCount >= effMin) {
+            return false;
+        }
+        if (demandFactor == 0D && total >= effMin) {
+            return false;
+        }
+        return true;
     }
 
     public ObjectPool(int minIdleSize, int maxPoolSize, Func<T> createHandler, PredicateFunc<T> validateHandler) {
@@ -791,6 +995,18 @@ public class ObjectPool<T> extends Disposable {
         if (maxPool < 1) {
             throw new InvalidException("MaxPoolSize '{}' must greater than or equal to 1", maxPool);
         }
+        if (minIdle > maxPool) {
+            throw new InvalidException("MinIdleSize '{}' must not exceed MaxPoolSize '{}'", minIdle, maxPool);
+        }
+        if (config.idleTimeout < 0L) {
+            throw new InvalidException("IdleTimeout '{}' must be greater than or equal to 0", config.idleTimeout);
+        }
+        if (config.estimatedObjectBytes < 0L) {
+            throw new InvalidException("EstimatedObjectBytes '{}' must be >= 0", config.estimatedObjectBytes);
+        }
+        if (Double.isNaN(config.demandFactor) || Double.isInfinite(config.demandFactor) || config.demandFactor < 0D) {
+            throw new InvalidException("DemandFactor '{}' must be finite and >= 0", config.demandFactor);
+        }
         if (config.createHandler == null) {
             throw new NullPointerException("createHandler is marked non-null but is null");
         }
@@ -799,27 +1015,34 @@ public class ObjectPool<T> extends Disposable {
         }
 
         // Apply ALL configuration atomically BEFORE initial prewarm or timer scheduling.
-        this.maxPoolSize = Math.max(minIdle, maxPool);
-        this.minIdleSize = Math.min(minIdle, this.maxPoolSize);
+        this.maxPoolSize = maxPool;
+        this.minIdleSize = minIdle;
+        this.capacity = minIdle;
         this.createHandler = config.createHandler;
         this.validateHandler = config.validateHandler;
         this.activateHandler = config.activateHandler;
         this.passivateHandler = config.passivateHandler;
         this.destroyHandler = config.destroyHandler;
         this.releaseObserver = config.releaseObserver;
+        this.resourcePressure = config.resourcePressure != null ? config.resourcePressure : ResourceWatchman.pressure();
+        this.admissionBudget = config.admissionBudget;
+        this.estimatedObjectBytes = config.estimatedObjectBytes;
+        this.cpuAwareWarmup = config.cpuAwareWarmup;
         this.maintainExecutor = config.maintainExecutor != null ? config.maintainExecutor : Tasks.pool();
         this.validationPeriod = Math.max(250, config.validationPeriod);
         this.borrowTimeout = Math.max(250, config.borrowTimeout);
-        this.idleTimeout = config.idleTimeout == 0 ? 0 : Math.max(10000, config.idleTimeout);
+        this.idleTimeout = config.idleTimeout;
         this.maxLifetime = config.maxLifetime == 0 ? 0 : Math.max(30000, config.maxLifetime);
         this.leakDetectionThreshold = config.leakDetectionThreshold == 0 ? 0 : Math.max(2000, config.leakDetectionThreshold);
         this.closeObjectOnLeak = config.closeObjectOnLeak;
-        this.demandFactor = Math.max(0, config.demandFactor);
+        this.demandFactor = config.demandFactor;
         this.name = config.name;
 
         TimeoutFuture<?> scheduled = null;
         try {
-            insureMinIdle();
+            if (!config.deferInitialPrewarm) {
+                insureMinIdle();
+            }
             scheduled = Tasks.timer.setTimeout(this::validNow, d -> validationPeriod, this, Constants.TIMER_PERIOD_FLAG, this.maintainExecutor);
             if (needsMinIdleMaintain(idleSize(), size())) {
                 triggerMinIdleMaintain();
@@ -868,11 +1091,15 @@ public class ObjectPool<T> extends Disposable {
 
     void onEnterBorrowed() {
         int active = borrowedCount.incrementAndGet();
-        recordConcurrentDemand(active + waitingBorrowers.get());
+        recordConcurrentDemand(active + Math.max(waitingBorrowers.get(), pendingBorrowDemand.get()));
     }
 
     void onLeaveBorrowed() {
         borrowedCount.decrementAndGet();
+    }
+
+    int liveUnsatisfiedDemand() {
+        return Math.max(waitingBorrowers.get(), pendingBorrowDemand.get());
     }
 
     void recordConcurrentDemand(int demand) {
@@ -887,8 +1114,12 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
+    int effectiveCapacityLimit() {
+        return Math.min(capacity, maxPoolSize);
+    }
+
     void trimExcessIdle() {
-        while (!disposing && !isClosed() && size() > maxPoolSize) {
+        while (!disposing && !isClosed() && size() > effectiveCapacityLimit()) {
             ObjectConf<T> c = pollSharedIdle();
             if (c == null) {
                 break;
@@ -913,14 +1144,72 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
-    void insureTargetSize(int target) {
-        int clamped = Math.min(target, maxPoolSize);
-        while (!disposing && !isClosed() && size() < clamped && !isIdleCreateBackoffActive()) {
-            ObjectConf<T> c = doCreateIdle();
-            if (c == null) {
-                break;
+    static int computeGrowthStep(int currentCap, ResourcePressure.Level memLevel) {
+        if (memLevel == ResourcePressure.Level.CRITICAL) {
+            return 0;
+        }
+        int base = (int) Math.ceil(Math.max(1, currentCap) * 0.5D);
+        int step = Math.max(1, Math.min(8, base));
+        if (memLevel == ResourcePressure.Level.HIGH || memLevel == ResourcePressure.Level.UNKNOWN) {
+            step = Math.max(1, step / 2);
+        }
+        return step;
+    }
+
+    /**
+     * Checks whether an on-demand borrower can currently attempt {@link #reserveSlot(boolean)}
+     * without spinning when blocked by {@code CRITICAL} memory, shared budget exhaustion,
+     * per-pool in-flight cap, or burst coalescing.
+     */
+    boolean canAttemptCreateNow() {
+        if (disposing || isClosed()) {
+            return false;
+        }
+        int total = totalCount.get();
+        int max = this.maxPoolSize;
+        if (total >= max) {
+            return false;
+        }
+        long nowNanos = System.nanoTime();
+        ResourcePressure.Snapshot snap = resourcePressure.snapshot();
+        ResourcePressure.Level mem = snap.effectiveMemoryLevel(nowNanos);
+        if (mem == ResourcePressure.Level.CRITICAL) {
+            return false;
+        }
+        int inFlight = inFlightCreates.get();
+        int cap = this.capacity;
+        int maxInFlight = Math.max(MAX_IN_FLIGHT_PER_POOL_MIN, Math.min(MAX_IN_FLIGHT_PER_POOL_MAX, Math.max(1, cap)));
+        if (inFlight >= maxInFlight) {
+            return false;
+        }
+        if (estimatedObjectBytes > 0L) {
+            long budgetBytes = snap.effectivePoolBudgetBytes(nowNanos);
+            if (budgetBytes >= 0L) {
+                long remaining = budgetBytes - (long) inFlight * estimatedObjectBytes;
+                if (remaining < estimatedObjectBytes) {
+                    return false;
+                }
             }
         }
+        if (admissionBudget != null && admissionBudget.remainingAllowance() <= 0) {
+            return false;
+        }
+        if (total >= cap) {
+            int step = computeGrowthStep(cap, mem);
+            if (step <= 0) {
+                return false;
+            }
+            if (cap >= 1 && inFlight >= step) {
+                long lastGrowth;
+                synchronized (capacityLock) {
+                    lastGrowth = this.lastCapacityGrowthNanos;
+                }
+                if (nowNanos - lastGrowth < GROWTH_COALESCE_NANOS) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     boolean isIdleCreateBackoffActive() {
@@ -1026,15 +1315,30 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
+    /**
+     * Non-blocking poll using {@link ReentrantLock#tryLock()}; returns {@code null} on empty idle stack or lock contention.
+     */
+    ObjectConf<T> tryPollSharedIdle() {
+        if (!idleLock.tryLock()) {
+            return null;
+        }
+        try {
+            return pollIdle0();
+        } finally {
+            idleLock.unlock();
+        }
+    }
+
     ObjectConf<T> pollSharedIdle(long timeout) throws InterruptedException {
         return pollSharedIdleNanos(TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeout)));
     }
 
     ObjectConf<T> pollSharedIdleNanos(long nanos) throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + Math.max(0L, nanos);
         idleLock.lockInterruptibly();
         try {
             int waiters = waitingBorrowers.incrementAndGet();
-            recordConcurrentDemand(borrowedCount.get() + waiters);
+            recordConcurrentDemand(borrowedCount.get() + Math.max(waiters, pendingBorrowDemand.get()));
             int blockToken = ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.RESOURCE, null);
             try {
                 while (true) {
@@ -1045,13 +1349,21 @@ public class ObjectPool<T> extends Disposable {
                     if (c != null) {
                         return c;
                     }
-                    if (size() < maxPoolSize) {
+                    if (canAttemptCreateNow()) {
                         return null;
                     }
-                    if (nanos <= 0L) {
+                    long remaining = deadlineNanos - System.nanoTime();
+                    if (remaining <= 0L) {
                         return null;
                     }
-                    nanos = idleAvailable.awaitNanos(nanos);
+                    long waitNanos = remaining;
+                    if (totalCount.get() < maxPoolSize) {
+                        // Bounded wait when temporarily gated by burst coalescing, in-flight cap, pressure, or shared budget
+                        // so waiters re-check once gate clears without busy-spinning and while honoring borrow deadline.
+                        long capWait = inFlightCreates.get() > 0 ? GROWTH_COALESCE_NANOS : BLOCKED_RECHECK_WAIT_NANOS;
+                        waitNanos = Math.min(waitNanos, capWait);
+                    }
+                    idleAvailable.awaitNanos(waitNanos);
                 }
             } finally {
                 ThreadPool.afterManagedBlock(blockToken);
@@ -1074,6 +1386,8 @@ public class ObjectPool<T> extends Disposable {
             long localLeakThreshold = leakDetectionThreshold;
             boolean localCloseOnLeak = closeObjectOnLeak;
             long localMaxLifetime = maxLifetime;
+            ResourcePressure.Snapshot preSnap = resourcePressure.snapshot();
+            int preEffMin = effectiveMinIdle(preSnap, System.nanoTime());
             List<ObjectConf<T>> snapshot = new ArrayList<>(conf.values());
             for (ObjectConf<T> c : snapshot) {
                 if (c == null || c.isRetired() || conf.get(c.wrapper) != c) {
@@ -1115,8 +1429,8 @@ public class ObjectPool<T> extends Disposable {
                 removeSharedIdle(c);
                 try {
                     boolean expired = c.isExpired(localMaxLifetime);
-                    boolean idleTimedOut = !expired && idleSize() >= minIdleSize && c.isIdleTimeout(localIdleTimeout);
-                    boolean overCapacity = size() > maxPoolSize;
+                    boolean idleTimedOut = !expired && idleSize() >= preEffMin && c.isIdleTimeout(localIdleTimeout);
+                    boolean overCapacity = size() > effectiveCapacityLimit();
                     if (expired) {
                         if (c.casState(ObjectConf.VALIDATING, ObjectConf.RETIRED, false)) {
                             doRetire(c, RETIRE_EXPIRED);
@@ -1155,7 +1469,7 @@ public class ObjectPool<T> extends Disposable {
             }
 
             borrowSamples[sampleIndex] = borrowAccumulator.sumThenReset();
-            int currentDemand = borrowedCount.get() + waitingBorrowers.get();
+            int currentDemand = borrowedCount.get() + liveUnsatisfiedDemand();
             int peakInPeriod = Math.max(periodPeakDemand.getAndSet(currentDemand), currentDemand);
             peakDemandSamples[sampleIndex] = peakInPeriod;
             sampleIndex = (sampleIndex + 1) % SAMPLE_COUNT;
@@ -1167,18 +1481,70 @@ public class ObjectPool<T> extends Disposable {
                 totalPeakDemand += peakDemandSamples[i];
             }
             double avgPeakDemand = (double) totalPeakDemand / SAMPLE_COUNT;
-            double effectiveDemand = Math.max(peakInPeriod, avgPeakDemand);
-            double scaledDemand = effectiveDemand * demandFactor;
-            int rawTarget = peakInPeriod > 0 ? (int) Math.ceil(scaledDemand) : (int) Math.floor(scaledDemand);
-            int targetSize = Math.max(minIdleSize, Math.min(maxPoolSize, rawTarget));
+
+            long nowNanos = System.nanoTime();
+            ResourcePressure.Snapshot snap = resourcePressure.snapshot();
+            ResourcePressure.Level mem = snap.effectiveMemoryLevel(nowNanos);
+            int effMin = effectiveMinIdle(snap, nowNanos);
+            double scale = snap.memoryDemandScale(nowNanos);
+            double factor = Math.max(0D, demandFactor) * scale;
+
+            int updatedCapacity;
+            synchronized (capacityLock) {
+                int max = this.maxPoolSize;
+                int curCap = Math.min(this.capacity, max);
+                int desired;
+                if (currentDemand == 0 && peakInPeriod == 0) {
+                    // Never grow capacity with zero real demand; shrink smoothly toward effectiveMinIdle.
+                    int floor = mem == ResourcePressure.Level.CRITICAL ? 0 : effMin;
+                    if (mem == ResourcePressure.Level.HIGH || mem == ResourcePressure.Level.CRITICAL) {
+                        desired = floor;
+                    } else {
+                        desired = Math.min(max, Math.max(floor, (int) Math.floor(avgPeakDemand * factor)));
+                    }
+                } else {
+                    double effDemand = Math.max(Math.max(currentDemand, peakInPeriod), avgPeakDemand);
+                    double scaled = Math.min((double) max, Math.max(currentDemand, effDemand * factor));
+                    desired = Math.min(max, Math.max(effMin, (int) Math.ceil(scaled)));
+                }
+
+                if (mem == ResourcePressure.Level.CRITICAL) {
+                    // Under critical memory pressure, shrink admission window aggressively while never killing borrowed objects.
+                    int floor = Math.min(curCap, borrowedCount.get());
+                    int targetCap = Math.min(curCap, floor);
+                    if (curCap > targetCap) {
+                        int shrink = Math.max(1, (curCap - targetCap + 1) / 2);
+                        curCap = Math.max(targetCap, curCap - shrink);
+                    }
+                    consecutiveLowDemandPeriods = 0;
+                } else if (desired < curCap) {
+                    consecutiveLowDemandPeriods++;
+                    int requiredLowPeriods = mem == ResourcePressure.Level.HIGH ? 1 : 2;
+                    if (consecutiveLowDemandPeriods >= requiredLowPeriods) {
+                        int gap = curCap - desired;
+                        int shrink = mem == ResourcePressure.Level.HIGH
+                                ? Math.max(1, (gap + 1) / 2)
+                                : Math.max(1, (gap + 3) / 4);
+                        curCap = Math.max(desired, curCap - shrink);
+                    }
+                } else {
+                    consecutiveLowDemandPeriods = 0;
+                    // Do not proactively inflate capacity here during zero-demand ticks; on-demand borrow grows capacity.
+                    if (effMin > curCap) {
+                        curCap = Math.min(max, effMin);
+                    }
+                }
+                this.capacity = curCap;
+                updatedCapacity = curCap;
+            }
+
             if (log.isDebugEnabled()) {
-                log.debug("ObjPool adaptive refill: peakInPeriod={}, avgPeak={}, totalBorrows={}, targetSize={}",
-                        peakInPeriod, avgPeakDemand, totalBorrows, targetSize);
+                log.debug("ObjPool dynamic capacity: peakInPeriod={}, avgPeak={}, totalBorrows={}, mem={}, capacity={}, size={}",
+                        peakInPeriod, avgPeakDemand, totalBorrows, mem, updatedCapacity, size());
             }
             trimExcessIdle();
-            insureTargetSize(targetSize);
             insureMinIdle();
-            recordDiagnosticMetrics(totalBorrows, peakInPeriod, targetSize);
+            recordDiagnosticMetrics(totalBorrows, peakInPeriod, updatedCapacity);
         } finally {
             validating.set(false);
         }
@@ -1287,7 +1653,8 @@ public class ObjectPool<T> extends Disposable {
                     return;
                 }
                 int created = 0;
-                int deficit = Math.min(minIdleSize - idle, maxPoolSize - total);
+                int effMin = effectiveMinIdle(resourcePressure.snapshot(), System.nanoTime());
+                int deficit = Math.min(Math.max(0, effMin - idle), Math.max(0, maxPoolSize - total));
                 while (deficit-- > 0) {
                     ObjectConf<T> c = doCreateIdle();
                     if (c == null) {
@@ -1341,6 +1708,9 @@ public class ObjectPool<T> extends Disposable {
         }
         removeSharedIdle(c);
         totalCount.decrementAndGet();
+        if (admissionBudget != null) {
+            admissionBudget.releaseResource();
+        }
         signalBorrowers();
 
         try {
@@ -1358,32 +1728,155 @@ public class ObjectPool<T> extends Disposable {
     }
 
     boolean reserveSlot() {
+        return reserveSlot(false);
+    }
+
+    /**
+     * Single linearized resource admission gate for ALL object creations (on-demand borrow and idle warmup).
+     * Linearizes {@code totalCount}, dynamic {@code capacity}, {@code maxPoolSize}, {@link ResourcePressure},
+     * optional {@code estimatedObjectBytes}, per-pool in-flight cap, and optional {@link AdmissionBudget}
+     * strictly under {@code capacityLock}, while factory execution always runs outside the lock.
+     */
+    boolean reserveSlot(boolean forIdleWarmup) {
         if (disposing || isClosed()) {
             return false;
         }
-        while (true) {
+        synchronized (capacityLock) {
             if (disposing || isClosed()) {
                 return false;
             }
-            int current = totalCount.get();
-            if (current >= maxPoolSize) {
+            int max = this.maxPoolSize;
+            int total = totalCount.get();
+            if (total >= max) {
                 return false;
             }
-            if (totalCount.compareAndSet(current, current + 1)) {
-                return true;
+            long nowNanos = System.nanoTime();
+            ResourcePressure.Snapshot snap = resourcePressure.snapshot();
+            ResourcePressure.Level mem = snap.effectiveMemoryLevel(nowNanos);
+            if (mem == ResourcePressure.Level.CRITICAL) {
+                pressureSuppressedCount.increment();
+                return false;
             }
+
+            int inFlight = inFlightCreates.get();
+            int maxAddByBytes = Integer.MAX_VALUE;
+            if (estimatedObjectBytes > 0L) {
+                long budgetBytes = snap.effectivePoolBudgetBytes(nowNanos);
+                if (budgetBytes >= 0L) {
+                    long remaining = budgetBytes - (long) inFlight * estimatedObjectBytes;
+                    if (remaining < estimatedObjectBytes) {
+                        pressureSuppressedCount.increment();
+                        return false;
+                    }
+                    maxAddByBytes = (int) Math.min(Integer.MAX_VALUE, remaining / estimatedObjectBytes);
+                }
+            }
+
+            int curCap = Math.min(this.capacity, max);
+            int nextCap = curCap;
+            boolean grew = false;
+            if (forIdleWarmup) {
+                int effMin = effectiveMinIdle(snap, nowNanos);
+                if (effMin <= 0 || sharedIdleCount.get() >= effMin) {
+                    if (minIdleSize > 0 && effMin == 0) {
+                        pressureSuppressedCount.increment();
+                    }
+                    return false;
+                }
+                int warmupTarget = demandFactor > 0D
+                        ? Math.min(max, borrowedCount.get() + effMin)
+                        : Math.min(max, effMin);
+                if (total >= curCap && curCap < warmupTarget) {
+                    int step = computeGrowthStep(curCap, mem);
+                    int budgetAllowance = admissionBudget != null ? Math.max(1, admissionBudget.remainingAllowance()) : Integer.MAX_VALUE;
+                    int growth = Math.min(warmupTarget - curCap, Math.min(step, Math.min(maxAddByBytes, budgetAllowance)));
+                    if (growth > 0) {
+                        nextCap = Math.min(max, curCap + growth);
+                        grew = true;
+                    }
+                }
+                if (total >= nextCap || total >= max) {
+                    return false;
+                }
+            } else {
+                if (total >= curCap && curCap < max) {
+                    int step = computeGrowthStep(curCap, mem);
+                    if (step <= 0) {
+                        return false;
+                    }
+                    // Burst coalescing: once capacity >= 1 and a step of creates is already in-flight within
+                    // the 20ms window, wait for in-flight creates / coalesce window instead of jumping to maxPoolSize.
+                    if (curCap >= 1 && inFlight >= step && (nowNanos - lastCapacityGrowthNanos) < GROWTH_COALESCE_NANOS) {
+                        return false;
+                    }
+                    int activeBorrowed = borrowedCount.get();
+                    int unsatisfied = Math.max(1, liveUnsatisfiedDemand());
+                    int liveDemand = activeBorrowed + unsatisfied;
+                    int effMin = effectiveMinIdle(snap, nowNanos);
+                    double scale = snap.memoryDemandScale(nowNanos);
+                    double factor = Math.max(0D, demandFactor) * scale;
+                    double scaled = Math.min((double) max, Math.max(liveDemand, (double) liveDemand * factor));
+                    int desired = Math.min(max, Math.max(effMin, (int) Math.ceil(scaled)));
+                    int budgetAllowance = admissionBudget != null ? Math.max(1, admissionBudget.remainingAllowance()) : Integer.MAX_VALUE;
+                    int growth = Math.min(Math.max(0, desired - curCap), Math.min(step, Math.min(maxAddByBytes, budgetAllowance)));
+                    if (growth > 0) {
+                        nextCap = Math.min(max, curCap + growth);
+                        grew = true;
+                    }
+                }
+                if (total >= nextCap || total >= max) {
+                    return false;
+                }
+            }
+
+            int maxInFlight = Math.max(MAX_IN_FLIGHT_PER_POOL_MIN, Math.min(MAX_IN_FLIGHT_PER_POOL_MAX, Math.max(1, nextCap)));
+            if (forIdleWarmup) {
+                maxInFlight = Math.min(2, maxInFlight);
+            }
+            if (inFlight >= maxInFlight) {
+                return false;
+            }
+            if (admissionBudget != null && !admissionBudget.tryAcquireCreate()) {
+                budgetRejectedCount.increment();
+                return false;
+            }
+            if (grew) {
+                this.capacity = nextCap;
+                this.lastCapacityGrowthNanos = nowNanos;
+                this.consecutiveLowDemandPeriods = 0;
+            }
+            totalCount.incrementAndGet();
+            inFlightCreates.incrementAndGet();
+            return true;
+        }
+    }
+
+    void finishInFlightCreate() {
+        inFlightCreates.decrementAndGet();
+        if (admissionBudget != null) {
+            admissionBudget.releaseInFlight();
+        }
+        if (waitingBorrowers.get() > 0 && !disposing && !isClosed()) {
+            signalBorrowers();
         }
     }
 
     void releaseReservedSlot() {
         totalCount.decrementAndGet();
+        if (admissionBudget != null) {
+            admissionBudget.releaseResource();
+        }
         signalBorrowers();
     }
 
     ObjectConf<T> doCreate() {
-        if (!reserveSlot()) {
+        if (!reserveSlot(false)) {
             return null;
         }
+        return createWithReservedSlot();
+    }
+
+    private ObjectConf<T> createWithReservedSlot() {
         IdentityWrapper<T> wrapper = null;
         T createdInstance = null;
         ObjectConf<T> c = null;
@@ -1437,11 +1930,13 @@ public class ObjectPool<T> extends Disposable {
             }
             log.warn("doCreate error", e);
             return null;
+        } finally {
+            finishInFlightCreate();
         }
     }
 
     ObjectConf<T> doCreateIdle() {
-        if (isIdleCreateBackoffActive() || !reserveSlot()) {
+        if (isIdleCreateBackoffActive() || !reserveSlot(true)) {
             return null;
         }
         IdentityWrapper<T> wrapper = null;
@@ -1483,6 +1978,10 @@ public class ObjectPool<T> extends Disposable {
             if (passivateHandler != null) {
                 passivateHandler.accept(instance);
             }
+            if (size() > effectiveCapacityLimit()) {
+                doRetire(c, RETIRE_OVER_CAPACITY);
+                return null;
+            }
             if (!c.casState(ObjectConf.CREATING, ObjectConf.IDLE, true)) {
                 return null;
             }
@@ -1512,6 +2011,8 @@ public class ObjectPool<T> extends Disposable {
             }
             log.warn("doCreateIdle error", e);
             return null;
+        } finally {
+            finishInFlightCreate();
         }
     }
 
@@ -1583,6 +2084,68 @@ public class ObjectPool<T> extends Disposable {
         return new PoolLease<>(this, c, c.getGeneration(), c.wrapper.instance);
     }
 
+    /**
+     * Non-blocking borrow attempt against already-idle objects only.
+     * <ul>
+     *     <li>Never waits on pool {@link Condition}s, never creates new objects, never triggers synchronous refill,
+     *         and returns {@code null} immediately if the idle lock is contended or no valid idle object is available.</li>
+     *     <li>Safe for I/O / EventLoop callers ONLY when {@code activateHandler} and {@code validateHandler} are
+     *         themselves fast and non-blocking.</li>
+     * </ul>
+     */
+    public Lease<T> tryBorrowLease() {
+        if (disposing || isClosed()) {
+            return null;
+        }
+        long localMaxLifetime = maxLifetime;
+        while (!disposing && !isClosed()) {
+            ObjectConf<T> c = tryPollSharedIdle();
+            if (c == null) {
+                return null;
+            }
+            if (!c.casState(ObjectConf.IDLE, ObjectConf.BORROWED, false)) {
+                continue;
+            }
+            onEnterBorrowed();
+            if (c.isExpired(localMaxLifetime)) {
+                doRetire(c, RETIRE_EXPIRED);
+                continue;
+            }
+            if (activateHandler != null) {
+                try {
+                    activateHandler.accept(c.wrapper.instance);
+                } catch (Throwable e) {
+                    doRetire(c, RETIRE_CLOSE);
+                    log.warn("tryBorrowLease activate error", e);
+                    continue;
+                }
+            }
+            long expectedStateAndGen = c.getStateAndGen();
+            boolean valid;
+            try {
+                valid = !disposing && !isClosed() && validateHandler.test(c.wrapper.instance);
+            } catch (Throwable e) {
+                doRetire(c, RETIRE_CLOSE);
+                log.warn("tryBorrowLease validate error", e);
+                continue;
+            }
+            if (!valid) {
+                doRetire(c, RETIRE_VALIDATE);
+                continue;
+            }
+            if (disposing || isClosed()
+                    || conf.get(c.wrapper) != c
+                    || c.getStateAndGen() != expectedStateAndGen) {
+                doRetire(c, RETIRE_CLOSE);
+                continue;
+            }
+            borrowAccumulator.increment();
+            triggerMinIdleMaintain();
+            return new PoolLease<>(this, c, ObjectConf.genOf(expectedStateAndGen), c.wrapper.instance);
+        }
+        return null;
+    }
+
     private ObjectConf<T> borrowConf() throws TimeoutException {
         checkBorrowable();
         Throwable lastError = null;
@@ -1594,6 +2157,8 @@ public class ObjectPool<T> extends Disposable {
                 ? prevDeadlineNanos : ownDeadlineNanos;
         deadlineSlot.active = true;
         deadlineSlot.deadlineNanos = deadlineNanos;
+        boolean demandRegistered = false;
+        long localMaxLifetime = maxLifetime;
         try {
             while (true) {
                 long remainingNanos = deadlineNanos - System.nanoTime();
@@ -1603,27 +2168,39 @@ public class ObjectPool<T> extends Disposable {
                 checkBorrowable();
                 ObjectConf<T> c = null;
                 try {
-                    boolean createAttempted = false;
                     c = doPollNanos(0L);
                     if (c == null) {
-                        if (size() < maxPoolSize) {
-                            createAttempted = true;
-                            c = doCreate();
+                        if (!demandRegistered) {
+                            demandRegistered = true;
+                            int pending = pendingBorrowDemand.incrementAndGet();
+                            recordConcurrentDemand(borrowedCount.get() + Math.max(waitingBorrowers.get(), pending));
                         }
-                        if (c == null) {
+                        boolean reserved = reserveSlot(false);
+                        if (reserved) {
+                            c = createWithReservedSlot();
+                            if (c == null) {
+                                remainingNanos = deadlineNanos - System.nanoTime();
+                                if (remainingNanos <= 0L) {
+                                    break;
+                                }
+                                if (!disposing && !isClosed()) {
+                                    backoffCreateFailureNanos(remainingNanos);
+                                }
+                            }
+                        } else {
                             remainingNanos = deadlineNanos - System.nanoTime();
                             if (remainingNanos <= 0L) {
                                 break;
                             }
-                            if (createAttempted && size() < maxPoolSize && !disposing && !isClosed()) {
-                                backoffCreateFailureNanos(remainingNanos);
-                            } else {
-                                c = doPollNanos(remainingNanos);
-                            }
+                            c = doPollNanos(remainingNanos);
                         }
                     }
 
                     if (c != null) {
+                        if (c.isExpired(localMaxLifetime)) {
+                            doRetire(c, RETIRE_EXPIRED);
+                            continue;
+                        }
                         long expectedStateAndGen = c.getStateAndGen();
                         checkBorrowable();
                         if (validateHandler.test(c.wrapper.instance)) {
@@ -1671,6 +2248,9 @@ public class ObjectPool<T> extends Disposable {
                 }
             }
         } finally {
+            if (demandRegistered) {
+                pendingBorrowDemand.decrementAndGet();
+            }
             deadlineSlot.active = hadPrevDeadline;
             deadlineSlot.deadlineNanos = prevDeadlineNanos;
         }
@@ -1779,7 +2359,7 @@ public class ObjectPool<T> extends Disposable {
                 }
                 return;
             }
-            if (size() > maxPoolSize) {
+            if (size() > effectiveCapacityLimit()) {
                 if (c.casState(ObjectConf.VALIDATING, ObjectConf.RETIRED, false)) {
                     doRetire(c, RETIRE_OVER_CAPACITY);
                 }
@@ -1807,7 +2387,7 @@ public class ObjectPool<T> extends Disposable {
             }
             return;
         }
-        if (size() > maxPoolSize) {
+        if (size() > effectiveCapacityLimit()) {
             if (c.casState(ObjectConf.VALIDATING, ObjectConf.RETIRED, false)) {
                 doRetire(c, RETIRE_OVER_CAPACITY);
             }
@@ -1829,7 +2409,7 @@ public class ObjectPool<T> extends Disposable {
         }
     }
 
-    void recordDiagnosticMetrics(long borrowsInWindow, int peakDemand, int targetSize) {
+    void recordDiagnosticMetrics(long borrowsInWindow, int peakDemand, int currentCapacity) {
         if (!DiagnosticMetrics.isEnabled()) {
             return;
         }
@@ -1839,19 +2419,22 @@ public class ObjectPool<T> extends Disposable {
         int borrowed = borrowedCount.get();
         int active = Math.max(borrowed, Math.max(0, total - idle));
         DiagnosticMetrics.record("rx.object_pool.size.count", total, tags);
+        DiagnosticMetrics.record("rx.object_pool.capacity.count", currentCapacity, tags);
         DiagnosticMetrics.record("rx.object_pool.idle.count", idle, tags);
         DiagnosticMetrics.record("rx.object_pool.active.count", active, tags);
         DiagnosticMetrics.record("rx.object_pool.borrowed.count", borrowed, tags);
         DiagnosticMetrics.record("rx.object_pool.waiting.count", waitingBorrowers.get(), tags);
         DiagnosticMetrics.record("rx.object_pool.borrow.window.count", borrowsInWindow, tags);
         DiagnosticMetrics.record("rx.object_pool.peak_demand.count", peakDemand, tags);
-        DiagnosticMetrics.record("rx.object_pool.target.count", targetSize, tags);
-        DiagnosticMetrics.record("rx.object_pool.target.total.count", targetSize, tags);
+        DiagnosticMetrics.record("rx.object_pool.target.count", currentCapacity, tags);
+        DiagnosticMetrics.record("rx.object_pool.target.total.count", currentCapacity, tags);
         DiagnosticMetrics.record("rx.object_pool.created.count", createdCount.sum(), tags);
         DiagnosticMetrics.record("rx.object_pool.retired.count", retiredCount.sum(), tags);
         DiagnosticMetrics.record("rx.object_pool.retired.leaked.count", leakedRetiredCount.sum(), tags);
         DiagnosticMetrics.record("rx.object_pool.borrow.timeout.count", borrowTimeoutCount.sum(), tags);
         DiagnosticMetrics.record("rx.object_pool.maintain.rejected.count", maintainRejectedCount.sum(), tags);
+        DiagnosticMetrics.record("rx.object_pool.budget.rejected.count", budgetRejectedCount.sum(), tags);
+        DiagnosticMetrics.record("rx.object_pool.pressure.suppressed.count", pressureSuppressedCount.sum(), tags);
     }
 
     private String diagnosticTags() {
