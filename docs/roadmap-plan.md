@@ -4,6 +4,12 @@
 
 ---
 
+## Pool / 并发当前工作入口（2026-11-30）
+
+- [R7 Review 与精简加固计划](plan/20261130-pool-r7-review.md)：共享预算空转、采样与 cgroup 有效性、SERIAL 无主链、非阻塞边界等；尚待修复/复现，不重复复制完整问题清单。
+- [V5 合并设计](pool-v5-resource-pressure-hardening-plan.md)：现行容量与生命周期方案；真实 Linux 1 vCPU / 768 MiB 整机验收仍待执行。
+- [历史 Pool 设计索引](archive/pool-design-history.md)。
+
 ## P1 · 近期优先（真机验收与运维切换）
 
 ### 1. 真实外部载体、多上游切换与长期 Linux Native `epoll` 验收

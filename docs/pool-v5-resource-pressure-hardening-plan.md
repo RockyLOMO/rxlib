@@ -1,11 +1,13 @@
-# V5 Pool 资源感知、自适应容量与生命周期加固计划
+# V5 Pool 资源感知、动态准入容量与生命周期加固计划（合并版）
 
-- 状态：已实施（JDK 8 编译、41 类单测/集成回归与 10 轮同 JAR A/B 实测通过；真实 Linux 1 vCPU / 768 MiB 整机容器验收与 `rss-21` 合并待独立环境/按需执行）。`ObjectPool` 容量语义以补充计划 [objectpool-v5-dynamic-capacity-plan.md](objectpool-v5-dynamic-capacity-plan.md) 的动态 `capacity` 模型为准。
+- 状态：已实施（JDK 8 编译、41 类单测/集成回归与 10 轮同 JAR A/B 实测通过；真实 Linux 1 vCPU / 768 MiB 整机容器验收与 `rss-21` 合并待独立环境/按需执行）。`ObjectPool` 容量语义以本文件 §7 合并后的动态 `capacity` 模型为准。
 - Review 基准：master `d890e8538a361a8180ab8dde64914234d28d0cf6`（up core v4）。
-- 前置：[V4 ObjectPool / NetObjectPool](objectpool-netobjectpool-v4-refactor-plan.md)、[V3 AsyncTrace](threadpool-objectpool-v3-asynctrace-plan.md)、[ThreadPool ADR](../.memory/thread_and_timer.md)、[ObjectPool ADR](../.memory/memory_and_pool.md)。
+- 前置：[V4 ObjectPool / NetObjectPool](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/objectpool-netobjectpool-v4-refactor-plan.md)、[V3 AsyncTrace](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/threadpool-objectpool-v3-asynctrace-plan.md)、[ThreadPool ADR](../.memory/thread_and_timer.md)、[ObjectPool ADR](../.memory/memory_and_pool.md)。
 - 目标：低成本、按需分配、快扩慢缩、共享资源压力采样；优先消除资源所有权与关闭竞态，不重构已有双业务池架构。
 - 环境：master 严格 JDK 8，AsyncTrace Agent 仅 JDK 8；rss-21 按既有规则 merge master。RSS Server 按 1 vCPU / 768 MiB 整机（含 OS）独立验收。普通业务路径优先省内存、低 CPU、低分配、低延迟。
 - 本文覆盖 R6 Review 及其后续讨论；Finalizer 的保障范围以本文为准，不再追求 V4 的极端情况下绝对通知交付。
+
+- 文档维护：2026-11-30 合并原 V5 主计划和动态容量补充计划。旧计划与审查原文见 [Pool 历史索引](archive/pool-design-history.md)，当前待修复项见 [R7 Review](plan/20261130-pool-r7-review.md)。开发机实测记录不等同真实 Linux 整机验收。
 
 ## 1. 最终决策与不变项
 
@@ -174,41 +176,152 @@ ResourceWatchman（原 CpuWatchman；唯一控制线程）
 - 快照含各指标独立 timestamp、有效性与压力级别；按上表分别采样，滞回/连续样本抑制震荡；旧/失效样本回退原需求算法 + 硬预算，记录状态。内存压力来源与阈值可配置/观测，严禁以不可信样本无限扩容。
 - 普通空闲资源 borrow/recycle 不采样、不扫描池、不重复分配压力对象；仅 create reservation、预热、维护及必要 trim 读取缓存。利用既有周期维护，压力严重时优先抑制新建和空闲冗余，不主动 System.gc()。
 
-## 7. ObjectPool 动态容量（需求 + 内存）
+## 7. ObjectPool 动态准入 capacity（需求 + 内存）
 
-现有 ObjectPool.java L1157–1181 使用 borrowedCount + waitingBorrowers 的周期峰值和历史均值，demandFactor=2；实际 borrow 在 maxPoolSize 以下可直接创建（L1609–1618）。已有动态实际容量和预热，不是固定大小池，但 maxPoolSize 是静态安全上限，仅能手工 setMaxPoolSize。
+本节合并原动态容量补充计划，取代旧 targetSize 全量预热设计。V5 实现以 `capacity` 为动态准入窗口，实际对象按需创建及少量 minIdle 预热。历史版本的 `targetSize` 不再是当前设计。具体实现风险见 [R7 Review](plan/20261130-pool-r7-review.md)。
 
-### 7.1 最少的容量状态
+### V4 基线与迁移原因
 
-保留 minIdleSize（正常压力下的最小预热意图）、maxPoolSize（安全硬上限，现有 setter 保留）、动态 targetSize。不要同时新增动态 max 和 target 两套调度状态，也不取消硬上限。用户配置的 max 不自动覆写；如未来要支持 auto max，必须基于可验证共享预算/资源成本，另行压测及定义语义，而非把固定常量换成不受控值。
+基线 ObjectPool.java：
+- L785–817：构造时应用 Config；maxPoolSize 由 Math.max(minIdle, maxPool) 得到，存在 minIdle 反向抬高硬上限的问题。
+- L1157–1181：borrowedCount + waitingBorrowers 的周期峰值/历史平均需求，经 demandFactor 计算 targetSize，再 insureTargetSize(targetSize) 主动填充。
+- L1359–1375：reserveSlot 使用 CAS 约束 totalCount，但仅以固定 maxPoolSize 为界。
+- L1590–1685：无空闲时，只要未达 maxPoolSize 就尝试创建，未受动态准入容量控制。
+- 默认 minIdleSize=0、maxPoolSize=10、demandFactor=2.0、validationPeriod=30s、idleTimeout=600s。
 
-候选公式：
+现有设计已经能按需求调整实际对象数，但没有类似 ThreadPool corePoolSize 的动态准入窗口；预热 target 增长可能直接产生许多不需要的对象。V5 改为 capacity（允许创建的资源总数）动态变化，实际对象由真实借用需求和少量预热决定。
+
+
+### 7.1 容量模型与不变式
+
+| 概念 | ThreadPool | ObjectPool / NetObjectPool |
+|---|---|---|
+| 最低常态目标 | minIdleSize | minIdleSize（最小空闲预热意图，非绝对资源下限） |
+| 当前动态准入窗口 | corePoolSize / appliedCoreTarget | capacity（新增，只读观察值） |
+| 安全硬上限 | hardMaxPoolSize + 共享预算 | maxPoolSize + 可选共享预算 |
+| 实际存量 | poolSize / worker permits | size() / totalCount（含预留创建槽） |
+| 需求目标 | normal/compensation target | desiredCapacity（临时计算，不另设独立调度状态） |
+| 扩容步长 | growthStep | 内部动态计算的 capacity 增量 |
 
 ```text
-D = max(当前 borrowed + waiting, 本周期峰值, 历史平均峰值)
-F = demandFactor * pressureScale
-desired = min(hardMax, max(normalMinIdleFloor, ceil(D * F)))
+0 <= effectiveMinIdle <= capacity <= maxPoolSize
+0 <= reserved/created resource count
+正常稳定配置下：每次新建必须使 totalCount <= capacity <= maxPoolSize
+缩容 / 手动降 cap 时：已有 totalCount 可以暂时 > capacity 或新 maxPoolSize；
+                       禁止继续新建，逐步回收 idle，借出的正常资源不强制关闭。
 ```
 
-公式是目标而不是每次借用都创建到 desired。正常压力下保留现有 demandFactor=2.0 的兼容默认，明确 minIdle 是空闲数而非总数；计算总目标时考虑已借出数与空闲预热意图，避免既有 insureMinIdle 绕过内存压力。高压力下 minIdle 允许暂时降级为软预热目标，不关闭已借出的正常资源。
+- minIdleSize 保留原空闲资源语义，默认 0；正常压力下允许维持少量空闲，严重压力/容量预算不足可暂时降至 0。不能把 minIdleSize 误作最小总存量或强制下限。
+- maxPoolSize 为业务明确配置的硬上限，默认 10；保持原 setter，资源压力和需求控制器绝不自动提升该值。业务确需更大上限时显式配置或手动调整，不提供无上限模式。
+- capacity 为动态准入容量，可小于 maxPoolSize，初始值建议 minIdleSize（minIdle=0 时允许为 0，首个真实 borrow 触发增长）。正常情况下空闲回落至 minIdleSize 附近，高压力可进一步降低；不强制保留已不需要的资源。
+- size() 保留原计数契约，区分已建、in-flight reserved、idle、borrowed；capacity 不是已建数，也不是每轮要主动创建的数量。
+- 不增加另一个持久动态 target/max，不将 growthStep 当作 capacity；desiredCapacity 是临时计算结果，growthStep 只限制当前允许增加多少 capacity。
+- NetObjectPool 直接复用 ObjectPool 的 capacity、状态机、Lease、reserveSlot、维护与指标，不另维护一套容量。
 
-| 压力级别（示意，待压测） | 有效预热策略 | 按需创建 |
+### 示例（仅示意）
+
+| 阶段 | 实际需求 | capacity | 实际对象 | maxPoolSize |
+|---|---:|---:|---:|---:|
+| 初始 | 0 | 2 | 2 | 128 |
+| 需求增长 | 6 | 8 | 6 | 128 |
+| 高负载 | 45 | 64 | 45 | 128 |
+| 需求下降 | 8 | 32 | 20 | 128 |
+| 恢复空闲 | 0 | 2 | 2 | 128 |
+
+初始 minIdleSize=2。示意中 capacity=64 不代表创建 64 个对象，45 个真实需求只需要相应资源及允许的少量 idle；实际数在缩容期间可以暂时超过 capacity。无业务需求时即使内存完全空闲也不能扩大 capacity。
+
+### 7.2 动态容量算法（需求驱动、快扩慢缩）
+
+#### 7.2.1 扩容
+
+保留已有 borrowedCount、waitingBorrowers、周期峰值和历史均值统计，复用现有维护周期，不新增每池 Watchman。
+
+候选计算：
+
+```text
+B = borrowedCount
+W = 未满足的实际借用请求数（包含尚未计入 waitingBorrowers 的当前请求，禁止重复计数）
+D = max(B + W, 本周期需求峰值, 有限历史需求)
+F = demandFactor * pressureScale
+desiredCapacity = min(maxPoolSize, max(effectiveMinIdle, ceil(D * F)))
+growth = min(max(0, desiredCapacity - capacity), dynamicGrowthStep, budgetAllowedGrowth)
+newCapacity = capacity + growth
+```
+
+这是候选控制式，不要求精确复刻 ThreadPool 的 CPU 公式。对正在借出的资源与真实等待者做保护：压力允许时至少能服务真实需求，不因预热系数减小而无限等待；严重压力可禁止新建，但不得阻止已有 idle 的复用和正常归还。结合 B + effectiveMinIdle 计算合理的空闲预热空间，最终一律 clamp 到硬上限/预算。
+
+- 只有空闲不足、真实借用需求未满足且 capacity 成为瓶颈时，才触发快速扩容；历史峰值仅辅助平滑，不单独在无需求时抬高 capacity。
+- capacity=0 的首个 borrow 必须可以尝试从 0 增长到至少 1（压力/预算允许时），不能等 30s validation tick。并发请求信号要覆盖尚未进入 Condition 的调用者；不能依赖 waitingBorrowers 已经入等待状态才触发。
+- capacity 先增长，只提供创建资格。实际资源由 borrow 按需创建，或在允许范围内补 minIdleSize；**删除 insureTargetSize() 主动填满容量的语义和无用旧方法**。
+- growthStep 采用内部受控动态步长（可参考现有容量、真实缺口与压力，低负载最少 1，高负载逐级增长），首版不新增必填公开配置。候选增长因子/单步上限需压测，不直接套用线程数量参数。
+- 单次增长步长与单位时间/并发创建约束是不同概念。并发 borrow 不得通过重复 CAS 连续无节制增长到硬上限；采用轻量合并增长、短时间窗口或已有控制信号节流，不因控制窗口令首个请求等待维护周期。限制实际 in-flight create、预热批次、失败重试，避免一次性拨号/内存分配风暴。
+- 容量增长不预留全部内存或全局连接数；真实创建前再次检查资源压力与共享预算。已有容量余量也不能绕过严重压力的创建闸门。
+
+#### 7.2.2 缩容
+
+- 根据当前需求和近期峰值下降、持续空闲、ResourcePressure 增高逐步降低 capacity，普通低需求使用滞回/连续样本和 idleTimeout，避免瞬间抖动。
+- 降低 capacity 后立即禁止超出新窗口的创建；先销毁安全可退休的多余 idle，或按既有 idleTimeout/回收批次逐步 trim；borrow/recycle 不得因超 cap 而误杀正在使用的资源。
+- 正常情况下向 minIdleSize 回落；严重内存压力可临时降低有效 minIdle 及 capacity。压力恢复后先由真实需求驱动增长，不因压力解除立即填满旧峰值容量。
+- 可选 closeObjectOnLeak / RETIRE_LEAKED 保留，独立于容量缩减；按 generation CAS 退休泄漏资源，默认 false。不能把正常长借用误判为缩容对象。
+
+### 7.3 硬上限与并发正确性
+
+#### 7.3.1 配置上下限
+
+- ObjectPool.Config 与 setter 校验 maxPoolSize>=1、0<=minIdleSize<=maxPoolSize，负值和矛盾配置必须明确拒绝或明确 clamp（首选构造/设置 min 时拒绝不合法值，不静默抬高 max）。手动降低 max 到 min 以下时需定义并原子应用一致的 min/cap，或拒绝并要求调用方先调整 min。
+- 删除构造时 Math.max(minIdle, maxPool) 对显式硬上限的反向抬高；RPC/UDP 调用方类似 Math.max(min, max) 的配置归一化一并核查，不能在上层绕过用户 cap。
+- 同样审计 ThreadPool minIdle/init/normal/compensation/max/global budget 的配置冲突与乘法/加法溢出；硬上限不被最小值反向抬高。用户自建 ThreadPool 保留原正常关闭能力。超大显式配置是否允许由业务与预算决定，不人为规定所有对象池相同绝对数量。
+- ObjectPool 可设置很大的 max（例如小对象 10000），不代表会增长到该数；真正昂贵资源的 cap 必须依据业务/压测，不能仅因内存空闲而无界增长。所有算术安全 clamp，防止 int/long 溢出、NaN 和无限系数。
+
+#### 7.3.2 单一资源准入路径
+
+reserveSlot 成为所有真实创建的唯一容量/压力/预算准入点；doCreate、doCreateIdle、insureMinIdle、维护补池与按需借用全部走同一约束。借用路径中原 size<maxPoolSize 判断同步迁移到 capacity/增长触发，不能仅改维护逻辑。
+
+- 保证并发 reserve、capacity 缩减、setMaxPoolSize、close 之间的线性化；不能只读 volatile capacity 后 CAS totalCount 并宣称绝不会越界，因为缩容可在两步间发生。优先复用轻量锁或打包原子状态，在创建/配置调整慢路径实现，评估 rollback/recheck 的清晰契约。
+- 创建槽先预留后工厂执行，工厂/网络等待不持有容量或 registry 锁；创建失败、重复对象、异常、迟到、关闭、发布竞态均释放一次本地及可选共享预算。
+- 对缩容前已合法预留的 in-flight 资源明确接纳规则：允许完成但不得再发新槽，或发布前退休多余资源；不能漏计或重复销毁。关闭/代次失效时不得发布。
+- 压力闸门/预算恢复、capacity 增长、归还、关闭时唤醒等待者，遵守原 borrow deadline；无新资源时不能忙轮询或无限等待，不影响 Netty EventLoop/WheelTimer 非阻塞约束。
+- 保留低分配 Lease/raw 语义与已知 raw ABA 边界；普通 idle hit/recycle 不增加共享预算获取、对象大小扫描或系统资源采样。
+
+### 7.4 对象大小识别能力与局限
+
+| 方法 | 识别范围 | 决策 |
 |---|---|---|
-| 正常（如 <65%） | 原系数 2.0 | 有真实需求且预算允许 |
-| 中等（65–80%） | 减少预热至约 1.5 | 有真实需求且预算允许 |
-| 高（80–90%） | 约 1.0，不主动多建 | 仅真实等待需求、预算允许 |
-| 严重（>=90%） | 暂停预热并优先释放空闲冗余 | 默认限制新建，已有资源可借还；不得误杀在用资源 |
+| JDK Instrumentation.getObjectSize | 对象浅大小，非完整 retained size | 可用于诊断，不进入默认控制器、不强制 Agent |
+| JOL / 对象图遍历 | 布局及可达对象的近似大小，含共享引用口径问题 | 仅离线/测试 |
+| 反射递归遍历 | 近似对象图，成本高且难准确归属 | 不实现 |
+| 批量创建前后内存差 | 特定环境的平均成本估计，受 GC/JIT/allocator/其他分配干扰 | Benchmark 辅助 |
+| 业务提供估计 | 可反映已知 buffer 或连接等典型成本 | 可选低成本配置 |
 
-百分比为讨论示例，不是已验证默认；按有效内存预算、GC 行为及压力来源解释。未测单对象实际成本时不使用“空余字节/平均对象大小”伪精确估算。
+例如持有 1MiB byte[] 的包装对象，其 shallow size 并不包含数组；Netty direct buffer、Socket 内核缓冲区、Channel pipeline、FEC/加密状态、动态流量缓存更无法由 getObjectSize 单独估计。共享资源不能在每个对象上重复计费。不新增第三方依赖、不引入自动 retained-size 分析器。
 
-### 7.2 扩缩容与所有入口一致
+### 7.5 可选 estimatedObjectBytes（候选 API）
 
-- 空闲资源不足且有等待者时，沿用现有按需创建路径快速响应；不必等待下一周期。实际新建受 maxPoolSize、共享预算（若启用）、当前压力、失败退避共同约束，不能仅调整维护 target 而让 reserveSlot/doCreate/doCreateIdle/insureMinIdle 绕过。普通 idle hit 不改变性能。
-- 预热批次与并发创建有界，创建失败/耗时异常降低增长速度并退避。不要以“等待者多”无限重试故障 factory。
-- 缩容慢：正常负载下降结合已有 idleTimeout 和连续低需求/滞回；严重内存压力可优先清理空闲资源。仅退休空闲资源，不误关借出/验证/创建中的资源；保留独立可选泄漏强制退休策略。
-- 原有等待者在容量/预算恢复、资源归还、关闭时获得有界唤醒，避免每次借用全局广播或定时轮询；压力持续时遵守 borrow deadline。
-- 监控 current size/idle/borrowed/waiting/target、pressureLevel、扩容抑制原因、创建失败/耗时、空闲退休、borrow P95/P99、预算拒绝。默认不增加每次借用的高基数标签或计时开销。
-- 测试低压突然并发、缓慢缩容、内存压力变化与迟滞、未知/过期采样、创建失败、minIdle 不绕过、手动降低 max、嵌套 deadline、泄漏回收，验证 hot path 分配与性能。
+```java
+// ObjectPool.Config candidate; optional, default unknown
+estimatedObjectBytes = 0L;
+```
+
+0 表示未知，使用默认压力反馈；正数表示业务提供的单资源估算值，负数非法。估算参数不是精确内存计费，也不自动提高 maxPoolSize。V5 已实现该可选参数；R7-01 发现缓存预算可重复使用，现阶段只作辅助判断，不作为严格共享字节预算，不能为该能力引入复杂通用内存管理器。
+
+如果存在可信的资源池可分配内存预算，则按估算成本限制真实新建：
+
+```text
+estimatedAdditionalObjects = floor(availablePoolBudgetBytes / estimatedObjectBytes)
+allowedGrowth = min(demandGap, hardMaxGap, growthStep, estimatedAdditionalObjects)
+```
+
+注意区分允许容量和实际对象：仅提高 capacity 不意味着内存已经分配。真正创建前进行共享预算 reserve，创建失败/销毁完成按实际所有权 release；多个池不能各自重复使用同一份可用内存。若没有可信共享字节预算，只把估算用于诊断或保守的扩容辅助，不将其伪装成严格内存上限。
+
+不使用全部系统空余内存作为 pool 预算；容器 768 MiB 含 OS/JVM/线程栈/direct/socket 等，保留安全余量。不根据 heap 的 freeMemory 单独估算整机可用空间，不强制 System.gc。对象实际成本随生命周期变化，压力反馈与硬上限仍必须存在。
+
+
+### 7.6 V5 已实现参数与限制
+
+- capacity 初始 minIdleSize；首借按需增长；单次步长 clamp(1,8,ceil(max(1,capacity)*0.5))，HIGH/UNKNOWN 减半；20ms 合并窗口，每池在途创建 2..8。
+- 严重内存压力禁止新建但保留已有 idle 复用；minIdle 为软预热目标；容量缩小不强制关闭正常借出对象。
+- reserveSlot 在 capacityLock 下统一准入；工厂执行在锁外。共享计数预算已实现。estimatedObjectBytes 是近似压力辅助，不是严格全局字节预算；R7-01/02 后续修正。
+- 保留旧配置默认 minIdle=0/max=10/demandFactor=2；不要把示意公式或历史候选参数当成额外生产配置。
 
 ## 8. NetObjectPool：网络反馈 + 共享资源预算
 
@@ -254,6 +367,23 @@ NetObjectPool 继续薄组合 ObjectPool，不重复状态机。网络资源包�
 测试重点 ObjectPoolV4HardeningTest、ObjectPoolHardeningTest、ObjectPoolRecycleOwnershipTest、NetObjectPoolAndSocksV4Test、SocksUdpLeasePoolAbaTest、FinalizerSaturationV4Test（按新保障范围改写，不仅删除断言）、RpcLeaseAbaAndDualSaturationTest、AdaptiveThreadPoolV2Test、ThreadPoolTest、ThreadPoolWheelTimerRegressionTest、TransportCoreTest、TcpTransportTest、RemotingTest、NTP/Rendezvous/RSS/SOCKS/DNS 回归；新增压力采样/预算/registry race 测试。AsyncTrace Agent 独立 JVM 验证，保持五项便利 API。
 
 实际 JDK8 编译及测试使用 -DskipTests=false -Dmaven.test.skip=false。性能对比 V4：正常短任务/借还 TPS、分配 bytes/op、P95/P99、资源扩缩容速度、创建失败/退避、真实连接/FD/direct memory、key/timer 数、finalizer retry/exhaustion、CPU/RSS/GC。压力测试覆盖 1 vCPU / 768 MiB 整机，不能用 -Xmx192m 单独代替整机限制。所有新阈值和共享预算默认值先压测，记录实际选型原因。
+
+### 动态容量专项验收矩阵（合并原补充计划）
+
+| 类别 | 必测场景 |
+|---|---|
+| 上下限 | min=0/max=1，min>max，超大数值，显式 cap 降低，最大容量 10000+ 且无需求时不增长 |
+| 动态增长 | 首次 borrow 不等待维护周期；单线程/多线程突发需求；连续增长受控；capacity 增长不主动填满 |
+| 缩容 | 持续低负载/严重压力；idle 逐步回收；在借资源不误关；归还后恢复容量 |
+| 并发 | reserve 与 cap 调整、close、factory failure、重复对象、迟到、在途创建、预算归还 |
+| 压力 | 低/中/高/严重、未知/过期、短暂峰值、恢复滞回；无压力无需求不扩容 |
+| 成本 | 默认未知不依赖 Agent；估算值有效性；共享预算不重复计费；实际 native/socket 成本独立观测 |
+| 网络 | 多 key 上限、慢拨号、失败退避、非池化 fallback、EventLoop/timer 不阻塞、TCP warm 专用队列不退化 |
+| ThreadPool | 原正常/补偿/全局硬预算及 CPU 调度；共享池 shutdown 拒绝；自建池正常关闭；五项便利 API |
+| 性能 | ObjectPool raw/Lease TPS、B/op、borrow P95/P99、首次扩容延迟、真实创建次数和内存峰值；TransportCore A/B |
+
+重点验证压力反馈本身不增加 hot path 开销：普通 idle hit 不读系统文件、不遍历对象图、不分配快照、不获取共享内存/连接预算；只在新建、增长、维护、必要 trim 时读取缓存。对比 V4，分别测无压力稳定负载、突发扩容、长时间空闲、内存压力及恢复，记录 CPU/RSS/heap/direct/FD、GC、线程数、资源实际创建/销毁和等待时延。JDK8 实际运行测试使用 -DskipTests=false -Dmaven.test.skip=false；不以 SNAPSHOT 发布成功替代测试。
+
 
 ## 11. 本次边界
 
