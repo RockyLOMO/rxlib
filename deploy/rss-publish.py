@@ -11,15 +11,40 @@ import time
 
 import paramiko
 
+# Paramiko 4 only moves the known_hosts name to the front of HostKeyAlgorithms.
+# OpenSSH then skips legacy ssh-rsa and accepts the next offer, usually ed25519.
+_HOST_KEY_ALGORITHMS = (
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+    "ssh-rsa",
+    "ssh-dss",
+)
+
+
+def host_key_algorithms(algorithm):
+    """Return the signature names that prove the pinned known_hosts key."""
+    if algorithm == "ssh-rsa":
+        return ("rsa-sha2-512", "rsa-sha2-256", "ssh-rsa")
+    if algorithm not in _HOST_KEY_ALGORITHMS:
+        raise ValueError("Unsupported SSH host key type: " + algorithm)
+    return (algorithm,)
+
 
 def connect(target):
-    host, port = target["host"], target["port"]
+    host, port = target["host"], int(target["port"])
     algorithm, data = target["hostKey"].split()
+    allowed = host_key_algorithms(algorithm)
     key = paramiko.hostkeys.HostKeyEntry.from_line(f"pinned {algorithm} {data}").key
     ssh = paramiko.SSHClient()
     ssh.get_host_keys().add(host if port == 22 else f"[{host}]:{port}", algorithm, key)
+    disabled = [name for name in _HOST_KEY_ALGORITHMS if name not in allowed]
     ssh.connect(host, port=port, username=target["user"], password=target["password"],
-                allow_agent=False, look_for_keys=False, timeout=20, banner_timeout=30)
+                allow_agent=False, look_for_keys=False, timeout=20, banner_timeout=30,
+                disabled_algorithms={"keys": disabled})
     ssh.get_transport().set_keepalive(20)
     return ssh
 

@@ -3,10 +3,10 @@ on:
   workflow_dispatch:    # 支持手动触发
     inputs:
       servers:
-        description: "部署目标。main=202.91.34.9，vps247=182.255.85.247。默认只打 main。"
+        description: "部署目标。main=202.91.34.9，vps247=182.255.85.247。默认 all。"
         required: true
         type: choice
-        default: "main"
+        default: "all"
         options:
           - main
           - vps247
