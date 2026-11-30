@@ -2394,13 +2394,13 @@ public class RssTest extends AbstractTester {
                 + "\"transport\":{\"profile\":\"daily\"}},{\"ssPort\":6899,\"username\":\"b\",\"socksUser\":\"shared\"}]}";
         RssClientConf conf = JSON.parseObject(json, RssClientConf.class);
         SocksConfig inbound = new SocksConfig();
-        RssClient.OutboundProfiles profiles = new RssClient.OutboundProfiles(conf, inbound);
+        RssTransportPolicy profiles = new RssTransportPolicy(conf, inbound);
         ShadowUser a = conf.shadowUsers.get(0), b = conf.shadowUsers.get(1);
         assertEquals(0, RssTransport.udpCipherPorts().length);
         assertFalse(RssTransport.validPortLists(new int[]{53}, new int[]{443}));
         assertFalse(RssTransport.validPortLists(new int[]{80}, new int[]{53}));
-        assertThrows(IllegalArgumentException.class, () -> new RssPortPolicy(new int[]{53}, new int[]{443}));
-        assertThrows(IllegalArgumentException.class, () -> new RssPortPolicy(new int[]{80}, new int[]{53}));
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy.PortPolicy(new int[]{53}, new int[]{443}));
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy.PortPolicy(new int[]{80}, new int[]{53}));
         assertTrue(profiles.tcp(a, 443).isAdaptiveTcp());
         assertEquals(0, profiles.tcp(a, 443).getTransportFlags().getValue());
         assertFalse(profiles.tcp(b, 12345).isAdaptiveTcp());
@@ -2423,17 +2423,17 @@ public class RssTest extends AbstractTester {
         for (int fec = 0; fec < 3; fec++) {
             policy.fec = fec;
             assertFalse(policy.valid());
-            assertThrows(IllegalArgumentException.class, () -> new RssClient.OutboundProfiles(reload, inbound));
+            assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
         }
         policy.fec = 3;
-        RssClient.OutboundProfiles changedDaily = new RssClient.OutboundProfiles(reload, inbound);
+        RssTransportPolicy changedDaily = new RssTransportPolicy(reload, inbound);
         assertEquals(4, changedDaily.udp(a, 80).getDailyUdpFeatures());
         assertEquals(4, changedDaily.udp(a, 443).getDailyUdpFeatures());
         policy.fec = policy.tcp = policy.udp = null;
         for (String name : new String[]{"game", "weak"}) {
             policy.profile = name;
             policy.tcpCompressionLevel = 6;
-            RssClient.OutboundProfiles changed = new RssClient.OutboundProfiles(reload, inbound);
+            RssTransportPolicy changed = new RssTransportPolicy(reload, inbound);
             boolean game = "game".equals(name);
             SocksConfig fast = changed.tcp(a, 12345);
             assertEquals(game ? SocksConfig.ADAPTIVE_GAME : SocksConfig.ADAPTIVE_WEAK, fast.getAdaptiveProfile());
@@ -2454,7 +2454,7 @@ public class RssTest extends AbstractTester {
         policy.fec = 1;
         assertFalse(policy.valid());
         policy.profile = "unknown";
-        assertThrows(IllegalArgumentException.class, () -> new RssClient.OutboundProfiles(reload, inbound));
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
         reload.tcpCipherPorts = new int[]{443};
         assertFalse(RssTransport.validPortLists(reload.tcpCipherPorts, reload.tcpCodecBypassPorts));
 
@@ -2463,7 +2463,7 @@ public class RssTest extends AbstractTester {
                 + "\"transport\":{\"profile\":\"daily\",\"udpHop\":false}},"
                 + "{\"ssPort\":6898,\"username\":\"main\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\"}}]}";
         RssClientConf noHopConf = JSON.parseObject(noHopJson, RssClientConf.class);
-        RssClient.OutboundProfiles isolated = new RssClient.OutboundProfiles(noHopConf, inbound);
+        RssTransportPolicy isolated = new RssTransportPolicy(noHopConf, inbound);
         ShadowUser grey = noHopConf.shadowUsers.get(0), main = noHopConf.shadowUsers.get(1);
         assertEquals(CipherKind.CHACHA20_IETF_POLY1305.getCipherName(), grey.cipherName());
         assertEquals(CipherKind.AES_256_GCM.getCipherName(), main.cipherName());
@@ -2488,7 +2488,7 @@ public class RssTest extends AbstractTester {
                 + "{\"ssPort\":6897,\"username\":\"dailyCustom\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\",\"udpMtu\":1400}}]}";
         RssClientConf mtuConf = JSON.parseObject(mtuJson, RssClientConf.class);
         assertTrue( mtuConf.shadowUsers.get(0).transport.valid());
-        RssClient.OutboundProfiles mtuProfiles = new RssClient.OutboundProfiles(mtuConf, inbound);
+        RssTransportPolicy mtuProfiles = new RssTransportPolicy(mtuConf, inbound);
         assertEquals(1240, mtuProfiles.udp(mtuConf.shadowUsers.get(0), 80).getUdpMtu());
         assertEquals(0, mtuProfiles.udp(mtuConf.shadowUsers.get(1), 80).getUdpMtu());
         assertEquals(1400, mtuProfiles.udp(mtuConf.shadowUsers.get(1), 80).resolveDailyUdpMtu());
@@ -2645,7 +2645,7 @@ public class RssTest extends AbstractTester {
                     + "{\"ssPort\":6899,\"username\":\"p\",\"socksUser\":\"p\",\"transport\":{\"profile\":\"plain\",\"egress\":{\"tcpCodec\":\"zlib-stored\"}}},"
                     + "{\"ssPort\":6898,\"username\":\"d\",\"socksUser\":\"d\",\"transport\":{\"profile\":\"daily\",\"egress\":{\"tcpCodec\":\"none\"}}}]}";
             RssClientConf perUser = JSON.parseObject(perUserJson, RssClientConf.class);
-            RssClient.OutboundProfiles perUserProfiles = new RssClient.OutboundProfiles(perUser, new SocksConfig());
+            RssTransportPolicy perUserProfiles = new RssTransportPolicy(perUser, new SocksConfig());
             assertEquals(org.rx.net.EgressCodec.ZLIB_STORED, perUserProfiles.tcp(perUser.shadowUsers.get(0), 443).getEgressCodec());
             assertEquals(org.rx.net.EgressCodec.NONE, perUserProfiles.tcp(perUser.shadowUsers.get(1), 443).getEgressCodec());
 
@@ -2664,7 +2664,7 @@ public class RssTest extends AbstractTester {
             fullConf.shadowUsers.get(1).setSsPwd("p2");
             assertTrue(RssClient.normalizeAndValidateRssConfig(fullConf));
 
-            RssClient.OutboundProfiles fullProfiles = new RssClient.OutboundProfiles(fullConf, new SocksConfig());
+            RssTransportPolicy fullProfiles = new RssTransportPolicy(fullConf, new SocksConfig());
             SocksConfig u1Cfg = fullProfiles.tcp(fullConf.shadowUsers.get(0), 443);
             SocksConfig u2Cfg = fullProfiles.tcp(fullConf.shadowUsers.get(1), 443);
             org.junit.jupiter.api.Assertions.assertNotSame(u1Cfg, u2Cfg, "OutboundProfiles must separate distinct HTTP EgressConfig parameters");

@@ -108,11 +108,11 @@ class RssRouterTest {
         assertTrue(RssClient.normalizeAndValidateRssConfig(conf));
 
         SocksConfig inConf = new SocksConfig();
-        RssClient.OutboundProfiles profiles = new RssClient.OutboundProfiles(conf, inConf);
+        RssTransportPolicy profiles = new RssTransportPolicy(conf, inConf);
         SocksConfig standardConf = RssClient.standardSocksConfig(conf);
         RssUpstreamManager manager = RssUpstreamManager.build(conf);
         RssRuntime.RuntimeGeneration gen = new RssRuntime.RuntimeGeneration(conf, manager, null, profiles, standardConf);
-        AtomicReference<RssClient.OutboundProfiles> outRef = new AtomicReference<>(profiles);
+        AtomicReference<RssTransportPolicy> outRef = new AtomicReference<>(profiles);
         AtomicReference<SocksConfig> stdRef = new AtomicReference<>(standardConf);
         AtomicBoolean steering = new AtomicBoolean(true);
 

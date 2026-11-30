@@ -134,24 +134,6 @@ public final class RssTransport implements Serializable {
     }
 
     static boolean validPortLists(int[] cipher, int[] encrypted) {
-        if (!SocksConfig.validCipherPorts(cipher) || !SocksConfig.validCipherPorts(encrypted)) {
-            return false;
-        }
-        for (int port : cipher) {
-            if (port == org.rx.net.socks.SocksRpcContract.DNS_PORT) {
-                return false;
-            }
-        }
-        for (int port : encrypted) {
-            if (port == org.rx.net.socks.SocksRpcContract.DNS_PORT) {
-                return false;
-            }
-            for (int required : cipher) {
-                if (port == required) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return RssTransportPolicy.PortPolicy.validPortLists(cipher, encrypted);
     }
 }

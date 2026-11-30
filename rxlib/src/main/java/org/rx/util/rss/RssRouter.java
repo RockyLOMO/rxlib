@@ -88,7 +88,7 @@ final class RssRouter {
     static void routeSocks(SocksProxyServer server, SocksContext e, boolean tcp,
                            TripleAction<SocksProxyServer, SocksContext> firstRoute,
                            Supplier<RssRuntime.RuntimeGeneration> generationSupplier,
-                           AtomicReference<RssClient.OutboundProfiles> outConfRef,
+                           AtomicReference<RssTransportPolicy> outConfRef,
                            AtomicReference<SocksConfig> standardConfRef,
                            AtomicBoolean sourceSteeringEnabled) throws Throwable {
         if (e.getUpstream() != null) {
@@ -132,7 +132,7 @@ final class RssRouter {
                     tcp ? "TCP" : "UDP", dstEp.getHostString(), userRoute ? "user:route" : "defaultRoute",
                     Sys.formatNanosElapsed(System.nanoTime() - beginNanos));
         }
-        RssClient.OutboundProfiles profiles = gen != null ? gen.outboundProfiles : outConfRef.get();
+        RssTransportPolicy profiles = gen != null ? gen.transportPolicy : outConfRef.get();
         SocksConfig standardConf = gen != null ? gen.standardConf : standardConfRef.get();
         RssUpstreamManager routes = gen != null ? gen.upstreamManager : null;
         SocksConfig profile = tcp ? profiles.tcp(user, dstEp.getPort()) : profiles.udp(user, dstEp.getPort());

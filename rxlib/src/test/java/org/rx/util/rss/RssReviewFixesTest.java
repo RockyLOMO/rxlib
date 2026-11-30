@@ -318,7 +318,7 @@ class RssReviewFixesTest {
                     rpcList, new RandomList<DnsResolveInterceptor>(), null, conf1.socksServers);
             RssRuntime.RuntimeGeneration oldGen = runtime.currentGeneration();
             runtime.generation = new RssRuntime.RuntimeGeneration(
-                    conf1, customSnap, oldGen.dnsServer, oldGen.outboundProfiles, oldGen.standardConf);
+                    conf1, customSnap, oldGen.dnsServer, oldGen.transportPolicy, oldGen.standardConf);
             runtime.upstreamManager = customSnap;
 
             ShadowUser authenticatedUser = runtime.authenticator.getShadowStore().get("dns-user");

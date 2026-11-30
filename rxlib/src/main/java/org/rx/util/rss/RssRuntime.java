@@ -188,7 +188,7 @@ final class RssRuntime implements AutoCloseable {
                 inServersPlan = prepareInServersPlan(newConf);
             }
             RssInServer targetInServer = restartInServers ? inServersPlan.newInServer : inServer;
-            RssClient.OutboundProfiles nextOutboundProfiles = new RssClient.OutboundProfiles(newConf, targetInServer.inConf);
+            RssTransportPolicy nextTransportPolicy = new RssTransportPolicy(newConf, targetInServer.inConf);
             SocksConfig nextStandardConf = RssClient.standardSocksConfig(newConf);
 
             if (restartDns) {
@@ -214,7 +214,7 @@ final class RssRuntime implements AutoCloseable {
             shadowPlan = buildShadowServers(newConf, targetInServer, rebuildShadowServers);
 
             RuntimeGeneration nextGeneration = new RuntimeGeneration(newConf, nextUpstream, targetDnsServer,
-                    nextOutboundProfiles, nextStandardConf);
+                    nextTransportPolicy, nextStandardConf);
 
             // Commit phase: publish atomically and defer closing obsolete resources until every step succeeds.
             authenticator.applySettings(nextAuthSettings);
@@ -254,7 +254,7 @@ final class RssRuntime implements AutoCloseable {
             rssConf = newConf;
             generationPublished = true;
 
-            applyLiveConfig(newConf, nextOutboundProfiles, nextStandardConf);
+            applyLiveConfig(newConf, nextTransportPolicy, nextStandardConf);
             configureDdnsSchedule(newConf);
             configureAutoWhiteListSchedule(newConf, this);
             obsoleteRrpServer = commitRrpServerPlanDeferredClose(rrpPlan);
@@ -366,7 +366,7 @@ final class RssRuntime implements AutoCloseable {
                 }
             }
             if (prevGeneration != null && currentConf != null) {
-                applyLiveConfig(currentConf, prevGeneration.outboundProfiles, prevGeneration.standardConf);
+                applyLiveConfig(currentConf, prevGeneration.transportPolicy, prevGeneration.standardConf);
             }
             if (rrpCommitted) {
                 rollbackCommittedRrpServerPlan(rrpPlan, obsoleteRrpServer);
@@ -614,16 +614,16 @@ final class RssRuntime implements AutoCloseable {
         }
     }
 
-    private void applyLiveConfig(RssClientConf conf, RssClient.OutboundProfiles outboundProfiles, SocksConfig standardConf) {
+    private void applyLiveConfig(RssClientConf conf, RssTransportPolicy transportPolicy, SocksConfig standardConf) {
         org.rx.core.RxConfig.INSTANCE.getNet().setPublicIpEndpoints(conf.publicIpEndpoints);
-        applyInServerConfig(outboundProfiles, standardConf, inServer);
+        applyInServerConfig(transportPolicy, standardConf, inServer);
     }
 
-    private void applyInServerConfig(RssClient.OutboundProfiles outboundProfiles, SocksConfig standardConf, RssInServer server) {
+    private void applyInServerConfig(RssTransportPolicy transportPolicy, SocksConfig standardConf, RssInServer server) {
         if (server == null) {
             return;
         }
-        server.outConfRef.set(outboundProfiles);
+        server.outConfRef.set(transportPolicy);
         server.standardConfRef.set(standardConf);
     }
 
@@ -814,11 +814,11 @@ final class RssRuntime implements AutoCloseable {
     static final class RssInServer {
         final SocksProxyServer server;
         final SocksConfig inConf;
-        final AtomicReference<RssClient.OutboundProfiles> outConfRef;
+        final AtomicReference<RssTransportPolicy> outConfRef;
         final AtomicReference<SocksConfig> standardConfRef;
         final AtomicBoolean sourceSteeringEnabled;
 
-        RssInServer(SocksProxyServer server, SocksConfig inConf, AtomicReference<RssClient.OutboundProfiles> outConfRef,
+        RssInServer(SocksProxyServer server, SocksConfig inConf, AtomicReference<RssTransportPolicy> outConfRef,
                     AtomicReference<SocksConfig> standardConfRef, AtomicBoolean sourceSteeringEnabled) {
             this.server = server;
             this.inConf = inConf;
@@ -999,15 +999,15 @@ final class RssRuntime implements AutoCloseable {
         final RssClientConf conf;
         final RssUpstreamManager upstreamManager;
         final DnsServer dnsServer;
-        final RssClient.OutboundProfiles outboundProfiles;
+        final RssTransportPolicy transportPolicy;
         final SocksConfig standardConf;
 
         RuntimeGeneration(RssClientConf conf, RssUpstreamManager upstreamManager, DnsServer dnsServer,
-                          RssClient.OutboundProfiles outboundProfiles, SocksConfig standardConf) {
+                          RssTransportPolicy transportPolicy, SocksConfig standardConf) {
             this.conf = conf;
             this.upstreamManager = upstreamManager;
             this.dnsServer = dnsServer;
-            this.outboundProfiles = outboundProfiles;
+            this.transportPolicy = transportPolicy;
             this.standardConf = standardConf;
         }
     }
