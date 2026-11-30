@@ -719,7 +719,10 @@ public final class RssClient {
 
 
     static DnsServer createDnsServer(RssClientConf conf, RandomList<DnsResolveInterceptor> dnsInterceptors) {
-        DnsServer dnsServer = new DnsServer(conf.shadowDnsPort, org.rx.net.dns.DnsRecordExchange.directResolvers());
+        List<InetSocketAddress> directServers = RssDnsInterceptor.directResolversExcludingSelf(conf);
+        DnsServer dnsServer = directServers.isEmpty()
+                ? new DnsServer(conf.shadowDnsPort, Collections.<InetSocketAddress>emptyList(), true)
+                : new DnsServer(conf.shadowDnsPort, directServers, false);
         applyDnsConfig(dnsServer, conf, dnsInterceptors);
         dnsServer.addHostsFile("hosts.txt");
         return dnsServer;

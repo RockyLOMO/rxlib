@@ -324,8 +324,13 @@ public final class DnsRecordExchange {
 
     private static void validateResponse(InetSocketAddress server, int expectedId, String expectedDomain,
                                          int expectedType, byte[] response) throws IOException {
-        if (response.length < 12 || (response[2] & 0xf8) != 0x80
-                || (((response[0] & 255) << 8) | (response[1] & 255)) != expectedId) {
+        validateWireResponse(server, expectedId, expectedDomain, expectedType, 1, response);
+    }
+
+    public static void validateWireResponse(InetSocketAddress server, int expectedId, String expectedDomain,
+                                            int expectedType, int expectedClass, byte[] response) throws IOException {
+        if (response == null || response.length < 12 || (response[2] & 0xf8) != 0x80
+                || (((response[0] & 255) << 8) | (response[1] & 255)) != (expectedId & 0xffff)) {
             throw new IOException("Invalid recursive DNS response from " + server);
         }
         int rcode = response[3] & 0x0f;
@@ -345,7 +350,8 @@ public final class DnsRecordExchange {
             }
             int qType = ((response[nextPos] & 0xff) << 8) | (response[nextPos + 1] & 0xff);
             int qClass = ((response[nextPos + 2] & 0xff) << 8) | (response[nextPos + 3] & 0xff);
-            if (qType != expectedType || qClass != 1 || !normalizeDomain(expectedDomain).equals(normalizeDomain(qName.toString()))) {
+            if (qType != expectedType || qClass != (expectedClass & 0xffff)
+                    || !normalizeDomain(expectedDomain).equals(normalizeDomain(qName.toString()))) {
                 throw new IOException("DNS response question mismatch from " + server
                         + " expected=" + expectedDomain + "/" + expectedType + " actual=" + qName + "/" + qType);
             }
@@ -512,7 +518,7 @@ public final class DnsRecordExchange {
         deque.offerFirst(new PooledUdp(socket, System.nanoTime()));
     }
 
-    static int parseCacheTtlSeconds(byte[] response) {
+    public static int parseCacheTtlSeconds(byte[] response) {
         if (response == null || response.length < 12) {
             return 0;
         }
@@ -617,7 +623,7 @@ public final class DnsRecordExchange {
         }
     }
 
-    static void decayRecordTtlsInPlace(byte[] response, long elapsedSeconds) {
+    public static void decayRecordTtlsInPlace(byte[] response, long elapsedSeconds) {
         if (response == null || response.length < 12 || elapsedSeconds <= 0L) {
             return;
         }

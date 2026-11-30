@@ -50,6 +50,10 @@ public final class DnsResolveCore {
 
     public static Promise<DefaultDnsResponse> resolve(DnsServer server, DnsClient upstream, InetAddress srcIp,
                                                       DefaultDnsQuery query, boolean isTcp, EventExecutor executor) {
+        DnsQueryHandler queryHandler = server.queryHandler;
+        if (queryHandler != null) {
+            return resolveByQueryHandler(queryHandler, srcIp, query, isTcp, executor);
+        }
         Promise<DefaultDnsResponse> promise = new DefaultPromise<>(executor);
         DefaultDnsQuestion question = query.recordAt(DnsSection.QUESTION);
         String domain = normalizeDomain(question.name());
@@ -113,6 +117,60 @@ public final class DnsResolveCore {
 
         query.retain();
         queryUpstream(server, upstream, query, isTcp, promise);
+        return promise;
+    }
+
+    private static Promise<DefaultDnsResponse> resolveByQueryHandler(DnsQueryHandler queryHandler, InetAddress srcIp,
+                                                                     DefaultDnsQuery query, boolean isTcp,
+                                                                     EventExecutor executor) {
+        Promise<DefaultDnsResponse> promise = new DefaultPromise<>(executor);
+        query.retain();
+        if (!org.rx.net.Sockets.scheduler().tryExecute(() -> {
+            try {
+                byte[] wire = queryHandler.handle(srcIp, query, isTcp);
+                if (wire == null || wire.length < 12) {
+                    DefaultDnsResponse err = DnsMessageUtil.newErrorResponse(query, DnsResponseCode.SERVFAIL);
+                    if (!promise.trySuccess(err)) {
+                        err.release();
+                    }
+                    return;
+                }
+                if (!isTcp) {
+                    int maxUdp = Math.min(DnsRecordExchange.EDNS_UDP_PAYLOAD_SIZE,
+                            DoHMessageCodec.extractEdnsUdpPayloadSize(query));
+                    if (wire.length > maxUdp) {
+                        DefaultDnsResponse tc = DnsMessageUtil.newErrorResponse(query, DnsResponseCode.NOERROR);
+                        tc.setTruncated(true);
+                        tc.setRecursionAvailable(true);
+                        if (!promise.trySuccess(tc)) {
+                            tc.release();
+                        }
+                        return;
+                    }
+                }
+                DefaultDnsResponse response = DoHMessageCodec.decodeWireResponse(query, wire, isTcp);
+                if (!promise.trySuccess(response)) {
+                    response.release();
+                }
+            } catch (Throwable e) {
+                log.warn("dns queryHandler failed {}+{}", srcIp, query.recordAt(DnsSection.QUESTION), e);
+                DefaultDnsResponse err = DnsMessageUtil.newErrorResponse(query, DnsResponseCode.SERVFAIL);
+                if (!promise.trySuccess(err)) {
+                    err.release();
+                }
+            } finally {
+                query.release();
+            }
+        })) {
+            try {
+                DefaultDnsResponse err = DnsMessageUtil.newErrorResponse(query, DnsResponseCode.SERVFAIL);
+                if (!promise.trySuccess(err)) {
+                    err.release();
+                }
+            } finally {
+                query.release();
+            }
+        }
         return promise;
     }
 

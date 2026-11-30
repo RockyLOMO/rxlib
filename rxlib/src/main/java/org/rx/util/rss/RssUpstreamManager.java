@@ -69,6 +69,7 @@ final class RssUpstreamManager {
     static final int DEFAULT_HEALTH_FAILURE_THRESHOLD = 3;
 
     final RssDnsInterceptor.Answers dnsAnswers = new RssDnsInterceptor.Answers();
+    final RssSocks5DnsTransport socks5Dns = new RssSocks5DnsTransport();
     final RandomList<UpstreamSupport> socksServers;
     final RandomList<DnsResolveInterceptor> dnsInterceptors;
     final Map<String, RandomList<UpstreamSupport>> userSocksServers;
@@ -319,6 +320,7 @@ final class RssUpstreamManager {
             return;
         }
         closing = true;
+        socks5Dns.markDraining();
         long now = System.currentTimeMillis();
         long delayMillis = Math.min(UPSTREAM_CLOSE_DELAY_MILLIS, UPSTREAM_CLOSE_MAX_WAIT_MILLIS);
         long deadline = now + UPSTREAM_CLOSE_MAX_WAIT_MILLIS;
@@ -358,6 +360,7 @@ final class RssUpstreamManager {
         closed = true;
         closing = true;
         cancelHealthCheck();
+        socks5Dns.close();
         Set<SocksRpcContract> facades = Collections.newSetFromMap(new IdentityHashMap<SocksRpcContract, Boolean>());
         if (socksServers != null) {
             for (UpstreamSupport support : socksServers.readOnlySnapshot()) {
@@ -882,11 +885,40 @@ final class RssUpstreamManager {
         Socks5UpstreamPoolManager.INSTANCE.closeEndpoint(support.getEndpoint());
     }
 
+    /**
+     * Explicit control-plane bootstrap resolver used only for resolving upstream proxy hostnames.
+     * Bypasses {@link Sockets#injectedNameServers()} so startup/hot-reload never recurses into RSS built-in DNS.
+     * Never used as a fallback for user PROXY DNS queries.
+     */
+    static InetSocketAddress bootstrapResolve(InetSocketAddress addr, int timeoutSeconds) throws Exception {
+        if (addr == null || !addr.isUnresolved()) {
+            return addr;
+        }
+        String host = addr.getHostString().trim();
+        if (Sockets.isValidIp(host)) {
+            return new InetSocketAddress(Sockets.parseIpAddress(host), addr.getPort());
+        }
+        List<InetSocketAddress> bootstrapServers = RssDnsInterceptor.directResolversExcludingSelf(RssClient.rssConf);
+        DnsClient bootstrapClient = bootstrapServers.isEmpty()
+                ? new DnsClient(Collections.<InetSocketAddress>emptyList(), true)
+                : new DnsClient(bootstrapServers, false);
+        try {
+            InetAddress ip = bootstrapClient.resolveAsync(host)
+                    .get(Math.max(1, timeoutSeconds), TimeUnit.SECONDS);
+            if (ip == null) {
+                throw new java.net.UnknownHostException(host);
+            }
+            return new InetSocketAddress(ip, addr.getPort());
+        } finally {
+            tryClose(bootstrapClient);
+        }
+    }
+
     /** Pin the resolved transport peer for TCP, RPC and both UDP directions in this generation. */
     private static AuthenticEndpoint resolveCarrierEndpoint(AuthenticEndpoint endpoint, RssClientConf conf) throws Exception {
         InetSocketAddress addr = endpoint.requireEndpoint();
         if (addr.isUnresolved()) {
-            addr = Sockets.resolveUdpEndpointAsync(addr, null).get(conf.connectTimeoutSeconds, TimeUnit.SECONDS);
+            addr = bootstrapResolve(addr, conf == null ? 5 : conf.connectTimeoutSeconds);
         }
         InetAddress ip = InetAddress.getByAddress(addr.getAddress().getAddress());
         return new AuthenticEndpoint(new InetSocketAddress(ip, addr.getPort()), endpoint.getUsername(),

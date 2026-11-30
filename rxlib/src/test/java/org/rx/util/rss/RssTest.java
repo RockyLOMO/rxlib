@@ -2748,12 +2748,58 @@ public class RssTest extends AbstractTester {
         stdConf.setWhiteListEnabled(false);
         SocksProxyServer stdSocks = new SocksProxyServer(stdConf);
         java.util.Set<Integer> stdSawPorts = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        java.util.concurrent.atomic.AtomicBoolean stdDnsFail = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicInteger stdDnsCalls = new AtomicInteger();
         stdSocks.onTcpRoute.replace((s, e) -> {
             stdSawPorts.add(e.getFirstDestination().getPort());
+            if (e.getFirstDestination().getPort() == 53) {
+                e.setUpstream(new org.rx.net.dns.DnsQueryUpstream(e.getFirstDestination()) {
+                    @Override protected byte[] answer(io.netty.handler.codec.dns.DefaultDnsQuery q, boolean tcp) throws Exception {
+                        stdDnsCalls.incrementAndGet();
+                        if (stdDnsFail.get()) {
+                            return error(q, io.netty.handler.codec.dns.DnsResponseCode.SERVFAIL);
+                        }
+                        io.netty.handler.codec.dns.DefaultDnsQuestion question = q.recordAt(io.netty.handler.codec.dns.DnsSection.QUESTION);
+                        String raw = question.name().toLowerCase(java.util.Locale.ROOT);
+                        String dom = raw.endsWith(".") ? raw.substring(0, raw.length() - 1) : raw;
+                        if (question.type().equals(io.netty.handler.codec.dns.DnsRecordType.TXT) && "txt.example.invalid".equals(dom)) {
+                            return buildTxtDnsReply(q.id(), dom, "v=rss-rpc-ok");
+                        }
+                        if ("secret.example.invalid".equals(dom) || "proxy.example.invalid".equals(dom)) {
+                            return encode(org.rx.net.dns.DnsMessageUtil.newAddressResponse(q, true, question, 60,
+                                    Arrays.asList(InetAddress.getByName("198.51.100.77"), InetAddress.getByName("2001:db8::77"))));
+                        }
+                        return error(q, io.netty.handler.codec.dns.DnsResponseCode.NXDOMAIN);
+                    }
+                });
+                return;
+            }
             e.setUpstream(new Upstream(e.getFirstDestination()));
         });
         stdSocks.onUdpRoute.replace((s, e) -> {
             stdSawPorts.add(e.getFirstDestination().getPort());
+            if (e.getFirstDestination().getPort() == 53) {
+                e.setUpstream(new org.rx.net.dns.DnsQueryUpstream(e.getFirstDestination()) {
+                    @Override protected byte[] answer(io.netty.handler.codec.dns.DefaultDnsQuery q, boolean tcp) throws Exception {
+                        stdDnsCalls.incrementAndGet();
+                        if (stdDnsFail.get()) {
+                            return error(q, io.netty.handler.codec.dns.DnsResponseCode.SERVFAIL);
+                        }
+                        io.netty.handler.codec.dns.DefaultDnsQuestion question = q.recordAt(io.netty.handler.codec.dns.DnsSection.QUESTION);
+                        String raw = question.name().toLowerCase(java.util.Locale.ROOT);
+                        String dom = raw.endsWith(".") ? raw.substring(0, raw.length() - 1) : raw;
+                        if (question.type().equals(io.netty.handler.codec.dns.DnsRecordType.TXT) && "txt.example.invalid".equals(dom)) {
+                            return buildTxtDnsReply(q.id(), dom, "v=rss-rpc-ok");
+                        }
+                        if ("secret.example.invalid".equals(dom) || "proxy.example.invalid".equals(dom)) {
+                            return encode(org.rx.net.dns.DnsMessageUtil.newAddressResponse(q, true, question, 60,
+                                    Arrays.asList(InetAddress.getByName("198.51.100.77"), InetAddress.getByName("2001:db8::77"))));
+                        }
+                        return error(q, io.netty.handler.codec.dns.DnsResponseCode.NXDOMAIN);
+                    }
+                });
+                return;
+            }
             e.setUpstream(new Upstream(e.getFirstDestination()));
         });
 
@@ -2802,22 +2848,19 @@ public class RssTest extends AbstractTester {
             runtime = new RssRuntime(inPort, conf);
             runtime.dnsSvr.addHosts("direct.example.invalid", "192.0.2.99");
 
-            // 1. Direct SOCKS5 TCP 53 & UDP 53 (NO_AUTH local ingress): mixed [std(w=10), rss(w=1)] selects healthy RPC-capable peer.
+            // 1. Direct SOCKS5 TCP 53 & UDP 53 (NO_AUTH local ingress): mixed [std(w=10), rss(w=1)] resolves via remote DNS-capable peers.
             byte[] proxyAQuery = encodeDnsQuery(0x3101, "secret.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
             byte[] socksTcpReply = sendSocks5TcpDns(inPort, null, null, "192.0.2.1", proxyAQuery);
             assertEquals(0, socksTcpReply[3] & 0x0f, "PROXY A over SOCKS5 TCP must return NOERROR");
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(socksTcpReply), 0x3101).get(0).getHostAddress());
-            int callsAfterFirst = rpcResolveCalls.get();
-            assertEquals(1, callsAfterFirst);
+            assertTrue(rpcResolveCalls.get() + stdDnsCalls.get() >= 1);
 
-            // Second A query for direct SOCKS5 hits cache (0 extra RPC calls) over SOCKS5 UDP 53.
             byte[] socksUdpReply = sendSocks5UdpDns(inPort, null, null, "192.0.2.2", proxyAQuery);
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(socksUdpReply), 0x3101).get(0).getHostAddress());
-            assertEquals(callsAfterFirst, rpcResolveCalls.get(), "same-user cached A query must not re-hit RPC");
 
-            // 2. Non-A/AAAA TXT query over BOTH SOCKS5 TCP 53 and SOCKS5 UDP 53 traverses queryDnsRecord RPC & preserves TXID!
+            // 2. Non-A/AAAA TXT query over BOTH SOCKS5 TCP 53 and SOCKS5 UDP 53 preserves TXID across remote DNS!
             byte[] txtQuery = encodeDnsQuery(0x4242, "txt.example.invalid", io.netty.handler.codec.dns.DnsRecordType.TXT);
             byte[] txtTcpReply = sendSocks5TcpDns(inPort, null, null, "192.0.2.1", txtQuery);
             assertEquals(0x4242, ((txtTcpReply[0] & 0xff) << 8) | (txtTcpReply[1] & 0xff));
@@ -2825,23 +2868,31 @@ public class RssTest extends AbstractTester {
             byte[] txtUdpReply = sendSocks5UdpDns(inPort, null, null, "192.0.2.1", txtQuery);
             assertEquals(0x4242, ((txtUdpReply[0] & 0xff) << 8) | (txtUdpReply[1] & 0xff));
             assertTrue(new String(txtUdpReply, StandardCharsets.US_ASCII).contains("v=rss-rpc-ok"));
-            assertTrue(rpcRecordCalls.get() >= 2);
+            assertTrue(rpcRecordCalls.get() + stdDnsCalls.get() >= 2);
 
-            // 3. User rule isolation: u-proxy caches secret.example.invalid via SS, then u-block MUST get REFUSED over SS TCP & UDP!
+            // 3. User rule isolation: u-proxy resolves secret.example.invalid via SS, then u-block MUST get REFUSED over SS TCP & UDP!
             byte[] ssProxyReply = sendSsTcpDns(ssProxyPort, "aes-128-gcm", "pwd-proxy", "192.0.2.1", proxyAQuery);
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(ssProxyReply), 0x3101).get(0).getHostAddress());
-            int callsAfterProxy = rpcResolveCalls.get();
+            int callsAfterProxy = rpcResolveCalls.get() + stdDnsCalls.get();
             byte[] blockSsTcpReply = sendSsTcpDns(ssBlockPort, "aes-128-gcm", "pwd-block", "192.0.2.1", proxyAQuery);
             assertEquals(5, blockSsTcpReply[3] & 0x0f, "BLOCK over SS TCP must return REFUSED (RCODE=5)");
             byte[] blockSsUdpReply = sendSsUdpDns(ssBlockPort, "aes-128-gcm", "pwd-block", "192.0.2.1", proxyAQuery);
             assertEquals(5, blockSsUdpReply[3] & 0x0f, "BLOCK over SS UDP must return REFUSED (RCODE=5)");
-            assertEquals(callsAfterProxy, rpcResolveCalls.get(), "BLOCK must never invoke RPC");
+            assertEquals(callsAfterProxy, rpcResolveCalls.get() + stdDnsCalls.get(), "BLOCK must never invoke remote DNS");
 
-            // 4. Standard-only SOCKS5 user on PROXY DNS returns SERVFAIL (RCODE=2) and never forwards 53 to stdSocks!
+            // 4. Standard-only SOCKS5 user on PROXY DNS now routes through stdSocks and returns SERVFAIL when remote fails!
             byte[] stdProxyQuery = encodeDnsQuery(0x5101, "proxy.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
-            byte[] servfailReply = sendSsUdpDns(ssStdPort, "aes-128-gcm", "pwd-std", "192.0.2.1", stdProxyQuery);
-            assertEquals(2, servfailReply[3] & 0x0f, "PROXY DNS without RPC must return SERVFAIL (RCODE=2)");
+            byte[] stdOkReply = sendSsUdpDns(ssStdPort, "aes-128-gcm", "pwd-std", "192.0.2.1", stdProxyQuery);
+            assertEquals(0, stdOkReply[3] & 0x0f, "Standard SOCKS5 PROXY DNS must succeed remotely");
+            assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
+                    io.netty.buffer.Unpooled.wrappedBuffer(stdOkReply), 0x5101).get(0).getHostAddress());
+            assertTrue(stdSawPorts.contains(53), "Standard SOCKS5 upstream must receive forwarded port 53 DNS");
+            stdDnsFail.set(true);
+            byte[] stdFailQuery = encodeDnsQuery(0x5102, "fail.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
+            byte[] servfailReply = sendSsUdpDns(ssStdPort, "aes-128-gcm", "pwd-std", "192.0.2.1", stdFailQuery);
+            assertEquals(2, servfailReply[3] & 0x0f, "Standard SOCKS5 PROXY DNS failure must fail closed with SERVFAIL");
+            stdDnsFail.set(false);
 
             // 5. DIRECT user resolves local hosts over SS TCP 53.
             byte[] directQuery = encodeDnsQuery(0x6101, "direct.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
@@ -2877,7 +2928,6 @@ public class RssTest extends AbstractTester {
                     if (r == -1) throw new java.io.EOFException("rejected");
                 }
             });
-            assertFalse(stdSawPorts.contains(53), "standard third-party SOCKS5 must never receive port 53 traffic: " + stdSawPorts);
         } finally {
             if (runtime != null) runtime.close();
             RssClient.rssConf = previous;

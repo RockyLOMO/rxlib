@@ -26,6 +26,7 @@ public class DnsServer extends DnsResolverSupport {
     final List<Channel> udpChannels;
     @Getter
     volatile DnsDoHConfig dohConfig = new DnsDoHConfig();
+    volatile DnsQueryHandler queryHandler;
 
     public DnsServer(int port) {
         this(port, null);
@@ -33,12 +34,25 @@ public class DnsServer extends DnsResolverSupport {
 
     //AES or TLS mainly for TCP
     public DnsServer(int port, Collection<InetSocketAddress> nameServerList) {
+        this(port, nameServerList, DnsClient.localSystemFallback(), true);
+    }
+
+    public DnsServer(int port, Collection<InetSocketAddress> nameServerList, boolean localSystemFallback) {
+        this(port, nameServerList, localSystemFallback, false);
+    }
+
+    private DnsServer(int port, Collection<InetSocketAddress> nameServerList, boolean localSystemFallback,
+                      boolean fallbackToDirectNameServers) {
         responseCache = newResponseCache();
-        boolean upstreamLocalSystemFallback = DnsClient.localSystemFallback();
+        boolean upstreamLocalSystemFallback = localSystemFallback;
         if (nameServerList == null || nameServerList.isEmpty()) {
-            nameServerList = DnsClient.directNameServers();
-            if (nameServerList.isEmpty()) {
-                upstreamLocalSystemFallback = true;
+            if (fallbackToDirectNameServers) {
+                nameServerList = DnsClient.directNameServers();
+                if (nameServerList.isEmpty()) {
+                    upstreamLocalSystemFallback = true;
+                }
+            } else {
+                nameServerList = java.util.Collections.emptyList();
             }
         }
 
@@ -86,6 +100,14 @@ public class DnsServer extends DnsResolverSupport {
         config.setEnabled(true);
         dohConfig = config;
         return this;
+    }
+
+    public void setQueryHandler(DnsQueryHandler queryHandler) {
+        this.queryHandler = queryHandler;
+    }
+
+    public DnsQueryHandler getQueryHandler() {
+        return queryHandler;
     }
 
     public List<java.net.InetAddress> resolveDirectAddresses(String domain) throws Exception {

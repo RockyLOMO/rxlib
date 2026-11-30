@@ -88,6 +88,7 @@ final class RssRuntime implements AutoCloseable {
             // Startup order (§3.1): NodeRegistry -> DNS -> Nameserver(shared NodeRegistry) -> optional Rendezvous/Relay -> RSS
             nodeRegistryRef = NodeRegistry.openIfEnabled(conf.nodeRegistry);
             dnsSvr = createDnsServer(conf, dnsInterceptors);
+            dnsSvr.setQueryHandler((srcIp, query, tcp) -> RssDnsInterceptor.answerBuiltIn(this, srcIp, query, tcp));
             nameserverRef = new NameserverImpl(resolveNameserverConfig(conf), dnsSvr, nodeRegistryRef);
             nameserver = nameserverRef;
             InetSocketAddress shadowDnsEp = Sockets.newLoopbackEndpoint(conf.shadowDnsPort);
@@ -194,6 +195,7 @@ final class RssRuntime implements AutoCloseable {
                 nextDnsInterceptors = new SwitchingRandomList<>();
                 nextDnsInterceptors.setDelegate(nextUpstream.dnsInterceptors);
                 nextDnsServer = createDnsServer(newConf, nextDnsInterceptors);
+                nextDnsServer.setQueryHandler((srcIp, query, tcp) -> RssDnsInterceptor.answerBuiltIn(this, srcIp, query, tcp));
             }
             DnsServer targetDnsServer = restartDns ? nextDnsServer : dnsSvr;
             if (restartNameserver) {
