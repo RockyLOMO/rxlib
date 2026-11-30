@@ -504,8 +504,8 @@ final class RssRuntime implements AutoCloseable {
         }
         for (ShadowServerRef ref : shadowServers.values()) {
             count += ref.server.activeChannelCount();
-            for (UpstreamSupport support : ref.routePlan.supports.readOnlySnapshot()) {
-                count += support.activeConnectionCount();
+            if (ref.localUpstream != null) {
+                count += ref.localUpstream.activeConnectionCount();
             }
         }
         return count;
@@ -642,22 +642,23 @@ final class RssRuntime implements AutoCloseable {
             SocketAddress inSvrAddress = targetInServer.inConf.getListenAddress();
             for (ShadowUser usr : conf.shadowUsers) {
                 String username = usr.getUsername();
-                RssRoutePlan routePlan = RssRoutePlan.viaLocal(resolveShadowEndpoint(inSvrAddress, usr.getUsername()));
+                AuthenticEndpoint localEndpoint = resolveShadowEndpoint(inSvrAddress, username);
+                String routeSignature = ShadowServerRef.localRouteSignature(localEndpoint);
                 ShadowServerRef oldRef = shadowServers.get(username);
                 BandwidthLimitConfig nextBw = usr.getBandwidth() == null ? null : usr.getBandwidth().copy();
-                if (oldRef != null && oldRef.matches(usr, routePlan.signature, forceRebuild)) {
-                    plan.matcherUpdates.add(new ShadowMatcherUpdate(oldRef, usr, conf));
+                if (oldRef != null && oldRef.matches(usr, routeSignature, forceRebuild)) {
+                    plan.matcherUpdates.add(new ShadowMatcherUpdate(oldRef, usr));
                     plan.bandwidthUpdates.add(new ShadowBandwidthUpdate(oldRef, username, nextBw, null));
                     plan.next.put(username, oldRef);
                     continue;
                 }
 
                 if (oldRef != null && oldRef.ssPort == usr.getSsPort()) {
-                    samePortRestarts.add(new ShadowRestart(usr, oldRef, routePlan));
+                    samePortRestarts.add(new ShadowRestart(usr, oldRef, localEndpoint, routeSignature));
                     continue;
                 }
                 BandwidthLimiter prepared = prepareShadowBandwidthLimiter(username, nextBw);
-                ShadowServerRef ref = createShadowServer(conf, usr, routePlan, false, prepared);
+                ShadowServerRef ref = createShadowServer(conf, usr, localEndpoint, routeSignature, false, prepared);
                 plan.created.add(ref);
                 plan.bandwidthUpdates.add(new ShadowBandwidthUpdate(ref, username, nextBw, prepared));
                 plan.next.put(username, ref);
@@ -669,7 +670,8 @@ final class RssRuntime implements AutoCloseable {
                 String username = restart.user.getUsername();
                 BandwidthLimitConfig nextBw = restart.user.getBandwidth() == null ? null : restart.user.getBandwidth().copy();
                 BandwidthLimiter prepared = prepareShadowBandwidthLimiter(username, nextBw);
-                ShadowServerRef ref = createShadowServer(conf, restart.user, restart.routePlan, false, prepared);
+                ShadowServerRef ref = createShadowServer(conf, restart.user, restart.localEndpoint,
+                        restart.localRouteSignature, false, prepared);
                 plan.created.add(ref);
                 plan.bandwidthUpdates.add(new ShadowBandwidthUpdate(ref, username, nextBw, prepared));
                 plan.next.put(username, ref);
@@ -696,7 +698,7 @@ final class RssRuntime implements AutoCloseable {
             return Collections.emptyList();
         }
         for (ShadowMatcherUpdate update : plan.matcherUpdates) {
-            update.ref.updateRouteMatcher(update.user, update.conf);
+            update.ref.updateRouteMatcher(update.user);
         }
         for (ShadowBandwidthUpdate update : plan.bandwidthUpdates) {
             boolean enabled = update.nextConfig != null && update.nextConfig.isEnabled();
@@ -752,11 +754,9 @@ final class RssRuntime implements AutoCloseable {
             user.setSsCipher(oldRef.ssCipher);
             user.setRouteMatcher(oldRef.routeMatcher);
             user.setBandwidth(oldRef.bandwidth == null ? null : oldRef.bandwidth.copy());
-            UserRule route = new UserRule();
-            route.setSrcSteeringTTL(oldRef.srcSteeringTTL);
-            user.setRoute(route);
             BandwidthLimiter existing = userBandwidthLimiters.get(oldRef.username);
-            ShadowServerRef restored = createShadowServer(activeConf, user, oldRef.routePlan, true, existing);
+            ShadowServerRef restored = createShadowServer(activeConf, user,
+                    oldRef.localUpstream.getEndpoint(), oldRef.localRouteSignature, true, existing);
             shadowServers.put(restored.username, restored);
             log.warn("restored shadow server after reload failure user={} port={} cipher={}",
                     oldRef.username, oldRef.ssPort, oldRef.ssCipher);
@@ -788,12 +788,8 @@ final class RssRuntime implements AutoCloseable {
         return null;
     }
 
-    private ShadowServerRef createShadowServer(RssClientConf conf, ShadowUser usr, RssRoutePlan routePlan) {
-        return createShadowServer(conf, usr, routePlan, false, null);
-    }
-
-    private ShadowServerRef createShadowServer(RssClientConf conf, ShadowUser usr, RssRoutePlan routePlan,
-                                               boolean restoring, BandwidthLimiter bandwidthLimiter) {
+    private ShadowServerRef createShadowServer(RssClientConf conf, ShadowUser usr, AuthenticEndpoint localEndpoint,
+                                               String localRouteSignature, boolean restoring, BandwidthLimiter bandwidthLimiter) {
         ShadowBindHook hook = shadowServerBindHook;
         if (!restoring && hook != null) {
             try {
@@ -813,8 +809,9 @@ final class RssRuntime implements AutoCloseable {
         ShadowsocksServer ssSvr = new ShadowsocksServer(ssConf);
         SocksConfig toInConf = new SocksConfig();
         toInConf.setOptimalSettings(RssSupport.IN_OPS);
+        UpstreamSupport localUpstream = ShadowServerRef.newLocalUpstream(localEndpoint);
         ShadowServerRef ref = new ShadowServerRef(usr.getUsername(), usr.getSsPort(), usr.getSsPwd(), cipher,
-                routePlan, ssSvr, usr.getRouteMatcher(), sourceSteeringTtl(usr, conf),
+                localUpstream, localRouteSignature, ssSvr, usr.getRouteMatcher(),
                 usr.getBandwidth() == null ? null : usr.getBandwidth().copy());
         ssSvr.onTcpRoute.replace((s, e) -> {
             InetSocketAddress dstEp = e.getFirstDestination();
@@ -847,11 +844,10 @@ final class RssRuntime implements AutoCloseable {
                         dstEp, userRoute ? "user:route" : "defaultRoute",
                         org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
             }
-            UpstreamSupport svrSupport = routePlan.nextSupport(sourceAddress(e.getSource()), dstEp, ref.srcSteeringTTL);
             if (currentConf != null && currentConf.hasDebugFlag()) {
-                log.debug("SS TCP route {} => {}[{}]", e.getSource(), svrSupport.getEndpoint(), dstEp);
+                log.debug("SS TCP route {} => {}[{}]", e.getSource(), ref.localUpstream.getEndpoint(), dstEp);
             }
-            e.setUpstream(new SocksTcpUpstream(dstEp, toInConf, svrSupport));
+            e.setUpstream(new SocksTcpUpstream(dstEp, toInConf, ref.localUpstream));
         });
         ssSvr.onUdpRoute.replace((s, e) -> {
             InetSocketAddress dstEp = e.getFirstDestination();
@@ -884,11 +880,10 @@ final class RssRuntime implements AutoCloseable {
                         dstEp, userRoute ? "user:route" : "defaultRoute",
                         org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
             }
-            UpstreamSupport svrSupport = routePlan.nextSupport(sourceAddress(e.getSource()), dstEp, ref.srcSteeringTTL);
             if (currentConf != null && currentConf.hasDebugFlag()) {
-                log.debug("SS UDP route {} => {}[{}]", e.getSource(), svrSupport.getEndpoint(), dstEp);
+                log.debug("SS UDP route {} => {}[{}]", e.getSource(), ref.localUpstream.getEndpoint(), dstEp);
             }
-            e.setUpstream(createUdpRouteUpstream(dstEp, toInConf, svrSupport));
+            e.setUpstream(createUdpRouteUpstream(dstEp, toInConf, ref.localUpstream));
         });
         return ref;
     }
@@ -926,58 +921,43 @@ final class RssRuntime implements AutoCloseable {
         }
     }
 
-    static final class RssRoutePlan {
-        final String signature;
-        final RandomList<UpstreamSupport> supports;
-
-        private RssRoutePlan(String signature, RandomList<UpstreamSupport> supports) {
-            this.signature = signature;
-            this.supports = supports;
-        }
-
-        static RssRoutePlan viaLocal(AuthenticEndpoint endpoint) {
-            RandomList<UpstreamSupport> supports = new RandomList<>();
-            UpstreamSupport support = new UpstreamSupport(endpoint, null);
-            support.setConfiguredWeight(1);
-            supports.add(support, 1);
-            return new RssRoutePlan(toJsonString(endpoint), supports);
-        }
-
-        UpstreamSupport nextSupport(InetAddress srcHost, InetSocketAddress dstEp, int steeringTtl) {
-            return srcHost != null && useSourceSteering(steeringTtl, dstEp)
-                    ? supports.next(srcHost, steeringTtl, true)
-                    : supports.next();
-        }
-    }
-
     static final class ShadowServerRef {
         final String username;
         final int ssPort;
         final String ssPwd;
         final String ssCipher;
-        final RssRoutePlan routePlan;
+        final UpstreamSupport localUpstream;
+        final String localRouteSignature;
         final ShadowsocksServer server;
         volatile UserRuleMatcher routeMatcher;
-        volatile int srcSteeringTTL;
         volatile BandwidthLimitConfig bandwidth;
 
-        ShadowServerRef(String username, int ssPort, String ssPwd, String ssCipher, RssRoutePlan routePlan,
-                        ShadowsocksServer server, UserRuleMatcher routeMatcher, int srcSteeringTTL,
+        ShadowServerRef(String username, int ssPort, String ssPwd, String ssCipher, UpstreamSupport localUpstream,
+                        String localRouteSignature, ShadowsocksServer server, UserRuleMatcher routeMatcher,
                         BandwidthLimitConfig bandwidth) {
             this.username = username;
             this.ssPort = ssPort;
             this.ssPwd = ssPwd;
             this.ssCipher = ssCipher;
-            this.routePlan = routePlan;
+            this.localUpstream = localUpstream;
+            this.localRouteSignature = localRouteSignature;
             this.server = server;
             this.routeMatcher = routeMatcher;
-            this.srcSteeringTTL = Math.max(0, srcSteeringTTL);
             this.bandwidth = bandwidth;
         }
 
-        void updateRouteMatcher(ShadowUser user, RssClientConf conf) {
+        static UpstreamSupport newLocalUpstream(AuthenticEndpoint endpoint) {
+            UpstreamSupport support = new UpstreamSupport(endpoint, null);
+            support.setConfiguredWeight(1);
+            return support;
+        }
+
+        static String localRouteSignature(AuthenticEndpoint endpoint) {
+            return toJsonString(endpoint);
+        }
+
+        void updateRouteMatcher(ShadowUser user) {
             routeMatcher = user == null ? null : user.getRouteMatcher();
-            srcSteeringTTL = sourceSteeringTtl(user, conf);
         }
 
         boolean matches(ShadowUser user, String nextRouteSignature, boolean forceRebuild) {
@@ -986,31 +966,31 @@ final class RssRuntime implements AutoCloseable {
                     && ssPort == user.getSsPort()
                     && Strings.hashEquals(ssPwd, user.getSsPwd())
                     && Strings.hashEquals(ssCipher, user.cipherName())
-                    && Strings.hashEquals(routePlan.signature, nextRouteSignature);
+                    && Strings.hashEquals(localRouteSignature, nextRouteSignature);
         }
     }
 
     static final class ShadowRestart {
         final ShadowUser user;
         final ShadowServerRef oldRef;
-        final RssRoutePlan routePlan;
+        final AuthenticEndpoint localEndpoint;
+        final String localRouteSignature;
 
-        ShadowRestart(ShadowUser user, ShadowServerRef oldRef, RssRoutePlan routePlan) {
+        ShadowRestart(ShadowUser user, ShadowServerRef oldRef, AuthenticEndpoint localEndpoint, String localRouteSignature) {
             this.user = user;
             this.oldRef = oldRef;
-            this.routePlan = routePlan;
+            this.localEndpoint = localEndpoint;
+            this.localRouteSignature = localRouteSignature;
         }
     }
 
     static final class ShadowMatcherUpdate {
         final ShadowServerRef ref;
         final ShadowUser user;
-        final RssClientConf conf;
 
-        ShadowMatcherUpdate(ShadowServerRef ref, ShadowUser user, RssClientConf conf) {
+        ShadowMatcherUpdate(ShadowServerRef ref, ShadowUser user) {
             this.ref = ref;
             this.user = user;
-            this.conf = conf;
         }
     }
 
