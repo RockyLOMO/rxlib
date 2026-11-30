@@ -62,7 +62,7 @@ public class AdaptiveThreadPoolV2Test {
 
     @AfterEach
     void tearDown() {
-        CpuWatchman.INSTANCE.resetMetricsProviderForTest(null);
+        ResourceWatchman.INSTANCE.resetMetricsProviderForTest(null);
         for (WheelTimer timer : timers) {
             timer.shutdownNow();
         }
@@ -83,7 +83,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void managedBlockingAdvancesChildWhenQueueNotFullAndCpuSaturated() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 1.0D;
         metrics.systemCpu = 1.0D;
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
@@ -91,7 +91,7 @@ public class AdaptiveThreadPoolV2Test {
             conf.setActiveSamplingMillis(5000L);
             conf.setIdleSamplingMillis(60000L);
             conf.setManagedBlocking(true);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
 
             ThreadPool pool = track(ThreadPool.adaptive("V2-STARVE", 1, 1, 1, 3, 4, 16, 0, null));
             long startNanos = System.nanoTime();
@@ -113,7 +113,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void managedBlockingDoesNotSpawnWhenQueueEmptyAndAdvancesWhenTaskArrivesLater() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 1.0D;
         metrics.systemCpu = 1.0D;
         NioEventLoopGroup group = new NioEventLoopGroup(1);
@@ -121,7 +121,7 @@ public class AdaptiveThreadPoolV2Test {
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setTargetCpu(70);
             conf.setManagedBlocking(true);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
 
             ThreadPool pool = track(ThreadPool.adaptive("V2-DEFERRED", 1, 1, 1, 2, 3, 16, 0, null));
             ResetEventWait signal = new ResetEventWait(false, pool);
@@ -134,7 +134,7 @@ public class AdaptiveThreadPoolV2Test {
             waitUntil(() -> pool.dependencyBlockedCount() == 1, 2000);
 
             // Queue is empty -> compensation must NOT blindly spawn extra threads
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals(0, pool.compensationTarget(), "must not spawn compensation thread while queue is empty");
             assertEquals(1, pool.getCorePoolSize());
 
@@ -154,12 +154,12 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void multiLevelDependencyAdvancesWithinBudgetAndFailsBoundedAtHardCap() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 1.0D;
         metrics.systemCpu = 1.0D;
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setManagedBlocking(true);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
 
             // 1 normal + 2 compensation = 3 max threads -> depth 3 (A -> B -> C) succeeds
             ThreadPool pool = track(ThreadPool.adaptive("V2-DEPTH", 1, 1, 1, 2, 3, 16, 0, null));
@@ -194,14 +194,14 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void crossPoolDependencyPropagatesCompensationToTargetPool() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 1.0D;
         metrics.systemCpu = 1.0D;
         CountDownLatch poolBBusy = new CountDownLatch(1);
         CountDownLatch releasePoolB = new CountDownLatch(1);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setManagedBlocking(true);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
 
             ThreadPool poolA = track(ThreadPool.adaptive("V2-CROSS-A", 1, 1, 1, 2, 3, 16, 0, null));
             ThreadPool poolB = track(ThreadPool.adaptive("V2-CROSS-B", 1, 1, 1, 2, 3, 16, 0, null));
@@ -347,7 +347,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void lockContentionAndResourceWaitMustNotTriggerRunawayScaling() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 0.10D;
         metrics.systemCpu = 0.10D;
         metrics.threadCpuSupported = false;
@@ -359,7 +359,7 @@ public class AdaptiveThreadPoolV2Test {
             conf.setEffectiveCpuCores(2);
             conf.setTargetCpu(70);
             conf.setActiveSamplingMillis(20L);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
 
             ThreadPool pool = track(ThreadPool.adaptive("V2-LOCK", 2, 1, 8, 2, 10, 32, 0, null));
             Future<?> holder = pool.submit(() -> {
@@ -395,8 +395,8 @@ public class AdaptiveThreadPoolV2Test {
             }, 3000);
 
             metrics.advanceMillis(100);
-            CpuWatchman.INSTANCE.runControlCycle();
-            CpuWatchman.PoolEntry entry = CpuWatchman.INSTANCE.entryOf(pool);
+            ResourceWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.PoolEntry entry = ResourceWatchman.INSTANCE.entryOf(pool);
             assertTrue(entry.lockContentionDetected, "monitor contention must be detected");
             assertEquals(2, pool.normalTarget(), "lock contention must block normal scaling");
 
@@ -426,7 +426,7 @@ public class AdaptiveThreadPoolV2Test {
             Future<?> resQueued = resPool.submit(() -> {
             });
             metrics.advanceMillis(100);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals(0, resPool.compensationTarget(), "RESOURCE wait must not consume dependency compensation budget");
             assertEquals(1, resPool.getCorePoolSize());
 
@@ -443,7 +443,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void ioBoundDynamicScalingAndSlowIdleShrinkAndInvalidMxBeanFallback() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         CountDownLatch release = new CountDownLatch(1);
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setEffectiveCpuCores(1);
@@ -456,8 +456,8 @@ public class AdaptiveThreadPoolV2Test {
             conf.setResizeCooldownMillis(50L);
             metrics.processCpu = 0.30D;
             metrics.systemCpu = 0.30D;
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
-            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.setAutoControlPausedForTest(true);
 
             // 8 workers, R=0.05 -> H_cpu=0.40 -> cpuGrowth=8, step=ceil(8*0.5)=4 -> grows by 4 (8 -> 12), not all 8 at once!
             ThreadPool pool = track(ThreadPool.adaptive("V2-IO", 8, 1, 20, 0, 20, 64, 0, null));
@@ -475,12 +475,12 @@ public class AdaptiveThreadPoolV2Test {
             }
             assertTrue(allRunning.await(3, TimeUnit.SECONDS));
 
-            CpuWatchman.PoolEntry entry = CpuWatchman.INSTANCE.entryOf(pool);
+            ResourceWatchman.PoolEntry entry = ResourceWatchman.INSTANCE.entryOf(pool);
             entry.workerCpuRatioEwma = 0.05D;
             entry.ratioConfident = true;
 
             metrics.advanceMillis(100);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals(12, pool.normalTarget(), "expected dynamic step 4 (8 -> 12) for N=8, R=5%, H_cpu=0.4");
 
             // Invalid MXBean sample (-1) immediately after growth must NOT release unverified reservation (TP-04);
@@ -491,11 +491,11 @@ public class AdaptiveThreadPoolV2Test {
             entry.ratioConfident = false;
             entry.workerCpuRatioEwma = -1D;
             metrics.advanceMillis(100);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals(12, pool.normalTarget(), "invalid CPU right after growth must not prematurely release pending reservation");
 
             metrics.advanceMillis(2100);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals(13, pool.normalTarget(), "after stale reservation expires, invalid CPU / unknown R must conservatively probe +1");
 
             // Release all tasks -> pool goes idle -> slow shrink lowers normalTarget step by step
@@ -506,9 +506,9 @@ public class AdaptiveThreadPoolV2Test {
             waitUntil(() -> pool.activeWorkerCount() == 0 && pool.runnableQueuedCount() == 0, 3000);
             int targetBeforeShrink = pool.normalTarget();
             metrics.advanceMillis(100);
-            CpuWatchman.INSTANCE.runControlCycle(); // starts idle clock
+            ResourceWatchman.INSTANCE.runControlCycle(); // starts idle clock
             metrics.advanceMillis(1200);
-            CpuWatchman.INSTANCE.runControlCycle(); // shrinks by 1
+            ResourceWatchman.INSTANCE.runControlCycle(); // shrinks by 1
             assertEquals(targetBeforeShrink - 1, pool.normalTarget(), "sustained idle must shrink normalTarget slowly by 1");
         } finally {
             release.countDown();
@@ -838,8 +838,8 @@ public class AdaptiveThreadPoolV2Test {
 
     @Test
     void realThreadMxBeanSeparatesCpuBoundFromIoBoundWorkerRatio() throws Exception {
-        CpuWatchman.INSTANCE.resetMetricsProviderForTest(null);
-        CpuWatchman.CpuMetricsProvider realProvider = CpuWatchman.INSTANCE.metricsProvider;
+        ResourceWatchman.INSTANCE.resetMetricsProviderForTest(null);
+        ResourceWatchman.MetricsProvider realProvider = ResourceWatchman.INSTANCE.metricsProvider;
         if (!realProvider.isThreadCpuTimeAvailable()) {
             return;
         }
@@ -850,7 +850,7 @@ public class AdaptiveThreadPoolV2Test {
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setActiveSamplingMillis(20L);
             conf.setIdleSamplingMillis(100L);
-            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+            ResourceWatchman.INSTANCE.setAutoControlPausedForTest(true);
 
             ThreadPool cpuPool = track(ThreadPool.adaptive("V2-REAL-CPU", 1, 1, 1, 0, 1, 8, 0, null));
             ThreadPool ioPool = track(ThreadPool.adaptive("V2-REAL-IO", 1, 1, 1, 0, 1, 8, 0, null));
@@ -885,14 +885,14 @@ public class AdaptiveThreadPoolV2Test {
             assertTrue(ioRunning.await(3, TimeUnit.SECONDS));
 
             // Baseline sample + 2 real windows
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             Thread.sleep(60L);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             Thread.sleep(60L);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
 
-            CpuWatchman.PoolEntry cpuEntry = CpuWatchman.INSTANCE.entryOf(cpuPool);
-            CpuWatchman.PoolEntry ioEntry = CpuWatchman.INSTANCE.entryOf(ioPool);
+            ResourceWatchman.PoolEntry cpuEntry = ResourceWatchman.INSTANCE.entryOf(cpuPool);
+            ResourceWatchman.PoolEntry ioEntry = ResourceWatchman.INSTANCE.entryOf(ioPool);
             assertTrue(cpuEntry.ratioConfident, "CPU pool worker ratio should become confident");
             assertTrue(ioEntry.ratioConfident, "IO pool worker ratio should become confident");
             assertTrue(cpuEntry.workerCpuRatioEwma > 0.50D,
@@ -1007,7 +1007,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void tp03Cpu100FullQueueWorkerAndEventLoopSubmitMustNotBypassCpuCap() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 1.0D;
         metrics.systemCpu = 1.0D;
         NioEventLoopGroup group = new NioEventLoopGroup(1);
@@ -1016,8 +1016,8 @@ public class AdaptiveThreadPoolV2Test {
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setTargetCpu(70);
             conf.setQueueOfferTimeoutMillis(0L);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
-            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.setAutoControlPausedForTest(true);
 
             ThreadPool pool = track(ThreadPool.adaptive("V2-TP03-CAP", 1, 1, 6, 0, 6, 1, 0, null));
             Future<?> running = pool.submit(() -> {
@@ -1047,7 +1047,7 @@ public class AdaptiveThreadPoolV2Test {
             assertTrue(elRes.get(2, TimeUnit.SECONDS) instanceof RejectedExecutionException);
 
             // Control cycle at 100% CPU must keep normalTarget == 1
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals(1, pool.normalTarget());
             assertEquals(1, pool.getMaximumPoolSize());
             assertEquals(1, pool.getLargestPoolSize());
@@ -1065,7 +1065,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void tp04InvalidCpuMustNotReleaseReservationAndDualPoolProbeRespectsHeadroom() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 0.20D;
         metrics.systemCpu = 0.20D;
         CountDownLatch holdA = new CountDownLatch(1);
@@ -1075,10 +1075,10 @@ public class AdaptiveThreadPoolV2Test {
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setTargetCpu(70);
             conf.setActiveSamplingMillis(50L);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
-            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.setAutoControlPausedForTest(true);
 
-            CpuWatchman.BudgetGroup group = new CpuWatchman.BudgetGroup("TP04-GRP", 16);
+            ResourceWatchman.BudgetGroup group = new ResourceWatchman.BudgetGroup("TP04-GRP", 16);
             ThreadPool poolA = track(ThreadPool.adaptive("V2-TP04-A", 1, 1, 8, 0, 8, 16, 0, group));
             ThreadPool poolB = track(ThreadPool.adaptive("V2-TP04-B", 1, 1, 8, 0, 8, 16, 0, group));
 
@@ -1110,7 +1110,7 @@ public class AdaptiveThreadPoolV2Test {
 
             // Cycle 1: valid CPU sample -> at most ONE pool should probe +1 in this window!
             metrics.advanceMillis(100L);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             int totalTargetAfter1 = poolA.normalTarget() + poolB.normalTarget();
             assertEquals(3, totalTargetAfter1,
                     "dual unknown-R pools in same BudgetGroup must rate-limit +1 probe to 1 total per window, got A="
@@ -1121,7 +1121,7 @@ public class AdaptiveThreadPoolV2Test {
             metrics.processCpu = -1D;
             metrics.systemCpu = -1D;
             metrics.advanceMillis(100L);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals(3, poolA.normalTarget() + poolB.normalTarget(),
                     "invalid CPU (-1) must NOT trigger expansion or release unverified reservation");
             assertTrue(group.pendingCpuReservation > 0D,
@@ -1142,7 +1142,7 @@ public class AdaptiveThreadPoolV2Test {
     // TP-05: BudgetGroup strict activePermits cap across closing-but-alive pool + concurrent starts
     @Test
     void tp05BudgetGroupActivePermitsEnforcesHardCapIncludingClosingAliveWorkers() throws Exception {
-        CpuWatchman.BudgetGroup group = new CpuWatchman.BudgetGroup("TP05-STRICT", 2);
+        ResourceWatchman.BudgetGroup group = new ResourceWatchman.BudgetGroup("TP05-STRICT", 2);
         CountDownLatch p1Started = new CountDownLatch(2);
         CountDownLatch releaseP1 = new CountDownLatch(1);
         CountDownLatch p2Started = new CountDownLatch(1);
@@ -1190,8 +1190,8 @@ public class AdaptiveThreadPoolV2Test {
             waitUntil(() -> p1.workerPermitCount() == 0, 3000);
 
             // Trigger Watchman / demand signal so p2 prestarts its core worker now that budget opened
-            CpuWatchman.INSTANCE.signal(p2);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.signal(p2);
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertEquals("p2-ok", p2Task.get(3, TimeUnit.SECONDS));
             assertTrue(p2Started.await(3, TimeUnit.SECONDS));
             assertTrue(group.activePermitCount() <= 2);
@@ -1208,16 +1208,16 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void tp06IdleAndMxBeanUnavailableMustResetStaleWorkerCpuRatio() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 0.25D;
         metrics.systemCpu = 0.25D;
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setActiveSamplingMillis(50L);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
-            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.setAutoControlPausedForTest(true);
 
             ThreadPool pool = track(ThreadPool.adaptive("V2-TP06-RATIO", 1, 1, 4, 0, 4, 16, 0, null));
-            CpuWatchman.PoolEntry entry = CpuWatchman.INSTANCE.entryOf(pool);
+            ResourceWatchman.PoolEntry entry = ResourceWatchman.INSTANCE.entryOf(pool);
 
             // Simulate a real previous sampled R with lastValidRatioNanos > 0
             entry.workerCpuRatioEwma = 0.85D;
@@ -1226,7 +1226,7 @@ public class AdaptiveThreadPoolV2Test {
 
             // Pool is completely idle (active == 0) -> control cycle must reset stale R!
             metrics.advanceMillis(100L);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertFalse(entry.ratioConfident, "idle pool must invalidate stale ratioConfident");
             assertEquals(-1D, entry.workerCpuRatioEwma, 0.0001D, "idle pool must reset stale workerCpuRatioEwma");
             assertEquals(0L, entry.lastValidRatioNanos);
@@ -1237,7 +1237,7 @@ public class AdaptiveThreadPoolV2Test {
             entry.lastValidRatioNanos = metrics.nanoTime();
             metrics.threadCpuSupported = false;
             metrics.advanceMillis(100L);
-            CpuWatchman.INSTANCE.runControlCycle();
+            ResourceWatchman.INSTANCE.runControlCycle();
             assertFalse(entry.ratioConfident, "unavailable ThreadMXBean must invalidate ratioConfident");
             assertEquals(-1D, entry.workerCpuRatioEwma, 0.0001D);
         }
@@ -1364,10 +1364,10 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void r4Tp03WorkerPermitLifecycleReclaimVsStartAndBudgetGroupFairness() throws Exception {
         // 1. Atomic ALLOCATED -> RECLAIMED -> onWorkerStarting re-acquire (both success and exhausted budget)
-        CpuWatchman.BudgetGroup group = new CpuWatchman.BudgetGroup("V3-TP03-GRP", 1);
+        ResourceWatchman.BudgetGroup group = new ResourceWatchman.BudgetGroup("V3-TP03-GRP", 1);
         ThreadPool pool = track(ThreadPool.adaptive("V3-TP03", 1, 1, 1, 1, 1, 8, 0, group));
 
-        CpuWatchman.BudgetGroup acquired = pool.tryAcquireWorkerPermit();
+        ResourceWatchman.BudgetGroup acquired = pool.tryAcquireWorkerPermit();
         assertSame(group, acquired);
         assertEquals(1, pool.workerPermits.get());
         assertEquals(1, group.activePermitCount());
@@ -1383,7 +1383,7 @@ public class AdaptiveThreadPoolV2Test {
         assertEquals(0, group.activePermitCount());
 
         // Consume the single group permit elsewhere so re-acquisition MUST be denied
-        CpuWatchman.BudgetGroup occupied = pool.tryAcquireWorkerPermit();
+        ResourceWatchman.BudgetGroup occupied = pool.tryAcquireWorkerPermit();
         assertSame(group, occupied);
         assertThrows(IllegalThreadStateException.class, () -> pool.onWorkerStarting(worker),
                 "reclaimed worker MUST NOT start when permit budget is exhausted");
@@ -1406,7 +1406,7 @@ public class AdaptiveThreadPoolV2Test {
         assertEquals(0, group.activePermitCount());
 
         // 2. BudgetGroup cap=2 reserves 1 slot for GLOBAL on SHARED_BUDGET
-        CpuWatchman.BudgetGroup cap2 = new CpuWatchman.BudgetGroup("V3-CAP2", 2);
+        ResourceWatchman.BudgetGroup cap2 = new ResourceWatchman.BudgetGroup("V3-CAP2", 2);
         ThreadPool netLike = track(ThreadPool.adaptive("V3-NET", 1, 1, 1, 2, 2, 8, 2, cap2));
         ThreadPool globalLike = track(ThreadPool.adaptive("V3-GLOB", 1, 1, 1, 2, 2, 8, 0, cap2));
         assertTrue(cap2.tryAcquirePermit(netLike));
@@ -1555,7 +1555,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void r4Tp06ApplyCoreTargetPermitRollbackAndControlWakeupBounded() throws Exception {
         // 1. applyCoreTarget rolls back logical target & returns false when prestart is completely permit-denied
-        CpuWatchman.BudgetGroup tightGroup = new CpuWatchman.BudgetGroup("V3-TP06-GRP", 2);
+        ResourceWatchman.BudgetGroup tightGroup = new ResourceWatchman.BudgetGroup("V3-TP06-GRP", 2);
         ThreadPool poolA = track(ThreadPool.adaptive("V3-TP06-A", 2, 2, 2, 2, 2, 8, 0, tightGroup));
         ThreadPool poolB = track(ThreadPool.adaptive("V3-TP06-B", 1, 1, 1, 2, 2, 8, 0, tightGroup));
 
@@ -1622,7 +1622,7 @@ public class AdaptiveThreadPoolV2Test {
     @Test
     void v3RestoredApisSupportManagedBlockingPartialRejectAndCancelPropagation() throws Exception {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.getThreadPool();
-        CpuWatchmanResizeTest.StubMetrics metrics = new CpuWatchmanResizeTest.StubMetrics();
+        ResourceWatchmanTest.StubMetrics metrics = new ResourceWatchmanTest.StubMetrics();
         metrics.processCpu = 1.0D;
         metrics.systemCpu = 1.0D;
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
@@ -1630,7 +1630,7 @@ public class AdaptiveThreadPoolV2Test {
             conf.setActiveSamplingMillis(5000L);
             conf.setIdleSamplingMillis(60000L);
             conf.setManagedBlocking(true);
-            CpuWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
+            ResourceWatchman.INSTANCE.resetMetricsProviderForTest(metrics);
 
             // 1. Inside 1-worker pool under 100% CPU, awaiting runAllAsync & runAnyAsync MUST trigger Managed Blocking (no deadlock!)
             ThreadPool pool = track(ThreadPool.adaptive("V3-AGG-MB", 1, 1, 1, 3, 4, 16, 0, null));

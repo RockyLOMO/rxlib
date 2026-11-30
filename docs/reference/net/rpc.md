@@ -15,7 +15,7 @@ rxlib 自研的高性能远程过程调用框架。构建在共享传输内核 `
   - 直接暴露 `ObjectPool.Lease<TransportClient> borrowLease()`（已删除重复的 `ClientLease`、`borrowClient`/`returnClient` 及 `NonTransportClientPool` 破坏性精简），使用原子 `ObjectPool.Config` 一次性完成配置再预热/调度。
   - 连接工厂接入 `ObjectPool.resolveBorrowTimeout(...)` 单截止时间预算，并在初始连接后恢复原 `connectTimeoutMillis`，健康校验同时覆盖会话状态与心跳超时。
   - 非池化共享连接（`statefulMode`）由 `Remoting` 复用 `RpcTransportClientPoolImpl.createSharedClient(...)` 并显式关闭并发竞态落选候选与 `initHandler` 失败的 `candidate`（修复旧 `NonTransportClientPool` 套接字泄漏），对外通过 `ObjectPool.Lease.unpooled(...)` 统一租约释放路径。
-  - `COMPUTE_ARGS` 异步分发与超时终结接入 `Tasks.FinalizationPermit` + `Tasks.dispatchCriticalFinalization(...)`，并在终结器饱和时快速拒绝新增计算请求以保护已接纳请求终结不丢。
+  - `COMPUTE_ARGS` 异步分发与超时终结接入 V5 精简后的 `Tasks.dispatchCriticalFinalization(...)`（分离 O(1) 内部清理与离线用户回调交付，已移除 `Tasks.FinalizationPermit` 全局拒流闸门）。
 
 - **`RemotingCodec` / `RemotingCodecFactory` / `FuryRemotingCodecFactory`**:
   RPC 应用层编解码接口与工厂。默认基于 `Fury` 将 `MethodMessage` / `EventMessage` / `MetadataMessage` 编码为 `ByteBuf` 交由 Transport Core 传输；Core 本身只处理原始字节帧，不感知序列化或 RPC 协议语义。

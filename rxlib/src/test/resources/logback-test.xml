@@ -33,7 +33,7 @@
 
     <logger name="org.rx" level="DEBUG"/>
     <logger name="org.rx.core.ThreadPool" level="INFO"/>
-    <logger name="org.rx.core.CpuWatchman" level="INFO"/>
+    <logger name="org.rx.core.ResourceWatchman" level="INFO"/>
     <logger name="org.rx.io.EntityDatabaseImpl" level="INFO"/>
 
     <root level="${logLevel}">

@@ -110,7 +110,7 @@ public class ThreadPoolHardeningTest {
         try (ThreadPoolConfigSnapshot ignored = ThreadPoolConfigSnapshot.capture()) {
             conf.setQueueOfferTimeoutMillis(5000L);
             conf.setMaxPoolSize(4);
-            CpuWatchman.INSTANCE.setAutoControlPausedForTest(true);
+            ResourceWatchman.INSTANCE.setAutoControlPausedForTest(true);
             ThreadPool pool = track(new ThreadPool(1, 1, null, "TP01-ELASTIC"));
 
             Future<?> outer = pool.submit(() -> {
@@ -136,7 +136,7 @@ public class ThreadPoolHardeningTest {
             assertEquals(1, pool.getMaximumPoolSize(), "JDK maximumPoolSize must stay synced with Watchman coreTarget");
             assertEquals(1, pool.getLargestPoolSize(), "must not spawn unauthorized non-core worker");
         } finally {
-            CpuWatchman.INSTANCE.setAutoControlPausedForTest(false);
+            ResourceWatchman.INSTANCE.setAutoControlPausedForTest(false);
         }
     }
 
@@ -654,7 +654,7 @@ public class ThreadPoolHardeningTest {
     // ========== TP-10 ==========
 
     @Test
-    void tp10CpuWatchmanConcurrentControlCyclesStayWithinBounds() throws Exception {
+    void tp10ResourceWatchmanConcurrentControlCyclesStayWithinBounds() throws Exception {
         ThreadPool pool = track(ThreadPool.adaptive("TP10-WATCH", 2, 1, 4, 2, 6, 32, 0, null));
         ExecutorService exec = Executors.newFixedThreadPool(4);
         try {
@@ -662,8 +662,8 @@ public class ThreadPoolHardeningTest {
             for (int t = 0; t < 4; t++) {
                 futures.add(exec.submit(() -> {
                     for (int i = 0; i < 40; i++) {
-                        CpuWatchman.INSTANCE.signal(pool);
-                        CpuWatchman.INSTANCE.runControlCycle();
+                        ResourceWatchman.INSTANCE.signal(pool);
+                        ResourceWatchman.INSTANCE.runControlCycle();
                         int core = pool.getCorePoolSize();
                         assertTrue(core >= pool.minIdleSize() && core <= pool.maxPoolSize(),
                                 "core out of bounds: " + core);

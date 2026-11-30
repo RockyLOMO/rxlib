@@ -1,6 +1,6 @@
 # V5 补充计划：ObjectPool 动态准入容量与资源成本控制
 
-- 状态：待实施；本次仅提交计划。
+- 状态：已实施（JDK 8 编译、41 类单测/集成回归与同 JAR 交替 A/B 实测通过；真实 Linux 1 vCPU / 768 MiB 整机容器验收与 `rss-21` 合并待独立环境/按需执行）。
 - 基准：master `3e36052f6500f1a58084f599f39cf80ce62ced87`；Pool 源码基线仍为 V4 `d890e85`。
 - 主计划：[V5 Pool 资源感知与生命周期加固](pool-v5-resource-pressure-hardening-plan.md)。
 - **本补充计划覆盖主计划 §7 中“动态 targetSize 作为预热总量目标”的定义及相关 Phase 4/5 容量语义。** 主计划其他 R6 修复、Finalizer 精简、ResourceWatchman 合并、Registry 硬上限、网络所有权与性能验收要求继续有效。实施时以本补充计划的 capacity 模型为准。
@@ -179,11 +179,11 @@ TransportCore V4 稳态 TCP 回环吞吐约 -8.1% 属仓库 ADR 记录，先同�
 
 本补充与 V5 主计划协调，不重复实施：
 
-- [ ] Phase A（V5 Phase 0）：确认实际源码和所有 maxPoolSize/minIdle/target/insureTargetSize 调用点、测试及基准，确定容量 API 与计数语义。
-- [ ] Phase B（V5 Phase 1–3）：按主计划先完成 R6 网络生命周期、Registry hard cap 与 Finalizer 精简，防止错误所有权影响容量统计。
-- [ ] Phase C（V5 Phase 4）：ResourceWatchman / ResourcePressure 合并，旧 API 直接删除；配置上下限校验；ObjectPool capacity 初始化、reserveSlot、按需增长、缓慢缩容、移除全量预热。
-- [ ] Phase D（V5 Phase 5）：NetObjectPool 复用 capacity，增加真实需要的共享计数/创建预算，评估可选 estimatedObjectBytes；不得为估算引入独立采样器。
-- [ ] Phase E（V5 Phase 6）：完整 JDK8 测试、性能和真实 1 vCPU / 768 MiB 环境验收，更新 docs/reference、.memory ADR；通过后再按规则 merge rss-21。
+- [x] Phase A（V5 Phase 0）：确认实际源码和所有 maxPoolSize/minIdle/target/insureTargetSize 调用点、测试及基准，确定容量 API 与计数语义。
+- [x] Phase B（V5 Phase 1–3）：按主计划先完成 R6 网络生命周期、Registry hard cap 与 Finalizer 精简，防止错误所有权影响容量统计。
+- [x] Phase C（V5 Phase 4）：ResourceWatchman / ResourcePressure 合并，旧 API 直接删除；配置上下限校验；ObjectPool capacity 初始化、reserveSlot、按需增长、缓慢缩容、移除全量预热 `insureTargetSize()`。
+- [x] Phase D（V5 Phase 5）：NetObjectPool 复用 capacity，增加共享 `ResourceBudget`（含 `Socks5UpstreamPoolManager.udpLeaseBudget()`），实现可选 `estimatedObjectBytes` 保守上限；未引入独立采样器。
+- [x] Phase E（V5 Phase 6，开发机 JDK 8 实测已完成；真实 Linux 1 vCPU / 768 MiB 整机容器验收与 `rss-21` 合并待独立环境/按需执行）：完整 JDK8 41 类测试通过（444 passed / 2 skipped / 0 failed）、同 JAR 交替 A/B 与 1-vCPU 低堆受限基准通过，已更新 `docs/reference` 与 `.memory` ADR。
 
 ## 9. 测试与验收
 

@@ -234,16 +234,7 @@ public final class Remoting {
             }
         });
 
-        if (Tasks.isFinalizerSaturated()) {
-            eventBean.contextMap.remove(computePack.computeId, publishContext);
-            log.warn("serverSide event {} {} -> COMPUTE_ARGS skipped due to saturated completion finalizer",
-                    p.eventName, session.remoteEndpoint());
-            publishContext.computedPromise.trySuccess(publishContext.computedArgs);
-            return;
-        }
-
         long timeoutMillis = server.getConfig().getTcpServerConfig().getConnectTimeoutMillis();
-        final Tasks.FinalizationPermit permit = Tasks.tryReserveFinalization();
         final Runnable completeComputeTimeout = () -> {
             if (!publishContext.computedPromise.isDone()) {
                 log.warn("serverSide event {} {} -> COMPUTE_ARGS TIMEOUT", p.eventName,
@@ -252,15 +243,16 @@ public final class Remoting {
             }
         };
         final org.rx.core.TimeoutFuture<?> computeTimeoutFuture = Sockets.setPriorityTimeout(
-                () -> {
-                    if (permit != null) {
-                        permit.release();
+                completeComputeTimeout::run, timeoutMillis, null, null, err -> {
+                    Runnable cleanup = () -> eventBean.contextMap.remove(computePack.computeId, publishContext);
+                    if (Tasks.tryExecute(() -> {
+                        cleanup.run();
+                        completeComputeTimeout.run();
+                    })) {
+                        return;
                     }
-                    completeComputeTimeout.run();
-                }, timeoutMillis, null, null, err -> {
                     boolean handedOff = Tasks.dispatchCriticalFinalization(
-                            permit,
-                            () -> eventBean.contextMap.remove(computePack.computeId, publishContext),
+                            cleanup,
                             completeComputeTimeout,
                             "rpc-compute-timeout:" + p.eventName);
                     if (!handedOff) {
@@ -268,12 +260,7 @@ public final class Remoting {
                                 p.eventName, err.toString());
                     }
                 });
-        publishContext.computedPromise.addListener(future -> {
-            computeTimeoutFuture.cancel(false);
-            if (permit != null) {
-                permit.release();
-            }
-        });
+        publishContext.computedPromise.addListener(future -> computeTimeoutFuture.cancel(false));
 
         try {
             sendEncoded(publishContext.computingSession, bean.codec, computePack);

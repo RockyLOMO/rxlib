@@ -60,7 +60,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     /**
-     * Standalone thread count sizing calculator (not used by CpuWatchman online adaptive control).
+     * Standalone thread count sizing calculator (not used by ResourceWatchman online adaptive control).
      * Requires finite {@code cpuUtilization} in {@code [0, 1]}, {@code waitTime >= 0}, and {@code cpuTime > 0}.
      */
     public static int computeThreads(double cpuUtilization, long waitTime, long cpuTime) {
@@ -87,7 +87,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         static final int STATE_RECLAIMED = 4;
 
         final ThreadPool ownerPool;
-        volatile CpuWatchman.BudgetGroup permitGroup;
+        volatile ResourceWatchman.BudgetGroup permitGroup;
         final long threadId;
         final long createdNanos = System.nanoTime();
         final AtomicInteger lifecycleState = new AtomicInteger(STATE_ALLOCATED);
@@ -103,7 +103,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         volatile ThreadPool currentBlockTargetPool;
         Object activeSerialTaskId;
 
-        // Sampler-only fields (accessed exclusively by CpuWatchman control thread)
+        // Sampler-only fields (accessed exclusively by ResourceWatchman control thread)
         long sampleLastEpoch = -1L;
         long sampleLastSnapshotNanos;
         long sampleLastActiveWallNanos;
@@ -160,7 +160,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         public Thread newThread(Runnable r) {
             ThreadPool pool = ownerPool;
             if (pool != null) {
-                CpuWatchman.BudgetGroup acquiredGroup = pool.tryAcquireWorkerPermit();
+                ResourceWatchman.BudgetGroup acquiredGroup = pool.tryAcquireWorkerPermit();
                 if (acquiredGroup == PERMIT_DENIED) {
                     return null;
                 }
@@ -1446,18 +1446,9 @@ public class ThreadPool extends ThreadPoolExecutor {
         volatile boolean hasCancelledNodes;
         volatile SerialRunnable<?> retryingRunnable;
         volatile TimeoutFuture<?> retryTimeout;
-        volatile Tasks.FinalizationPermit finalizationPermit;
 
         SerialChain(Object taskId) {
             this.taskId = taskId;
-        }
-
-        void releasePermit() {
-            Tasks.FinalizationPermit p = finalizationPermit;
-            if (p != null) {
-                finalizationPermit = null;
-                p.release();
-            }
         }
     }
 
@@ -1664,7 +1655,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     private static final FastThreadLocal<Boolean> NON_BLOCKING_SUBMIT = new FastThreadLocal<>();
     private static final FastThreadLocal<Integer> LAST_OFFER_REJECT_REASON = new FastThreadLocal<>();
     private static final FastThreadLocal<Boolean> IN_REJECT_HANDLER = new FastThreadLocal<>();
-    private static final CpuWatchman.BudgetGroup PERMIT_DENIED = new CpuWatchman.BudgetGroup("__denied__", 0);
+    private static final ResourceWatchman.BudgetGroup PERMIT_DENIED = new ResourceWatchman.BudgetGroup("__denied__", 0);
     private static final long UNSTARTED_WORKER_GRACE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final int SERIAL_CONTINUATION_MAX_RETRIES = 4;
     private static final long SERIAL_CONTINUATION_RETRY_BASE_MS = 10L;
@@ -1790,9 +1781,9 @@ public class ThreadPool extends ThreadPoolExecutor {
 
     public static ThreadPool adaptive(String poolName, int initSize, int minIdleSize,
             int normalMaxPoolSize, int compensationMax, int hardMaxPoolSize,
-            int queueCapacity, int controlReserve, CpuWatchman.BudgetGroup budgetGroup) {
-        int safeMin = Math.max(1, minIdleSize);
-        int safeHard = Math.max(safeMin, hardMaxPoolSize);
+            int queueCapacity, int controlReserve, ResourceWatchman.BudgetGroup budgetGroup) {
+        int safeHard = Math.max(1, hardMaxPoolSize);
+        int safeMin = Math.max(1, Math.min(minIdleSize, safeHard));
         int safeNormal = Math.max(safeMin, Math.min(safeHard, normalMaxPoolSize));
         int safeComp = Math.max(0, Math.min(compensationMax, safeHard - safeMin));
         int safeInit = Math.max(safeMin, Math.min(safeNormal, initSize <= 0 ? safeMin : initSize));
@@ -1804,41 +1795,56 @@ public class ThreadPool extends ThreadPoolExecutor {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.threadPool;
         int cores = conf.resolveEffectiveCpuCores();
         int minIdle = Math.max(1, conf.minIdleSize);
-        int normalMax = conf.globalNormalMax > 0 ? conf.globalNormalMax : Math.max(4, cores * 4);
+        int normalMax = conf.globalNormalMax > 0 ? conf.globalNormalMax
+                : (int) Math.min(Integer.MAX_VALUE, Math.max(4L, cores * 4L));
         int compMax = conf.managedBlocking
-                ? (conf.globalCompensationMax > 0 ? conf.globalCompensationMax : Math.max(4, cores * 4))
+                ? (conf.globalCompensationMax > 0 ? conf.globalCompensationMax
+                : (int) Math.min(Integer.MAX_VALUE, Math.max(4L, cores * 4L)))
                 : 0;
-        int hardMax = normalMax + compMax;
+        int hardMax = (int) Math.min(Integer.MAX_VALUE, (long) normalMax + (long) compMax);
         if (conf.maxPoolSize > 0 && conf.maxPoolSize < hardMax) {
-            hardMax = Math.max(minIdle, conf.maxPoolSize);
+            hardMax = Math.max(1, conf.maxPoolSize);
+            minIdle = Math.min(minIdle, hardMax);
+            normalMax = Math.max(minIdle, Math.min(normalMax, hardMax));
+            compMax = Math.max(0, hardMax - normalMax);
+        } else {
+            minIdle = Math.min(minIdle, hardMax);
             normalMax = Math.max(minIdle, Math.min(normalMax, hardMax));
             compMax = Math.max(0, hardMax - normalMax);
         }
         int init = conf.initSize > 0 ? Math.max(minIdle, Math.min(conf.initSize, normalMax)) : minIdle;
         int queueCap = checkCapacity(conf.queueCapacity);
         return new ThreadPool(init, queueCap, conf.cpuWaterMark, "GLOBAL",
-                minIdle, normalMax, compMax, hardMax, 0, true, true, true, CpuWatchman.SHARED_BUDGET);
+                minIdle, normalMax, compMax, hardMax, 0, true, true, true, ResourceWatchman.SHARED_BUDGET);
     }
 
     public static ThreadPool createNetPool() {
         RxConfig.ThreadPoolConfig conf = RxConfig.INSTANCE.threadPool;
         int cores = conf.resolveEffectiveCpuCores();
         int minIdle = Math.max(1, conf.minIdleSize);
-        int normalMax = conf.netNormalMax > 0 ? conf.netNormalMax : Math.max(8, cores * 8);
+        int normalMax = conf.netNormalMax > 0 ? conf.netNormalMax
+                : (int) Math.min(Integer.MAX_VALUE, Math.max(8L, cores * 8L));
         int compMax = conf.managedBlocking
-                ? (conf.netCompensationMax > 0 ? conf.netCompensationMax : Math.max(8, cores * 8))
+                ? (conf.netCompensationMax > 0 ? conf.netCompensationMax
+                : (int) Math.min(Integer.MAX_VALUE, Math.max(8L, cores * 8L)))
                 : 0;
-        int hardMax = normalMax + compMax;
+        int hardMax = (int) Math.min(Integer.MAX_VALUE, (long) normalMax + (long) compMax);
         if (conf.maxPoolSize > 0 && conf.maxPoolSize < hardMax) {
-            hardMax = Math.max(minIdle, conf.maxPoolSize);
+            hardMax = Math.max(1, conf.maxPoolSize);
+            minIdle = Math.min(minIdle, hardMax);
+            normalMax = Math.max(minIdle, Math.min(normalMax, hardMax));
+            compMax = Math.max(0, hardMax - normalMax);
+        } else {
+            minIdle = Math.min(minIdle, hardMax);
             normalMax = Math.max(minIdle, Math.min(normalMax, hardMax));
             compMax = Math.max(0, hardMax - normalMax);
         }
         int init = conf.initSize > 0 ? Math.max(minIdle, Math.min(conf.initSize, normalMax)) : minIdle;
-        int queueCap = conf.netQueueCapacity > 0 ? conf.netQueueCapacity : Math.max(1024, cores * 256);
+        int queueCap = conf.netQueueCapacity > 0 ? conf.netQueueCapacity
+                : (int) Math.min(Integer.MAX_VALUE, Math.max(1024L, cores * 256L));
         int reserve = conf.netControlReserve > 0 ? Math.min(conf.netControlReserve, queueCap / 4) : 0;
         return new ThreadPool(init, queueCap, conf.cpuWaterMark, "NET",
-                minIdle, normalMax, compMax, hardMax, reserve, true, true, true, CpuWatchman.SHARED_BUDGET);
+                minIdle, normalMax, compMax, hardMax, reserve, true, true, true, ResourceWatchman.SHARED_BUDGET);
     }
 
     public static ExecutorService nonOwningWrapper(@NonNull ThreadPool pool, @NonNull String label) {
@@ -1950,7 +1956,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     final int controlReserve;
     final boolean dynamic;
     final boolean sharedManaged;
-    volatile CpuWatchman.BudgetGroup budgetGroup;
+    volatile ResourceWatchman.BudgetGroup budgetGroup;
     volatile BiPredicate<ThreadPool, Runnable> rejectHandler;
     final Object coreResizeLock = new Object();
     final CopyOnWriteArrayList<PoolWorkerThread> workers = new CopyOnWriteArrayList<>();
@@ -2039,9 +2045,9 @@ public class ThreadPool extends ThreadPoolExecutor {
     private ThreadPool(int initSize, int queueCapacity, IntWaterMark cpuWaterMark, String poolName,
             int minIdleSize, int normalMaxPoolSize, int compensationMax, int hardMaxPoolSize,
             int controlReserve, boolean allowCoreThreadTimeout, boolean dynamic, boolean sharedManaged,
-            CpuWatchman.BudgetGroup budgetGroup) {
+            ResourceWatchman.BudgetGroup budgetGroup) {
         // Keep JDK maximumPoolSize equal to corePoolSize (updated together in applyCoreTarget)
-        // so JDK never spawns unauthorized non-core workers bypassing CpuWatchman & BudgetGroup permits.
+        // so JDK never spawns unauthorized non-core workers bypassing ResourceWatchman & BudgetGroup permits.
         super(Math.max(1, initSize), Math.max(1, initSize),
                 Math.max(1, RxConfig.INSTANCE.threadPool.keepAliveSeconds), TimeUnit.SECONDS,
                 new ThreadQueue(checkCapacity(queueCapacity), controlReserve),
@@ -2080,7 +2086,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         return t instanceof PoolWorkerThread && ((PoolWorkerThread) t).ownerPool == this;
     }
 
-    CpuWatchman.BudgetGroup tryAcquireWorkerPermit() {
+    ResourceWatchman.BudgetGroup tryAcquireWorkerPermit() {
         if (isShutdown()) {
             return PERMIT_DENIED;
         }
@@ -2093,7 +2099,7 @@ public class ThreadPool extends ThreadPoolExecutor {
                 break;
             }
         }
-        CpuWatchman.BudgetGroup group = this.budgetGroup;
+        ResourceWatchman.BudgetGroup group = this.budgetGroup;
         if (group != null && !group.tryAcquirePermit(this)) {
             workerPermits.updateAndGet(v -> Math.max(0, v - 1));
             return PERMIT_DENIED;
@@ -2101,7 +2107,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         return group;
     }
 
-    void releaseRawWorkerPermit(CpuWatchman.BudgetGroup group) {
+    void releaseRawWorkerPermit(ResourceWatchman.BudgetGroup group) {
         workerPermits.updateAndGet(v -> Math.max(0, v - 1));
         if (group != null) {
             group.releasePermit();
@@ -2119,7 +2125,7 @@ public class ThreadPool extends ThreadPoolExecutor {
             }
             if (worker.lifecycleState.compareAndSet(st, PoolWorkerThread.STATE_EXITED)) {
                 pendingUnstartedWorkers.remove(worker);
-                CpuWatchman.BudgetGroup grp = worker.permitGroup;
+                ResourceWatchman.BudgetGroup grp = worker.permitGroup;
                 worker.permitGroup = null;
                 releaseRawWorkerPermit(grp);
                 return;
@@ -2145,7 +2151,7 @@ public class ThreadPool extends ThreadPoolExecutor {
             if (forceShutdown || isShutdown() || (now - w.createdNanos >= UNSTARTED_WORKER_GRACE_NANOS)) {
                 if (w.lifecycleState.compareAndSet(PoolWorkerThread.STATE_ALLOCATED, PoolWorkerThread.STATE_RECLAIMED)) {
                     pendingUnstartedWorkers.remove(w);
-                    CpuWatchman.BudgetGroup grp = w.permitGroup;
+                    ResourceWatchman.BudgetGroup grp = w.permitGroup;
                     w.permitGroup = null;
                     releaseRawWorkerPermit(grp);
                 }
@@ -2166,7 +2172,7 @@ public class ThreadPool extends ThreadPoolExecutor {
             }
             if (st == PoolWorkerThread.STATE_RECLAIMED) {
                 // Worker was reclaimed while unstarted: MUST re-acquire a valid permit before starting OS thread.
-                CpuWatchman.BudgetGroup reacquired = tryAcquireWorkerPermit();
+                ResourceWatchman.BudgetGroup reacquired = tryAcquireWorkerPermit();
                 if (reacquired == PERMIT_DENIED) {
                     workerStartFailCount.increment();
                     throw new IllegalThreadStateException("Worker permit reclaimed and pool/group budget exhausted in " + poolName);
@@ -2188,10 +2194,10 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_STARTING, PoolWorkerThread.STATE_EXITED)) {
             startingWorkers.updateAndGet(v -> Math.max(0, v - 1));
             workerStartFailCount.increment();
-            CpuWatchman.BudgetGroup grp = worker.permitGroup;
+            ResourceWatchman.BudgetGroup grp = worker.permitGroup;
             worker.permitGroup = null;
             releaseRawWorkerPermit(grp);
-            CpuWatchman.INSTANCE.signal(this);
+            ResourceWatchman.INSTANCE.signal(this);
         }
     }
 
@@ -2209,7 +2215,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         liveWorkers.updateAndGet(v -> Math.max(0, v - 1));
         releaseWorkerPermit(worker);
         if (runnableQueuedCount() > 0 && !isShutdown()) {
-            CpuWatchman.INSTANCE.signal(this);
+            ResourceWatchman.INSTANCE.signal(this);
         }
     }
 
@@ -2224,16 +2230,16 @@ public class ThreadPool extends ThreadPoolExecutor {
                 dependencyBlockedWorkers.incrementAndGet();
                 if (targetPool != null && targetPool != this) {
                     targetPool.incomingDependencyWaiters.incrementAndGet();
-                    CpuWatchman.INSTANCE.signal(targetPool);
+                    ResourceWatchman.INSTANCE.signal(targetPool);
                 } else if (targetPool == null) {
-                    CpuWatchman.INSTANCE.onUnknownTargetDependencyEnter();
+                    ResourceWatchman.INSTANCE.onUnknownTargetDependencyEnter();
                 }
-                CpuWatchman.INSTANCE.signal(this);
+                ResourceWatchman.INSTANCE.signal(this);
                 break;
             case IO:
                 ioBlockedWorkers.incrementAndGet();
                 if (dynamic) {
-                    CpuWatchman.INSTANCE.signal(this);
+                    ResourceWatchman.INSTANCE.signal(this);
                 }
                 break;
             default:
@@ -2248,11 +2254,11 @@ public class ThreadPool extends ThreadPoolExecutor {
                 dependencyBlockedWorkers.updateAndGet(v -> Math.max(0, v - 1));
                 if (targetPool != null && targetPool != this) {
                     targetPool.incomingDependencyWaiters.updateAndGet(v -> Math.max(0, v - 1));
-                    CpuWatchman.INSTANCE.signal(targetPool);
+                    ResourceWatchman.INSTANCE.signal(targetPool);
                 } else if (targetPool == null) {
-                    CpuWatchman.INSTANCE.onUnknownTargetDependencyExit();
+                    ResourceWatchman.INSTANCE.onUnknownTargetDependencyExit();
                 }
-                CpuWatchman.INSTANCE.signal(this);
+                ResourceWatchman.INSTANCE.signal(this);
                 break;
             case IO:
                 ioBlockedWorkers.updateAndGet(v -> Math.max(0, v - 1));
@@ -2274,15 +2280,15 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (queued > idle + starting
                 || dependencyBlockedWorkers.get() > 0
                 || incomingDependencyWaiters.get() > 0
-                || CpuWatchman.INSTANCE.unknownTargetDependencyWaiters.get() > 0
+                || ResourceWatchman.INSTANCE.unknownTargetDependencyWaiters.get() > 0
                 || (priority && idle == 0)) {
-            CpuWatchman.INSTANCE.signal(this);
+            ResourceWatchman.INSTANCE.signal(this);
         }
     }
 
     void onQueueFullSignal() {
         if (dynamic || compensationMax > 0) {
-            CpuWatchman.INSTANCE.signal(this);
+            ResourceWatchman.INSTANCE.signal(this);
         }
     }
 
@@ -2317,7 +2323,7 @@ public class ThreadPool extends ThreadPoolExecutor {
                 if (bounded > currentCore && hasQueued && wantedPrestarts > 0 && actualPrestarts == 0
                         && (liveWorkers.get() + startingWorkers.get()) < bounded) {
                     // Growth prestart was completely blocked by worker/group permits: roll back logical core target
-                    // so CpuWatchman releases phantom CPU reservation and retries once permits free up.
+                    // so ResourceWatchman releases phantom CPU reservation and retries once permits free up.
                     int fallbackCore = Math.max(minIdleSize, Math.min(currentCore, bounded));
                     if (fallbackCore < getCorePoolSize()) {
                         super.setCorePoolSize(fallbackCore);
@@ -2503,7 +2509,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (cpuWaterMark == null) {
             cpuWaterMark = RxConfig.INSTANCE.threadPool.cpuWaterMark;
         }
-        CpuWatchman.INSTANCE.register(this, cpuWaterMark, budgetGroup);
+        ResourceWatchman.INSTANCE.register(this, cpuWaterMark, budgetGroup);
     }
     // endregion
 
@@ -2770,12 +2776,6 @@ public class ThreadPool extends ThreadPoolExecutor {
             taskRejectedCount.increment();
             throw ex;
         }
-        if (Tasks.isFinalizerSaturated() && getQueue().remainingCapacity() == 0) {
-            RejectedExecutionException ex = new RejectedExecutionException(
-                    "ThreadPool " + poolName + " and completion finalizer are saturated");
-            serialRejectedCount.increment();
-            throw ex;
-        }
         int maxCap = serialQueueCapacity();
         SerialNode<T> node = new SerialNode<>(this, taskId, t);
         SerialRunnable<?>[] toDispatch = new SerialRunnable<?>[1];
@@ -2789,7 +2789,6 @@ public class ThreadPool extends ThreadPoolExecutor {
             }
             if (chain == null) {
                 chain = new SerialChain(taskId);
-                chain.finalizationPermit = Tasks.tryReserveFinalization();
             } else if (chain.hasCancelledNodes && chain.pendingCount >= maxCap) {
                 // Only scan cancelled nodes under capacity pressure (avoids O(N^2) scans on long chains)
                 purgeCancelledQueuedNodes(chain);
@@ -2797,7 +2796,6 @@ public class ThreadPool extends ThreadPoolExecutor {
             if (chain.pendingCount >= maxCap) {
                 rejectedCap[0] = true;
                 if (!chain.running && chain.queue.isEmpty()) {
-                    chain.releasePermit();
                     return null;
                 }
                 return chain;
@@ -2883,7 +2881,6 @@ public class ThreadPool extends ThreadPoolExecutor {
                 chain.running = false;
                 chain.hasCancelledNodes = false;
                 if (chain.pendingCount <= 0) {
-                    chain.releasePermit();
                     return null;
                 }
                 return chain;
@@ -2956,7 +2953,7 @@ public class ThreadPool extends ThreadPoolExecutor {
                 if (next.isCancelledBeforeStart()) {
                     next.node.markCancelledIfQueued();
                     clearRetryingRunnable(chain, next);
-                    dispatchSerialControlOffTimer(chain, next::advanceOnce);
+                    dispatchSerialControlOffTimer(next);
                     return;
                 }
                 if (isShutdown()) {
@@ -2999,7 +2996,99 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
     }
 
-    private void dispatchSerialControlOffTimer(SerialChain chain, Runnable action) {
+    private static final int MAX_TIMER_SERIAL_CANCEL_SKIPS = 16;
+
+    /**
+     * Bounded O(1) internal chain advancement safe to invoke on WheelTimer when {@code stalled}
+     * never started running (no task for {@code taskId} is currently executing).
+     * Never invokes user {@code CompletableFuture.complete*} callbacks on the timer thread.
+     */
+    private void advanceSerialChainBoundedOnTimer(SerialRunnable<?> stalled) {
+        if (!stalled.advanced.compareAndSet(false, true)) {
+            return;
+        }
+        stalled.node.task = null;
+        stalled.node.state.compareAndSet(SerialNode.QUEUED, SerialNode.CANCELLED);
+
+        final SerialRunnable<?>[] nextHolder = new SerialRunnable<?>[1];
+        taskSerialMap.compute(stalled.node.taskId, (k, chain) -> {
+            if (chain == null) {
+                return null;
+            }
+            chain.pendingCount--;
+            int skipped = 0;
+            while (!chain.queue.isEmpty()) {
+                SerialNode<?> candidate = chain.queue.pollFirst();
+                if (candidate.isCancelledOrDone()) {
+                    candidate.markCancelledIfQueued();
+                    chain.pendingCount--;
+                    if (++skipped >= MAX_TIMER_SERIAL_CANCEL_SKIPS && !chain.queue.isEmpty()) {
+                        // Bounded scan: defer remaining queue cleanup off timer thread.
+                        SerialNode<?> head = chain.queue.pollFirst();
+                        if (head != null) {
+                            nextHolder[0] = new SerialRunnable(head, head.task);
+                            return chain;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                Task<?> candidateTask = candidate.task;
+                if (candidateTask == null) {
+                    chain.pendingCount--;
+                    continue;
+                }
+                nextHolder[0] = new SerialRunnable(candidate, candidateTask);
+                return chain;
+            }
+            chain.running = false;
+            chain.hasCancelledNodes = false;
+            if (chain.pendingCount <= 0) {
+                return null;
+            }
+            return chain;
+        });
+
+        SerialRunnable<?> successor = nextHolder[0];
+        if (successor == null) {
+            return;
+        }
+        ThreadPool targetPool = successor.node.targetPool;
+        if (successor.task == null || successor.isCancelledBeforeStart()) {
+            successor.node.markCancelledIfQueued();
+            if (!targetPool.scheduleSerialContinuationRetry(successor, 1)) {
+                dispatchSerialControlOffTimer(successor);
+            }
+            return;
+        }
+        if (!targetPool.isShutdown() && targetPool.trySubmitSerialContinuation(successor)) {
+            return;
+        }
+        if (!targetPool.isShutdown() && targetPool.scheduleSerialContinuationRetry(successor, 1)) {
+            return;
+        }
+        // Pool or timer is shutdown: release chain ownership cleanly without invoking user continuations on timer.
+        taskSerialMap.compute(successor.node.taskId, (k, chain) -> {
+            if (chain == null) {
+                return null;
+            }
+            chain.pendingCount--;
+            if (chain.queue.isEmpty()) {
+                chain.running = false;
+                chain.hasCancelledNodes = false;
+                return chain.pendingCount <= 0 ? null : chain;
+            }
+            return chain;
+        });
+        successor.advanced.set(true);
+        successor.node.task = null;
+        successor.node.state.compareAndSet(SerialNode.QUEUED, SerialNode.CANCELLED);
+        RejectedExecutionException ex = new RejectedExecutionException("ThreadPool " + targetPool.poolName + " rejected serial continuation");
+        targetPool.completeSerialFailureOffThread(successor.node, ex);
+    }
+
+    private void dispatchSerialControlOffTimer(SerialRunnable<?> cancelled) {
+        Runnable action = cancelled::advanceOnce;
         if (!isShutdown() && tryExecute(action)) {
             return;
         }
@@ -3007,36 +3096,33 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (fallback != null && fallback.tryExecute(action)) {
             return;
         }
-        Tasks.FinalizationPermit permit = chain != null ? chain.finalizationPermit : null;
-        if (permit != null && chain != null) {
-            chain.finalizationPermit = null;
+        if (Tasks.dispatchFinalization(action)) {
+            return;
         }
-        boolean handedOff = Tasks.dispatchCriticalFinalization(permit, null, action, "serial-control:" + poolName);
-        if (!handedOff) {
-            log.error("Serial control handoff exhausted on pool {}", poolName);
-        }
+        // Finalizer full: advance internal chain O(1) directly so taskSerialMap never jams.
+        advanceSerialChainBoundedOnTimer(cancelled);
     }
 
     private void failSerialContinuationOffTimer(SerialRunnable<?> next, RejectedExecutionException ex) {
         // NEVER invoke user CompletableFuture continuations or bulk chain drains on WheelTimer thread.
-        SerialChain chain = next.node.chain;
-        Runnable internalCleanup = () -> {
-            next.node.task = null;
-            next.node.state.compareAndSet(SerialNode.QUEUED, SerialNode.CANCELLED);
-        };
-        Runnable action = () -> next.failAndAdvance(ex);
+        Runnable fullAction = () -> next.failAndAdvance(ex);
         ThreadPool fallback = this != Tasks.pool() ? Tasks.pool() : null;
-        if (fallback != null && fallback.tryExecute(action)) {
+        if (fallback != null && fallback.tryExecute(fullAction)) {
             return;
         }
-        Tasks.FinalizationPermit permit = chain != null ? chain.finalizationPermit : null;
-        if (permit != null && chain != null) {
-            chain.finalizationPermit = null;
+        if (Tasks.dispatchFinalization(fullAction)) {
+            return;
         }
-        boolean handedOff = Tasks.dispatchCriticalFinalization(permit, internalCleanup, action,
+        // Both shared pool and finalizer are currently full:
+        // 1. Unblock internal SerialChain immediately (O(1), zero user continuation on timer).
+        // 2. Deliver user-visible exception via bounded non-blocking finalizer retry.
+        Runnable internalCleanup = () -> advanceSerialChainBoundedOnTimer(next);
+        Runnable userDelivery = () -> next.node.userFuture.completeExceptionally(ex);
+        boolean handedOff = Tasks.dispatchCriticalFinalization(internalCleanup, userDelivery,
                 "serial-fail:" + poolName + ":" + next.node.taskId);
         if (!handedOff) {
-            log.error("Serial continuation failure finalization exhausted on pool {} for taskId={}", poolName, next.node.taskId);
+            log.error("Serial continuation failure finalization exhausted on pool {} for taskId={} (internal chain advanced)",
+                    poolName, next.node.taskId);
         }
     }
 
@@ -3046,7 +3132,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         if (fallback != null && fallback.tryExecute(action)) {
             return;
         }
-        if (Tasks.dispatchCriticalFinalization(null, null, action, "serial-node-fail:" + poolName)) {
+        if (Tasks.dispatchCriticalFinalization(null, action, "serial-node-fail:" + poolName)) {
             return;
         }
         if (!WheelTimer.isTimerThread()) {
@@ -3284,7 +3370,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     void shutdownManaged() {
-        CpuWatchman.INSTANCE.unregister(this);
+        ResourceWatchman.INSTANCE.unregister(this);
         super.shutdown();
         reclaimUnstartedWorkers(true);
     }
@@ -3299,7 +3385,7 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     List<Runnable> shutdownNowManaged() {
-        CpuWatchman.INSTANCE.unregister(this);
+        ResourceWatchman.INSTANCE.unregister(this);
         List<Runnable> queued = super.shutdownNow();
         reclaimUnstartedWorkers(true);
         RejectedExecutionException shutdownEx = new RejectedExecutionException("ThreadPool " + poolName + " shutdownNow");
@@ -3351,7 +3437,6 @@ public class ThreadPool extends ThreadPoolExecutor {
                     }
                 }
                 if (!chain.running && chain.queue.isEmpty() && chain.pendingCount <= 0) {
-                    chain.releasePermit();
                     return null;
                 }
                 return chain;
@@ -3385,7 +3470,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
     }
 
-    void recordDiagnosticMetrics(CpuWatchman.PoolEntry entry) {
+    void recordDiagnosticMetrics(ResourceWatchman.PoolEntry entry) {
         if (!DiagnosticMetrics.isEnabled()) {
             return;
         }

@@ -188,7 +188,6 @@ public final class PeerUdpPuncher extends Disposable {
         final AtomicBoolean settled = new AtomicBoolean();
         final List<VerifiedUdpPath> verifiedPaths = Collections.synchronizedList(new ArrayList<VerifiedUdpPath>());
         final Consumer<VerifiedUdpPath> onVerifiedCallback;
-        final Tasks.FinalizationPermit finalizationPermit;
         volatile ScheduledFuture<?> pumpTask;
         volatile ScheduledFuture<?> deadlineTask;
         volatile ScheduledFuture<?> settleTask;
@@ -197,8 +196,7 @@ public final class PeerUdpPuncher extends Disposable {
         PunchSessionState(long punchSessionId, byte[] punchKey, long expiresAtMillis,
                           List<UdpCandidatePair> pairs, int maxRetriesPerPair, int maxConcurrentPairs,
                           long maxSessionProbeBytes, long settleWindowMillis,
-                          Consumer<VerifiedUdpPath> onVerifiedCallback,
-                          Tasks.FinalizationPermit finalizationPermit) {
+                          Consumer<VerifiedUdpPath> onVerifiedCallback) {
             this.punchSessionId = punchSessionId;
             this.punchKey = punchKey.clone();
             this.expiresAtMillis = expiresAtMillis;
@@ -208,7 +206,6 @@ public final class PeerUdpPuncher extends Disposable {
             this.maxSessionProbeBytes = Math.max(PACKET_BYTES * 2L, maxSessionProbeBytes);
             this.settleWindowMillis = Math.max(0L, settleWindowMillis);
             this.onVerifiedCallback = onVerifiedCallback;
-            this.finalizationPermit = finalizationPermit;
             for (UdpCandidatePair p : pairs) {
                 PairProgress prog = new PairProgress(p);
                 progressByPairKey.put(p.pairKey(), prog);
@@ -251,18 +248,11 @@ public final class PeerUdpPuncher extends Disposable {
             }
         }
 
-        void releasePermit() {
-            if (finalizationPermit != null) {
-                finalizationPermit.release();
-            }
-        }
-
         void completeBest() {
             if (!settled.compareAndSet(false, true)) {
                 return;
             }
             cancelTimers();
-            releasePermit();
             VerifiedUdpPath best = selectBestVerified();
             deliverCompletionAndScheduleLinger(best);
         }
@@ -273,15 +263,20 @@ public final class PeerUdpPuncher extends Disposable {
             }
             cancelTimers();
             final VerifiedUdpPath best = selectBestVerified();
-            Runnable cleanupOnDirectDrop = () -> {
+            Runnable cleanupInternal = () -> {
                 if (activeSessions.remove(punchSessionId, this)) {
                     releaseTrackedPairs();
                 }
             };
             Runnable deliver = () -> deliverCompletionAndScheduleLinger(best);
+            if (Tasks.tryExecute(() -> {
+                cleanupInternal.run();
+                deliver.run();
+            })) {
+                return;
+            }
             boolean handedOff = Tasks.dispatchCriticalFinalization(
-                    finalizationPermit,
-                    cleanupOnDirectDrop,
+                    cleanupInternal,
                     deliver,
                     "udp-punch-complete:" + punchSessionId);
             if (!handedOff) {
@@ -440,23 +435,15 @@ public final class PeerUdpPuncher extends Disposable {
                 return CompletableFuture.completedFuture(null);
             }
         }
-        if (Tasks.isFinalizerSaturated()) {
-            CompletableFuture<VerifiedUdpPath> failed = new CompletableFuture<VerifiedUdpPath>();
-            failed.completeExceptionally(new java.util.concurrent.RejectedExecutionException(
-                    "Completion finalizer saturated; rejecting new UDP punch session " + punchSessionId));
-            return failed;
-        }
         for (UdpCandidatePair pair : pairs) {
             bindingsById.putIfAbsent(pair.local.getBindingId(), pair.local);
         }
         PunchSessionState state = new PunchSessionState(
                 punchSessionId, punchKey, effectiveDeadline, new ArrayList<UdpCandidatePair>(pairs),
-                maxRetriesPerPair, maxConcurrentPairs, maxSessionProbeBytes, settleWindowMillis, onVerifiedCallback,
-                Tasks.tryReserveFinalization());
+                maxRetriesPerPair, maxConcurrentPairs, maxSessionProbeBytes, settleWindowMillis, onVerifiedCallback);
         PunchSessionState prev = activeSessions.put(punchSessionId, state);
         if (prev != null) {
             prev.cancelTimers();
-            prev.releasePermit();
             prev.releaseTrackedPairs();
             prev.bestPathFuture.complete(null);
         }
@@ -520,7 +507,6 @@ public final class PeerUdpPuncher extends Disposable {
         if (state != null) {
             state.settled.set(true);
             state.cancelTimers();
-            state.releasePermit();
             VerifiedUdpPath best = state.selectBestVerified();
             state.releaseTrackedPairs();
             state.bestPathFuture.complete(best);
@@ -532,7 +518,6 @@ public final class PeerUdpPuncher extends Disposable {
             PunchSessionState s = e.getValue();
             if (now >= s.expiresAtMillis && activeSessions.remove(e.getKey(), s)) {
                 s.cancelTimers();
-                s.releasePermit();
                 s.releaseTrackedPairs();
                 s.bestPathFuture.complete(s.selectBestVerified());
             }
@@ -771,7 +756,6 @@ public final class PeerUdpPuncher extends Disposable {
         for (PunchSessionState state : activeSessions.values()) {
             state.settled.set(true);
             state.cancelTimers();
-            state.releasePermit();
             state.releaseTrackedPairs();
             state.bestPathFuture.complete(null);
         }

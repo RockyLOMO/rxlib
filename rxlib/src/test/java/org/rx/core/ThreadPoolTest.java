@@ -84,7 +84,7 @@ public class ThreadPoolTest extends AbstractTester {
             conf.setMaxPoolSize(4);
 
             ThreadPool p = createPool(2, 64);
-            CpuWatchman.INSTANCE.unregister(p);
+            ResourceWatchman.INSTANCE.unregister(p);
 
             assertEquals(2, p.minIdleSize());
             assertEquals(4, p.maxPoolSize());
@@ -96,7 +96,7 @@ public class ThreadPoolTest extends AbstractTester {
             assertEquals(4, p.maxPoolSize());
         } finally {
             if (pool != null) {
-                CpuWatchman.INSTANCE.unregister(pool);
+                ResourceWatchman.INSTANCE.unregister(pool);
             }
         }
     }
@@ -109,13 +109,13 @@ public class ThreadPoolTest extends AbstractTester {
             conf.setMaxPoolSize(0);
 
             ThreadPool p = createPool(2, 64);
-            CpuWatchman.INSTANCE.unregister(p);
+            ResourceWatchman.INSTANCE.unregister(p);
 
             assertEquals(1, p.minIdleSize());
             assertEquals(2, p.maxPoolSize());
         } finally {
             if (pool != null) {
-                CpuWatchman.INSTANCE.unregister(pool);
+                ResourceWatchman.INSTANCE.unregister(pool);
             }
         }
     }

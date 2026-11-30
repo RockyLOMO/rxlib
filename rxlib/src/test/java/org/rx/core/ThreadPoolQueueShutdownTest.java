@@ -67,24 +67,24 @@ public class ThreadPoolQueueShutdownTest {
     void shutdownNowShouldReleaseDrainedQueueSlotsAndUnregister() throws Exception {
         CountDownLatch blocking = new CountDownLatch(1);
         fillQueue(blocking);
-        assertTrue(CpuWatchman.INSTANCE.holder.containsKey(pool));
+        assertTrue(ResourceWatchman.INSTANCE.holder.containsKey(pool));
 
         pool.shutdownNow();
         blocking.countDown();
 
         ThreadPool.ThreadQueue queue = (ThreadPool.ThreadQueue) pool.getQueue();
         assertQueueInvariant(queue, 0);
-        assertFalse(CpuWatchman.INSTANCE.holder.containsKey(pool));
+        assertFalse(ResourceWatchman.INSTANCE.holder.containsKey(pool));
     }
 
     @Test
     void shutdownShouldUnregisterStandalonePool() {
         pool = ThreadPool.fixed("STANDALONE-SHUTDOWN", 1, 4);
-        assertTrue(CpuWatchman.INSTANCE.holder.containsKey(pool));
+        assertTrue(ResourceWatchman.INSTANCE.holder.containsKey(pool));
 
         pool.shutdown();
 
-        assertFalse(CpuWatchman.INSTANCE.holder.containsKey(pool));
+        assertFalse(ResourceWatchman.INSTANCE.holder.containsKey(pool));
     }
 
     @Test

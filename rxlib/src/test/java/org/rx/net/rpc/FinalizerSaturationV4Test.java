@@ -33,14 +33,24 @@ import java.net.SocketAddress;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 /**
- * V4 tests for R5-05: triple saturation (Global pool + Net pool + BOTH finalizer workers blocked & 1024 queue full)
- * covering SERIAL, NTP, UDP punch, RPC COMPUTE_ARGS, and AbstractTcpReconnectClient.
+ * V5 simplified Finalizer (R6-01) and shared-pool shutdown protection verification:
+ * <ol>
+ *     <li>Shared Global/Net pools ignore external shutdown/shutdownNow (both direct and ExecutorService wrappers),
+ *         while user-created ThreadPools shut down cleanly.</li>
+ *     <li>Transient dual-pool + 1024-slot finalizer saturation recovers cleanly: normal path has zero permit gates,
+ *         internal state (RPC contextMap, UDP punch sessions/pairs, SERIAL chains) cleans immediately without blocking
+ *         WheelTimer, and bounded non-blocking retries deliver user completions once the finalizer drains.</li>
+ *     <li>Permanent finalizer deadlock + retry exhaustion: records exhaustion metrics, keeps WheelTimer fast, cleans
+ *         internal SERIAL chain so subsequent same-ID tasks continue running once pool recovers, and explicitly verifies
+ *         the V5 boundary that user callbacks on a permanently deadlocked finalizer may not complete.</li>
+ * </ol>
  */
 public class FinalizerSaturationV4Test {
 
@@ -52,7 +62,7 @@ public class FinalizerSaturationV4Test {
 
         @Override
         protected SocketAddress resolveConnectEndpoint(boolean reconnect) {
-            return new LocalAddress("v4-r505-missing-" + UUID.randomUUID());
+            return new LocalAddress("v5-r601-missing-" + UUID.randomUUID());
         }
 
         @Override
@@ -65,29 +75,59 @@ public class FinalizerSaturationV4Test {
     }
 
     @Test
+    @Timeout(15)
+    void sharedPoolsIgnoreExternalShutdownWhileCustomPoolsShutDownNormally() throws Exception {
+        ThreadPool global = Tasks.pool();
+        ThreadPool net = Sockets.scheduler();
+        ExecutorService globalWrap = Tasks.executor();
+        ExecutorService netWrap = Sockets.executor();
+
+        global.shutdown();
+        assertTrue(global.shutdownNow().isEmpty());
+        net.shutdown();
+        assertTrue(net.shutdownNow().isEmpty());
+        globalWrap.shutdown();
+        assertTrue(globalWrap.shutdownNow().isEmpty());
+        netWrap.shutdown();
+        assertTrue(netWrap.shutdownNow().isEmpty());
+
+        assertFalse(global.isShutdown());
+        assertFalse(net.isShutdown());
+        assertFalse(globalWrap.isShutdown());
+        assertFalse(netWrap.isShutdown());
+        assertEquals(42, global.runAsync(() -> 42).get(3, TimeUnit.SECONDS));
+        assertEquals(99, net.runAsync(() -> 99).get(3, TimeUnit.SECONDS));
+        assertEquals(7, globalWrap.submit(() -> 7).get(3, TimeUnit.SECONDS));
+        assertEquals(8, netWrap.submit(() -> 8).get(3, TimeUnit.SECONDS));
+
+        ThreadPool custom = ThreadPool.fixed("V5-CUSTOM-SHUT", 1, 8);
+        assertEquals("ok", custom.runAsync(() -> "ok").get(3, TimeUnit.SECONDS));
+        custom.shutdown();
+        assertTrue(custom.isShutdown());
+        assertTrue(custom.awaitTermination(3, TimeUnit.SECONDS));
+        assertThrows(RejectedExecutionException.class, () -> custom.runAsync(() -> "after"));
+    }
+
+    @Test
     @Timeout(30)
-    void r505TripleSaturationPreservesAdmittedFinalizationsRejectsNewOverflowAndKeepsWheelTimerFast() throws Exception {
-        // Warm up Fury codec before saturation
+    void r601TransientTripleSaturationCleansInternalStateAndRecoversViaBoundedRetry() throws Exception {
         TransportConfig rpcServerCfg = TransportConfig.pureTcpServer(0);
-        rpcServerCfg.getTcpServerConfig().setConnectTimeoutMillis(350);
+        rpcServerCfg.getTcpServerConfig().setConnectTimeoutMillis(300);
         TransportServer rpcServer = new TransportServer(rpcServerCfg);
         RpcServerConfig rpcSrvConf = new RpcServerConfig(rpcServerCfg);
         rpcSrvConf.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
         RemotingCodec codec = rpcSrvConf.getCodecFactory().newCodec();
-        EventMessage warmup = new EventMessage("v4Warmup", EventFlag.COMPUTE_ARGS);
+        EventMessage warmup = new EventMessage("v5Warmup", EventFlag.COMPUTE_ARGS);
         warmup.eventArgs = EventArgs.EMPTY;
         ByteBuf warmupBuf = codec.encode(UnpooledByteBufAllocator.DEFAULT, warmup);
         warmupBuf.release();
 
         ThreadPool netPool = Sockets.scheduler();
         ThreadPool globalPool = Tasks.pool();
-        long settleDeadline = System.currentTimeMillis() + 3000L;
-        while ((netPool.getActiveCount() > 0 || globalPool.getActiveCount() > 0 || Tasks.finalizerOccupiedSlots() > 0)
-                && System.currentTimeMillis() < settleDeadline) {
-            Thread.sleep(20);
-        }
+        waitUntil(() -> netPool.getActiveCount() == 0 && globalPool.getActiveCount() == 0
+                && Tasks.finalizerQueueSize() == 0 && Tasks.finalizerPendingRetries() == 0, 3000L);
 
-        ThreadPool serialPool = ThreadPool.fixed("V4-SER", 1, 1);
+        ThreadPool serialPool = ThreadPool.fixed("V5-SER-REC", 1, 1);
 
         CountDownLatch releasePools = new CountDownLatch(1);
         CountDownLatch releaseFinalizerWorkers = new CountDownLatch(1);
@@ -95,7 +135,7 @@ public class FinalizerSaturationV4Test {
         List<Future<?>> poolBlockers = new ArrayList<>();
         DefaultEventLoopGroup localGroup = new DefaultEventLoopGroup(1);
         NtpClient ntpClient = new NtpClient();
-        ntpClient.setTimeoutMillis(350);
+        ntpClient.setTimeoutMillis(300);
         int deadUdpPort;
         try (DatagramSocket ds = new DatagramSocket(0)) {
             deadUdpPort = ds.getLocalPort();
@@ -105,7 +145,7 @@ public class FinalizerSaturationV4Test {
         AdaptiveUdpPort punchPort = AdaptiveUdpPort.bindShared(new InetSocketAddress("127.0.0.1", 0));
         PeerUdpPuncher puncher = new PeerUdpPuncher();
         PeerUdpPuncher.LocalUdpBinding binding = new PeerUdpPuncher.LocalUdpBinding(
-                "v4-r505", punchPort, AddressFamily.IPV4, "127.0.0.1", CandidateType.LAN, false);
+                "v5-r601", punchPort, AddressFamily.IPV4, "127.0.0.1", CandidateType.LAN, false);
         puncher.attachToBinding(binding, null);
         TestReconnectClient reconnectClient = new TestReconnectClient();
 
@@ -113,8 +153,6 @@ public class FinalizerSaturationV4Test {
         try {
             RxConfig.INSTANCE.getThreadPool().setGlobalMaxThreads(4);
 
-            // Prepare Mockito mocks & Netty bootstrap BEFORE starting timed operations so cold JIT/Mockito init
-            // never outlasts the pre-admitted timeouts before Step 2 saturates the pools!
             Remoting.ServerBean serverBean = new Remoting.ServerBean(rpcSrvConf, codec, rpcServer);
             Remoting.ServerBean.EventBean eventBean = new Remoting.ServerBean.EventBean();
             Channel mockCh = mock(Channel.class);
@@ -146,35 +184,27 @@ public class FinalizerSaturationV4Test {
                         }
                     });
             byte[] punchKey = new byte[32];
-            java.util.Arrays.fill(punchKey, (byte) 0x44);
+            java.util.Arrays.fill(punchKey, (byte) 0x55);
             EndpointCandidate deadCand = new EndpointCandidate(AddressFamily.IPV4, "127.0.0.1", deadUdpPort,
                     Protocol.UDP, CandidateType.LAN, "dead", System.currentTimeMillis(), 10_000L, false);
             PeerUdpPuncher.UdpCandidatePair pair = new PeerUdpPuncher.UdpCandidatePair(
                     binding, deadCand, deadCand.toSocketAddress(), 100);
 
-            // ===== Step 1: Pre-admit all 5 critical operations (they reserve FinalizationPermits!) =====
-            // 1a. NTP request
+            // Start 5 operations WITHOUT any FinalizationPermit overhead
             CompletableFuture<org.rx.net.ntp.NtpResult> admittedNtp = ntpClient.getTimeAsync(deadUdp);
-
-            // 1b. UDP Punch session
             CompletableFuture<PeerUdpPuncher.VerifiedUdpPath> admittedPunch = puncher.startPunchSession(
-                    909001L, punchKey, System.currentTimeMillis() + 500L,
-                    Collections.singletonList(pair), 1, 1, 200L, 500L, 4096L, 0L, null);
-
-            // 1c. RPC COMPUTE_ARGS
-            EventMessage pubMsg = new EventMessage("v4Evt", EventFlag.PUBLISH);
+                    909101L, punchKey, System.currentTimeMillis() + 450L,
+                    Collections.singletonList(pair), 1, 1, 200L, 450L, 4096L, 0L, null);
+            EventMessage pubMsg = new EventMessage("v5Evt", EventFlag.PUBLISH);
             pubMsg.eventArgs = EventArgs.EMPTY;
             Remoting.dispatchPublishComputeAsync(serverBean, eventBean, pubMsg, callerSess, rpcServer);
             assertEquals(1, eventBean.contextMap.size());
             Remoting.ServerBean.EventContext rpcCtx = eventBean.contextMap.values().iterator().next();
-
-            // 1d. Reconnect client (will fail LocalAddress connect and enter scheduleRetry with reserved permit)
             CompletableFuture<Void> admittedReconnect = reconnectClient.triggerConnect(failingBootstrap);
 
-            // 1e. SERIAL chain on tiny serialPool
             CountDownLatch serialFirstStarted = new CountDownLatch(1);
             CountDownLatch releaseSerialFirst = new CountDownLatch(1);
-            Object serialId = "v4-serial-key";
+            Object serialId = "v5-serial-rec";
             CompletableFuture<String> serialFirst = serialPool.runSerialAsync(() -> {
                 serialFirstStarted.countDown();
                 releaseSerialFirst.await(15, TimeUnit.SECONDS);
@@ -183,10 +213,7 @@ public class FinalizerSaturationV4Test {
             assertTrue(serialFirstStarted.await(3, TimeUnit.SECONDS));
             CompletableFuture<String> serialSecond = serialPool.runSerialAsync(() -> "s2", serialId);
 
-            assertTrue(Tasks.finalizerActivePermits() >= 4,
-                    "admitted critical operations must hold reserved finalization permits, got " + Tasks.finalizerActivePermits());
-
-            // ===== Step 2: Saturate Global, Net, AND block BOTH finalizer workers + fill all remaining 1024 slots =====
+            // Saturate Global, Net, AND block both finalizer threads + fill all 1024 JDK queue slots
             for (int round = 0; round < 4; round++) {
                 saturatePool(netPool, true, releasePools, poolBlockers);
                 saturatePool(globalPool, false, releasePools, poolBlockers);
@@ -196,7 +223,6 @@ public class FinalizerSaturationV4Test {
                 Thread.sleep(20);
             }
 
-            // Block BOTH finalizer worker threads (max 2 daemon threads)
             for (int i = 0; i < 2; i++) {
                 assertTrue(Tasks.dispatchFinalization(() -> {
                     finalizerWorkersBlocked.countDown();
@@ -207,20 +233,17 @@ public class FinalizerSaturationV4Test {
                     }
                 }));
             }
-            assertTrue(finalizerWorkersBlocked.await(3, TimeUnit.SECONDS), "both finalizer workers must be blocked");
+            assertTrue(finalizerWorkersBlocked.await(3, TimeUnit.SECONDS));
 
-            // Fill EVERY remaining unreserved slot in the 1024-slot finalizer queue!
-            int filledGeneral = 0;
+            int filled = 0;
             while (Tasks.dispatchFinalization(() -> {})) {
-                filledGeneral++;
-                if (filledGeneral > 2000) {
-                    fail("finalizer queue must remain strictly bounded at 1024");
+                filled++;
+                if (filled > 2000) {
+                    fail("finalizer queue must remain bounded at 1024");
                 }
             }
-            assertTrue(Tasks.isFinalizerSaturated(), "finalizer must now be at 1024/1024 capacity");
-            assertEquals(1024, Tasks.finalizerOccupiedSlots(), "occupiedSlots must be exact 1024");
+            assertEquals(1024, Tasks.finalizerQueueSize(), "JDK bounded queue must sit at 1024");
 
-            // Fill serialPool's 1-slot queue, then let serialFirst finish so serialSecond hits continuation retry & finalizer
             Future<?> serialQueueFiller = serialPool.submit(() -> {
                 try {
                     releasePools.await(15, TimeUnit.SECONDS);
@@ -230,36 +253,22 @@ public class FinalizerSaturationV4Test {
             releaseSerialFirst.countDown();
             assertEquals("s1", serialFirst.get(3, TimeUnit.SECONDS));
 
-            // ===== Step 3: Verify admission rejection for NEW requests while 1024/1024 saturated =====
-            CompletableFuture<org.rx.net.ntp.NtpResult> rejectedNtp = ntpClient.getTimeAsync(deadUdp);
-            assertTrue(rejectedNtp.isCompletedExceptionally(), "new NTP request must fail fast when finalizer is 1024/1024 full");
-
-            CompletableFuture<PeerUdpPuncher.VerifiedUdpPath> rejectedPunch = puncher.startPunchSession(
-                    909002L, punchKey, System.currentTimeMillis() + 5000L,
-                    Collections.singletonList(pair), 1, 1, 80L, 200L, 4096L, 0L, null);
-            assertTrue(rejectedPunch.isCompletedExceptionally(), "new UDP punch must fail fast when finalizer is 1024/1024 full");
-
-            assertThrows(RejectedExecutionException.class,
-                    () -> serialPool.runSerialAsync(() -> "new-serial-rejected", "v4-new-key"),
-                    "new SERIAL on saturated pool + saturated finalizer must reject");
-
-            // Unreserved critical finalization enters bounded retry without blocking WheelTimer
-            AtomicBoolean unreservedCleanupRan = new AtomicBoolean();
-            AtomicBoolean unreservedDelivered = new AtomicBoolean();
-            AtomicBoolean unreservedRanOnTimer = new AtomicBoolean();
+            // Critical finalization while full -> runs O(1) internal cleanup immediately & enters bounded retry
+            AtomicBoolean cleanupRan = new AtomicBoolean();
+            AtomicInteger deliveryCount = new AtomicInteger();
+            AtomicBoolean ranOnTimer = new AtomicBoolean();
             assertTrue(Tasks.dispatchCriticalFinalization(
-                    null,
-                    () -> unreservedCleanupRan.set(true),
+                    () -> cleanupRan.set(true),
                     () -> {
-                        unreservedRanOnTimer.set(WheelTimer.isTimerThread());
-                        unreservedDelivered.set(true);
+                        ranOnTimer.set(WheelTimer.isTimerThread());
+                        deliveryCount.incrementAndGet();
                     },
-                    "v4-unreserved-retry"));
-            assertTrue(unreservedCleanupRan.get(), "internal cleanup must run immediately");
-            assertFalse(unreservedDelivered.get(), "must NOT run userDelivery inline while finalizer is full");
+                    "v5-transient-retry"));
+            assertTrue(cleanupRan.get(), "internal cleanup must run immediately");
+            assertEquals(0, deliveryCount.get(), "user delivery must NOT run inline while finalizer is full");
 
-            // ===== Step 4: Wait for WheelTimer timeouts to fire & measure WheelTimer responsiveness =====
-            Thread.sleep(600);
+            // Wait for timeouts to fire while saturated; verify WheelTimer latency stays low
+            Thread.sleep(500);
             ExecutorService timerVerifyExec = Executors.newSingleThreadExecutor();
             try {
                 CountDownLatch timerProbe = new CountDownLatch(1);
@@ -269,70 +278,43 @@ public class FinalizerSaturationV4Test {
                     timerDelayMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - probeStart));
                     timerProbe.countDown();
                 }, 25, null, null, timerVerifyExec);
-                assertTrue(timerProbe.await(2, TimeUnit.SECONDS), "WheelTimer must NEVER stall under triple saturation");
-                assertTrue(timerDelayMs.get() < 500L, "WheelTimer latency must stay low, got " + timerDelayMs.get() + "ms");
+                assertTrue(timerProbe.await(2, TimeUnit.SECONDS));
+                assertTrue(timerDelayMs.get() < 500L, "WheelTimer must stay fast, got " + timerDelayMs.get() + "ms");
             } finally {
                 timerVerifyExec.shutdownNow();
             }
 
-            // Internal cleanup for pre-admitted RPC COMPUTE & Puncher MUST already be done (zero leaked map entries!)
-            long cleanDeadline = System.currentTimeMillis() + 4000L;
-            while ((!eventBean.contextMap.isEmpty() || puncher.activeSessionCount() > 0)
-                    && System.currentTimeMillis() < cleanDeadline) {
-                Thread.sleep(30);
-            }
-            assertTrue(eventBean.contextMap.isEmpty(), "RPC COMPUTE_ARGS contextMap must be cleaned immediately on timeout");
-            assertEquals(0, puncher.activeSessionCount(), "UDP punch activeSessions must be cleaned immediately on timeout");
-            assertEquals(0, puncher.trackedPairCount(), "UDP punch trackedPairCount must return to 0");
+            // Internal cleanup for RPC & UDP punch completes BEFORE finalizer unblocks
+            waitUntil(() -> eventBean.contextMap.isEmpty() && puncher.activeSessionCount() == 0, 3000L);
+            assertTrue(eventBean.contextMap.isEmpty(), "RPC contextMap cleaned immediately");
+            assertEquals(0, puncher.activeSessionCount(), "UDP punch activeSessions cleaned immediately");
+            assertEquals(0, puncher.trackedPairCount(), "UDP punch trackedPairCount cleaned immediately");
 
-            // ===== Step 5: Release blocked finalizer workers & pools -> ALL admitted futures + retry MUST complete! =====
+            // Recover finalizer & pools -> bounded retries MUST deliver all completions (at most once)
             releaseFinalizerWorkers.countDown();
             releasePools.countDown();
 
-            // 1. Pre-admitted NTP future MUST complete with TimeoutException (NOT lost!)
-            ExecutionException ntpEx = assertThrows(ExecutionException.class,
-                    () -> admittedNtp.get(6, TimeUnit.SECONDS));
-            assertTrue(ntpEx.getCause() instanceof TimeoutException,
-                    "admitted NTP must complete with TimeoutException, got " + ntpEx.getCause());
-
-            // 2. Pre-admitted UDP punch future MUST complete (NOT lost!)
+            ExecutionException ntpEx = assertThrows(ExecutionException.class, () -> admittedNtp.get(6, TimeUnit.SECONDS));
+            assertTrue(ntpEx.getCause() instanceof TimeoutException);
             assertNull(admittedPunch.get(6, TimeUnit.SECONDS));
-
-            // 3. Pre-admitted RPC COMPUTE_ARGS promise MUST complete (NOT lost!)
             assertTrue(rpcCtx.computedPromise.await(6, TimeUnit.SECONDS));
             assertTrue(rpcCtx.computedPromise.isSuccess());
-
-            // 4. Pre-admitted reconnect future MUST complete exceptionally (NOT lost!)
-            ExecutionException recEx = assertThrows(ExecutionException.class,
-                    () -> admittedReconnect.get(6, TimeUnit.SECONDS));
+            ExecutionException recEx = assertThrows(ExecutionException.class, () -> admittedReconnect.get(6, TimeUnit.SECONDS));
             assertNotNull(recEx.getCause());
-
-            // 5. Pre-admitted SERIAL continuation MUST complete (either executed or RejectedExecutionException — NEVER pending!)
             try {
                 assertEquals("s2", serialSecond.get(6, TimeUnit.SECONDS));
             } catch (ExecutionException serEx) {
-                assertTrue(serEx.getCause() instanceof RejectedExecutionException,
-                        "serial continuation failure must be RejectedExecutionException, got " + serEx.getCause());
+                assertTrue(serEx.getCause() instanceof RejectedExecutionException);
             }
 
-            // 6. Unreserved bounded retry MUST deliver off WheelTimer once queue drains
-            long retryDeadline = System.currentTimeMillis() + 5000L;
-            while (!unreservedDelivered.get() && System.currentTimeMillis() < retryDeadline) {
-                Thread.sleep(20);
-            }
-            assertTrue(unreservedDelivered.get(), "bounded retry must deliver once finalizer drains");
-            assertFalse(unreservedRanOnTimer.get(), "userDelivery must NEVER run on WheelTimer thread");
+            waitUntil(() -> deliveryCount.get() >= 1 && Tasks.finalizerQueueSize() == 0 && Tasks.finalizerPendingRetries() == 0, 5000L);
+            assertEquals(1, deliveryCount.get(), "at-most-once user delivery via bounded retry");
+            assertFalse(ranOnTimer.get(), "user delivery must NEVER run on WheelTimer");
             assertTrue(Tasks.finalizerRetriedCount() >= 1);
+            assertEquals(0, Tasks.finalizerQueueSize());
+            assertEquals(0, Tasks.finalizerPendingRetries());
 
             serialQueueFiller.cancel(true);
-            // Finalizer counters return to clean idle state
-            long drainDeadline = System.currentTimeMillis() + 5000L;
-            while ((Tasks.finalizerOccupiedSlots() > 0 || Tasks.finalizerPendingRetries() > 0)
-                    && System.currentTimeMillis() < drainDeadline) {
-                Thread.sleep(20);
-            }
-            assertEquals(0, Tasks.finalizerOccupiedSlots(), "finalizer occupiedSlots must return to 0");
-            assertEquals(0, Tasks.finalizerPendingRetries(), "finalizer pendingRetries must return to 0");
         } finally {
             RxConfig.INSTANCE.getThreadPool().setGlobalMaxThreads(prevGlobalMax);
             releaseFinalizerWorkers.countDown();
@@ -347,6 +329,117 @@ public class FinalizerSaturationV4Test {
             ntpClient.close();
             rpcServer.close();
             localGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void r601PermanentFinalizerBlockExhaustsRetriesWithoutBlockingTimerOrStuckSerialChain() throws Exception {
+        ThreadPool netPool = Sockets.scheduler();
+        ThreadPool globalPool = Tasks.pool();
+        waitUntil(() -> netPool.getActiveCount() == 0 && globalPool.getActiveCount() == 0
+                && Tasks.finalizerQueueSize() == 0 && Tasks.finalizerPendingRetries() == 0, 3000L);
+
+        ThreadPool serialPoolA = ThreadPool.fixed("V5-SER-EXH-A", 1, 2);
+        ThreadPool serialPoolB = ThreadPool.fixed("V5-SER-EXH-B", 1, 1);
+        CountDownLatch releasePools = new CountDownLatch(1);
+        CountDownLatch releaseFinalizerWorkers = new CountDownLatch(1);
+        CountDownLatch finalizerBlocked = new CountDownLatch(2);
+        List<Future<?>> poolBlockers = new ArrayList<>();
+        int prevGlobalMax = RxConfig.INSTANCE.getThreadPool().getGlobalMaxThreads();
+        try {
+            RxConfig.INSTANCE.getThreadPool().setGlobalMaxThreads(4);
+
+            // Saturate Global so serialPoolB cannot fall back to Global
+            for (int round = 0; round < 3; round++) {
+                saturatePool(globalPool, false, releasePools, poolBlockers);
+                if (globalPool.getQueue().remainingCapacity() == 0) {
+                    break;
+                }
+                Thread.sleep(20);
+            }
+            // Permanently block BOTH finalizer threads and fill all 1024 slots
+            for (int i = 0; i < 2; i++) {
+                assertTrue(Tasks.dispatchFinalization(() -> {
+                    finalizerBlocked.countDown();
+                    try {
+                        releaseFinalizerWorkers.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }));
+            }
+            assertTrue(finalizerBlocked.await(3, TimeUnit.SECONDS));
+            while (Tasks.dispatchFinalization(() -> {})) {
+                // fill 1024 queue
+            }
+
+            // Completely saturate serialPoolB BEFORE s1 finishes: 1 running + 1 queued blocker
+            CountDownLatch bWorkerBlocked = new CountDownLatch(1);
+            CountDownLatch releaseBBlockers = new CountDownLatch(1);
+            Future<?> bRunning = serialPoolB.submit(() -> {
+                bWorkerBlocked.countDown();
+                try {
+                    releaseBBlockers.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+            });
+            assertTrue(bWorkerBlocked.await(3, TimeUnit.SECONDS));
+            Future<?> bQueued = serialPoolB.submit(() -> {
+                try {
+                    releaseBBlockers.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+            });
+
+            long exhaustedBefore = Tasks.finalizerExhaustedCount();
+            long droppedBefore = Tasks.finalizerDroppedCount();
+
+            // Submit s1 on serialPoolA and s2 (same serialId) targeting already-saturated serialPoolB!
+            Object serialId = "v5-serial-exhaust-key";
+            CountDownLatch s1Started = new CountDownLatch(1);
+            CountDownLatch releaseS1 = new CountDownLatch(1);
+            CompletableFuture<String> s1 = serialPoolA.runSerialAsync(() -> {
+                s1Started.countDown();
+                releaseS1.await(10, TimeUnit.SECONDS);
+                return "s1";
+            }, serialId);
+            assertTrue(s1Started.await(3, TimeUnit.SECONDS));
+            CompletableFuture<String> s2 = serialPoolB.runSerialAsync(() -> "s2", serialId);
+
+            releaseS1.countDown();
+            assertEquals("s1", s1.get(3, TimeUnit.SECONDS));
+
+            // Wait for s2's WheelTimer serial continuation retries + finalizer bounded retries to exhaust
+            waitUntil(() -> Tasks.finalizerExhaustedCount() > exhaustedBefore && Tasks.finalizerPendingRetries() == 0, 8000L);
+            assertTrue(Tasks.finalizerDroppedCount() > droppedBefore, "dropped metric must increment");
+            assertTrue(Tasks.finalizerExhaustedCount() > exhaustedBefore, "exhausted metric must increment");
+
+            // Explicit V5 boundary: s2's userFuture may remain incomplete because finalizer workers are deadlocked,
+            // YET internal SerialChain MUST have been unblocked so a new task s3 on the SAME serialId executes cleanly!
+            releaseBBlockers.countDown();
+            bRunning.get(3, TimeUnit.SECONDS);
+            bQueued.get(3, TimeUnit.SECONDS);
+            CompletableFuture<String> s3 = serialPoolB.runSerialAsync(() -> "s3-after-exhaustion", serialId);
+            assertEquals("s3-after-exhaustion", s3.get(3, TimeUnit.SECONDS),
+                    "same-ID SERIAL chain must NOT stay permanently jammed after finalizer exhaustion");
+        } finally {
+            RxConfig.INSTANCE.getThreadPool().setGlobalMaxThreads(prevGlobalMax);
+            releaseFinalizerWorkers.countDown();
+            releasePools.countDown();
+            for (Future<?> f : poolBlockers) {
+                f.cancel(true);
+            }
+            serialPoolA.shutdownNow();
+            serialPoolB.shutdownNow();
+            waitUntil(() -> Tasks.finalizerQueueSize() == 0 && Tasks.finalizerPendingRetries() == 0, 5000L);
+        }
+    }
+
+    private static void waitUntil(java.util.function.BooleanSupplier condition, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (!condition.getAsBoolean() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
         }
     }
 

@@ -2,28 +2,33 @@
 
 `ObjectPool<T>` 是一个基于并发需求自适应扩缩容和低锁/代次 CAS 状态机设计的对象池组件，专为高性能、高并发场景（如网络连接、昂贵对象复用）设计。它完全兼容项目的高性能模式（Netty 底层网络编程），提供精细的生命周期管理、租约安全保护与严格的内存泄漏观测。
 
-## 1. 核心特性：基于并发需求峰值的自适应扩缩容 (Adaptive Refill)
+## 1. 核心特性：基于动态准入窗口 `capacity` 的按需扩缩容（V5）
 
-`ObjectPool` 根据真实的**在借并发数 + 等待借用数（`borrowed + waiting`）**动态计算并调节池总容量目标，既能在高并发突发时快速预热，又能避免低并发高频串行借还导致的对象池过度膨胀。
+V5 将旧版 `insureTargetSize()` 主动填满预热替换为统一的**动态准入窗口 `capacity` 模型**（`0 <= effectiveMinIdle <= capacity <= maxPoolSize`），由真实借用需求与缓存资源压力共同驱动，避免无需求时预热膨胀或突发风暴一次性冲顶：
 
 ### 工作原理
-1. **滑动窗口并发峰值采样**：每次进入 `BORROWED` 或加入等待队列时，无锁更新本周期的并发峰值 `periodPeakDemand`。后台周期巡检 `validNow()`（由 `validationPeriod` 控制）将峰值写入大小为 12 (`SAMPLE_COUNT`) 的环形缓冲区 `peakDemandSamples`（同时保留 `borrowSamples` 用于借用次数监控）。
-2. **快扩慢缩目标容量**：
-   - `effectiveDemand = max(peakInPeriod, avgPeakDemand)`
-   - 有并发活动时（`peakInPeriod > 0`）按 `ceil(effectiveDemand * demandFactor)` 快速预热；无并发活动回落期按 `floor(effectiveDemand * demandFactor)` 平滑收缩；结果夹紧在 `[minIdleSize, maxPoolSize]`。
-   - `demandFactor` 默认值为 `2.0`，设为 `0` 可关闭自适应预热（仅维持 `minIdleSize`）。
-3. **动态容量的即时响应**：
-   - `setMaxPoolSize` 扩容会立即唤醒等待中的 `borrow()` 线程并按需补充 `minIdleSize`；
-   - `setMaxPoolSize` 缩容会立即淘汰多余空闲对象，且正在借用中的超额对象在 `recycle()` 归还时自然退休退出。
+1. **容量与存量分离**：
+   - `minIdleSize`（默认 `0`）：正常压力下的空闲预热意图，非绝对存量下限；`HIGH`/`CRITICAL` 内存压力（或网络池 `cpuAwareWarmup` 下的高 CPU 压力）可将有效 `effectiveMinIdle` 临时降至 `0`。
+   - `capacity()`（只读，初始为 `minIdleSize`）：允许创建的总准入窗口，**不等于已创建对象数，也不主动填满**。无业务需求时即使 `maxPoolSize=10000` 且内存充裕也保持 `0` 不增长。
+   - `maxPoolSize`（默认 `10`）：硬上限，任何控制器绝不自动抬高。V5 构造与 `setMinIdleSize` 严格校验 `maxPoolSize >= 1`、`0 <= minIdleSize <= maxPoolSize`、`idleTimeout >= 0`（移除 10s 强制下限）、`estimatedObjectBytes >= 0` 及有限非负 `demandFactor`，彻底删除旧构造 `Math.max(minIdle, maxPool)` 反向抬高硬上限行为。
+2. **单一线性化准入路径 `reserveSlot(boolean forIdleWarmup)`**：
+   - `doCreate`、`doCreateIdle`、`insureMinIdle` 与按需借用统一经 `capacityLock` 线性化校验 `totalCount`、`capacity`、`maxPoolSize`、共享缓存 `ResourcePressure.Snapshot`（零热路径 I/O 与分配）、每池并发 `inFlightCreates` 上限（`2..8`）、可选 `estimatedObjectBytes` 与可选 `AdmissionBudget`（仅慢创建/销毁路径计费，热路径空闲命中零额外锁/CAS）。
+   - **首次借用即时增长**：`capacity == 0` 时的首个真实 `borrow`/`borrowLease` 立即按需增长至 `>= 1`（微秒级，不等待 30s `validationPeriod`）。
+   - **突发合并节流与受控步长**：动态步长 `clamp(1, 8, ceil(max(1, capacity) * 0.5))`（高压力/未知减半），配合 20ms 突发合并窗口防止多线程瞬时将 `capacity` 冲顶 `maxPoolSize`。
+3. **慢缩容与资源压力响应**：
+   - `validNow()` 结合 `borrowed + max(waiting, pending)` 并发峰值、历史均值及 `ResourcePressure` 在持续低需求（`>= 2` 周期滞回，高压力 1 周期）下缓慢收窄 `capacity` 并淘汰多余空闲对象。
+   - `CRITICAL` 内存压力禁止一切新建并逐步收窄 `capacity`，但**绝不阻塞已有空闲对象复用，也绝不误杀在借对象**；压力指标未知/过期（>15s）按保守因子 `0.50` 回退，不视为内存完全空闲。
+   - `setMaxPoolSize` 原子夹紧 `minIdleSize` 与 `capacity`：扩容立即唤醒等待者；缩容立即禁止超限新建并淘汰多余空闲，在借对象归还时自然退休。
 
 ## 2. 高性能与并发安全设计
 
 *   **代次化原子状态机与发布前元数据可见性 (`AtomicLong stateAndGen`)**：
     内部 `ObjectConf` 使用单 `AtomicLong` 打包 `(generation << 3) | state`（`IDLE`, `BORROWED`, `RETIRED`, `VALIDATING`, `CREATING`, `ACQUIRING`），每次进入 `BORROWED` 自动递增代次 `generation`，从根源上消除跨代次 ABA 问题。
     所有发布为 `IDLE` / `BORROWED` 的迁移均先独占状态（`CREATING` / `VALIDATING` / `ACQUIRING`）并**在发布 CAS 之前写入 `idleSinceTime` / `borrowTime` / `t` / `stateTime`**，通过 happens-before 保证并发扫描器（`validNow()`）绝不读到旧时间戳导致误回收或误报泄漏（零额外分配）。
-*   **统一租约接口 `ObjectPool.Lease<T>` (`borrowLease()`) 与两层收口（V4）**：
-    `ObjectPool.Lease<T>` 为公共接口（池化路径返回轻量 `PoolLease<T>` 零额外包装，非池化共享连接路径提供 `ObjectPool.Lease.unpooled(T, Consumer<T>)`），支持幂等 `close()` / `recycle()` / `discard()` 与跨线程安全归还，旧代次句柄的延迟归还或关闭不会破坏新借用者。`Config` 支持可选 `releaseObserver`（归还/丢弃终结通知，仅做轻量计数/活跃时间戳更新）。
-    网络层通过薄组合组件 **`org.rx.net.NetObjectPool<T>`** 统一复用 `ObjectPool`：`RpcTransportClientPool`（直接暴露 `ObjectPool.Lease<TransportClient> borrowLease()`，删除 `ClientLease`、`NonTransportClientPool` 及旧裸接口）与 `Socks5UpstreamPoolManager.UdpLeasePool`（直接暴露 `ObjectPool.Lease<Socks5UdpLease> borrowLease()`，删除 `BorrowedLease`、`borrowedLeases` 及旧裸接口）彻底消除重复封装，实现跨代次 ABA 免疫。裸 `borrow()` / `recycle(T)` 仅保留给低分配同步调用方（不提供跨代次 ABA 保护）。
+*   **统一租约接口 `ObjectPool.Lease<T>`（`borrowLease()` / `tryBorrowLease()` / R6-08 状态可见性，V4/V5）**：
+    `ObjectPool.Lease<T>` 为公共接口（池化路径返回轻量 `PoolLease<T>` 零额外包装，非池化路径提供 `Lease.unpooled(...)`），支持幂等 `close()` / `recycle()` / `discard()`，并在 V5 新增 **`isValid()`** 与 **`isRetired()`**（无需等调用方释放即可实时感知 `closeObjectOnLeak` 强退或池关闭，零额外字段）。
+    V5 新增严格非阻塞 **`tryBorrowLease()`**（经 `idleLock.tryLock()` 仅尝试借出已有空闲对象，无空闲或锁竞争立即返回 `null`，绝不等待 `Condition` 或触发新建，供 I/O 线程在校验/激活非阻塞时安全复用）。
+    网络层通过薄组合组件 **`org.rx.net.NetObjectPool<T>`** 统一复用 `ObjectPool`（支持共享 `ResourceBudget`、CPU 感知预热抑制、Netty Direct Memory 采样对接、创建耗时/失败反馈及内部/外部 EventLoop 非阻塞守卫）。裸 `borrow()` / `recycle(T)` 仅保留给低分配同步调用方（不提供跨代次 ABA 保护）。
 *   **共享 LIFO 空闲栈 + 零分配 `DeadlineSlot` + 全局静态 `lookupKey`**：
     采用共享 LIFO 双向链表保证热点对象局部性；归还查找键采用全 JVM 共享的 `static final FastThreadLocal<IdentityWrapper<Object>> lookupKey`，归还后立即清零引用；借用截止时间上下文改用零分配可复用 `DeadlineSlot`（替代旧装箱 `FastThreadLocal<Long>`），嵌套 `borrow()` 严格取 `min(parentDeadline, ownDeadline)` 防止内层放大外层超时。
 *   **精确所有权、借出线性化、统一销毁与关闭竞态消除**：
@@ -58,17 +63,17 @@ borrow 创建路径: create -> putIfAbsent(CREATING) -> activate -> BORROWED -> 
 ## 4. 可观测性 (Metrics)
 
 `DiagnosticMetrics` 开启后，记录以下核心指标：
-*   `rx.object_pool.size.count`：池总大小
+*   `rx.object_pool.size.count`：池总大小（含预留创建槽）
+*   `rx.object_pool.capacity.count`（兼容同步写入 `rx.object_pool.target.total.count` / `rx.object_pool.target.count`）：当前动态准入窗口 `capacity()`
 *   `rx.object_pool.idle.count`：共享空闲数
 *   `rx.object_pool.borrowed.count`：精确在借数（与 `BORROWED` 状态严格配对）
 *   `rx.object_pool.active.count`：当前活跃数（含 `BORROWED`/`VALIDATING`/`CREATING`/`ACQUIRING`）
 *   `rx.object_pool.waiting.count`：等待借用线程数
 *   `rx.object_pool.borrow.window.count`：滑动窗口内借用次数
 *   `rx.object_pool.peak_demand.count`：本周期并发需求峰值
-*   `rx.object_pool.target.total.count`（兼容保留 `rx.object_pool.target.count`）：动态目标总容量
-*   `rx.object_pool.created.count` / `rx.object_pool.retired.count` / `rx.object_pool.retired.leaked.count`：创建、总销毁与泄漏强退次数（对应公开 getter：`waitingSize()`、`createdCount()`、`retiredCount()`、`leakedRetiredCount()`、`borrowTimeoutCount()`、`maintainRejectedCount()`）
-*   `rx.object_pool.borrow.timeout.count`：借用超时次数
-*   `rx.object_pool.maintain.rejected.count`：后台 `minIdle` 维护非阻塞提交拒绝次数
+*   `rx.object_pool.created.count` / `rx.object_pool.retired.count` / `rx.object_pool.retired.leaked.count`：创建、总销毁与泄漏强退次数
+*   `rx.object_pool.borrow.timeout.count` / `rx.object_pool.maintain.rejected.count`：借用超时与后台 `minIdle` 提交拒绝次数
+*   `rx.object_pool.budget.rejected.count` / `rx.object_pool.pressure.suppressed.count`：V5 共享预算拒绝与资源压力抑制新建/预热次数（对应公开 getter：`capacity()`、`inFlightCreateCount()`、`waitingSize()`、`createdCount()`、`retiredCount()`、`leakedRetiredCount()`、`borrowTimeoutCount()`、`maintainRejectedCount()`、`budgetRejectedCount()`、`pressureSuppressedCount()`）
 *   `OBJECT_POOL_LEAK`：泄漏检测命中次数（默认仅观测与限频告警；开启 `closeObjectOnLeak=true` 时同步强退并计 `rx.object_pool.retired.leaked.count`）
 
 可通过 `Config.name(String)` / `setName(String)` 配置池名称，指标 tag 包含 `pool=<identity>`、`handler=<createHandler>` 和可选 `name=<poolName>`。

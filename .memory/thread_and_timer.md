@@ -1402,3 +1402,32 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 </details>
 
 ---
+
+
+<details>
+<summary><b>[2026-11-30] V5 ResourceWatchman 统一资源采样与 R6-01 Finalizer 精简（破坏性变更）</b></summary>
+
+> **设计文档**: `docs/pool-v5-resource-pressure-hardening-plan.md` + `docs/objectpool-v5-dynamic-capacity-plan.md`
+> **落盘日期**: 2026-11-30
+> **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`）
+
+### 核心演进
+
+1. **`CpuWatchman` -> `ResourceWatchman` + `ResourcePressure`（破坏性重命名，无兼容 facade）**：
+   - 删除 `org.rx.core.CpuWatchman` 与 `CpuWatchmanResizeTest`，全仓迁移至 `org.rx.core.ResourceWatchman` + `ResourceWatchmanTest`；在同一单守护线程（`℞Threads-watchman`）上 100% 保留原有 ThreadPool CPU / Worker-EWMA / Managed Blocking / `BudgetGroup` 调度与 Global/Net 外部 `shutdown` 保护及 5 项便利 API。
+   - 新增只读接口 `org.rx.core.ResourcePressure`（`ResourceWatchman.pressure()` 惰性启用，**绝不触发 Global/Net 线程池初始化**）：以独立低频周期采样 JVM Heap（`1s`，首次 ~50ns 零 I/O 懒采样）、Direct Memory（`3s`，经 `registerDirectMemoryProvider` 接入 Netty `PlatformDependent` 且 `org.rx.core` 零 Netty 依赖）、cgroup v1/v2 容器内存（用量 `2.5s` 扣减 `inactive_file` / 限额 `30s`）、宿主机物理内存（`5s`）与可选 Unix FD（`10s`），空闲期休眠对齐 `2s`，紧急 ThreadPool 需求信号跳过慢内存采样。
+   - 每个指标族保留独立时间戳（CPU 10s / Memory 15s 过期），2 样本连续确认抑制 GC 前瞬时毛刺 + 5% 回落迟滞；不可用/过期回退 `Level.UNKNOWN`（保守缩放 `0.50`）。
+   - 加固 `RxConfig.ThreadPoolConfig.resolveGlobalMaxThreads()`、`ThreadPool.adaptive(...)`、`createGlobalPool()`、`createNetPool()`：防整数乘法/加法溢出，且 `minIdleSize` 绝不反向抬高显式 `maxPoolSize`/`hardMaxPoolSize`。
+2. **R6-01 Finalizer 精简与 `SerialChain` 有界内部清理（破坏性变更）**：
+   - 删除 `Tasks.FinalizationPermit`、`tryReserveFinalization()`、`isFinalizerSaturated()` 及全部 5 处业务调用点（`ThreadPool`、`NtpClient`、`PeerUdpPuncher`、`Remoting`、`AbstractTcpReconnectClient`）的预留许可与全局拒流闸门。
+   - 保留 `0..2` 懒加载守护线程 / `30s` 空闲回收 / `1024` 标准 `LinkedBlockingQueue` 与 `Tasks.dispatchCriticalFinalization(internalCleanup, userDelivery, context)`（O(1) 内部状态清理至多执行一次 + `MAX_PENDING_RETRIES = 256`、`MAX_RETRY_ATTEMPTS = 10` 有界非阻塞重试，绝不在 `WheelTimer` 执行用户同步回调）。
+   - `ThreadPool` 新增 `advanceSerialChainBoundedOnTimer(SerialRunnable)`，确保即使离线终结器线程全部被用户回调永久死锁、`taskSerialMap` 与同 `taskId` 串行链也能在 O(1) 边界内安全释放并允许后续任务推进。
+
+### JDK 8 实测验证（OpenJDK `1.8.0_504`）
+
+- **专项与全量回归**：`ResourceWatchmanTest` **10/10**、`FinalizerSaturationV4Test`（按 V5 保障范围重写：共享池关闭保护 + 瞬态三重饱和恢复 + 永久终结器死锁下 O(1) 清理与同 ID `SERIAL` 续传）**3/3**、Core/Pool/ThreadPool/AsyncTrace 16 类 **222/222**、独立 JVM `CompletableFutureTraceAgentTest` **7/7**、`ForkJoinTraceAgentTest` **4/4**、Network 23 类 **211 passed / 2 pre-existing skipped / 0 failed**。
+- **核心监控建议**：持续联动监控 `rx.thread_pool.*`、`rx.thread_pool.finalizer.{dropped,exhausted}.count`、`ResourceWatchman.pressure()`（`cpuLevel`/`memoryLevel`/`directRatio`/`fdRatio`）及 **JVM 堆外内存（`PlatformDependent.usedDirectMemory()`）与 Netty `PooledByteBufAllocator.DEFAULT.metric().usedDirectMemory()`**、线程栈 RSS 与 EventLoop 调度延迟。
+
+</details>
+
+---
