@@ -806,78 +806,8 @@ final class RssRuntime implements AutoCloseable {
         ShadowServerRef ref = new ShadowServerRef(usr.getUsername(), usr.getSsPort(), usr.getSsPwd(), cipher,
                 localUpstream, localRouteSignature, ssSvr, usr.getRouteMatcher(),
                 usr.getBandwidth() == null ? null : usr.getBandwidth().copy());
-        ssSvr.onTcpRoute.replace((s, e) -> {
-            InetSocketAddress dstEp = e.getFirstDestination();
-            RssClientConf currentConf = rssConf;
-            boolean routeLog = currentConf != null && currentConf.hasRouteFlag();
-            long userRuleBegin = routeLog ? System.nanoTime() : 0L;
-            UserRuleMatcher matcher = ref.routeMatcher;
-            boolean userRoute = matcher != null;
-            RouteAction userRuleAction = matchRoute(matcher, dstEp.getHostString(), dstEp.getPort(), e.getSource());
-            if (userRuleAction == RouteAction.BLOCK) {
-                if (routeLog) {
-                    log.debug("SS TCP route {} BLOCK <- {} {}",
-                            dstEp, userRoute ? "user:route" : "defaultRoute",
-                            org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                throw new InvalidException("rss route rule block user={} trans=SS-TCP dst={}",
-                        ref.username, dstEp);
-            }
-            if (userRuleAction == RouteAction.DIRECT && dstEp.getPort() != SocksRpcContract.DNS_PORT) {
-                if (routeLog) {
-                    log.debug("SS TCP route {} DIRECT <- {} {}",
-                            dstEp, userRoute ? "user:route" : "defaultRoute",
-                            org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                e.setUpstream(new Upstream(dstEp));
-                return;
-            }
-            if (userRuleAction == RouteAction.PROXY && routeLog) {
-                log.debug("SS TCP route {} PROXY <- {} {}",
-                        dstEp, userRoute ? "user:route" : "defaultRoute",
-                        org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-            }
-            if (currentConf != null && currentConf.hasDebugFlag()) {
-                log.debug("SS TCP route {} => {}[{}]", e.getSource(), ref.localUpstream.getEndpoint(), dstEp);
-            }
-            e.setUpstream(new SocksTcpUpstream(dstEp, toInConf, ref.localUpstream));
-        });
-        ssSvr.onUdpRoute.replace((s, e) -> {
-            InetSocketAddress dstEp = e.getFirstDestination();
-            RssClientConf currentConf = rssConf;
-            boolean routeLog = currentConf != null && currentConf.hasRouteFlag();
-            long userRuleBegin = routeLog ? System.nanoTime() : 0L;
-            UserRuleMatcher matcher = ref.routeMatcher;
-            boolean userRoute = matcher != null;
-            RouteAction userRuleAction = matchRoute(matcher, dstEp.getHostString(), dstEp.getPort(), e.getSource());
-            if (userRuleAction == RouteAction.BLOCK) {
-                if (routeLog) {
-                    log.debug("SS UDP route {} BLOCK <- {} {}",
-                            dstEp, userRoute ? "user:route" : "defaultRoute",
-                            org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                throw new InvalidException("rss route rule block user={} trans=SS-UDP dst={}",
-                        ref.username, dstEp);
-            }
-            if (userRuleAction == RouteAction.DIRECT && dstEp.getPort() != SocksRpcContract.DNS_PORT) {
-                if (routeLog) {
-                    log.debug("SS UDP route {} DIRECT <- {} {}",
-                            dstEp, userRoute ? "user:route" : "defaultRoute",
-                            org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                e.setUpstream(new Upstream(dstEp));
-                return;
-            }
-            if (userRuleAction == RouteAction.PROXY && routeLog) {
-                log.debug("SS UDP route {} PROXY <- {} {}",
-                        dstEp, userRoute ? "user:route" : "defaultRoute",
-                        org.rx.core.Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-            }
-            if (currentConf != null && currentConf.hasDebugFlag()) {
-                log.debug("SS UDP route {} => {}[{}]", e.getSource(), ref.localUpstream.getEndpoint(), dstEp);
-            }
-            e.setUpstream(createUdpRouteUpstream(dstEp, toInConf, ref.localUpstream));
-        });
+        ssSvr.onTcpRoute.replace((s, e) -> RssRouter.routeShadow(this, ref, toInConf, e, true));
+        ssSvr.onUdpRoute.replace((s, e) -> RssRouter.routeShadow(this, ref, toInConf, e, false));
         return ref;
     }
 

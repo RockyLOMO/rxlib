@@ -1083,11 +1083,7 @@ public final class RssClient {
     }
 
     static RouteAction matchRoute(UserRuleMatcher matcher, String host, int dstPort, InetSocketAddress srcEp) {
-        if (matcher == null) {
-            RssClientConf conf = rssConf;
-            matcher = conf == null ? null : conf.defaultRouteMatcher;
-        }
-        return matcher == null ? RouteAction.PROXY : matcher.match(host, dstPort, srcEp);
+        return RssRouter.matchRoute(matcher, rssConf, host, dstPort, srcEp);
     }
 
     static RouteAction matchUserRoute(TrafficUser user, String host) {
@@ -1095,8 +1091,7 @@ public final class RssClient {
     }
 
     static RouteAction matchUserRoute(TrafficUser user, String host, int dstPort, InetSocketAddress srcEp) {
-        UserRuleMatcher matcher = user instanceof ShadowUser ? ((ShadowUser) user).getRouteMatcher() : null;
-        return matchRoute(matcher, host, dstPort, srcEp);
+        return RssRouter.matchUserRoute(user, rssConf, host, dstPort, srcEp);
     }
 
     static RssRuntime.RssInServer createInSvr(RssClientConf conf, SocksConfig inConf, Authenticator authenticator,
@@ -1110,103 +1105,15 @@ public final class RssClient {
         AtomicReference<OutboundProfiles> outConfRef = new AtomicReference<>(new OutboundProfiles(conf, inConf));
         AtomicReference<SocksConfig> standardConfRef = new AtomicReference<>(standardSocksConfig(conf));
         AtomicBoolean sourceSteeringEnabled = new AtomicBoolean(true);
-        inSvr.onTcpRoute.replace((s, e) -> {
-            if (e.getUpstream() != null) {
-                return;
-            }
-            InetSocketAddress dstEp = e.getFirstDestination();
-            RssRuntime.RuntimeGeneration gen = generationSupplier.get();
-            RssClientConf currentConf = gen != null ? gen.conf : rssConf;
-            boolean routeLog = currentConf != null && currentConf.hasRouteFlag();
-            long userRuleBegin = routeLog ? System.nanoTime() : 0L;
-            boolean userRoute = e.getUser() instanceof ShadowUser && ((ShadowUser) e.getUser()).getRouteMatcher() != null;
-            RouteAction userRuleAction = matchUserRoute(e.getUser(), dstEp.getHostString(), dstEp.getPort(), e.getSource(), currentConf);
-            if (userRuleAction == RouteAction.BLOCK) {
-                if (routeLog) {
-                    log.debug("route dst TCP {} BLOCK <- {} {}",
-                            dstEp.getHostString(), userRoute ? "user:route" : "defaultRoute",
-                            Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                String username = e.getUser() == null ? "anonymous" : e.getUser().getUsername();
-                throw new InvalidException("rss route rule block user={} trans=TCP dst={}", username, dstEp);
-            }
-            firstRoute.invoke(s, e);
-            if (e.getUpstream() != null) return;
-            if (userRuleAction == RouteAction.DIRECT) {
-                if (routeLog) {
-                    log.debug("route dst TCP {} DIRECT <- {} {}",
-                            dstEp.getHostString(), userRoute ? "user:route" : "defaultRoute",
-                            Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                e.setUpstream(new Upstream(dstEp));
-                return;
-            }
-            if (routeLog) {
-                log.debug("route dst TCP {} PROXY <- {} {}",
-                        dstEp.getHostString(),
-                        userRoute ? "user:route" : "defaultRoute",
-                        Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-            }
-            OutboundProfiles profiles = gen != null ? gen.outboundProfiles : outConfRef.get();
-            SocksConfig standardConf = gen != null ? gen.standardConf : standardConfRef.get();
-            RssUpstreamManager routes = gen != null ? gen.upstreamManager : null;
-            SocksConfig currentOutConf = profiles.tcp(e.getUser(), dstEp.getPort());
-            UpstreamSupport next = selectCompatibleUpstream(routes, currentConf, e, currentOutConf, true, sourceSteeringEnabled.get());
-            e.setUpstream(new SocksTcpUpstream(dstEp, outboundForRoute(currentOutConf, standardConf, next, true), next));
-        });
-        inSvr.onUdpRoute.replace((s, e) -> {
-            if (e.getUpstream() != null) {
-                return;
-            }
-            InetSocketAddress dstEp = e.getFirstDestination();
-            RssRuntime.RuntimeGeneration gen = generationSupplier.get();
-            RssClientConf currentConf = gen != null ? gen.conf : rssConf;
-            boolean routeLog = currentConf != null && currentConf.hasRouteFlag();
-            long userRuleBegin = routeLog ? System.nanoTime() : 0L;
-            boolean userRoute = e.getUser() instanceof ShadowUser && ((ShadowUser) e.getUser()).getRouteMatcher() != null;
-            RouteAction userRuleAction = matchUserRoute(e.getUser(), dstEp.getHostString(), dstEp.getPort(), e.getSource(), currentConf);
-            if (userRuleAction == RouteAction.BLOCK) {
-                if (routeLog) {
-                    log.debug("route dst UDP {} BLOCK <- {} {}",
-                            dstEp.getHostString(), userRoute ? "user:route" : "defaultRoute",
-                            Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                String username = e.getUser() == null ? "anonymous" : e.getUser().getUsername();
-                throw new InvalidException("rss route rule block user={} trans=UDP dst={}", username, dstEp);
-            }
-            firstRoute.invoke(s, e);
-            if (e.getUpstream() != null) return;
-            if (userRuleAction == RouteAction.DIRECT) {
-                if (routeLog) {
-                    log.debug("route dst UDP {} DIRECT <- {} {}",
-                            dstEp.getHostString(), userRoute ? "user:route" : "defaultRoute",
-                            Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-                }
-                e.setUpstream(new Upstream(dstEp));
-                return;
-            }
-            if (routeLog) {
-                log.debug("route dst UDP {} PROXY <- {} {}",
-                        dstEp.getHostString(),
-                        userRoute ? "user:route" : "defaultRoute",
-                        Sys.formatNanosElapsed(System.nanoTime() - userRuleBegin));
-            }
-            OutboundProfiles profiles = gen != null ? gen.outboundProfiles : outConfRef.get();
-            SocksConfig standardConf = gen != null ? gen.standardConf : standardConfRef.get();
-            RssUpstreamManager routes = gen != null ? gen.upstreamManager : null;
-            SocksConfig profile = profiles.udp(e.getUser(), dstEp.getPort());
-            UpstreamSupport next = selectCompatibleUpstream(routes, currentConf, e, profile, false, sourceSteeringEnabled.get());
-            e.setUpstream(createUdpRouteUpstream(dstEp, outboundForRoute(profile, standardConf, next, false), next));
-        });
+        inSvr.onTcpRoute.replace((s, e) -> RssRouter.routeSocks(s, e, true, firstRoute, generationSupplier,
+                outConfRef, standardConfRef, sourceSteeringEnabled));
+        inSvr.onUdpRoute.replace((s, e) -> RssRouter.routeSocks(s, e, false, firstRoute, generationSupplier,
+                outConfRef, standardConfRef, sourceSteeringEnabled));
         return new RssRuntime.RssInServer(inSvr, inConf, outConfRef, standardConfRef, sourceSteeringEnabled);
     }
 
     static RouteAction matchUserRoute(TrafficUser user, String host, int dstPort, InetSocketAddress srcEp, RssClientConf conf) {
-        UserRuleMatcher matcher = user instanceof ShadowUser ? ((ShadowUser) user).getRouteMatcher() : null;
-        if (matcher == null && conf != null) {
-            matcher = conf.defaultRouteMatcher;
-        }
-        return matchRoute(matcher, host, dstPort, srcEp);
+        return RssRouter.matchUserRoute(user, conf, host, dstPort, srcEp);
     }
 
     static UpstreamSupport selectCompatibleUpstream(RssUpstreamManager routes, RssClientConf conf,
