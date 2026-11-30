@@ -57,7 +57,7 @@ final class RssRuntime implements AutoCloseable {
     final RssRpcApp app;
     final Map<String, ShadowServerRef> shadowServers = new LinkedHashMap<>();
     final Map<String, BandwidthLimiter> userBandwidthLimiters = new ConcurrentHashMap<>();
-    final CopyOnWriteArrayList<UpstreamSnapshot> closingUpstreamSnapshots = new CopyOnWriteArrayList<>();
+    final CopyOnWriteArrayList<RssUpstreamManager> closingUpstreams = new CopyOnWriteArrayList<>();
     interface ShadowBindHook {
         void beforeBind(ShadowUser user) throws Exception;
     }
@@ -68,7 +68,7 @@ final class RssRuntime implements AutoCloseable {
 
     SwitchingRandomList<DnsResolveInterceptor> dnsInterceptors = new SwitchingRandomList<>();
     volatile RuntimeGeneration generation;
-    volatile UpstreamSnapshot upstreamSnapshot;
+    volatile RssUpstreamManager upstreamManager;
     volatile DnsServer dnsSvr;
     volatile NameserverImpl nameserverRef;
     volatile NodeRegistry nodeRegistryRef;
@@ -81,9 +81,9 @@ final class RssRuntime implements AutoCloseable {
     RssRuntime(int port, RssClientConf conf) {
         this.port = port;
         try {
-            UpstreamSnapshot snapshot = buildUpstreams(conf);
-            dnsInterceptors.setDelegate(snapshot.dnsInterceptors);
-            upstreamSnapshot = snapshot;
+            RssUpstreamManager manager = RssUpstreamManager.build(conf);
+            dnsInterceptors.setDelegate(manager.dnsInterceptors);
+            upstreamManager = manager;
 
             // Startup order (§3.1): NodeRegistry -> DNS -> Nameserver(shared NodeRegistry) -> optional Rendezvous/Relay -> RSS
             nodeRegistryRef = NodeRegistry.openIfEnabled(conf.nodeRegistry);
@@ -107,7 +107,7 @@ final class RssRuntime implements AutoCloseable {
 
             authenticator = new RssAuthenticator(conf.shadowUsers, conf.socksPwd.trim(), conf.memoryRetentionHours);
             inServer = createPrimaryInServer(conf);
-            RuntimeGeneration initialGeneration = new RuntimeGeneration(conf, snapshot, dnsSvr,
+            RuntimeGeneration initialGeneration = new RuntimeGeneration(conf, manager, dnsSvr,
                     inServer.outConfRef.get(), inServer.standardConfRef.get());
             generation = initialGeneration;
             app = new RssRpcApp(inServer.server, null);
@@ -116,7 +116,7 @@ final class RssRuntime implements AutoCloseable {
             rssConf = conf;
             org.rx.core.RxConfig.INSTANCE.getNet().setPublicIpEndpoints(conf.publicIpEndpoints);
             applyShadowServersPlan(buildShadowServers(conf, inServer, true));
-            startUpstreamHealthCheck(snapshot, conf);
+            manager.startHealthCheck(conf);
             clientInit(authenticator);
             addPublicIpWhiteList();
             configureAutoWhiteListSchedule(conf, this);
@@ -127,7 +127,7 @@ final class RssRuntime implements AutoCloseable {
             closeDnsServerQuietly(dnsSvr);
             closeNodeRegistryQuietly(nodeRegistryRef);
             nodeRegistryRef = null;
-            closeUpstreamsQuietly(upstreamSnapshot);
+            closeUpstreamsQuietly(upstreamManager);
             throw InvalidException.sneaky(e);
         }
     }
@@ -140,7 +140,7 @@ final class RssRuntime implements AutoCloseable {
         RssClientConf currentConf = activeConf;
         log.info("rssConf reload start version old={} new={}", currentConf == null ? null : currentConf.hashCode(), newConf.hashCode());
         RuntimeGeneration prevGeneration = generation;
-        UpstreamSnapshot prevUpstream = prevGeneration != null ? prevGeneration.upstreamSnapshot : upstreamSnapshot;
+        RssUpstreamManager prevUpstream = prevGeneration != null ? prevGeneration.upstreamManager : upstreamManager;
         DnsServer prevDnsServer = dnsSvr;
         SwitchingRandomList<DnsResolveInterceptor> prevDnsInterceptors = dnsInterceptors;
         NameserverImpl prevNameserver = nameserverRef;
@@ -151,7 +151,7 @@ final class RssRuntime implements AutoCloseable {
         RssAuthenticator.AuthSettings prevAuthSettings = authenticator.currentSettings();
         String[] prevPublicIpEndpoints = org.rx.core.RxConfig.INSTANCE.getNet().getPublicIpEndpoints();
 
-        UpstreamSnapshot nextUpstream = null;
+        RssUpstreamManager nextUpstream = null;
         InServersPlan inServersPlan = null;
         DnsServer nextDnsServer = null;
         SwitchingRandomList<DnsResolveInterceptor> nextDnsInterceptors = null;
@@ -182,7 +182,7 @@ final class RssRuntime implements AutoCloseable {
             nodeServicePlan = prepareNodeServicePlan(currentConf, newConf);
             RssAuthenticator.AuthSettings nextAuthSettings = authenticator.prepareReload(
                     newConf.shadowUsers, newConf.socksPwd.trim(), newConf.memoryRetentionHours);
-            nextUpstream = buildUpstreams(newConf);
+            nextUpstream = RssUpstreamManager.build(newConf);
             if (restartInServers) {
                 inServersPlan = prepareInServersPlan(newConf);
             }
@@ -247,7 +247,7 @@ final class RssRuntime implements AutoCloseable {
             }
 
             generation = nextGeneration;
-            upstreamSnapshot = nextUpstream;
+            upstreamManager = nextUpstream;
             activeConf = newConf;
             rssConf = newConf;
             generationPublished = true;
@@ -280,7 +280,7 @@ final class RssRuntime implements AutoCloseable {
             shadowPlan = null;
             rrpPlan = null;
 
-            startUpstreamHealthCheck(nextGeneration.upstreamSnapshot, newConf);
+            nextGeneration.upstreamManager.startHealthCheck(newConf);
             addPublicIpWhiteList();
 
             // Close obsolete resources in reverse order only after the new generation is completely committed.
@@ -290,7 +290,9 @@ final class RssRuntime implements AutoCloseable {
                 closeShadowServerQuietly(obsoleteRef);
             }
             tryClose(obsoleteRrpServer);
-            closeUpstreamsLater(prevUpstream);
+            if (prevUpstream != null) {
+                prevUpstream.closeLater();
+            }
             trackClosingUpstream(prevUpstream);
             if (restartNameserver && !nameserverSamePortDetached) {
                 closeNameserverQuietly(prevNameserver);
@@ -305,7 +307,7 @@ final class RssRuntime implements AutoCloseable {
         } catch (Throwable e) {
             if (generationPublished) {
                 generation = prevGeneration;
-                upstreamSnapshot = prevUpstream;
+                upstreamManager = prevUpstream;
                 activeConf = currentConf;
                 rssConf = currentConf;
             }
@@ -386,22 +388,11 @@ final class RssRuntime implements AutoCloseable {
     void addPublicIpWhiteList() {
         try {
             RuntimeGeneration gen = generation;
-            UpstreamSnapshot snapshot = gen != null ? gen.upstreamSnapshot : upstreamSnapshot;
-            if (snapshot == null) {
+            RssUpstreamManager manager = gen != null ? gen.upstreamManager : upstreamManager;
+            if (manager == null) {
                 return;
             }
-            InetAddress observed = null;
-            try {
-                observed = Sockets.parseIpAddress(Sockets.getPublicIp());
-            } catch (Exception unavailable) {
-                log.debug("No public IPv4 observation, registering authenticated RPC peer", unavailable);
-            }
-            InetAddress addr = observed;
-            eachQuietly(snapshot.dnsInterceptors, interceptor -> {
-                if (interceptor instanceof SocksRpcContract) {
-                    ((SocksRpcContract) interceptor).addWhiteList(addr, SocksRpcContract.rpcToken());
-                }
-            });
+            manager.addPublicIpWhiteList();
         } catch (Throwable e) {
             log.warn("rss auto whitelist failed", e);
         }
@@ -428,11 +419,11 @@ final class RssRuntime implements AutoCloseable {
         closeDnsServerQuietly(dnsSvr);
         closeNodeRegistryQuietly(nodeRegistryRef);
         nodeRegistryRef = null;
-        closeUpstreamsQuietly(upstreamSnapshot);
-        for (UpstreamSnapshot snapshot : closingUpstreamSnapshots) {
-            closeUpstreamsQuietly(snapshot);
+        closeUpstreamsQuietly(upstreamManager);
+        for (RssUpstreamManager manager : closingUpstreams) {
+            closeUpstreamsQuietly(manager);
         }
-        closingUpstreamSnapshots.clear();
+        closingUpstreams.clear();
     }
 
     synchronized void beginDrainAndExit(String reason, long maxWaitMillis) {
@@ -461,9 +452,9 @@ final class RssRuntime implements AutoCloseable {
         RssClient.rrpPort = null;
         tryClose(RssClient.httpServer);
         RssClient.httpServer = null;
-        cancelUpstreamHealthCheck(upstreamSnapshot);
-        for (UpstreamSnapshot snapshot : closingUpstreamSnapshots) {
-            cancelUpstreamHealthCheck(snapshot);
+        cancelUpstreamHealthCheck(upstreamManager);
+        for (RssUpstreamManager manager : closingUpstreams) {
+            cancelUpstreamHealthCheck(manager);
         }
         scheduleDrainExit(deadlineMillis);
     }
@@ -481,9 +472,9 @@ final class RssRuntime implements AutoCloseable {
             } else {
                 log.info("rss runtime drain complete");
             }
-            closeUpstreamsQuietly(upstreamSnapshot);
-            for (UpstreamSnapshot snapshot : closingUpstreamSnapshots) {
-                closeUpstreamsQuietly(snapshot);
+            closeUpstreamsQuietly(upstreamManager);
+            for (RssUpstreamManager manager : closingUpstreams) {
+                closeUpstreamsQuietly(manager);
             }
             tryClose(RssClient.trafficStore);
             RssClient.trafficStore = null;
@@ -495,9 +486,9 @@ final class RssRuntime implements AutoCloseable {
     }
 
     int drainActiveConnectionCount() {
-        int count = activeConnectionCount(upstreamSnapshot);
-        for (UpstreamSnapshot snapshot : closingUpstreamSnapshots) {
-            count += activeConnectionCount(snapshot);
+        int count = activeConnectionCount(upstreamManager);
+        for (RssUpstreamManager manager : closingUpstreams) {
+            count += activeConnectionCount(manager);
         }
         if (inServer != null) {
             count += inServer.server.activeChannelCount();
@@ -511,27 +502,27 @@ final class RssRuntime implements AutoCloseable {
         return count;
     }
 
-    List<UpstreamSnapshot> upstreamSnapshots() {
-        UpstreamSnapshot current = upstreamSnapshot;
-        List<UpstreamSnapshot> snapshots = new ArrayList<>(1 + closingUpstreamSnapshots.size());
+    List<RssUpstreamManager> upstreamManagers() {
+        RssUpstreamManager current = upstreamManager;
+        List<RssUpstreamManager> managers = new ArrayList<>(1 + closingUpstreams.size());
         if (current != null && !current.closed) {
-            snapshots.add(current);
+            managers.add(current);
         }
-        for (UpstreamSnapshot snapshot : closingUpstreamSnapshots) {
-            if (snapshot == null || snapshot.closed) {
-                closingUpstreamSnapshots.remove(snapshot);
+        for (RssUpstreamManager manager : closingUpstreams) {
+            if (manager == null || manager.closed) {
+                closingUpstreams.remove(manager);
                 continue;
             }
-            if (snapshot != current) {
-                snapshots.add(snapshot);
+            if (manager != current) {
+                managers.add(manager);
             }
         }
-        return snapshots;
+        return managers;
     }
 
-    private void trackClosingUpstream(UpstreamSnapshot snapshot) {
-        if (snapshot != null && snapshot.closing && !snapshot.closed) {
-            closingUpstreamSnapshots.addIfAbsent(snapshot);
+    private void trackClosingUpstream(RssUpstreamManager manager) {
+        if (manager != null && manager.closing && !manager.closed) {
+            closingUpstreams.addIfAbsent(manager);
         }
     }
 
@@ -1074,103 +1065,19 @@ final class RssRuntime implements AutoCloseable {
 
     static final class RuntimeGeneration {
         final RssClientConf conf;
-        final UpstreamSnapshot upstreamSnapshot;
+        final RssUpstreamManager upstreamManager;
         final DnsServer dnsServer;
         final RssClient.OutboundProfiles outboundProfiles;
         final SocksConfig standardConf;
 
-        RuntimeGeneration(RssClientConf conf, UpstreamSnapshot upstreamSnapshot, DnsServer dnsServer,
+        RuntimeGeneration(RssClientConf conf, RssUpstreamManager upstreamManager, DnsServer dnsServer,
                           RssClient.OutboundProfiles outboundProfiles, SocksConfig standardConf) {
             this.conf = conf;
-            this.upstreamSnapshot = upstreamSnapshot;
+            this.upstreamManager = upstreamManager;
             this.dnsServer = dnsServer;
             this.outboundProfiles = outboundProfiles;
             this.standardConf = standardConf;
         }
-    }
-
-    static final class UpstreamSnapshot {
-        final RssDnsInterceptor.Answers dnsAnswers = new RssDnsInterceptor.Answers();
-        final RandomList<UpstreamSupport> socksServers;
-        final RandomList<DnsResolveInterceptor> dnsInterceptors;
-        final Map<String, RandomList<UpstreamSupport>> userSocksServers;
-        final List<RssClientConf.SocksServer> configuredSocksServers;
-        final boolean hasRestrictedUpstreams;
-        final ConcurrentHashMap<String, RandomList<UpstreamSupport>> filteredSocksServers = new ConcurrentHashMap<>();
-        final AtomicInteger inFlightDnsQueries = new AtomicInteger();
-        volatile ScheduledFuture<?> healthTask;
-        volatile long closeCheckMillis;
-        volatile long closeDeadlineMillis;
-        volatile boolean closing;
-        volatile boolean closed;
-
-        UpstreamSnapshot(RandomList<UpstreamSupport> socksServers, RandomList<DnsResolveInterceptor> dnsInterceptors,
-                         Map<String, RandomList<UpstreamSupport>> userSocksServers,
-                         List<RssClientConf.SocksServer> configuredSocksServers) {
-            this.socksServers = socksServers;
-            this.dnsInterceptors = dnsInterceptors;
-            this.userSocksServers = copyUserSocksServers(userSocksServers);
-            this.configuredSocksServers = copyConfiguredSocksServers(configuredSocksServers);
-            this.hasRestrictedUpstreams = detectRestrictedUpstreams(socksServers);
-        }
-
-        private static boolean detectRestrictedUpstreams(RandomList<UpstreamSupport> servers) {
-            if (servers == null) {
-                return false;
-            }
-            for (UpstreamSupport support : servers.readOnlySnapshot()) {
-                if (support != null && (support.isStandardSocks5() || support.getUdpClient() != null)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        boolean tryRetainDnsQuery() {
-            if (closed) {
-                return false;
-            }
-            inFlightDnsQueries.incrementAndGet();
-            if (closed) {
-                inFlightDnsQueries.decrementAndGet();
-                return false;
-            }
-            return true;
-        }
-
-        void releaseDnsQuery() {
-            inFlightDnsQueries.updateAndGet(v -> v > 0 ? v - 1 : 0);
-        }
-
-        int inFlightDnsQueryCount() {
-            return inFlightDnsQueries.get();
-        }
-
-        private static Map<String, RandomList<UpstreamSupport>> copyUserSocksServers(Map<String, RandomList<UpstreamSupport>> userSocksServers) {
-            if (userSocksServers == null || userSocksServers.isEmpty()) {
-                return Collections.emptyMap();
-            }
-            return Collections.unmodifiableMap(new LinkedHashMap<String, RandomList<UpstreamSupport>>(userSocksServers));
-        }
-
-        private static List<RssClientConf.SocksServer> copyConfiguredSocksServers(List<RssClientConf.SocksServer> servers) {
-            if (servers == null || servers.isEmpty()) {
-                return Collections.emptyList();
-            }
-            return Collections.unmodifiableList(new ArrayList<RssClientConf.SocksServer>(servers));
-        }
-
-        private static List<RssClientConf.SocksServer> wrapConfiguredSocksEndpoints(List<AuthenticEndpoint> endpoints) {
-            if (endpoints == null || endpoints.isEmpty()) {
-                return Collections.emptyList();
-            }
-            List<RssClientConf.SocksServer> servers = new ArrayList<RssClientConf.SocksServer>(endpoints.size());
-            for (AuthenticEndpoint endpoint : endpoints) {
-                servers.add(new RssClientConf.SocksServer(null, RssClient.weightOf(endpoint), endpoint));
-            }
-            return servers;
-        }
-
     }
 
     static final class RrpServerPlan {

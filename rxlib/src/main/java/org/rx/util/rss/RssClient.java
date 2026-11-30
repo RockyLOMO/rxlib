@@ -280,174 +280,6 @@ public final class RssClient {
         }
     }
 
-    static final class ForwardingSocksRpcContract implements SocksRpcContract, org.rx.net.socks.SocksRpcCapabilitiesCache.ControlReadiness {
-        private static final long RPC_UNAVAILABLE_BACKOFF_NANOS = TimeUnit.SECONDS.toNanos(30);
-        final SocksRpcContract delegate;
-        final SocksRpcContract eventDelegate;
-        final org.rx.net.socks.SocksRpcCapabilitiesCache capabilitiesCache = new org.rx.net.socks.SocksRpcCapabilitiesCache();
-        volatile long rpcUnavailableUntilNanos;
-        WowEndpointPublisher wowPublisher;
-
-        ForwardingSocksRpcContract(SocksRpcContract delegate) {
-            this(delegate, null);
-        }
-
-        ForwardingSocksRpcContract(SocksRpcContract delegate, SocksRpcContract eventDelegate) {
-            this.delegate = delegate;
-            this.eventDelegate = eventDelegate;
-            if (eventDelegate != null) {
-                eventDelegate.<RemotingEventArgs<FakeEndpointRecovery>>attachEvent(
-                        SocksRpcContract.EVENT_FAKE_ENDPOINT_RECOVERY, (s, e) -> {
-                            FakeEndpointRecovery recovery = e.getValue();
-                            if (recovery == null) {
-                                return;
-                            }
-                            // server 主动询问说明其映射已丢失或尚未注册，失效本地 ACK，后续请求重新上报。
-                            SocksTcpUpstream.invalidateFakeEndpointRegistration(recovery.getFakeHost());
-                            recovery.setRealEndpoint(SocksTcpUpstream.cachedFakeEndpoint(recovery.getFakeHost()));
-                            e.setValue(recovery);
-                        }, false);
-            }
-        }
-
-        @Override
-        public boolean fakeEndpoint(String fakeHost, String realEndpoint, String token) {
-            return delegate.fakeEndpoint(fakeHost, realEndpoint, token);
-        }
-
-        @Override
-        public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
-            RouteAction action = matchRoute(null, host);
-            String ext;
-            if (action == RouteAction.BLOCK) {
-                ext = "defaultRoute";
-            } else if (action == RouteAction.DIRECT) {
-                ext = "defaultRoute";
-            } else {
-                ext = "defaultRoute";
-            }
-            RssClientConf conf = rssConf;
-            if (conf != null && conf.hasRouteFlag()) {
-                log.debug("route dns {}+{} {} <- {}", srcIp, host, action, ext);
-            }
-            if (action == RouteAction.BLOCK) {
-                return Collections.emptyList();
-            }
-            List<InetAddress> result = action == RouteAction.PROXY
-                    ? delegate.resolveHost(srcIp, host)
-                    : DnsClient.directClient().resolveAll(host);
-            // RSS Client 禁止把未命中的域名透传给本地系统 DNS；空结果由 DNS Server 转 NXDOMAIN。
-            return result == null ? Collections.<InetAddress>emptyList() : result;
-        }
-
-        @Override
-        public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
-            return delegate.queryDnsRecord(domain, type, tcp, token);
-        }
-
-        @Override
-        public void addWhiteList(InetAddress endpoint, String token) {
-            try {
-                delegate.addWhiteList(endpoint, token);
-                markRpcAvailable();
-            } catch (Throwable e) {
-                markRpcUnavailable();
-                throw e;
-            }
-        }
-
-        @Override
-        public boolean resetUdpRelay(int relayPort, String token) {
-            return delegate.resetUdpRelay(relayPort, token);
-        }
-
-        @Override
-        public boolean claimUdpRelay(int relayPort, InetSocketAddress clientAddr, String token) {
-            return delegate.claimUdpRelay(relayPort, clientAddr, token);
-        }
-
-        @Override
-        public SocksRpcCapabilities capabilities(String token) {
-            return capabilitiesCache.get(token, () -> {
-                try {
-                    SocksRpcCapabilities caps = delegate.capabilities(token);
-                    markRpcAvailable();
-                    return caps;
-                } catch (Throwable e) {
-                    markRpcUnavailable();
-                    throw e;
-                }
-            });
-        }
-
-        @Override
-        public boolean isRpcControlReady() {
-            if (Remoting.isHealthy(delegate) || (eventDelegate != null && Remoting.isHealthy(eventDelegate))) {
-                rpcUnavailableUntilNanos = 0L;
-                return true;
-            }
-            long until = rpcUnavailableUntilNanos;
-            return until == 0L || System.nanoTime() - until >= 0L;
-        }
-
-        private void markRpcAvailable() {
-            rpcUnavailableUntilNanos = 0L;
-        }
-
-        private void markRpcUnavailable() {
-            if (!Remoting.isHealthy(delegate) && (eventDelegate == null || !Remoting.isHealthy(eventDelegate))) {
-                rpcUnavailableUntilNanos = System.nanoTime() + RPC_UNAVAILABLE_BACKOFF_NANOS;
-            }
-        }
-
-        void invalidateCapabilities() {
-            capabilitiesCache.invalidateAll();
-            org.rx.net.socks.SocksRpcCapabilitiesCache.invalidateFacade(this);
-        }
-
-        @Override
-        public UdpRelayGroupOpenResult openUdpRelayGroup(UdpRelayGroupOpenRequest request, String token) {
-            try {
-                UdpRelayGroupOpenResult result = delegate.openUdpRelayGroup(request, token);
-                markRpcAvailable();
-                return result;
-            } catch (Throwable e) {
-                markRpcUnavailable();
-                throw e;
-            }
-        }
-
-        @Override
-        public UdpRelayGroupUpdateResult addUdpRelays(String groupId, int count, String token) {
-            return delegate.addUdpRelays(groupId, count, token);
-        }
-
-        @Override
-        public boolean removeUdpRelay(String groupId, int relayPort, String token) {
-            return delegate.removeUdpRelay(groupId, relayPort, token);
-        }
-
-        @Override
-        public boolean heartbeatUdpRelayGroup(String groupId, String token) {
-            return delegate.heartbeatUdpRelayGroup(groupId, token);
-        }
-
-        @Override
-        public boolean closeUdpRelayGroup(String groupId, String token) {
-            return delegate.closeUdpRelayGroup(groupId, token);
-        }
-
-
-
-        @Override
-        public void close() {
-            invalidateCapabilities();
-            tryClose(wowPublisher);
-            tryClose(delegate);
-            tryClose(eventDelegate);
-        }
-    }
-
     static boolean validateForRuntime(RssClientConf conf) {
         if (!normalizeAndValidateRssConfig(conf)) return false;
         boolean rssPeer = conf.socksServers.stream().anyMatch(s -> s != null && weightOf(s) > 0
@@ -859,168 +691,29 @@ public final class RssClient {
     }
 
     static int weightOf(AuthenticEndpoint endpoint) {
-        if (endpoint == null) {
-            return 0;
-        }
-        return Reflects.convertQuietly(endpoint.getParameters().get("w"), int.class, 0);
+        return RssUpstreamManager.weightOf(endpoint);
     }
 
     static int weightOf(RssClientConf.SocksServer socksServer) {
-        if (socksServer == null) {
-            return 0;
-        }
-        Integer weight = socksServer.getWeight();
-        return weight != null ? Math.max(0, weight) : 0;
+        return RssUpstreamManager.weightOf(socksServer);
     }
 
-    static RssRuntime.UpstreamSnapshot buildUpstreams(RssClientConf conf) {
-        RandomList<UpstreamSupport> socksServers = new RandomList<>();
-        RandomList<DnsResolveInterceptor> dnsInterceptors = new RandomList<>();
-        List<SocksRpcContract> createdFacades = new ArrayList<>();
-        Map<String, SocksRpcContract> facadeByRpcEndpoint = new LinkedHashMap<>();
-        Map<String, UpstreamSupport> supportByServerId = new LinkedHashMap<>();
-        try {
-            org.rx.net.EgressConfig defaultEgress = conf.egress == null
-                    ? org.rx.net.EgressConfig.none() : conf.egress.toClientEgressConfig();
-            for (RssClientConf.SocksServer spec : conf.socksServers) {
-                int weight = weightOf(spec);
-                if (weight == 0) {
-                    continue;
-                }
-                boolean standard = spec.type == RssClientConf.UpstreamType.SOCKS5 && spec.rssEndpoint == null;
-                AuthenticEndpoint outer = spec.rssEndpoint == null ? null : resolveCarrierEndpoint(spec.endpoint, conf);
-                AuthenticEndpoint peer = spec.rssEndpoint == null ? spec.endpoint : resolveCarrierEndpoint(spec.rssEndpoint, conf);
-                org.rx.net.EgressConfig routeEgress = standard ? org.rx.net.EgressConfig.none()
-                        : (spec.egress != null ? spec.egress.toClientEgressConfig(defaultEgress) : defaultEgress);
-                RssClientConf.Egress routeEgressSpec = standard ? null : spec.egress;
-                SocksRpcContract facade = null;
-                if (!standard) {
-                    InetSocketAddress rpc = spec.rpcEndpoint != null ? spec.rpcEndpoint
-                            : Sockets.newEndpoint(peer.requireEndpoint(), resolveRpcPort(conf, peer.requireEndpoint()));
-                    facade = getOrCreateRpcFacade(conf, rpc, outer, spec.id, facadeByRpcEndpoint, createdFacades);
-                }
-                AuthenticEndpoint dial = spec.tcpClient == null ? peer : rewriteEndpoint(peer, spec.tcpClient);
-                // A generation owns its facade, credentials, endpoint mapping and all pooled sessions.
-                Map<String, String> parameters = new LinkedHashMap<>(dial.getParameters());
-                parameters.put(UpstreamSupport.POOL_GENERATION, java.util.UUID.randomUUID().toString());
-                dial = new AuthenticEndpoint(dial.getEndpoint(), dial.getUsername(), dial.getPassword(), parameters);
-                UpstreamSupport support = outer != null || routeEgressSpec != null
-                        ? new BoundRoute(dial, facade, outer, routeEgressSpec) : new UpstreamSupport(dial, facade);
-                support.setRouteId(spec.id);
-                support.setStandardSocks5(standard);
-                support.setEgressConfig(routeEgress);
-                support.setConfiguredWeight(weight);
-                support.setUdpClient(spec.udpClient);
-                support.setAdaptiveUdpClient(spec.adaptiveUdpClient);
-                socksServers.add(support, weight);
-                supportByServerId.put(spec.id, support);
-                addDnsInterceptorWeight(dnsInterceptors, facade, weight);
-            }
-            return new RssRuntime.UpstreamSnapshot(socksServers, dnsInterceptors,
-                    buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers);
-        } catch (Throwable e) {
-            for (SocksRpcContract facade : createdFacades) {
-                tryClose(facade);
-            }
-            throw InvalidException.sneaky(e);
-        }
-    }
-
-    /** Pin the resolved transport peer for TCP, RPC and both UDP directions in this snapshot. */
-    private static AuthenticEndpoint resolveCarrierEndpoint(AuthenticEndpoint endpoint, RssClientConf conf) throws Exception {
-        InetSocketAddress addr = endpoint.requireEndpoint();
-        if (addr.isUnresolved()) {
-            addr = Sockets.resolveUdpEndpointAsync(addr, null).get(conf.connectTimeoutSeconds, TimeUnit.SECONDS);
-        }
-        InetAddress ip = InetAddress.getByAddress(addr.getAddress().getAddress());
-        return new AuthenticEndpoint(new InetSocketAddress(ip, addr.getPort()), endpoint.getUsername(),
-                endpoint.getPassword(), endpoint.getParameters());
+    static RssUpstreamManager buildUpstreams(RssClientConf conf) {
+        return RssUpstreamManager.build(conf);
     }
 
     static void addDnsInterceptorWeight(RandomList<DnsResolveInterceptor> dnsInterceptors,
-            SocksRpcContract facade, int weight) {
-        if (dnsInterceptors == null || facade == null || weight <= 0) {
-            return;
-        }
-        int nextWeight = weight;
-        if (dnsInterceptors.contains(facade)) {
-            nextWeight += dnsInterceptors.getWeight(facade);
-        }
-        dnsInterceptors.add(facade, nextWeight);
+                                        SocksRpcContract facade, int weight) {
+        RssUpstreamManager.addDnsInterceptorWeight(dnsInterceptors, facade, weight);
     }
 
     static int resolveRpcPort(RssClientConf conf, InetSocketAddress socksServerEp) {
-        return conf != null && conf.rpcPort > 0 ? conf.rpcPort : socksServerEp.getPort() + 1;
-    }
-
-    private static SocksRpcContract getOrCreateRpcFacade(RssClientConf conf, InetSocketAddress rpcEndpoint, AuthenticEndpoint outer, String routeId,
-            Map<String, SocksRpcContract> facadeByRpcEndpoint,
-            List<SocksRpcContract> createdFacades) {
-        String rpcKey = outer == null ? endpointKey(rpcEndpoint) : "socks5:" + routeId;
-        SocksRpcContract facade = facadeByRpcEndpoint.get(rpcKey);
-        if (facade != null) {
-            return facade;
-        }
-
-        RpcClientConfig<SocksRpcContract> rpcConf = RpcClientConfig.poolMode(
-                rpcEndpoint, conf.rpcMinSize, conf.rpcMaxSize);
-        rpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
-        rpcConf.setSensitiveMethods(Collections.singleton("openUdpRelayGroup"));
-        TcpClientConfig tcpConfig = rpcConf.getTcpConfig();
-        configureRpcCarrier(rpcConf, outer);
-        tcpConfig.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
-        SocksRpcContract delegate = Remoting.createFacade(SocksRpcContract.class, rpcConf);
-
-        RpcClientConfig<SocksRpcContract> eventRpcConf = RpcClientConfig.statefulMode(rpcEndpoint, SocksRpcContract.RPC_EVENT_VERSION);
-        eventRpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
-        configureRpcCarrier(eventRpcConf, outer);
-        eventRpcConf.getTcpConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
-        WowEndpointPublisher wowPublisher = outer == null ? WowEndpointPublisher.configure(conf, eventRpcConf) : null;
-        SocksRpcContract eventDelegate = Remoting.createFacade(SocksRpcContract.class, eventRpcConf);
-        facade = new ForwardingSocksRpcContract(delegate, eventDelegate);
-        ((ForwardingSocksRpcContract) facade).wowPublisher = wowPublisher;
-        facadeByRpcEndpoint.put(rpcKey, facade);
-        createdFacades.add(facade);
-        return facade;
-    }
-
-    private static void configureRpcCarrier(RpcClientConfig<?> config, AuthenticEndpoint outer) {
-        if (outer == null) return;
-        config.getTcpConfig().setSocksCarrierProxy(outer);
-        config.getTransportConfig().setEnableAdaptiveUdp(false);
-    }
-
-    private static String rpcHostKey(InetSocketAddress endpoint) {
-        return endpoint.getHostString().toLowerCase(Locale.ROOT);
-    }
-
-    private static String endpointKey(InetSocketAddress endpoint) {
-        return rpcHostKey(endpoint) + ":" + endpoint.getPort();
+        return RssUpstreamManager.resolveRpcPort(conf, socksServerEp);
     }
 
     static Map<String, RandomList<UpstreamSupport>> buildUserSocksServers(List<ShadowUser> shadowUsers,
-            Map<String, UpstreamSupport> supportByServerId) {
-        if (CollectionUtils.isEmpty(shadowUsers) || supportByServerId == null || supportByServerId.isEmpty()) {
-            return Collections.emptyMap();
-        }
-        LinkedHashMap<String, RandomList<UpstreamSupport>> userServers = new LinkedHashMap<>();
-        for (ShadowUser user : shadowUsers) {
-            if (user == null || CollectionUtils.isEmpty(user.getSocksServers())) {
-                continue;
-            }
-            RandomList<UpstreamSupport> servers = new RandomList<>();
-            for (String serverId : user.getSocksServers()) {
-                UpstreamSupport support = supportByServerId.get(serverId);
-                if (support != null) {
-                    servers.add(support, support.getConfiguredWeight());
-                }
-            }
-            if (!servers.isEmpty()) {
-                userServers.put(user.getUsername(), servers);
-            }
-        }
-        return userServers.isEmpty() ? Collections.<String, RandomList<UpstreamSupport>>emptyMap()
-                : Collections.unmodifiableMap(userServers);
+                                                                          Map<String, UpstreamSupport> supportByServerId) {
+        return RssUpstreamManager.buildUserSocksServers(shadowUsers, supportByServerId);
     }
 
 
@@ -1278,222 +971,75 @@ public final class RssClient {
         }
     }
 
-    static void closeUpstreamsLater(RssRuntime.UpstreamSnapshot snapshot) {
-        if (snapshot == null || snapshot.closed) {
-            return;
-        }
-        snapshot.closing = true;
-        long now = System.currentTimeMillis();
-        long delayMillis = Math.min(UPSTREAM_CLOSE_DELAY_MILLIS, UPSTREAM_CLOSE_MAX_WAIT_MILLIS);
-        long deadline = now + UPSTREAM_CLOSE_MAX_WAIT_MILLIS;
-        if (snapshot.closeDeadlineMillis <= 0L || snapshot.closeDeadlineMillis > deadline) {
-            snapshot.closeDeadlineMillis = deadline;
-        }
-        snapshot.closeCheckMillis = now + delayMillis;
-        cancelUpstreamHealthCheck(snapshot);
-        Tasks.setTimeout(() -> closeUpstreamsWhenIdle(snapshot), delayMillis);
-    }
-
-    static void closeUpstreamsWhenIdle(RssRuntime.UpstreamSnapshot snapshot) {
-        if (snapshot == null || snapshot.closed) {
-            return;
-        }
-        int active = activeConnectionCount(snapshot);
-        if (active > 0) {
-            long deadline = snapshot.closeDeadlineMillis;
-            if (deadline > 0L && System.currentTimeMillis() >= deadline) {
-                log.warn("rssConf old upstream force close activeConnections={} after maxWait={}ms",
-                        active, UPSTREAM_CLOSE_MAX_WAIT_MILLIS);
-                closeUpstreamsQuietly(snapshot);
-                return;
-            }
-            log.info("rssConf old upstream wait activeConnections={}", active);
-            snapshot.closeCheckMillis = System.currentTimeMillis() + UPSTREAM_CLOSE_CHECK_MILLIS;
-            Tasks.setTimeout(() -> closeUpstreamsWhenIdle(snapshot), UPSTREAM_CLOSE_CHECK_MILLIS);
-            return;
-        }
-        closeUpstreamsQuietly(snapshot);
-    }
-
-    static void closeUpstreamsQuietly(RssRuntime.UpstreamSnapshot snapshot) {
-        if (snapshot == null || snapshot.closed) {
-            return;
-        }
-        snapshot.closed = true;
-        snapshot.closing = true;
-        cancelUpstreamHealthCheck(snapshot);
-        Set<SocksRpcContract> facades = Collections.newSetFromMap(new IdentityHashMap<SocksRpcContract, Boolean>());
-        for (UpstreamSupport support : snapshot.socksServers.readOnlySnapshot()) {
-            closeUpstreamEndpoint(support);
-            if (support.getFacade() != null) {
-                facades.add(support.getFacade());
-            }
-        }
-        for (SocksRpcContract facade : facades) {
-            tryClose(facade);
+    static void closeUpstreamsLater(RssUpstreamManager manager) {
+        if (manager != null) {
+            manager.closeLater();
         }
     }
 
-    private static void closeUpstreamEndpoint(UpstreamSupport support) {
-        if (support == null) {
-            return;
+    static void closeUpstreamsWhenIdle(RssUpstreamManager manager) {
+        if (manager != null) {
+            manager.closeWhenIdle();
         }
-        support.markClosed();
-        org.rx.net.socks.Socks5UpstreamPoolManager.INSTANCE.closeEndpoint(support.getEndpoint());
     }
 
-    static void startUpstreamHealthCheck(RssRuntime.UpstreamSnapshot snapshot) {
-        startUpstreamHealthCheck(snapshot, rssConf);
+    static void closeUpstreamsQuietly(RssUpstreamManager manager) {
+        if (manager != null) {
+            manager.closeQuietly();
+        }
     }
 
-    static void startUpstreamHealthCheck(RssRuntime.UpstreamSnapshot snapshot, RssClientConf conf) {
-        if (snapshot == null) {
-            return;
-        }
-        long periodMillis = upstreamHealthCheckPeriodMillis(conf);
-        snapshot.healthTask = Tasks.schedulePeriod(() -> refreshUpstreamHealth(snapshot), periodMillis);
+    static void startUpstreamHealthCheck(RssUpstreamManager manager) {
+        startUpstreamHealthCheck(manager, rssConf);
     }
 
-    static void cancelUpstreamHealthCheck(RssRuntime.UpstreamSnapshot snapshot) {
-        if (snapshot == null || snapshot.healthTask == null) {
-            return;
+    static void startUpstreamHealthCheck(RssUpstreamManager manager, RssClientConf conf) {
+        if (manager != null) {
+            manager.startHealthCheck(conf);
         }
-        snapshot.healthTask.cancel(false);
-        snapshot.healthTask = null;
     }
 
-    static void refreshUpstreamHealth(RssRuntime.UpstreamSnapshot snapshot) {
-        if (snapshot == null || snapshot.closing) {
-            return;
+    static void cancelUpstreamHealthCheck(RssUpstreamManager manager) {
+        if (manager != null) {
+            manager.cancelHealthCheck();
         }
-        refreshUpstreamHealth(snapshot, snapshot.socksServers, true);
     }
 
-    static void refreshUpstreamHealth(RssRuntime.UpstreamSnapshot snapshot, RandomList<UpstreamSupport> servers, boolean updateDns) {
-        if (servers == null) {
-            return;
-        }
-        for (UpstreamSupport support : servers.readOnlySnapshot()) {
-            boolean healthy = pingUpstream(support);
-            updateUpstreamHealth(snapshot, servers, support, healthy, updateDns);
+    static void refreshUpstreamHealth(RssUpstreamManager manager) {
+        if (manager != null) {
+            manager.refreshHealth();
         }
     }
 
     static boolean pingUpstream(UpstreamSupport support) {
-        if (support == null || support.getFacade() == null) {
-            return true;
-        }
-        SocksRpcContract facade = support.getFacade();
-        if (facade instanceof ForwardingSocksRpcContract) {
-            facade = ((ForwardingSocksRpcContract) facade).delegate;
-        }
-        return Remoting.isHealthy(facade);
+        return RssUpstreamManager.pingUpstream(support);
     }
 
-    static void updateUpstreamHealth(RssRuntime.UpstreamSnapshot snapshot, RandomList<UpstreamSupport> servers,
-            UpstreamSupport support, boolean healthy, boolean updateDns) {
-        if (support == null || servers == null) {
-            return;
+    static void updateUpstreamHealth(RssUpstreamManager manager, RandomList<UpstreamSupport> servers,
+                                     UpstreamSupport support, boolean healthy, boolean updateDns) {
+        if (manager != null) {
+            manager.updateHealth(servers, support, healthy, updateDns);
         }
-        boolean previous = support.isHealthy();
-        int failureThreshold = upstreamHealthFailureThreshold();
-        boolean effectiveHealthy;
-        int failureCount;
-        if (healthy) {
-            support.setHealthFailureCount(0);
-            failureCount = 0;
-            effectiveHealthy = true;
-        } else {
-            failureCount = support.getHealthFailureCount() + 1;
-            support.setHealthFailureCount(failureCount);
-            effectiveHealthy = previous && failureCount < failureThreshold;
-        }
-
-        support.setHealthy(effectiveHealthy);
-        if (healthy) {
-            support.recordSuccess(UpstreamSupport.Capability.RPC);
-        }
-        int weight = effectiveHealthy ? Math.max(0, support.getConfiguredWeight()) : 0;
-        setWeightIfPresent(servers, support, weight);
-        if (updateDns && snapshot != null && support.getFacade() != null) {
-            setWeightIfPresent(snapshot.dnsInterceptors, support.getFacade(),
-                    healthyDnsInterceptorWeight(snapshot, support.getFacade()));
-        }
-        if (snapshot != null && snapshot.userSocksServers != null) {
-            for (RandomList<UpstreamSupport> userServers : snapshot.userSocksServers.values()) {
-                setWeightIfPresent(userServers, support, weight);
-            }
-        }
-        if (snapshot != null && !snapshot.filteredSocksServers.isEmpty()) {
-            for (RandomList<UpstreamSupport> filteredServers : snapshot.filteredSocksServers.values()) {
-                setWeightIfPresent(filteredServers, support, weight);
-            }
-        }
-        DiagnosticMetrics.record("rss.upstream.health", effectiveHealthy ? 1D : 0D, "endpoint=" + support.getEndpoint().getEndpoint());
-        DiagnosticMetrics.record("rss.upstream.health.failures", failureCount, "endpoint=" + support.getEndpoint().getEndpoint());
-        if (!healthy && effectiveHealthy) {
-            log.warn("rss upstream {} health check failed {}/{}", support.getEndpoint().getEndpoint(), failureCount, failureThreshold);
-        }
-        if (previous != effectiveHealthy) {
-            if (support.getFacade() instanceof ForwardingSocksRpcContract) {
-                ((ForwardingSocksRpcContract) support.getFacade()).invalidateCapabilities();
-            }
-            log.info("rss upstream {} health {}", support.getEndpoint().getEndpoint(), effectiveHealthy ? "UP" : "DOWN");
-        }
-    }
-
-    static int healthyDnsInterceptorWeight(RssRuntime.UpstreamSnapshot snapshot, SocksRpcContract facade) {
-        if (snapshot == null || facade == null || snapshot.socksServers == null) {
-            return 0;
-        }
-        int weight = 0;
-        for (UpstreamSupport support : snapshot.socksServers.readOnlySnapshot()) {
-            if (support != null && support.getFacade() == facade && support.isHealthy()) {
-                weight += Math.max(0, support.getConfiguredWeight());
-            }
-        }
-        return weight;
     }
 
     static int upstreamHealthFailureThreshold() {
-        RssClientConf conf = rssConf;
-        return conf == null ? DEFAULT_UPSTREAM_HEALTH_FAILURE_THRESHOLD
-                : Math.max(1, conf.upstreamHealthFailureThreshold);
+        return RssUpstreamManager.healthFailureThreshold();
     }
 
     static long upstreamHealthCheckPeriodMillis() {
-        return upstreamHealthCheckPeriodMillis(rssConf);
+        return RssUpstreamManager.healthCheckPeriodMillis(rssConf);
     }
 
     static long upstreamHealthCheckPeriodMillis(RssClientConf conf) {
-        int seconds = conf == null ? DEFAULT_UPSTREAM_HEALTH_CHECK_SECONDS
-                : Math.max(1, conf.upstreamHealthCheckSeconds);
-        return seconds * 1000L;
+        return RssUpstreamManager.healthCheckPeriodMillis(conf);
     }
 
     static <T> void setWeightIfPresent(RandomList<T> list, T element, int weight) {
-        if (list == null || element == null || !list.contains(element)) {
-            return;
-        }
-        try {
-            if (list.getWeight(element) != weight) {
-                list.setWeight(element, weight);
-            }
-        } catch (NoSuchElementException ignored) {
-        }
+        RssUpstreamManager.setWeightIfPresent(list, element, weight);
     }
 
-    static int activeConnectionCount(RssRuntime.UpstreamSnapshot snapshot) {
-        if (snapshot == null) {
-            return 0;
-        }
-        int count = snapshot.inFlightDnsQueryCount();
-        Set<UpstreamSupport> supports = Collections.newSetFromMap(new IdentityHashMap<UpstreamSupport, Boolean>());
-        supports.addAll(snapshot.socksServers.readOnlySnapshot());
-        for (UpstreamSupport support : supports) {
-            count += support.activeConnectionCount();
-        }
-        return count;
+    static int activeConnectionCount(RssUpstreamManager manager) {
+        return manager == null ? 0 : manager.activeConnectionCount();
     }
 
     static void closeInServerQuietly(RssRuntime.RssInServer server) {
@@ -1600,7 +1146,7 @@ public final class RssClient {
             }
             OutboundProfiles profiles = gen != null ? gen.outboundProfiles : outConfRef.get();
             SocksConfig standardConf = gen != null ? gen.standardConf : standardConfRef.get();
-            RssRuntime.UpstreamSnapshot routes = gen != null ? gen.upstreamSnapshot : null;
+            RssUpstreamManager routes = gen != null ? gen.upstreamManager : null;
             SocksConfig currentOutConf = profiles.tcp(e.getUser(), dstEp.getPort());
             UpstreamSupport next = selectCompatibleUpstream(routes, currentConf, e, currentOutConf, true, sourceSteeringEnabled.get());
             e.setUpstream(new SocksTcpUpstream(dstEp, outboundForRoute(currentOutConf, standardConf, next, true), next));
@@ -1644,7 +1190,7 @@ public final class RssClient {
             }
             OutboundProfiles profiles = gen != null ? gen.outboundProfiles : outConfRef.get();
             SocksConfig standardConf = gen != null ? gen.standardConf : standardConfRef.get();
-            RssRuntime.UpstreamSnapshot routes = gen != null ? gen.upstreamSnapshot : null;
+            RssUpstreamManager routes = gen != null ? gen.upstreamManager : null;
             SocksConfig profile = profiles.udp(e.getUser(), dstEp.getPort());
             UpstreamSupport next = selectCompatibleUpstream(routes, currentConf, e, profile, false, sourceSteeringEnabled.get());
             e.setUpstream(createUdpRouteUpstream(dstEp, outboundForRoute(profile, standardConf, next, false), next));
@@ -1660,97 +1206,31 @@ public final class RssClient {
         return matchRoute(matcher, host, dstPort, srcEp);
     }
 
-    static UpstreamSupport selectCompatibleUpstream(RssRuntime.UpstreamSnapshot routes, RssClientConf conf,
-            SocksContext e, SocksConfig profile, boolean tcp, boolean allowSourceSteering) {
-        InetAddress srcHost = sourceAddress(e.getSource());
-        InetSocketAddress dstEp = e.getFirstDestination();
+    static UpstreamSupport selectCompatibleUpstream(RssUpstreamManager routes, RssClientConf conf,
+                                                    SocksContext e, SocksConfig profile, boolean tcp, boolean allowSourceSteering) {
         if (routes == null) {
-            throw new InvalidException("No socks upstream snapshot available for {}", dstEp);
+            throw new InvalidException("No socks upstream snapshot available for {}", e.getFirstDestination());
         }
-        RandomList<UpstreamSupport> servers = resolveUserSocksServers(routes.socksServers, routes.userSocksServers, e.getUser());
-        String userKey = e.getUser() == null || e.getUser().isAnonymous() ? "" : e.getUser().getUsername();
-        RandomList<UpstreamSupport> compatible = compatibleUpstreams(routes, servers, userKey, profile, tcp);
-        if (compatible.isEmpty()) {
-            String username = e.getUser() == null ? "anonymous" : e.getUser().getUsername();
-            throw new InvalidException("No compatible socks upstream user={} src={} dst={} tcp={}", username, srcHost, dstEp, tcp);
-        }
-        UpstreamSupport.Capability capability = tcp ? UpstreamSupport.Capability.TCP : UpstreamSupport.Capability.UDP;
-        boolean preferAdaptiveUdp = tcp && profile.isAdaptiveTcp();
-        UpstreamSupport next;
-        try {
-            next = nextUpstream(compatible, srcHost, dstEp, allowSourceSteering, sourceSteeringTtl(e.getUser(), conf),
-                    capability, preferAdaptiveUdp);
-        } catch (InvalidException ex) {
-            String username = e.getUser() == null ? "anonymous" : e.getUser().getUsername();
-            throw new InvalidException("No socks upstream user={} src={} dst={}", username, srcHost, dstEp, ex);
-        }
-        if (conf != null && conf.hasDebugFlag()) {
-            log.debug("route upSvr src {} dst {} -> {}", srcHost, dstEp, next.getEndpoint().getEndpoint());
-        }
-        return next;
+        return routes.selectCompatibleUpstream(conf, e, profile, tcp, allowSourceSteering);
     }
 
     static boolean isCompatibleUpstream(SocksConfig profile, UpstreamSupport support, boolean tcp) {
-        if (profile == null || support == null) {
-            return false;
-        }
-        if (!support.isStandardSocks5()) {
-            if (support.getUdpClient() != null
-                    && ((!profile.isAdaptiveTcp() && tcp) || (!profile.isDailyUdp() && !tcp) || profile.isUdpHop())) {
-                return false;
-            }
-            return true;
-        }
-        return !profile.isAdaptiveTcp()
-                && !profile.isDailyUdp()
-                && !profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
+        return RssUpstreamManager.isCompatibleUpstream(profile, support, tcp);
     }
 
     static int compatibleCapabilityKey(SocksConfig profile, boolean tcp) {
-        boolean requiresRss = profile.isAdaptiveTcp()
-                || profile.isDailyUdp()
-                || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
-        boolean allowsFixedUdp = (tcp ? profile.isAdaptiveTcp() : profile.isDailyUdp()) && !profile.isUdpHop();
-        return (tcp ? 1 : 0) | (requiresRss ? 2 : 0) | (allowsFixedUdp ? 4 : 0);
+        return RssUpstreamManager.compatibleCapabilityKey(profile, tcp);
     }
 
-    static RandomList<UpstreamSupport> compatibleUpstreams(RssRuntime.UpstreamSnapshot snapshot,
-            RandomList<UpstreamSupport> servers, String userKey, SocksConfig profile, boolean tcp) {
-        if (servers == null || servers.isEmpty() || snapshot == null || !snapshot.hasRestrictedUpstreams) {
-            return servers;
-        }
-        String cacheKey = (userKey == null ? "" : userKey) + "#" + compatibleCapabilityKey(profile, tcp);
-        return snapshot.filteredSocksServers.computeIfAbsent(cacheKey, k -> {
-            List<UpstreamSupport> all = servers.readOnlySnapshot();
-            boolean allMatch = true;
-            for (UpstreamSupport support : all) {
-                if (!isCompatibleUpstream(profile, support, tcp)) {
-                    allMatch = false;
-                    break;
-                }
-            }
-            if (allMatch) {
-                return servers;
-            }
-            RandomList<UpstreamSupport> filtered = new RandomList<>();
-            for (UpstreamSupport support : all) {
-                if (isCompatibleUpstream(profile, support, tcp)) {
-                    int weight = support.isHealthy() ? Math.max(0, support.getConfiguredWeight()) : 0;
-                    filtered.add(support, weight);
-                }
-            }
-            return filtered;
-        });
+    static RandomList<UpstreamSupport> compatibleUpstreams(RssUpstreamManager manager,
+                                                           RandomList<UpstreamSupport> servers, String userKey, SocksConfig profile, boolean tcp) {
+        return manager == null ? servers : manager.compatibleUpstreams(servers, userKey, profile, tcp);
     }
 
     static RandomList<UpstreamSupport> resolveUserSocksServers(RandomList<UpstreamSupport> defaultServers,
-            Map<String, RandomList<UpstreamSupport>> userServers,
-            TrafficUser user) {
-        if (userServers == null || userServers.isEmpty() || user == null || user.isAnonymous()) {
-            return defaultServers;
-        }
-        RandomList<UpstreamSupport> servers = userServers.get(user.getUsername());
-        return servers == null ? defaultServers : servers;
+                                                               Map<String, RandomList<UpstreamSupport>> userServers,
+                                                               TrafficUser user) {
+        return RssUpstreamManager.resolveUserSocksServers(defaultServers, userServers, user);
     }
 
     static UpstreamSupport nextUpstream(RandomList<UpstreamSupport> socksServers, InetAddress srcHost) {
@@ -1762,102 +1242,21 @@ public final class RssClient {
     }
 
     static UpstreamSupport nextUpstream(RandomList<UpstreamSupport> socksServers, InetAddress srcHost,
-            InetSocketAddress dstEp, boolean allowSourceSteering) {
+                                        InetSocketAddress dstEp, boolean allowSourceSteering) {
         return nextUpstream(socksServers, srcHost, dstEp, allowSourceSteering, 0);
     }
 
     static UpstreamSupport nextUpstream(RandomList<UpstreamSupport> socksServers, InetAddress srcHost,
-            InetSocketAddress dstEp, boolean allowSourceSteering, int steeringTtl) {
+                                        InetSocketAddress dstEp, boolean allowSourceSteering, int steeringTtl) {
         return nextUpstream(socksServers, srcHost, dstEp, allowSourceSteering, steeringTtl,
                 UpstreamSupport.Capability.TCP, false);
     }
 
     static UpstreamSupport nextUpstream(RandomList<UpstreamSupport> socksServers, InetAddress srcHost,
-            InetSocketAddress dstEp, boolean allowSourceSteering, int steeringTtl,
-            UpstreamSupport.Capability capability, boolean preferAdaptiveUdp) {
-        try {
-            UpstreamSupport next = allowSourceSteering && srcHost != null && useSourceSteering(steeringTtl, dstEp)
-                    ? socksServers.next(srcHost, steeringTtl, true)
-                    : socksServers.next();
-            if (isPreferredUpstream(next, capability, preferAdaptiveUdp)) {
-                return next;
-            }
-            UpstreamSupport healthy = nextHealthyUpstreamForCapability(socksServers, capability, preferAdaptiveUdp);
-            if (healthy != null) {
-                return healthy;
-            }
-            if (preferAdaptiveUdp) {
-                // Adaptive UDP degradation falls back to healthy TCP without taking TCP offline.
-                UpstreamSupport tcpFallback = nextHealthyUpstreamForCapability(socksServers, capability, false);
-                if (tcpFallback != null) {
-                    return tcpFallback;
-                }
-            }
-            throw new NoSuchElementException();
-        } catch (NoSuchElementException e) {
-            UpstreamSupport next = tryNextFailOpen(socksServers, srcHost);
-            if (next != null) {
-                return next;
-            }
-            throw new InvalidException("No available socks upstream for {}", srcHost);
-        } catch (IllegalArgumentException e) {
-            UpstreamSupport next = tryNextFailOpen(socksServers, srcHost);
-            if (next != null) {
-                return next;
-            }
-            throw new InvalidException("No weighted socks upstream for {}", srcHost);
-        }
-    }
-
-    private static boolean isPreferredUpstream(UpstreamSupport support, UpstreamSupport.Capability capability,
-            boolean preferAdaptiveUdp) {
-        if (support == null || !support.isCapabilityHealthy(capability)) {
-            return false;
-        }
-        return !preferAdaptiveUdp || support.isCapabilityHealthy(UpstreamSupport.Capability.ADAPTIVE_UDP);
-    }
-
-    static UpstreamSupport nextHealthyUpstreamForCapability(RandomList<UpstreamSupport> socksServers,
-            UpstreamSupport.Capability capability, boolean preferAdaptiveUdp) {
-        if (socksServers == null || socksServers.isEmpty()) {
-            return null;
-        }
-        List<UpstreamSupport> snapshot = socksServers.readOnlySnapshot();
-        int totalWeight = 0;
-        for (UpstreamSupport candidate : snapshot) {
-            if (isPreferredUpstream(candidate, capability, preferAdaptiveUdp)) {
-                int w = runtimeWeight(socksServers, candidate);
-                if (w > 0) {
-                    totalWeight += w;
-                }
-            }
-        }
-        if (totalWeight <= 0) {
-            return null;
-        }
-        int pick = ThreadLocalRandom.current().nextInt(totalWeight);
-        for (UpstreamSupport candidate : snapshot) {
-            if (!isPreferredUpstream(candidate, capability, preferAdaptiveUdp)) {
-                continue;
-            }
-            int w = runtimeWeight(socksServers, candidate);
-            if (w <= 0) {
-                continue;
-            }
-            pick -= w;
-            if (pick < 0) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    private static int runtimeWeight(RandomList<UpstreamSupport> servers, UpstreamSupport candidate) {
-        try {
-            return Math.max(0, servers.getWeight(candidate));
-        } catch (NoSuchElementException ignored) {
-            return 0;
-        }
+                                        InetSocketAddress dstEp, boolean allowSourceSteering, int steeringTtl,
+                                        UpstreamSupport.Capability capability, boolean preferAdaptiveUdp) {
+        return RssUpstreamManager.nextUpstream(socksServers, srcHost, dstEp, allowSourceSteering, steeringTtl,
+                capability, preferAdaptiveUdp);
     }
 
     static int sourceSteeringTtl(TrafficUser user) {
@@ -1887,114 +1286,16 @@ public final class RssClient {
         return source == null ? null : source.getAddress();
     }
 
-    static UpstreamSupport tryNextFailOpen(RandomList<UpstreamSupport> socksServers, InetAddress srcHost) {
-        if (!upstreamFailOpenWhenAllDown()) {
-            return null;
-        }
-        UpstreamSupport next = nextConfiguredUpstream(socksServers);
-        if (next == null) {
-            return null;
-        }
-        DiagnosticMetrics.record("rss.upstream.fail_open.count", 1D, "endpoint=" + next.getEndpoint().getEndpoint());
-        log.warn("rss upstream fail-open src {} -> {} healthFailures={}",
-                srcHost, next.getEndpoint().getEndpoint(), next.getHealthFailureCount());
-        return next;
-    }
-
-    static boolean upstreamFailOpenWhenAllDown() {
-        RssClientConf conf = rssConf;
-        return conf == null || conf.upstreamFailOpenWhenAllDown;
-    }
-
-    static UpstreamSupport nextConfiguredUpstream(RandomList<UpstreamSupport> socksServers) {
-        if (socksServers == null) {
-            return null;
-        }
-        List<UpstreamSupport> snapshot = socksServers.readOnlySnapshot();
-        int totalWeight = 0;
-        for (UpstreamSupport support : snapshot) {
-            if (support != null && support.getConfiguredWeight() > 0) {
-                totalWeight += support.getConfiguredWeight();
-            }
-        }
-        if (totalWeight <= 0) {
-            return null;
-        }
-        int value = ThreadLocalRandom.current().nextInt(totalWeight);
-        for (UpstreamSupport support : snapshot) {
-            if (support == null || support.getConfiguredWeight() <= 0) {
-                continue;
-            }
-            value -= support.getConfiguredWeight();
-            if (value < 0) {
-                return support;
-            }
-        }
-        return null;
-    }
-
     static boolean useSourceSteering(int steeringTtl, InetSocketAddress dstEp) {
-        return steeringTtl > 0 && (dstEp == null || !isCommonStatelessPort(dstEp.getPort()));
+        return RssUpstreamManager.useSourceSteering(steeringTtl, dstEp);
     }
 
     static boolean isCommonStatelessPort(int port) {
-        switch (port) {
-            case 53: // DNS
-            case 80: // HTTP
-            case 123: // NTP
-            case 443: // HTTPS / HTTP3 / QUIC
-            case 853: // DNS over TLS
-            case 3478: // STUN / TURN
-            case 5349: // STUNS / TURNS
-            case 8000:
-            case 8008:
-            case 8080:
-            case 8081:
-            case 8088:
-            case 8443:
-            case 8888:
-            case 19302: // Google STUN
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    static UpstreamSupport nextHealthyUpstream(RandomList<UpstreamSupport> socksServers) {
-        int size = socksServers.size();
-        for (int i = 0; i < size; i++) {
-            UpstreamSupport next = socksServers.next();
-            if (next.isHealthy()) {
-                return next;
-            }
-        }
-        throw new NoSuchElementException();
+        return RssUpstreamManager.isCommonStatelessPort(port);
     }
 
     static UpstreamSupport nextHealthyRpcUpstream(RandomList<UpstreamSupport> socksServers) {
-        if (socksServers == null || socksServers.isEmpty()) {
-            return null;
-        }
-        int size = socksServers.size();
-        for (int i = 0; i < size; i++) {
-            UpstreamSupport next = socksServers.next();
-            if (next.getFacade() != null && next.isCapabilityHealthy(UpstreamSupport.Capability.RPC)) {
-                return next;
-            }
-        }
-        UpstreamSupport fallback = null;
-        for (UpstreamSupport candidate : socksServers.readOnlySnapshot()) {
-            if (candidate == null || candidate.getFacade() == null) {
-                continue;
-            }
-            if (candidate.isCapabilityHealthy(UpstreamSupport.Capability.RPC)) {
-                return candidate;
-            }
-            if (fallback == null && candidate.isHealthy()) {
-                fallback = candidate;
-            }
-        }
-        return fallback;
+        return RssUpstreamManager.nextHealthyRpcUpstream(socksServers);
     }
 
     static Upstream createUdpRouteUpstream(InetSocketAddress dstEp, SocksConfig config, UpstreamSupport next) {
@@ -2019,62 +1320,7 @@ public final class RssClient {
     }
 
     static SocksConfig outboundForRoute(SocksConfig profile, SocksConfig standard, UpstreamSupport next, boolean tcp) {
-        if (!next.isStandardSocks5()) {
-            if (next.getUdpClient() != null && (!profile.isAdaptiveTcp() && tcp || !profile.isDailyUdp() && !tcp || profile.isUdpHop())) {
-                throw new InvalidException("Fixed UDP mapping requires an enhanced no-hop profile");
-            }
-            return next instanceof BoundRoute ? ((BoundRoute) next).bind(profile, tcp) : profile;
-        }
-        if (profile.isAdaptiveTcp() || profile.isDailyUdp() || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES)) {
-            throw new InvalidException("Standard SOCKS5 cannot carry protected or enhanced RSS traffic");
-        }
-        return standard;
-    }
-
-    private static final class BoundRoute extends UpstreamSupport {
-        private final AuthenticEndpoint proxy;
-        private final RssClientConf.Egress egressSpec;
-        private final Map<SocksConfig, SocksConfig> configs = new java.util.IdentityHashMap<>();
-
-        BoundRoute(AuthenticEndpoint peer, SocksRpcContract facade, AuthenticEndpoint proxy, RssClientConf.Egress egressSpec) {
-            super(peer, facade);
-            this.proxy = proxy;
-            this.egressSpec = egressSpec;
-        }
-
-        SocksConfig bind(SocksConfig base, boolean tcp) {
-            org.rx.net.EgressConfig mergedEgress = tcp && egressSpec != null
-                    ? egressSpec.toClientEgressConfig(base.effectiveClientEgressConfig())
-                    : null;
-            if (proxy == null && (mergedEgress == null || mergedEgress.equals(base.effectiveClientEgressConfig()))) {
-                return base;
-            }
-            synchronized (this) {
-                SocksConfig config = configs.get(base);
-                if (config == null) {
-                    config = Sys.deepClone(base);
-                    if (mergedEgress != null) {
-                        config.setEgressConfig(mergedEgress);
-                    }
-                    if (proxy != null) {
-                        config.setSocksCarrierProxy(proxy);
-                        config.setUdpLeasePoolEnabled(false);
-                        config.setUdpRelayControlMode(org.rx.net.socks.UdpRelayControlMode.RSS_RPC);
-                        config.setUdpRelayControlFallbackToSocks5(false);
-                        int overhead = org.rx.net.socks.UdpManager.socks5HeaderTemplate(getEndpoint().requireEndpoint()).length();
-                        int mtu = config.resolveDailyUdpMtu();
-                        config.setSocksCarrierOuterMtu(mtu);
-                        if (mtu != 0 && mtu - overhead < 256) {
-                            throw new IllegalArgumentException("Path MTU too small for SOCKS5 UDP");
-                        }
-                        // Even an unset application limit is bounded by the largest outer UDP payload.
-                        config.setDailyUdpMtu((mtu > 0 ? mtu : 65507) - overhead);
-                    }
-                    configs.put(base, config);
-                }
-                return config;
-            }
-        }
+        return RssUpstreamManager.outboundForRoute(profile, standard, next, tcp);
     }
 
     static final class OutboundProfiles {
@@ -2223,15 +1469,7 @@ public final class RssClient {
     }
 
     static AuthenticEndpoint rewriteEndpoint(AuthenticEndpoint source, AuthenticEndpoint endpointOverride) {
-        if (source == null || endpointOverride == null) {
-            return endpointOverride;
-        }
-        String username = Strings.isEmpty(endpointOverride.getUsername()) ? source.getUsername() : endpointOverride.getUsername();
-        String password = Strings.isEmpty(endpointOverride.getPassword()) ? source.getPassword() : endpointOverride.getPassword();
-        Map<String, String> parameters = new LinkedHashMap<String, String>();
-        parameters.putAll(source.getParameters());
-        parameters.putAll(endpointOverride.getParameters());
-        return new AuthenticEndpoint(endpointOverride.getEndpoint(), username, password, parameters);
+        return RssUpstreamManager.rewriteEndpoint(source, endpointOverride);
     }
 
     static void applyUdpLeasePool(RssClientConf conf, SocksConfig config) {
@@ -2253,12 +1491,7 @@ public final class RssClient {
     }
 
     static int resolveRpcRequestTimeoutMillis(RssClientConf conf) {
-        int configured = conf.rpcRequestTimeoutMillis;
-        if (configured > 0) {
-            return configured;
-        }
-        int connectTimeoutMillis = Math.max(1000, conf.connectTimeoutSeconds * 1000);
-        return Math.min(connectTimeoutMillis, 3000);
+        return RssUpstreamManager.resolveRpcRequestTimeoutMillis(conf);
     }
 
     static NameserverConfig resolveNameserverConfig(RssClientConf conf) {
@@ -2333,23 +1566,8 @@ public final class RssClient {
 
     static String observedWowPublicIp() {
         RssRuntime rt = runtime;
-        RssRuntime.UpstreamSnapshot snapshot = rt == null ? null : rt.upstreamSnapshot;
-        if (snapshot == null) return null;
-        {
-            RandomList<UpstreamSupport> group = snapshot.socksServers;
-            if (group == null) return null;
-            for (UpstreamSupport support : group) {
-                SocksRpcContract rpc = support.getFacade();
-                if (rpc instanceof ForwardingSocksRpcContract) {
-                    WowEndpointPublisher publisher = ((ForwardingSocksRpcContract) rpc).wowPublisher;
-                    if (publisher != null) {
-                        String ip = publisher.observedPublicIp();
-                        if (ip != null) return ip;
-                    }
-                }
-            }
-        }
-        return null;
+        RssUpstreamManager manager = rt == null ? null : rt.upstreamManager;
+        return manager == null ? null : manager.observedWowPublicIp();
     }
 
     static void enableShadowIngressReusePort(ShadowsocksConfig config) {

@@ -35,7 +35,7 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
 
     @Override protected byte[] answer(DefaultDnsQuery query, boolean tcp) throws Exception {
         RssRuntime.RuntimeGeneration gen = runtime == null ? null : runtime.currentGeneration();
-        if (gen == null || gen.conf == null || gen.upstreamSnapshot == null) {
+        if (gen == null || gen.conf == null || gen.upstreamManager == null) {
             return error(query, DnsResponseCode.SERVFAIL);
         }
         DefaultDnsQuestion question = query.recordAt(DnsSection.QUESTION);
@@ -59,8 +59,8 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
         if (action == RouteAction.BLOCK) return error(query, DnsResponseCode.REFUSED);
         if (question.dnsClass() != DnsRecord.CLASS_IN) return error(query, DnsResponseCode.NOTIMP);
 
-        RssRuntime.UpstreamSnapshot snapshot = gen.upstreamSnapshot;
-        if (!snapshot.tryRetainDnsQuery()) {
+        RssUpstreamManager manager = gen.upstreamManager;
+        if (!manager.tryRetainDnsQuery()) {
             return error(query, DnsResponseCode.SERVFAIL);
         }
         try {
@@ -74,9 +74,7 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
             SocksRpcContract rpc = null;
             UpstreamSupport peer = null;
             if (action != RouteAction.DIRECT) {
-                RandomList<UpstreamSupport> servers = RssClient.resolveUserSocksServers(
-                        snapshot.socksServers, snapshot.userSocksServers, effectiveUser);
-                peer = RssClient.nextHealthyRpcUpstream(servers);
+                peer = manager.selectHealthyRpc(effectiveUser);
                 rpc = peer == null ? null : peer.getFacade();
                 if (rpc == null) return error(query, DnsResponseCode.SERVFAIL);
             }
@@ -105,15 +103,15 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
             // Scope by immutable route action, peer, and client identity. The ACL above is checked on every query.
             String key = action.ordinal() + "/" + user.length() + ":" + user + "/" + (source == null ? "" : source.getAddress())
                     + "/" + (peer == null || peer.getRouteId() == null ? "" : peer.getRouteId()) + "/" + domain;
-            Answers cache = snapshot.dnsAnswers;
+            Answers cache = manager.dnsAnswers;
             List<InetAddress> result = cache.entries.get(key);
             if (result == null) {
                 if (rpc == null) {
                     if (dns == null) return error(query, DnsResponseCode.SERVFAIL);
                     result = dns.resolveDirectAddresses(domain);
                 } else {
-                    SocksRpcContract delegate = rpc instanceof RssClient.ForwardingSocksRpcContract
-                            ? ((RssClient.ForwardingSocksRpcContract) rpc).delegate : rpc;
+                    SocksRpcContract delegate = rpc instanceof RssUpstreamManager.ForwardingSocksRpcContract
+                            ? ((RssUpstreamManager.ForwardingSocksRpcContract) rpc).delegate : rpc;
                     try {
                         result = delegate.resolveHost(source == null ? null : source.getAddress(), domain);
                     } catch (Exception e) {
@@ -132,7 +130,7 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
             if (result.isEmpty()) return error(query, DnsResponseCode.NXDOMAIN);
             return encode(DnsMessageUtil.newAddressResponse(query, true, question, ttl, result));
         } finally {
-            snapshot.releaseDnsQuery();
+            manager.releaseDnsQuery();
         }
     }
 }

@@ -894,7 +894,7 @@ public class RssTest extends AbstractTester {
                     RpcClientConfig.statefulMode(rpcEndpoint, SocksRpcContract.RPC_EVENT_VERSION);
             eventClientConf.getTransportConfig().setEnableAdaptiveUdp(false);
             SocksRpcContract eventDelegate = Remoting.createFacade(SocksRpcContract.class, eventClientConf);
-            facade = new RssClient.ForwardingSocksRpcContract(delegate, eventDelegate);
+            facade = new RssUpstreamManager.ForwardingSocksRpcContract(delegate, eventDelegate);
             assertTrue(Remoting.ping(eventDelegate, 1000));
             Thread.sleep(200L);
 
@@ -1038,7 +1038,7 @@ public class RssTest extends AbstractTester {
         support.setConfiguredWeight(1);
         RandomList<UpstreamSupport> servers = new RandomList<>();
         servers.add(support, 1);
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null, null);
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null, null);
 
         support.retainConnection();
         RssClient.closeUpstreamsWhenIdle(snapshot);
@@ -1078,7 +1078,7 @@ public class RssTest extends AbstractTester {
         support.setConfiguredWeight(1);
         RandomList<UpstreamSupport> servers = new RandomList<>();
         servers.add(support, 1);
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null, null);
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null, null);
 
         support.retainConnection();
         snapshot.closeDeadlineMillis = System.currentTimeMillis() - 1L;
@@ -1115,8 +1115,8 @@ public class RssTest extends AbstractTester {
 
         try {
             RssClient.rssConf = conf;
-            RssClient.ForwardingSocksRpcContract contract =
-                    new RssClient.ForwardingSocksRpcContract(delegate);
+            RssUpstreamManager.ForwardingSocksRpcContract contract =
+                    new RssUpstreamManager.ForwardingSocksRpcContract(delegate);
 
             List<InetAddress> result = contract.resolveHost(
                     InetAddress.getByAddress(new byte[]{10, 0, 0, 1}), "www.google.com");
@@ -1141,7 +1141,7 @@ public class RssTest extends AbstractTester {
         support.retainConnection();
         RandomList<UpstreamSupport> servers = new RandomList<>();
         servers.add(support, 0);
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null, null);
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null, null);
         RssClientHttpHandler.Query query = new RssClientHttpHandler.Query();
         query.fromMillis = 0L;
         query.toMillis = System.currentTimeMillis();
@@ -1172,7 +1172,7 @@ public class RssTest extends AbstractTester {
         currentSupport.setConfiguredWeight(1);
         RandomList<UpstreamSupport> currentServers = new RandomList<>();
         currentServers.add(currentSupport, 1);
-        RssRuntime.UpstreamSnapshot currentSnapshot = new RssRuntime.UpstreamSnapshot(currentServers,
+        RssUpstreamManager currentSnapshot = new RssUpstreamManager(currentServers,
                 new RandomList<DnsResolveInterceptor>(), null,
                 Collections.singletonList(new RssClientConf.SocksServer(null, RssClient.weightOf(currentEndpoint), currentEndpoint)));
 
@@ -1183,7 +1183,7 @@ public class RssTest extends AbstractTester {
         oldSupport.retainConnection();
         RandomList<UpstreamSupport> oldServers = new RandomList<>();
         oldServers.add(oldSupport, 2);
-        RssRuntime.UpstreamSnapshot oldSnapshot = new RssRuntime.UpstreamSnapshot(oldServers,
+        RssUpstreamManager oldSnapshot = new RssUpstreamManager(oldServers,
                 new RandomList<DnsResolveInterceptor>(), null,
                 Collections.singletonList(new RssClientConf.SocksServer(null, RssClient.weightOf(oldEndpoint), oldEndpoint)));
         oldSnapshot.closing = true;
@@ -1221,7 +1221,7 @@ public class RssTest extends AbstractTester {
 
         AuthenticEndpoint disabledEndpoint = new AuthenticEndpoint(new InetSocketAddress("127.0.0.1", 1082), "off", "secret");
         disabledEndpoint.getParameters().put("w", "0");
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null,
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null,
                 Arrays.asList(new RssClientConf.SocksServer(null, 3, enabledEndpoint), new RssClientConf.SocksServer(null, 0, disabledEndpoint)));
         RssClientHttpHandler.Query query = new RssClientHttpHandler.Query();
         query.fromMillis = 0L;
@@ -1259,7 +1259,7 @@ public class RssTest extends AbstractTester {
         RssClientConf.SocksServer standard = new RssClientConf.SocksServer("standard", 2, other.endpoint);
         standard.type = RssClientConf.UpstreamType.SOCKS5;
         conf.socksServers = Arrays.asList(main, other, standard);
-        RssRuntime.UpstreamSnapshot snapshot = RssClient.buildUpstreams(conf);
+        RssUpstreamManager snapshot = RssClient.buildUpstreams(conf);
         try {
             assertTrue(snapshot.socksServers.get(0).getFacade() != snapshot.socksServers.get(1).getFacade());
             assertNull(snapshot.socksServers.get(2).getFacade());
@@ -2125,7 +2125,7 @@ public class RssTest extends AbstractTester {
             userOnly.add(support, 1);
             Map<String, RandomList<UpstreamSupport>> userServers = new LinkedHashMap<>();
             userServers.put("ss-rocky", userOnly);
-            RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(defaults,
+            RssUpstreamManager snapshot = new RssUpstreamManager(defaults,
                     new RandomList<DnsResolveInterceptor>(), userServers, null);
 
             RssClient.updateUpstreamHealth(snapshot, defaults, support, false, true);
@@ -2148,7 +2148,7 @@ public class RssTest extends AbstractTester {
             support.setConfiguredWeight(1);
             RandomList<UpstreamSupport> defaults = new RandomList<>();
             defaults.add(support, 1);
-            RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(defaults,
+            RssUpstreamManager snapshot = new RssUpstreamManager(defaults,
                     new RandomList<DnsResolveInterceptor>(), null, null);
 
             RssClient.updateUpstreamHealth(snapshot, defaults, support, false, true);
@@ -2218,7 +2218,7 @@ public class RssTest extends AbstractTester {
             support.setHealthFailureCount(3);
             RandomList<UpstreamSupport> servers = new RandomList<>();
             servers.add(support, 0);
-            RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers,
+            RssUpstreamManager snapshot = new RssUpstreamManager(servers,
                     new RandomList<DnsResolveInterceptor>(), null, null);
 
             assertTrue(RssClient.pingUpstream(support));
@@ -2615,7 +2615,7 @@ public class RssTest extends AbstractTester {
         ok.socksServers = Arrays.asList(s1, s2);
         assertTrue(RssClient.normalizeAndValidateRssConfig(ok));
 
-        RssRuntime.UpstreamSnapshot snapshot = RssClient.buildUpstreams(ok);
+        RssUpstreamManager snapshot = RssClient.buildUpstreams(ok);
         try {
             UpstreamSupport storedPeer = null, rawPeer = null;
             for (UpstreamSupport s : snapshot.socksServers.readOnlySnapshot()) {
@@ -2672,7 +2672,7 @@ public class RssTest extends AbstractTester {
             assertEquals("h2.local", u2Cfg.effectiveClientEgressConfig().getHttpHost());
             assertFalse(u1Cfg.effectiveClientEgressConfig().isHttpRandomHeaders());
 
-            RssRuntime.UpstreamSnapshot fullSnap = RssClient.buildUpstreams(fullConf);
+            RssUpstreamManager fullSnap = RssClient.buildUpstreams(fullConf);
             try {
                 UpstreamSupport fixedRoute = null, defaultRoute = null;
                 for (UpstreamSupport s : fullSnap.socksServers.readOnlySnapshot()) {
