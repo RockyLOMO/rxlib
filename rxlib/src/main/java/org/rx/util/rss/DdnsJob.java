@@ -33,9 +33,13 @@ final class DdnsJob {
     }
 
     static DdnsJob production() {
+        return production(RssClient::observedWowPublicIp);
+    }
+
+    static DdnsJob production(PublicIp peerObserver) {
         return new DdnsJob(() -> {
             try {
-                String peer = RssClient.observedWowPublicIp();
+                String peer = peerObserver == null ? null : peerObserver.observe();
                 if (peer != null) return peer;
             } catch (Exception ignored) { /* Explicit failover to validated independent HTTPS observers. */ }
             return Sockets.getPublicIp(false);

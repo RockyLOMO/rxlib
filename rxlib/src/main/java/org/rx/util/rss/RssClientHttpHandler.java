@@ -22,6 +22,7 @@ import org.rx.util.rss.RssUserTrafficStore.LoginIpTrafficSummary;
 import org.rx.util.rss.RssUserTrafficStore.ProtocolTrafficSummary;
 import org.rx.util.rss.RssUserTrafficStore.UserTrafficSummary;
 
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import java.net.InetAddress;
 import java.net.SocketAddress;
@@ -117,8 +118,9 @@ public class RssClientHttpHandler implements HttpServer.Handler {
     }
 
     private final Supplier<Map<String, ShadowUser>> shadowStore;
-    private final RssUserTrafficStore trafficStore;
-    private final int memoryRetentionHours;
+    private final Supplier<RssUserTrafficStore> trafficStoreSupplier;
+    private final IntSupplier memoryRetentionHoursSupplier;
+    private final Supplier<List<RssUpstreamManager>> upstreamManagersSupplier;
 
     public RssClientHttpHandler(Map<String, ShadowUser> shadowStore) {
         this(shadowStore, null, RssAuthenticator.DEFAULT_MEMORY_RETENTION_HOURS);
@@ -134,9 +136,18 @@ public class RssClientHttpHandler implements HttpServer.Handler {
 
     RssClientHttpHandler(RssUserTrafficStore trafficStore, int memoryRetentionHours,
                          Supplier<Map<String, ShadowUser>> shadowStore) {
+        this(() -> trafficStore, () -> Math.max(1, memoryRetentionHours), shadowStore,
+                RssClientHttpHandler::currentUpstreamSnapshots);
+    }
+
+    RssClientHttpHandler(Supplier<RssUserTrafficStore> trafficStoreSupplier,
+                         IntSupplier memoryRetentionHoursSupplier,
+                         Supplier<Map<String, ShadowUser>> shadowStore,
+                         Supplier<List<RssUpstreamManager>> upstreamManagersSupplier) {
         this.shadowStore = shadowStore;
-        this.trafficStore = trafficStore;
-        this.memoryRetentionHours = Math.max(1, memoryRetentionHours);
+        this.trafficStoreSupplier = trafficStoreSupplier;
+        this.memoryRetentionHoursSupplier = memoryRetentionHoursSupplier;
+        this.upstreamManagersSupplier = upstreamManagersSupplier;
     }
 
     @Override
@@ -159,7 +170,12 @@ public class RssClientHttpHandler implements HttpServer.Handler {
             response.htmlBody(page("Authorization required", "<p>Use Basic Auth: <code>rxlib</code> / <code>app.rtoken</code>.</p>"));
             return;
         }
-        response.htmlBody(renderShadowUsersPage(shadowStore.get(), trafficStore, parseQuery(request), effectiveMemoryRetentionHours(memoryRetentionHours)));
+        response.htmlBody(renderShadowUsersPage(
+                shadowStore.get(),
+                trafficStoreSupplier.get(),
+                parseQuery(request),
+                effectiveMemoryRetentionHours(memoryRetentionHoursSupplier.getAsInt()),
+                upstreamManagersSupplier.get()));
     }
 
     static String renderShadowUsersPage(Map<String, ShadowUser> shadowStore) {

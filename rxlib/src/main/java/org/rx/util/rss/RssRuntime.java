@@ -13,6 +13,7 @@ import org.rx.net.BandwidthLimiter;
 import org.rx.net.Sockets;
 import org.rx.net.dns.DnsResolveInterceptor;
 import org.rx.net.dns.DnsServer;
+import org.rx.net.http.HttpServer;
 import org.rx.net.nameserver.NameserverImpl;
 import org.rx.net.registry.NodeRegistry;
 import org.rx.net.rendezvous.RendezvousConfig;
@@ -25,6 +26,7 @@ import org.rx.net.socks.SocksConfig;
 import org.rx.net.socks.SocksContext;
 import org.rx.net.socks.SocksProxyServer;
 import org.rx.net.socks.SocksRpcContract;
+import org.rx.net.socks.SocksUserTraffic;
 import org.rx.net.socks.upstream.SocksTcpUpstream;
 import org.rx.net.socks.upstream.Upstream;
 import java.net.InetSocketAddress;
@@ -77,6 +79,16 @@ final class RssRuntime implements AutoCloseable {
 
     volatile RssInServer inServer;
     volatile RssClientConf activeConf;
+    volatile RrpServer rrpServer;
+    volatile String rrpToken;
+    volatile Integer rrpPort;
+    volatile HttpServer httpServer;
+    volatile RssUserTrafficStore trafficStore;
+    ScheduledFuture<?> ddnsTask;
+    int ddnsTaskPeriodSeconds;
+    ScheduledFuture<?> autoWhiteListTask;
+    int autoWhiteListTaskPeriodSeconds;
+    final DdnsJob ddnsJob = DdnsJob.production(this::observedWowPublicIp);
 
     RssRuntime(int port, RssClientConf conf) {
         this.port = port;
@@ -90,7 +102,6 @@ final class RssRuntime implements AutoCloseable {
             dnsSvr = createDnsServer(conf, dnsInterceptors);
             dnsSvr.setQueryHandler((srcIp, query, tcp) -> RssDnsInterceptor.answerBuiltIn(this, srcIp, query, tcp));
             nameserverRef = new NameserverImpl(resolveNameserverConfig(conf), dnsSvr, nodeRegistryRef);
-            nameserver = nameserverRef;
             InetSocketAddress shadowDnsEp = Sockets.newLoopbackEndpoint(conf.shadowDnsPort);
             Sockets.injectNameService(java.util.Collections.singletonList(shadowDnsEp));
 
@@ -118,10 +129,18 @@ final class RssRuntime implements AutoCloseable {
             org.rx.core.RxConfig.INSTANCE.getNet().setPublicIpEndpoints(conf.publicIpEndpoints);
             applyShadowServersPlan(buildShadowServers(conf, inServer, true));
             manager.startHealthCheck(conf);
-            clientInit(authenticator);
+            initRuntimeServices(conf);
             addPublicIpWhiteList();
-            configureAutoWhiteListSchedule(conf, this);
+            configureAutoWhiteListSchedule(conf);
         } catch (Throwable e) {
+            configureAutoWhiteListSchedule(null);
+            configureDdnsSchedule(null);
+            tryClose(rrpServer);
+            rrpServer = null;
+            rrpToken = null;
+            rrpPort = null;
+            tryClose(trafficStore);
+            trafficStore = null;
             closeNodeServicesReverseOrder();
             closeInServerQuietly(inServer);
             closeNameserverQuietly(nameserverRef);
@@ -222,7 +241,6 @@ final class RssRuntime implements AutoCloseable {
 
             if (restartNameserver) {
                 nameserverRef = nextNameserver;
-                nameserver = nextNameserver;
                 nameserverPublished = true;
             }
             nodeRegistryRef = nodeServicePlan.targetRegistry;
@@ -256,7 +274,7 @@ final class RssRuntime implements AutoCloseable {
 
             applyLiveConfig(newConf, nextTransportPolicy, nextStandardConf);
             configureDdnsSchedule(newConf);
-            configureAutoWhiteListSchedule(newConf, this);
+            configureAutoWhiteListSchedule(newConf);
             obsoleteRrpServer = commitRrpServerPlanDeferredClose(rrpPlan);
             rrpCommitted = true;
 
@@ -328,14 +346,12 @@ final class RssRuntime implements AutoCloseable {
                     }
                 }
                 nameserverRef = prevNameserver;
-                nameserver = prevNameserver;
             } else if (nameserverSamePortDetached && currentConf != null) {
                 closeNameserverQuietly(nextNameserver);
                 nextNameserver = null;
                 try {
                     prevNameserver = new NameserverImpl(resolveNameserverConfig(currentConf), prevDnsServer, prevNodeRegistry);
                     nameserverRef = prevNameserver;
-                    nameserver = prevNameserver;
                 } catch (Throwable restoreErr) {
                     log.warn("rssConf reload rollback failed to restore nameserver", restoreErr);
                 }
@@ -375,7 +391,7 @@ final class RssRuntime implements AutoCloseable {
                 closeRrpServerPlanQuietly(rrpPlan);
             }
             configureDdnsSchedule(currentConf);
-            configureAutoWhiteListSchedule(currentConf, this);
+            configureAutoWhiteListSchedule(currentConf);
             rollbackInServersPlan(inServersPlan);
             closeInServersPlanQuietly(inServersPlan);
             closeUpstreamsQuietly(nextUpstream);
@@ -407,10 +423,14 @@ final class RssRuntime implements AutoCloseable {
 
     @Override
     public synchronized void close() {
-        configureAutoWhiteListSchedule(null, this);
+        configureAutoWhiteListSchedule(null);
         configureDdnsSchedule(null);
         // Reverse-order shutdown (§3.1): stop relay/rendezvous -> RSS servers -> Nameserver/DNS -> flush & close NodeRegistry
         closeNodeServicesReverseOrder();
+        tryClose(rrpServer);
+        rrpServer = null;
+        rrpToken = null;
+        rrpPort = null;
         for (ShadowServerRef ref : shadowServers.values()) {
             closeShadowServerQuietly(ref);
         }
@@ -426,6 +446,11 @@ final class RssRuntime implements AutoCloseable {
             closeUpstreamsQuietly(manager);
         }
         closingUpstreams.clear();
+        tryClose(trafficStore);
+        trafficStore = null;
+        if (RssClient.runtime == this) {
+            RssClient.runtime = null;
+        }
     }
 
     synchronized void beginDrainAndExit(String reason, long maxWaitMillis) {
@@ -437,7 +462,7 @@ final class RssRuntime implements AutoCloseable {
         long boundedWaitMillis = Math.max(0L, maxWaitMillis);
         long deadlineMillis = System.currentTimeMillis() + boundedWaitMillis;
         log.warn("rss runtime drain start reason={} maxWaitMillis={}", reason, boundedWaitMillis);
-        configureAutoWhiteListSchedule(null, this);
+        configureAutoWhiteListSchedule(null);
         configureDdnsSchedule(null);
         closeNodeServicesReverseOrder();
         closeInServerQuietly(inServer);
@@ -448,12 +473,12 @@ final class RssRuntime implements AutoCloseable {
         closeDnsServerQuietly(dnsSvr);
         closeNodeRegistryQuietly(nodeRegistryRef);
         nodeRegistryRef = null;
-        tryClose(RssClient.rrpServer);
-        RssClient.rrpServer = null;
-        RssClient.rrpToken = null;
-        RssClient.rrpPort = null;
-        tryClose(RssClient.httpServer);
-        RssClient.httpServer = null;
+        tryClose(rrpServer);
+        rrpServer = null;
+        rrpToken = null;
+        rrpPort = null;
+        tryClose(httpServer);
+        httpServer = null;
         cancelUpstreamHealthCheck(upstreamManager);
         for (RssUpstreamManager manager : closingUpstreams) {
             cancelUpstreamHealthCheck(manager);
@@ -478,13 +503,200 @@ final class RssRuntime implements AutoCloseable {
             for (RssUpstreamManager manager : closingUpstreams) {
                 closeUpstreamsQuietly(manager);
             }
-            tryClose(RssClient.trafficStore);
-            RssClient.trafficStore = null;
+            tryClose(trafficStore);
+            trafficStore = null;
             System.exit(0);
             return;
         }
         log.info("rss runtime drain wait activeConnections={}", active);
         scheduleDrainExit(deadlineMillis);
+    }
+
+    String observedWowPublicIp() {
+        RuntimeGeneration gen = generation;
+        RssUpstreamManager manager = gen != null ? gen.upstreamManager : upstreamManager;
+        return manager == null ? null : manager.observedWowPublicIp();
+    }
+
+    private void initRuntimeServices(RssClientConf conf) {
+        if (trafficStore == null || trafficStore.retentionDays() != conf.trafficRetentionDays) {
+            if (trafficStore != null) {
+                trafficStore.close();
+            }
+            trafficStore = new RssUserTrafficStore(null, conf.trafficRetentionDays);
+            trafficStore.start();
+            SocksUserTraffic.registerRecorder(trafficStore);
+        }
+
+        HttpServer defaultHttp = HttpServer.getDefault();
+        if (defaultHttp != null) {
+            httpServer = defaultHttp.requestAsync(RssClientHttpHandler.SHADOW_USERS_PAGE_PATH,
+                    new RssClientHttpHandler(() -> trafficStore, authenticator::getMemoryRetentionHours,
+                            authenticator::getShadowStore, this::upstreamManagers));
+        }
+
+        configureRrpServer(conf);
+        configureDdnsSchedule(conf);
+    }
+
+    synchronized boolean configureAutoWhiteListSchedule(RssClientConf conf) {
+        boolean enabled = conf != null && conf.rpcAutoWhiteListSeconds > 0;
+        int periodSeconds = enabled ? conf.rpcAutoWhiteListSeconds : 0;
+        if (autoWhiteListTask != null && (!enabled || autoWhiteListTaskPeriodSeconds != periodSeconds)) {
+            autoWhiteListTask.cancel(false);
+            autoWhiteListTask = null;
+            autoWhiteListTaskPeriodSeconds = 0;
+        }
+        if (!enabled || autoWhiteListTask != null) {
+            return false;
+        }
+        autoWhiteListTaskPeriodSeconds = periodSeconds;
+        autoWhiteListTask = Tasks.schedulePeriod(this::addPublicIpWhiteList, periodSeconds * 1000L);
+        return true;
+    }
+
+    synchronized boolean configureDdnsSchedule(RssClientConf conf) {
+        boolean enabled = shouldScheduleDdns(conf);
+        int periodSeconds = enabled ? conf.ddnsJobSeconds : 0;
+        if (ddnsTask != null && (!enabled || ddnsTaskPeriodSeconds != periodSeconds)) {
+            ddnsTask.cancel(false);
+            ddnsTask = null;
+            ddnsTaskPeriodSeconds = 0;
+        }
+        if (!enabled || ddnsTask != null) {
+            return false;
+        }
+        ddnsTaskPeriodSeconds = periodSeconds;
+        ddnsTask = Tasks.schedulePeriod(this::runDdnsJob, periodSeconds * 1000L);
+        return true;
+    }
+
+    private void runDdnsJob() {
+        RuntimeGeneration gen = generation;
+        RssClientConf conf = gen != null ? gen.conf : activeConf;
+        if (!shouldScheduleDdns(conf)) {
+            return;
+        }
+        ddnsJob.run(conf);
+    }
+
+    private synchronized void configureRrpServer(RssClientConf conf) {
+        RrpServerPlan plan = prepareRrpServerPlan(conf);
+        try {
+            materializePortExclusiveRrpPlan(plan);
+            tryClose(commitRrpServerPlanDeferredClose(plan));
+        } catch (Throwable e) {
+            rollbackRrpServerPlan(plan);
+            closeRrpServerPlanQuietly(plan);
+            throw InvalidException.sneaky(e);
+        }
+    }
+
+    private RrpServerPlan prepareRrpServerPlan(RssClientConf conf) {
+        boolean enabled = shouldEnableRrpServer(conf);
+        String nextToken = enabled ? conf.rrpToken : null;
+        Integer nextPort = enabled ? conf.rrpPort : null;
+        boolean changed = !(Strings.hashEquals(rrpToken, nextToken)
+                && (rrpPort == nextPort || (rrpPort != null && rrpPort.equals(nextPort))));
+        boolean samePort = enabled && rrpPort != null && rrpPort.equals(nextPort);
+        RrpServerPlan plan = new RrpServerPlan(changed, enabled, samePort, nextToken, nextPort);
+        if (changed && enabled && !samePort) {
+            plan.newServer = createRrpServer(nextToken, nextPort);
+        }
+        return plan;
+    }
+
+    private void materializePortExclusiveRrpPlan(RrpServerPlan plan) {
+        if (plan == null || !plan.changed || !plan.enabled || !plan.samePort || plan.newServer != null) {
+            return;
+        }
+        plan.oldServer = rrpServer;
+        plan.oldToken = rrpToken;
+        plan.oldPort = rrpPort;
+        rrpServer = null;
+        rrpToken = null;
+        rrpPort = null;
+        plan.oldDetached = true;
+        tryClose(plan.oldServer);
+        try {
+            plan.newServer = createRrpServer(plan.token, plan.port);
+        } catch (Throwable e) {
+            rollbackRrpServerPlan(plan);
+            throw InvalidException.sneaky(e);
+        }
+    }
+
+    private RrpServer commitRrpServerPlanDeferredClose(RrpServerPlan plan) {
+        if (plan == null || !plan.changed) {
+            return null;
+        }
+        RrpServer oldServer = rrpServer;
+        if (!plan.samePort) {
+            plan.oldServer = oldServer;
+            plan.oldToken = rrpToken;
+            plan.oldPort = rrpPort;
+        }
+        if (!plan.enabled) {
+            rrpServer = null;
+            rrpToken = null;
+            rrpPort = null;
+            return oldServer;
+        }
+        if (plan.samePort) {
+            oldServer = null;
+        }
+        rrpServer = plan.newServer;
+        rrpToken = plan.token;
+        rrpPort = plan.port;
+        return oldServer;
+    }
+
+    private void rollbackCommittedRrpServerPlan(RrpServerPlan plan, RrpServer deferredOldServer) {
+        if (plan == null || !plan.changed) {
+            return;
+        }
+        RrpServer committedNew = plan.newServer;
+        plan.newServer = null;
+        if (committedNew != null && committedNew == rrpServer) {
+            rrpServer = null;
+            rrpToken = null;
+            rrpPort = null;
+        }
+        tryClose(committedNew);
+        if (plan.oldDetached) {
+            rollbackRrpServerPlan(plan);
+            return;
+        }
+        rrpServer = deferredOldServer != null ? deferredOldServer : plan.oldServer;
+        rrpToken = plan.oldToken;
+        rrpPort = plan.oldPort;
+        plan.oldServer = null;
+    }
+
+    private void rollbackRrpServerPlan(RrpServerPlan plan) {
+        if (plan == null || !plan.oldDetached) {
+            return;
+        }
+        closeRrpServerPlanQuietly(plan);
+        try {
+            if (!Strings.isEmpty(plan.oldToken) && plan.oldPort != null) {
+                rrpServer = createRrpServer(plan.oldToken, plan.oldPort);
+                rrpToken = plan.oldToken;
+                rrpPort = plan.oldPort;
+            }
+        } catch (Throwable restoreError) {
+            log.error("rrp rollback failed port={}", plan.oldPort, restoreError);
+        } finally {
+            plan.oldServer = null;
+            plan.oldDetached = false;
+        }
+    }
+
+    private static void closeRrpServerPlanQuietly(RrpServerPlan plan) {
+        if (plan != null) {
+            tryClose(plan.newServer);
+            plan.newServer = null;
+        }
     }
 
     int drainActiveConnectionCount() {

@@ -102,17 +102,6 @@ public final class RssClient {
 
     static volatile RssClientConf rssConf;
     static volatile RssRuntime runtime;
-    static RrpServer rrpServer;
-    static String rrpToken;
-    static Integer rrpPort;
-    static HttpServer httpServer;
-    static NameserverImpl nameserver;
-    static RssUserTrafficStore trafficStore;
-    static ScheduledFuture<?> ddnsTask;
-    static int ddnsTaskPeriodSeconds;
-    static ScheduledFuture<?> autoWhiteListTask;
-    static int autoWhiteListTaskPeriodSeconds;
-    static final DdnsJob ddnsJob = DdnsJob.production();
 
     private RssClient() {}
 
@@ -819,48 +808,6 @@ public final class RssClient {
         config.setUdpWriteTimeoutSeconds(0);
     }
 
-    static synchronized boolean configureAutoWhiteListSchedule(RssClientConf conf, RssRuntime rt) {
-        boolean enabled = conf != null && rt != null && conf.rpcAutoWhiteListSeconds > 0;
-        int periodSeconds = enabled ? conf.rpcAutoWhiteListSeconds : 0;
-        if (autoWhiteListTask != null && (!enabled || autoWhiteListTaskPeriodSeconds != periodSeconds)) {
-            autoWhiteListTask.cancel(false);
-            autoWhiteListTask = null;
-            autoWhiteListTaskPeriodSeconds = 0;
-        }
-        if (!enabled || autoWhiteListTask != null) {
-            return false;
-        }
-        autoWhiteListTaskPeriodSeconds = periodSeconds;
-        autoWhiteListTask = Tasks.schedulePeriod(rt::addPublicIpWhiteList, periodSeconds * 1000L);
-        return true;
-    }
-
-    static synchronized void configureRrpServer(RssClientConf conf) {
-        RssRuntime.RrpServerPlan plan = prepareRrpServerPlan(conf);
-        try {
-            materializePortExclusiveRrpPlan(plan);
-            commitRrpServerPlan(plan);
-        } catch (Throwable e) {
-            rollbackRrpServerPlan(plan);
-            closeRrpServerPlanQuietly(plan);
-            throw InvalidException.sneaky(e);
-        }
-    }
-
-    static RssRuntime.RrpServerPlan prepareRrpServerPlan(RssClientConf conf) {
-        boolean enabled = shouldEnableRrpServer(conf);
-        String nextToken = enabled ? conf.rrpToken : null;
-        Integer nextPort = enabled ? conf.rrpPort : null;
-        boolean changed = !(Strings.hashEquals(rrpToken, nextToken)
-                && (rrpPort == nextPort || (rrpPort != null && rrpPort.equals(nextPort))));
-        boolean samePort = enabled && rrpPort != null && rrpPort.equals(nextPort);
-        RssRuntime.RrpServerPlan plan = new RssRuntime.RrpServerPlan(changed, enabled, samePort, nextToken, nextPort);
-        if (changed && enabled && !samePort) {
-            plan.newServer = createRrpServer(nextToken, nextPort);
-        }
-        return plan;
-    }
-
     static boolean isRrpServerEnabled() {
         return Boolean.parseBoolean(System.getProperty(RRP_SERVER_ENABLED_PROPERTY, "false"));
     }
@@ -870,108 +817,11 @@ public final class RssClient {
                 && !Strings.isEmpty(conf.rrpToken) && conf.rrpPort != null;
     }
 
-    static void materializePortExclusiveRrpPlan(RssRuntime.RrpServerPlan plan) {
-        if (plan == null || !plan.changed || !plan.enabled || !plan.samePort || plan.newServer != null) {
-            return;
-        }
-        plan.oldServer = rrpServer;
-        plan.oldToken = rrpToken;
-        plan.oldPort = rrpPort;
-        rrpServer = null;
-        rrpToken = null;
-        rrpPort = null;
-        plan.oldDetached = true;
-        tryClose(plan.oldServer);
-        try {
-            plan.newServer = createRrpServer(plan.token, plan.port);
-        } catch (Throwable e) {
-            rollbackRrpServerPlan(plan);
-            throw InvalidException.sneaky(e);
-        }
-    }
-
-    static void commitRrpServerPlan(RssRuntime.RrpServerPlan plan) {
-        tryClose(commitRrpServerPlanDeferredClose(plan));
-    }
-
-    static RrpServer commitRrpServerPlanDeferredClose(RssRuntime.RrpServerPlan plan) {
-        if (plan == null || !plan.changed) {
-            return null;
-        }
-        RrpServer oldServer = rrpServer;
-        if (!plan.samePort) {
-            plan.oldServer = oldServer;
-            plan.oldToken = rrpToken;
-            plan.oldPort = rrpPort;
-        }
-        if (!plan.enabled) {
-            rrpServer = null;
-            rrpToken = null;
-            rrpPort = null;
-            return oldServer;
-        }
-        if (plan.samePort) {
-            oldServer = null;
-        }
-        rrpServer = plan.newServer;
-        rrpToken = plan.token;
-        rrpPort = plan.port;
-        return oldServer;
-    }
-
-    static void rollbackCommittedRrpServerPlan(RssRuntime.RrpServerPlan plan, RrpServer deferredOldServer) {
-        if (plan == null || !plan.changed) {
-            return;
-        }
-        RrpServer committedNew = plan.newServer;
-        plan.newServer = null;
-        if (committedNew != null && committedNew == rrpServer) {
-            rrpServer = null;
-            rrpToken = null;
-            rrpPort = null;
-        }
-        tryClose(committedNew);
-        if (plan.oldDetached) {
-            rollbackRrpServerPlan(plan);
-            return;
-        }
-        rrpServer = deferredOldServer != null ? deferredOldServer : plan.oldServer;
-        rrpToken = plan.oldToken;
-        rrpPort = plan.oldPort;
-        plan.oldServer = null;
-    }
-
     static RrpServer createRrpServer(String token, Integer port) {
         RrpConfig c = new RrpConfig();
         c.setToken(token);
         c.setBindPort(port);
         return new RrpServer(c);
-    }
-
-    static void rollbackRrpServerPlan(RssRuntime.RrpServerPlan plan) {
-        if (plan == null || !plan.oldDetached) {
-            return;
-        }
-        closeRrpServerPlanQuietly(plan);
-        try {
-            if (!Strings.isEmpty(plan.oldToken) && plan.oldPort != null) {
-                rrpServer = createRrpServer(plan.oldToken, plan.oldPort);
-                rrpToken = plan.oldToken;
-                rrpPort = plan.oldPort;
-            }
-        } catch (Throwable restoreError) {
-            log.error("rrp rollback failed port={}", plan.oldPort, restoreError);
-        } finally {
-            plan.oldServer = null;
-            plan.oldDetached = false;
-        }
-    }
-
-    static void closeRrpServerPlanQuietly(RssRuntime.RrpServerPlan plan) {
-        if (plan != null) {
-            tryClose(plan.newServer);
-            plan.newServer = null;
-        }
     }
 
     static void closeUpstreamsLater(RssUpstreamManager manager) {
@@ -1276,63 +1126,14 @@ public final class RssClient {
         return config;
     }
 
-    static void clientInit(RssAuthenticator authenticator) {
-        if (trafficStore == null || trafficStore.retentionDays() != rssConf.trafficRetentionDays) {
-            if (trafficStore != null) {
-                trafficStore.close();
-            }
-            trafficStore = new RssUserTrafficStore(null, rssConf.trafficRetentionDays);
-            trafficStore.start();
-            org.rx.net.socks.SocksUserTraffic.registerRecorder(trafficStore);
-        }
-
-        HttpServer defaultHttp = HttpServer.getDefault();
-        if (defaultHttp != null) {
-            httpServer = defaultHttp.requestAsync(RssClientHttpHandler.SHADOW_USERS_PAGE_PATH,
-                    new RssClientHttpHandler(trafficStore, authenticator.getMemoryRetentionHours(), authenticator::getShadowStore));
-        }
-
-        configureRrpServer(rssConf);
-
-        configureDdnsSchedule(rssConf);
-    }
-
     static boolean shouldScheduleDdns(RssClientConf conf) {
         return conf != null && conf.ddnsJobSeconds > 0 && (!CollectionUtils.isEmpty(conf.ddnsDomains)
                 || conf.ddnsLocalCommand != null && conf.ddnsLocalCommand.length > 0);
     }
 
-    static synchronized boolean configureDdnsSchedule(RssClientConf conf) {
-        boolean enabled = shouldScheduleDdns(conf);
-        int periodSeconds = enabled ? conf.ddnsJobSeconds : 0;
-        if (ddnsTask != null && (!enabled || ddnsTaskPeriodSeconds != periodSeconds)) {
-            ddnsTask.cancel(false);
-            ddnsTask = null;
-            ddnsTaskPeriodSeconds = 0;
-        }
-        if (!enabled || ddnsTask != null) {
-            return false;
-        }
-
-        ddnsTaskPeriodSeconds = periodSeconds;
-        ddnsTask = Tasks.schedulePeriod(RssClient::runDdnsJob, periodSeconds * 1000L);
-        return true;
-    }
-
-    @SneakyThrows
-    static void runDdnsJob() {
-        RssClientConf conf = rssConf;
-        if (!shouldScheduleDdns(conf)) {
-            return;
-        }
-
-        ddnsJob.run(conf);
-    }
-
     static String observedWowPublicIp() {
         RssRuntime rt = runtime;
-        RssUpstreamManager manager = rt == null ? null : rt.upstreamManager;
-        return manager == null ? null : manager.observedWowPublicIp();
+        return rt == null ? null : rt.observedWowPublicIp();
     }
 
     static void enableShadowIngressReusePort(ShadowsocksConfig config) {
