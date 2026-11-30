@@ -383,7 +383,7 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 <details>
 <summary><b>[2026-11-28] ObjectPool 状态机、租约、自适应并发采样与生命周期全面加固（OP-01 ~ OP-12）</b></summary>
 
-> **原始审查文档**: `docs/threadpool-objectpool-review-20261128.md`
+> **原始审查文档**: [历史原文：threadpool-objectpool-review-20261128.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/threadpool-objectpool-review-20261128.md)
 > **落盘日期**: 2026-11-28
 
 ### 核心架构演进
@@ -415,7 +415,7 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 <details>
 <summary><b>[2026-11-29] ObjectPool V2 状态机可见性、线性化借出、Lease 迁移与精简加固（OP-01 ~ OP-07）</b></summary>
 
-> **设计文档**: `docs/threadpool-objectpool-v2-hardening-plan.md`
+> **设计文档**: [历史原文：threadpool-objectpool-v2-hardening-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/threadpool-objectpool-v2-hardening-plan.md)
 > **落盘日期**: 2026-11-29
 > **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
 
@@ -446,7 +446,7 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 <details>
 <summary><b>[2026-11-29] ObjectPool V3 真实租约凭证防 ABA 与借用截止时间全链路收敛（R4-OP-01 ~ R4-OP-03）</b></summary>
 
-> **设计文档**: `docs/threadpool-objectpool-v3-asynctrace-plan.md`
+> **设计文档**: [历史原文：threadpool-objectpool-v3-asynctrace-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/threadpool-objectpool-v3-asynctrace-plan.md)
 > **落盘日期**: 2026-11-29
 > **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
 
@@ -474,7 +474,7 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 <details>
 <summary><b>[2026-11-29] ObjectPool / NetObjectPool V4 分层收口、R5-01~04 加固、Phase 4 A/B 决策与旧传输清理</b></summary>
 
-> **设计文档**: `docs/objectpool-netobjectpool-v4-refactor-plan.md`
+> **设计文档**: [历史原文：objectpool-netobjectpool-v4-refactor-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/objectpool-netobjectpool-v4-refactor-plan.md)
 > **落盘日期**: 2026-11-29
 > **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`，对比基线 `5703699b`）
 
@@ -522,7 +522,7 @@ mvn -pl rxlib -Dtest=Socks5SessionPoolTest test
 <details>
 <summary><b>[2026-11-30] V5 Pool 资源感知、ObjectPool 动态准入容量与网络生命周期加固（R6-02~R6-10）</b></summary>
 
-> **设计文档**: `docs/pool-v5-resource-pressure-hardening-plan.md` + `docs/objectpool-v5-dynamic-capacity-plan.md`
+> **设计文档**: `docs/pool-v5-resource-pressure-hardening-plan.md` + [历史原文：objectpool-v5-dynamic-capacity-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/objectpool-v5-dynamic-capacity-plan.md)
 > **落盘日期**: 2026-11-30
 > **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`，对比基线 V4 `d890e85`）
 

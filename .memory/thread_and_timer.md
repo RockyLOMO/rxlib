@@ -1205,7 +1205,7 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 <details>
 <summary><b>[2026-11-28] ThreadPool / WheelTimer / Tasks 并发与可靠性全面加固（TP-01 ~ TP-13）</b></summary>
 
-> **原始审查文档**: `docs/threadpool-objectpool-review-20261128.md`
+> **原始审查文档**: [历史原文：threadpool-objectpool-review-20261128.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/threadpool-objectpool-review-20261128.md)
 > **落盘日期**: 2026-11-28
 
 ### 核心架构演进
@@ -1239,7 +1239,7 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 <details>
 <summary><b>[2026-11-29] Adaptive ThreadPool V2 — Global / Net 双动态池与 CpuWatchman V2 架构落盘</b></summary>
 
-> **设计文档**: `docs/adaptive-threadpool-v2-plan.md`
+> **设计文档**: [历史原文：adaptive-threadpool-v2-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/adaptive-threadpool-v2-plan.md)
 > **落盘日期**: 2026-11-29
 > **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
 
@@ -1286,7 +1286,7 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 <details>
 <summary><b>[2026-11-29] ThreadPool / WheelTimer / Tasks V2 精简与正确性加固（TP-01 ~ TP-10）</b></summary>
 
-> **设计文档**: `docs/threadpool-objectpool-v2-hardening-plan.md`
+> **设计文档**: [历史原文：threadpool-objectpool-v2-hardening-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/threadpool-objectpool-v2-hardening-plan.md)
 > **落盘日期**: 2026-11-29
 > **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504）
 
@@ -1325,7 +1325,7 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 <details>
 <summary><b>[2026-11-29] ThreadPool / WheelTimer V3 Review 修复、5 项便利 API 恢复与 JDK 8 AsyncTrace（R4-TP-01 ~ R4-TP-06）</b></summary>
 
-> **设计文档**: `docs/threadpool-objectpool-v3-asynctrace-plan.md`
+> **设计文档**: [历史原文：threadpool-objectpool-v3-asynctrace-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/threadpool-objectpool-v3-asynctrace-plan.md)
 > **落盘日期**: 2026-11-29
 > **基线分支**: `master`（strict JDK 8, OpenJDK 1.8.0_504），基于 `eaa1003b` / `bdb09105`
 
@@ -1378,7 +1378,7 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 <details>
 <summary><b>[2026-11-29] V4 有界终结器准入保障（R5-05）与 ForkJoinPoolWrapper / 遗留清理</b></summary>
 
-> **设计文档**: `docs/objectpool-netobjectpool-v4-refactor-plan.md`
+> **设计文档**: [历史原文：objectpool-netobjectpool-v4-refactor-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/objectpool-netobjectpool-v4-refactor-plan.md)
 > **落盘日期**: 2026-11-29
 > **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`）
 
@@ -1407,7 +1407,7 @@ ThreadPoolTest,ThreadPoolQueueOfferModeTest,ThreadPoolQueueShutdownTest,SerialQu
 <details>
 <summary><b>[2026-11-30] V5 ResourceWatchman 统一资源采样与 R6-01 Finalizer 精简（破坏性变更）</b></summary>
 
-> **设计文档**: `docs/pool-v5-resource-pressure-hardening-plan.md` + `docs/objectpool-v5-dynamic-capacity-plan.md`
+> **设计文档**: `docs/pool-v5-resource-pressure-hardening-plan.md` + [历史原文：objectpool-v5-dynamic-capacity-plan.md](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/objectpool-v5-dynamic-capacity-plan.md)
 > **落盘日期**: 2026-11-30
 > **基线分支**: `master`（strict JDK 8, OpenJDK `1.8.0_504`）
 
