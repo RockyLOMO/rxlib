@@ -389,7 +389,7 @@ public final class RssClient {
                 return false;
             }
             if (user.transport != null && !user.transport.valid(globalEgress)) {
-                log.warn("Invalid RSS transport for user {}: fec/tcp must match the profile, udp selects LZ4 (0/1), plain requires udp=0 and no hopping", user.getUsername());
+                log.warn("Invalid RSS transport for user {}: fec/tcp must match the profile, udp selects LZ4 (0/1), plain requires udp=0, and plain/game forbid udpHop=true", user.getUsername());
                 return false;
             }
             org.rx.net.EgressConfig userMergedEgress = user.transport != null

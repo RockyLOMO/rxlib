@@ -2439,6 +2439,8 @@ public class RssTest extends AbstractTester {
             assertEquals(game ? SocksConfig.ADAPTIVE_GAME : SocksConfig.ADAPTIVE_WEAK, fast.getAdaptiveProfile());
             assertEquals(6, fast.getTcpCompressionLevel());
             assertTrue(fast.isAdaptiveTcp());
+            assertEquals(!game, fast.isUdpHop(), "game profile must default udpHop=false; weak defaults true");
+            assertEquals(!game, changed.udp(a, 80).isUdpHop(), "game UDP must default udpHop=false; weak defaults true");
             assertFalse(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
             assertTrue(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.RSS_PSK_AES));
             assertEquals(0, changed.tcp(a, 443).getTransportFlags().getValue());
@@ -2451,6 +2453,13 @@ public class RssTest extends AbstractTester {
         assertFalse(policy.valid());
         policy.tcpCompressionLevel = null;
         policy.profile = "game";
+        policy.udpHop = Boolean.TRUE;
+        assertFalse(policy.valid(), "game profile must reject explicit udpHop=true");
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
+        policy.udpHop = Boolean.FALSE;
+        assertTrue(policy.valid());
+        assertFalse(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdpHop());
+        policy.udpHop = null;
         policy.fec = 1;
         assertFalse(policy.valid());
         policy.profile = "unknown";
@@ -3326,7 +3335,9 @@ public class RssTest extends AbstractTester {
             assertSsUdpEcho(ssGameFixed, CipherKind.AES_256_GCM.getCipherName(), "pwd-gf", udpEcho.getLocalPort(), true);
             assertTrue(ordC2S.get() > 0 && ordS2C.get() > 0, "game over udpclient must traverse fixed ordinary UDP mapping");
 
-            // 2. game over rss (hop)
+            // 2. game over rss (no-hop)
+            assertFalse(runtime.currentGeneration().transportPolicy.tcp(uGameRss, tcpEcho.getLocalPort()).isUdpHop());
+            assertFalse(runtime.currentGeneration().transportPolicy.udp(uGameRss, udpEcho.getLocalPort()).isUdpHop());
             assertSsTcpEcho(ssGameRss, CipherKind.AES_256_GCM.getCipherName(), "pwd-gr", tcpEcho.getLocalPort(), true);
             assertSsUdpEcho(ssGameRss, CipherKind.AES_256_GCM.getCipherName(), "pwd-gr", udpEcho.getLocalPort(), true);
 
