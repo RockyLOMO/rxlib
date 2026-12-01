@@ -184,14 +184,21 @@ class RssStandardSocks5DnsTest {
             assertEquals("192.0.2.200", DoHMessageCodec.decodeAddresses(Unpooled.wrappedBuffer(builtInDirect), 0x3106).get(0).getHostAddress());
             assertTrue(fakeDirectDns.totalQueries() >= 1);
 
-            // 4. Built-in DnsServer fails closed (SERVFAIL, 0 direct calls) when standard SOCKS5 peer goes down!
+            // 4. Built-in DnsServer and explicit 53 fail closed (SERVFAIL, 0 direct calls) when remote SOCKS5 path goes down
+            //    (while fakeDirectDns remains running and reachable). Close both stdSocks and fakeRemoteDns so no
+            //    already-pooled TCP relay channel kept alive by SocksProxyServer.close() can answer on Linux Epoll.
             stdSocks.close();
+            fakeRemoteDns.close();
             int directBeforeFail = fakeDirectDns.totalQueries();
             byte[] builtInDown = sendDirectUdpDns(dnsPort, encodeQuery(0x3107, "down.example.invalid", DnsRecordType.A, 0x0100, 1232, false));
             assertEquals(DnsResponseCode.SERVFAIL.intValue(), builtInDown[3] & 0x0f,
                     "Built-in DNS must fail closed with SERVFAIL when all SOCKS5 upstreams fail");
+            byte[] explicitDown = sendSsUdpDns(ssPort, "pwd-1", "198.51.100.53",
+                    encodeQuery(0x3108, "down-explicit.example.invalid", DnsRecordType.A, 0x0100, 1232, false));
+            assertEquals(DnsResponseCode.SERVFAIL.intValue(), explicitDown[3] & 0x0f,
+                    "Explicit UDP 53 must fail closed with SERVFAIL when all SOCKS5 upstreams fail");
             assertEquals(directBeforeFail, fakeDirectDns.totalQueries(),
-                    "Built-in DNS must NEVER fall back to directServers when PROXY fails");
+                    "PROXY DNS must NEVER fall back to directServers when all SOCKS5 upstreams fail");
         } finally {
             if (runtime != null) runtime.close();
             RssClient.rssConf = prevConf;
@@ -525,6 +532,7 @@ class RssStandardSocks5DnsTest {
     private static final class FakeDnsServer implements AutoCloseable {
         final DatagramSocket udpSocket;
         final ServerSocket tcpSocket;
+        final java.util.concurrent.CopyOnWriteArrayList<Socket> activeTcpSockets = new java.util.concurrent.CopyOnWriteArrayList<>();
         final AtomicBoolean running = new AtomicBoolean(true);
         final AtomicInteger udpQueries = new AtomicInteger();
         final AtomicInteger tcpQueries = new AtomicInteger();
@@ -626,6 +634,7 @@ class RssStandardSocks5DnsTest {
         }
 
         private void handleTcpConn(Socket s) {
+            activeTcpSockets.add(s);
             try (Socket sock = s) {
                 sock.setSoTimeout(5000);
                 DataInputStream in = new DataInputStream(sock.getInputStream());
@@ -662,6 +671,8 @@ class RssStandardSocks5DnsTest {
                     }
                 }
             } catch (Exception ignored) {
+            } finally {
+                activeTcpSockets.remove(s);
             }
         }
 
@@ -838,6 +849,10 @@ class RssStandardSocks5DnsTest {
             running.set(false);
             udpSocket.close();
             try { tcpSocket.close(); } catch (Exception ignored) {}
+            for (Socket s : activeTcpSockets) {
+                try { s.close(); } catch (Exception ignored) {}
+            }
+            activeTcpSockets.clear();
         }
     }
 
