@@ -75,7 +75,7 @@ public class SocksUdpUpstream extends Upstream {
         String user = ep == null ? null : ep.getUsername();
         String trafficUser = ep == null ? null : ep.getParameters().get(org.rx.net.socks.SocksConnectionTagRegistry.PARAM_NAME);
         this.groupKey = new GroupCacheKey(routeGen, epText, user, trafficUser, features,
-                config.isUdpHop(), effectiveMtu, config.getUdpRelayControlMode());
+                config.isUdpHop(), config.isUdp2raw(), effectiveMtu, config.getUdpRelayControlMode());
     }
 
     private SessionGroup getBoundGroup(Channel channel) {
@@ -117,22 +117,24 @@ public class SocksUdpUpstream extends Upstream {
         final String trafficUser;
         final int features;
         final boolean udpHop;
+        final boolean udp2raw;
         final int effectiveMtu;
         final UdpRelayControlMode controlMode;
         final int hash;
 
         GroupCacheKey(String routeGeneration, String endpointText, String username, String trafficUser,
-                      int features, boolean udpHop, int effectiveMtu, UdpRelayControlMode controlMode) {
+                      int features, boolean udpHop, boolean udp2raw, int effectiveMtu, UdpRelayControlMode controlMode) {
             this.routeGeneration = routeGeneration;
             this.endpointText = endpointText;
             this.username = username;
             this.trafficUser = trafficUser;
             this.features = features;
             this.udpHop = udpHop;
+            this.udp2raw = udp2raw;
             this.effectiveMtu = effectiveMtu;
             this.controlMode = controlMode;
             this.hash = java.util.Objects.hash(routeGeneration, endpointText, username, trafficUser,
-                    features, udpHop, effectiveMtu, controlMode);
+                    features, udpHop, udp2raw, effectiveMtu, controlMode);
         }
 
         @Override
@@ -147,6 +149,7 @@ public class SocksUdpUpstream extends Upstream {
             GroupCacheKey that = (GroupCacheKey) o;
             return features == that.features
                     && udpHop == that.udpHop
+                    && udp2raw == that.udp2raw
                     && effectiveMtu == that.effectiveMtu
                     && controlMode == that.controlMode
                     && java.util.Objects.equals(routeGeneration, that.routeGeneration)
@@ -458,8 +461,12 @@ public class SocksUdpUpstream extends Upstream {
             UdpRelayGroupOpenRequest request = new UdpRelayGroupOpenRequest();
             request.setClientRequestId(java.util.UUID.randomUUID().toString());
             if (daily) {
+                socksConfig.resolveUdpCarrierMode();
                 if (!capabilities.has(SocksRpcCapabilities.SUPPORT_DAILY_UDP)) {
                     throw new IllegalStateException("Upstream does not support UDP extensions");
+                }
+                if (socksConfig.isUdp2raw() && next.getUdpClient() == null) {
+                    throw new IllegalStateException("udp2raw carrier requires an explicit external UDP mapping");
                 }
                 if (next.getUdpClient() != null) {
                     if (socksConfig.isUdpHop() || !capabilities.has(SocksRpcCapabilities.FIXED_DATAGRAM_ENTRY)) {
@@ -468,18 +475,23 @@ public class SocksUdpUpstream extends Upstream {
                     request.setFixedEntry(true);
                 }
                 request.setDailyFeatures(features);
-                if ((features & (RssDatagramHandler.GAME | RssDatagramHandler.WEAK)) != 0) {
+                if ((features & RssDatagramHandler.GAME_FEC) != 0) {
+                    if (!capabilities.has(SocksRpcCapabilities.PROFILE_UDP_V2)) {
+                        throw new IllegalStateException("RSS UDP profile v2 is required for game-fec");
+                    }
+                    request.setProfileVersion(2);
+                } else if ((features & (RssDatagramHandler.GAME | RssDatagramHandler.WEAK)) != 0) {
                     if (!capabilities.has(SocksRpcCapabilities.PROFILE_UDP_V1)) {
                         throw new IllegalStateException("RSS UDP profile v1 is required");
                     }
-                    request.setProfileVersion(1);
+                    request.setProfileVersion(capabilities.has(SocksRpcCapabilities.PROFILE_UDP_V2) ? 2 : 1);
                 }
                 if ((features & RssDatagramHandler.AES) != 0) {
                     if (!RssDatagramHandler.hasCipherKey()) {
                         throw new IllegalStateException("RSS_UDP_AES_KEY is required");
                     }
                 }
-                if (request.getProfileVersion() == 1 || (features & RssDatagramHandler.AES) != 0) {
+                if (request.getProfileVersion() >= 1 || (features & RssDatagramHandler.AES) != 0) {
                     request.setClientSalt(java.util.UUID.randomUUID());
                 }
                 request.setUdpFragSupported(features != RssDatagramHandler.AES && capabilities.has(SocksRpcCapabilities.SUPPORT_UDP_FRAG));

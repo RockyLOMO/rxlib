@@ -377,9 +377,12 @@ public final class RssClient {
                 log.warn("ShadowUser {} ssPort {} collides with NodeService port", user.getUsername(), user.getSsPort());
                 return false;
             }
-            if (user.transport != null && !user.transport.valid(globalEgress)) {
-                log.warn("Invalid RSS transport for user {}: fec/tcp must match the profile, udp selects LZ4 (0/1), plain requires udp=0, and plain/game forbid udpHop=true", user.getUsername());
-                return false;
+            if (user.transport != null) {
+                String transportError = user.transport.validationError(globalEgress);
+                if (transportError != null) {
+                    log.warn("Invalid RSS transport for user {}: {}", user.getUsername(), transportError);
+                    return false;
+                }
             }
             org.rx.net.EgressConfig userMergedEgress = user.transport != null
                     ? user.transport.tcpEgressConfig(globalEgress) : globalEgress;
@@ -619,20 +622,39 @@ public final class RssClient {
         }
         RssTransport transport = user.transport == null ? RssTransport.DEFAULT : user.transport;
         boolean plain = "plain".equalsIgnoreCase(transport.profile);
+        boolean wantHop = transport.udpHop();
+        boolean wantUdp2raw = transport.udp2raw();
+        if (wantHop && wantUdp2raw) {
+            log.warn("User {} cannot enable both udpHop and udp2raw", user.getUsername());
+            return false;
+        }
+        if (plain && (wantHop || wantUdp2raw)) {
+            log.warn("User {} plain profile forbids udpHop/udp2raw", user.getUsername());
+            return false;
+        }
         Integer mtu = transport.udpMtu == null ? globalMtu : transport.udpMtu;
+        if (wantUdp2raw && (mtu == null || mtu <= 0)) {
+            log.warn("User {} udp2raw carrier requires an explicit net RSS frame udpMtu", user.getUsername());
+            return false;
+        }
         boolean enabled = false;
         for (String id : selected) {
             RssClientConf.SocksServer spec = index.get(id);
             if (weightOf(spec) == 0) {
                 continue;
             }
+            if (wantUdp2raw && spec.type != RssClientConf.UpstreamType.UDPCLIENT) {
+                log.warn("User {} with udp2raw=true requires UDPCLIENT mapping upstream; rejecting upstream {}", user.getUsername(), id);
+                return false;
+            }
             if (spec.type == RssClientConf.UpstreamType.UDPCLIENT && (mtu == null || mtu <= 0)) {
                 log.warn("Fixed upstream {} requires an explicit net RSS frame udpMtu", id);
                 return false;
             }
             if (spec.type == RssClientConf.UpstreamType.SOCKS5 && spec.rssEndpoint == null && !plain
-                    || spec.type == RssClientConf.UpstreamType.UDPCLIENT && (plain || transport.udpHop())) {
-                log.warn("Upstream {} cannot carry profile {} with udpHop={}", id, transport.profile, transport.udpHop());
+                    || spec.type == RssClientConf.UpstreamType.UDPCLIENT && (plain || wantHop)) {
+                log.warn("Upstream {} cannot carry profile {} with udpHop={} udp2raw={}",
+                        id, transport.profile, wantHop, wantUdp2raw);
                 return false;
             }
             enabled = true;

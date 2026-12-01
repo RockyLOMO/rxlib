@@ -52,6 +52,10 @@ public final class ReedSolomonFecEngine implements FecEngine {
         return decoder;
     }
 
+    public void setWireHeadroom(int wireHeadroom) {
+        encoder.setWireHeadroom(wireHeadroom);
+    }
+
     @Override
     public int maxOverheadBytes() {
         // 10B FEC header + 2B embedded length inside parity shard

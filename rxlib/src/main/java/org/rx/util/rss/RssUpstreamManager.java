@@ -546,7 +546,14 @@ final class RssUpstreamManager {
         if (profile == null || support == null) {
             return false;
         }
+        if (profile.isUdpHop() && profile.isUdp2raw()) {
+            return false;
+        }
         if (!support.isStandardSocks5()) {
+            if (profile.isUdp2raw()) {
+                return support.getUdpClient() != null
+                        && ((tcp && profile.isAdaptiveTcp()) || (!tcp && profile.isDailyUdp()));
+            }
             if (support.getUdpClient() != null
                     && ((!profile.isAdaptiveTcp() && tcp) || (!profile.isDailyUdp() && !tcp) || profile.isUdpHop())) {
                 return false;
@@ -555,6 +562,8 @@ final class RssUpstreamManager {
         }
         return !profile.isAdaptiveTcp()
                 && !profile.isDailyUdp()
+                && !profile.isUdpHop()
+                && !profile.isUdp2raw()
                 && !profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
     }
 
@@ -563,17 +572,26 @@ final class RssUpstreamManager {
                 || profile.isDailyUdp()
                 || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
         boolean allowsFixedUdp = (tcp ? profile.isAdaptiveTcp() : profile.isDailyUdp()) && !profile.isUdpHop();
-        return (tcp ? 1 : 0) | (requiresRss ? 2 : 0) | (allowsFixedUdp ? 4 : 0);
+        return (tcp ? 1 : 0) | (requiresRss ? 2 : 0) | (allowsFixedUdp ? 4 : 0) | (profile.isUdp2raw() ? 8 : 0);
     }
 
     static SocksConfig outboundForRoute(SocksConfig profile, SocksConfig standard, UpstreamSupport next, boolean tcp) {
+        if (profile.isUdpHop() && profile.isUdp2raw()) {
+            throw new InvalidException("udpHop and udp2raw are mutually exclusive");
+        }
         if (!next.isStandardSocks5()) {
+            if (profile.isUdp2raw()) {
+                if (next.getUdpClient() == null || (!profile.isAdaptiveTcp() && tcp) || (!profile.isDailyUdp() && !tcp)) {
+                    throw new InvalidException("udp2raw carrier requires an explicit external UDP mapping and an enhanced profile");
+                }
+            }
             if (next.getUdpClient() != null && (!profile.isAdaptiveTcp() && tcp || !profile.isDailyUdp() && !tcp || profile.isUdpHop())) {
                 throw new InvalidException("Fixed UDP mapping requires an enhanced no-hop profile");
             }
             return next instanceof BoundRoute ? ((BoundRoute) next).bind(profile, tcp) : profile;
         }
-        if (profile.isAdaptiveTcp() || profile.isDailyUdp() || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES)) {
+        if (profile.isAdaptiveTcp() || profile.isDailyUdp() || profile.isUdpHop() || profile.isUdp2raw()
+                || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES)) {
             throw new InvalidException("Standard SOCKS5 cannot carry protected or enhanced RSS traffic");
         }
         return standard;

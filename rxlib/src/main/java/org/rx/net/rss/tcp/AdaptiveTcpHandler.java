@@ -88,7 +88,8 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             pipeline.addAfter(org.rx.net.EgressCodec.INNER_ANCHOR, "rssAdaptiveLength", decoder);
         }
         pipeline.addAfter("rssAdaptiveLength", "rssAdaptive",
-                new AdaptiveTcpHandler(id, key, null, 0, 0, 0, false, null, frameLimit, null, true, serverRole));
+                new AdaptiveTcpHandler(id, key, null, 0, 0, org.rx.net.rss.profile.RssProfile.DAILY_ID,
+                        false, null, frameLimit, null, true, serverRole));
     }
 
     public int profile() {

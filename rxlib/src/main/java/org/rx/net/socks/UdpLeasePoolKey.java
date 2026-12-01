@@ -25,7 +25,8 @@ public final class UdpLeasePoolKey implements Serializable {
         return new UdpLeasePoolKey(endpoint.getParameters().get(org.rx.net.support.UpstreamSupport.POOL_GENERATION), endpoint.getParameters().get(SocksConnectionTagRegistry.PARAM_NAME), addr, endpoint.getUsername(), endpoint.getPassword(),
                 reactorName, config.getConnectTimeoutMillis(), config.getTransportFlags().getValue(), config.getCipher(), cipherKeyHash,
                 config instanceof SocksConfig ? ((SocksConfig) config).getDailyUdpFeatures() : 0,
-                !(config instanceof SocksConfig) || ((SocksConfig) config).isUdpHop(),
+                config instanceof SocksConfig && ((SocksConfig) config).isUdpHop(),
+                config instanceof SocksConfig && ((SocksConfig) config).isUdp2raw(),
                 effectiveMtu);
     }
 
@@ -41,20 +42,21 @@ public final class UdpLeasePoolKey implements Serializable {
     private final long cipherKeyHash;
     private final int dailyFeatures;
     private final boolean udpHop;
+    private final boolean udp2raw;
     private final int udpMtu;
 
     public UdpLeasePoolKey(String trafficUser, String endpointText, String username, String password,
                            String reactorName, int connectTimeoutMillis, int transportFlagsBits, short cipher,
                            long cipherKeyHash, int dailyFeatures) {
         this(null, trafficUser, endpointText, username, password, reactorName, connectTimeoutMillis, transportFlagsBits,
-                cipher, cipherKeyHash, dailyFeatures, true, 0);
+                cipher, cipherKeyHash, dailyFeatures, false, false, 0);
     }
 
     public UdpLeasePoolKey(String trafficUser, String endpointText, String username, String password,
                            String reactorName, int connectTimeoutMillis, int transportFlagsBits, short cipher,
                            long cipherKeyHash, int dailyFeatures, boolean udpHop) {
         this(null, trafficUser, endpointText, username, password, reactorName, connectTimeoutMillis, transportFlagsBits,
-                cipher, cipherKeyHash, dailyFeatures, udpHop, 0);
+                cipher, cipherKeyHash, dailyFeatures, udpHop, false, 0);
     }
 
     public boolean isSameEndpoint(AuthenticEndpoint endpoint) {

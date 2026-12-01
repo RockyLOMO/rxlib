@@ -18,7 +18,9 @@ import java.util.function.LongSupplier;
  * Inputs are borrowed. Every output callback takes ownership of one reference. */
 public final class AdaptiveTcpStream implements AutoCloseable {
     static final int DATA = 0, ACK = 1, GAP = 2, PING = 4, PONG = 5, SACK = 6, PMTU_PROBE = 7, PMTU_ACK = 8;
-    public static final int GAME = RssProfile.GAME_ID, WEAK = RssProfile.WEAK_ID;
+    public static final int DAILY = RssProfile.DAILY_ID, WEAK = RssProfile.WEAK_ID,
+            GAME_FEC = RssProfile.GAME_FEC_ID, GAME_REPLICATION = RssProfile.GAME_REPLICATION_ID,
+            GAME = RssProfile.GAME_REPLICATION_ID;
     private static final int HEADER = 5;
     private static final int MIN_DYNAMIC_CHUNK = 64;
     private static final int[] PMTU_LADDER = new int[]{1080, 960, 768, 512, 256};

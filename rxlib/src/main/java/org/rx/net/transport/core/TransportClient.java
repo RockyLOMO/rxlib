@@ -447,7 +447,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         public void channelActive(ChannelHandlerContext ctx) throws Exception {
             int flags = 0;
             if (requestAdaptive || requestDeferredAdaptive) {
-                flags |= TransportProtocol.FLAG_ADAPTIVE_UDP;
+                flags |= TransportProtocol.FLAG_ADAPTIVE_UDP
+                        | TransportProtocol.FLAG_UDP_FIRST
+                        | TransportProtocol.encodeProfileFlag(org.rx.net.rss.profile.RssProfile.DAILY_ID);
             }
             if (requestCompress) {
                 flags |= TransportProtocol.FLAG_COMPRESS;
@@ -519,8 +521,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             if (adaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
                         ack.sessionId, clientNonce, ack.serverNonce);
+                int ackProfile = TransportProtocol.decodeProfileFlag(ack.flags);
                 AdaptiveTcpHandler.install(ch, ack.sessionId, adaptiveKey, null,
-                        ack.serverUdpPort, ack.serverUdpPort, 0, false, null, negotiatedMtu);
+                        ack.serverUdpPort, ack.serverUdpPort, ackProfile, false, null, negotiatedMtu);
                 adaptiveHandler = p.get(AdaptiveTcpHandler.class);
             } else if (deferredAdaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),

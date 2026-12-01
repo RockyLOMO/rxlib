@@ -313,6 +313,7 @@ public class SocksTcpUpstream extends Upstream {
         proxyHandler.setAdaptiveTcp(((SocksConfig) config).isAdaptiveTcp());
         proxyHandler.setAdaptiveProfile(((SocksConfig) config).getAdaptiveProfile());
         proxyHandler.setUdpHop(((SocksConfig) config).isUdpHop());
+        proxyHandler.setUdp2raw(((SocksConfig) config).isUdp2raw());
         proxyHandler.setAdaptiveUdpMtu(((SocksConfig) config).resolveDailyUdpMtu());
         proxyHandler.setAdaptiveUdpAddress(next.getAdaptiveUdpClient());
         proxyHandler.setUpstreamSupport(next);

@@ -426,8 +426,12 @@ public final class TransportServer extends Disposable implements EventPublisher<
             int negotiatedMtu = RssUdpMtuBudget.negotiate(config.getUdpMtu(), hello.udpMtu);
             int serverUdpPort = useAdaptive ? udp.port() : 0;
             int ackFlags = 0;
+            int negotiatedProfile = org.rx.net.rss.profile.RssProfile.DAILY_ID;
             if (useAdaptive || deferredAdaptive) {
-                ackFlags |= TransportProtocol.FLAG_ADAPTIVE_UDP;
+                negotiatedProfile = TransportProtocol.decodeProfileFlag(hello.flags);
+                ackFlags |= TransportProtocol.FLAG_ADAPTIVE_UDP
+                        | TransportProtocol.FLAG_UDP_FIRST
+                        | TransportProtocol.encodeProfileFlag(negotiatedProfile);
             }
             if (useAead) {
                 ackFlags |= TransportProtocol.FLAG_AEAD;
@@ -451,7 +455,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
                         sessionId, hello.clientNonce, serverNonce);
                 AdaptiveTcpHandler.install(ch, sessionId, adaptiveKey, udp, serverUdpPort, serverUdpPort,
-                        0, false, null, negotiatedMtu);
+                        negotiatedProfile, false, null, negotiatedMtu);
                 adaptiveHandler = p.get(AdaptiveTcpHandler.class);
             } else if (deferredAdaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),

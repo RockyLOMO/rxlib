@@ -1,5 +1,6 @@
 package org.rx.net.transport.core.stream;
 
+import org.rx.net.rss.profile.RssProfile;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
 
 /**
@@ -103,6 +104,23 @@ public final class KcpProfileParams {
                 true,
                 1.5
         );
+    }
+
+    public static KcpProfileParams forProfile(RssProfile profile) {
+        if (profile == null) {
+            throw new IllegalArgumentException("profile is null");
+        }
+        switch (profile) {
+            case DAILY:
+                return daily();
+            case WEAK:
+                return weak();
+            case GAME_FEC:
+            case GAME_REPLICATION:
+                return game();
+            default:
+                throw new IllegalArgumentException("Profile does not use KCP reliable UDP: " + profile);
+        }
     }
 
     public KcpProfileParams withUsePacingCc(boolean enabled) {

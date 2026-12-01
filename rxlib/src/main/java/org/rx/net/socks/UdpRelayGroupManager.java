@@ -34,7 +34,7 @@ final class UdpRelayGroupManager extends Disposable {
     private static final AttributeKey<UdpRelayEntry> ATTR_RELAY_GROUP_ENTRY =
             AttributeKey.valueOf("udpRelayGroupEntry");
     private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
-    private static final int PROFILES = RssDatagramHandler.GAME | RssDatagramHandler.WEAK;
+    private static final int PROFILES = RssDatagramHandler.GAME | RssDatagramHandler.WEAK | RssDatagramHandler.GAME_FEC;
     static final int MAX_GROUPS = 4096;
     static final int DEFAULT_MAX_GROUPS_PER_CLIENT = 256;
     static final int DEFAULT_MAX_TOTAL_RELAYS = MAX_GROUPS * 2;
@@ -84,7 +84,12 @@ final class UdpRelayGroupManager extends Disposable {
             caps.addFlag(SocksRpcCapabilities.SUPPORT_DAILY_UDP);
             caps.addFlag(SocksRpcCapabilities.SUPPORT_NO_HOP_UDP);
             caps.addFlag(SocksRpcCapabilities.SUPPORT_UDP_FRAG);
-            if ((config.getDailyUdpFeatures() & PROFILES) != 0) caps.addFlag(SocksRpcCapabilities.PROFILE_UDP_V1);
+            if ((config.getDailyUdpFeatures() & PROFILES) != 0) {
+                caps.addFlag(SocksRpcCapabilities.PROFILE_UDP_V1);
+                if ((config.getDailyUdpFeatures() & RssDatagramHandler.GAME_FEC) != 0) {
+                    caps.addFlag(SocksRpcCapabilities.PROFILE_UDP_V2);
+                }
+            }
         }
         return caps;
     }
@@ -138,11 +143,18 @@ final class UdpRelayGroupManager extends Disposable {
             return UdpRelayGroupOpenResult.fail("FIXED_ENTRY_UNAVAILABLE", "fixed ingress requires a single enhanced relay");
         }
         boolean profiled = (features & PROFILES) != 0;
+        boolean gameFec = (features & RssDatagramHandler.GAME_FEC) != 0;
         boolean frag = daily && features != RssDatagramHandler.AES && request.isUdpFragSupported();
         int negotiatedMtu = 0;
-        if (request.getProfileVersion() != (profiled ? 1 : 0)
+        boolean validVersion = gameFec
+                ? request.getProfileVersion() == 2
+                : profiled
+                ? (request.getProfileVersion() == 1 || request.getProfileVersion() == 2)
+                : request.getProfileVersion() == 0;
+        if (!validVersion
                 || profiled && request.getClientSalt() == null
-                || (features & RssDatagramHandler.GAME) != 0 && (features & (RssDatagramHandler.WEAK | RssDatagramHandler.FEC)) != 0
+                || (features & RssDatagramHandler.GAME) != 0 && (features & (RssDatagramHandler.WEAK | RssDatagramHandler.FEC | RssDatagramHandler.GAME_FEC)) != 0
+                || gameFec && (features & (RssDatagramHandler.GAME | RssDatagramHandler.WEAK | RssDatagramHandler.FEC)) != 0
                 || (features & RssDatagramHandler.WEAK) != 0 && (features & RssDatagramHandler.FEC) == 0) {
             return UdpRelayGroupOpenResult.fail("PROFILE_UNSUPPORTED", "unsupported UDP profile or version");
         }

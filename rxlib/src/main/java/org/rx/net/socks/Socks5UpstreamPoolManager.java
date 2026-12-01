@@ -340,6 +340,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
                         handler.setAdaptiveTcp(config.isAdaptiveTcp());
                         handler.setAdaptiveProfile(config.getAdaptiveProfile());
                         handler.setUdpHop(config.isUdpHop());
+                        handler.setUdp2raw(config.isUdp2raw());
                         handler.setAdaptiveUdpMtu(config.resolveDailyUdpMtu());
                         handler.setAdaptiveUdpAddress(adaptiveUdpClient);
                         handler.setUpstreamSupport(upstreamSupport);

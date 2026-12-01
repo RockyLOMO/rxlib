@@ -80,13 +80,19 @@ public class SocksConfig extends SocketConfig {
     }
 
     public void setDailyUdpFeatures(int features) {
-        if (features < 0 || features > 31) {
-            throw new IllegalArgumentException("UDP features must be in 0..31");
+        if (features < 0 || features > 63) {
+            throw new IllegalArgumentException("UDP features must be in 0..63");
         }
         dailyUdpFeatures = features;
     }
     public static final int DEFAULT_MAX_BUSINESS_INFLATE_BYTES = 4 * 1024 * 1024;
-    public static final int ADAPTIVE_GAME = RssProfile.GAME_ID, ADAPTIVE_WEAK = RssProfile.WEAK_ID;
+    public static final int ADAPTIVE_DAILY = RssProfile.DAILY_ID;
+    public static final int ADAPTIVE_WEAK = RssProfile.WEAK_ID;
+    public static final int ADAPTIVE_GAME_FEC = RssProfile.GAME_FEC_ID;
+    public static final int ADAPTIVE_GAME_REPLICATION = RssProfile.GAME_REPLICATION_ID;
+    /** @deprecated Use {@link #ADAPTIVE_GAME_REPLICATION} or {@link #ADAPTIVE_GAME_FEC}. */
+    @Deprecated
+    public static final int ADAPTIVE_GAME = RssProfile.GAME_REPLICATION_ID;
     @Setter(AccessLevel.NONE)
     private org.rx.net.EgressCodec egressCodec = org.rx.net.EgressCodec.NONE;
     private boolean adaptiveTcp;
@@ -160,9 +166,15 @@ public class SocksConfig extends SocketConfig {
         return org.rx.net.EgressConfig.server(egressCodec == null ? org.rx.net.EgressCodec.NONE : egressCodec);
     }
     private int adaptiveProfile;
-    private boolean udpHop = true;
+    private boolean udpHop;
+    private boolean udp2raw;
     private int[] requiredTcpCipherPorts;
     private int[] requiredUdpCipherPorts;
+
+    public org.rx.net.transport.core.path.UdpCarrierMode resolveUdpCarrierMode() {
+        boolean plain = !adaptiveTcp && !isDailyUdp();
+        return org.rx.net.transport.core.path.UdpCarrierMode.resolve(plain, udpHop, udp2raw);
+    }
 
     public boolean requiresUdpCipher(int port) {
         return requiredUdpCipherPorts != null && Arrays.binarySearch(requiredUdpCipherPorts, port) >= 0;

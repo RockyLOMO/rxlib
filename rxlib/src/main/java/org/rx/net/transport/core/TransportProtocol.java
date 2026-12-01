@@ -24,6 +24,8 @@ final class TransportProtocol {
     static final int MAGIC = 0x52585443; // "RXTC"
     private static final byte[] MAGIC_BYTES = new byte[]{'R', 'X', 'T', 'C'};
     static final byte VERSION = 2;
+    /** Explicit incompatible v3 wire version for 5-profile UDP-first enhanced sessions (plain stays v2). */
+    static final byte VERSION_V3 = 3;
 
     static final int FLAG_ADAPTIVE_UDP = 1 << 0;
     static final int FLAG_AUTH = 1 << 1;
@@ -31,10 +33,15 @@ final class TransportProtocol {
     static final int FLAG_AEAD = 1 << 3;
     /** Raw-stream carrier mode (transparent post-handshake ByteBuf stream, e.g. RSS private TCP). */
     static final int FLAG_RAW_STREAM = 1 << 4;
-    /** Enables dual-port UDP hopping on AdaptiveTcpHandler (primary + alias port negotiated in HelloAck). */
+    /** Enables dual-port UDP hopping (mutually exclusive with FLAG_UDP2RAW). */
     static final int FLAG_UDP_HOP = 1 << 5;
-    static final int PROFILE_SHIFT = 6;
-    static final int PROFILE_MASK = 0x3 << PROFILE_SHIFT;
+    /** Selects external udp2raw fixed UDP carrier (mutually exclusive with FLAG_UDP_HOP). */
+    static final int FLAG_UDP2RAW = 1 << 6;
+    /** Marks v3 UDP-first capability on enhanced sessions. */
+    static final int FLAG_UDP_FIRST = 1 << 7;
+    /** 4-bit profile ID (bits 8..11) uniquely representing all 5 independent profiles (0..4). */
+    static final int PROFILE_SHIFT = 8;
+    static final int PROFILE_MASK = 0x0F << PROFILE_SHIFT;
 
     static final byte FRAME_DATA = 0;
     static final byte FRAME_PING = 1;
@@ -51,19 +58,35 @@ final class TransportProtocol {
     // 4B MAGIC + 1B VER + 2B FLAGS + 1B EGRESS + 1B COMP_LEVEL + 2B MTU + 2B UDP_PORT [+ 2B UDP_ALIAS_PORT if RAW_STREAM] + 8B SESSION + 16B NONCE + 1B PEER_LEN
     static final int HELLO_ACK_FIXED_BYTES = 4 + 1 + 2 + 1 + 1 + 2 + 2 + 8 + SERVER_NONCE_BYTES + 1;
 
+    static byte wireVersionForFlags(int flags) {
+        return (flags & FLAG_ADAPTIVE_UDP) != 0 ? VERSION_V3 : VERSION;
+    }
+
     static int encodeProfileFlag(int profile) {
-        if (profile < 0 || profile > 2) {
-            throw new IllegalArgumentException("Invalid transport adaptive profile: " + profile);
+        if (profile < 1 || profile > 4) {
+            throw new IllegalArgumentException("Invalid enhanced RSS profile ID (must be 1..4): " + profile);
         }
-        return (profile & 0x3) << PROFILE_SHIFT;
+        return (profile & 0x0F) << PROFILE_SHIFT;
     }
 
     static int decodeProfileFlag(int flags) {
         int p = (flags & PROFILE_MASK) >>> PROFILE_SHIFT;
-        if (p > 2) {
-            throw new IllegalArgumentException("Invalid wire transport adaptive profile: " + p);
+        if (p < 1 || p > 4) {
+            throw new IllegalArgumentException("Invalid wire enhanced RSS profile ID: " + p);
         }
         return p;
+    }
+
+    static void validateCarrierFlags(int flags) {
+        boolean adaptive = (flags & FLAG_ADAPTIVE_UDP) != 0;
+        boolean hop = (flags & FLAG_UDP_HOP) != 0;
+        boolean udp2raw = (flags & FLAG_UDP2RAW) != 0;
+        if (hop && udp2raw) {
+            throw new IllegalArgumentException("udpHop and udp2raw are mutually exclusive");
+        }
+        if (!adaptive && (hop || udp2raw)) {
+            throw new IllegalArgumentException("plain profile does not support udpHop or udp2raw");
+        }
     }
 
     private static final byte[] ADAPTIVE_KEY_DOMAIN = "rxlib-transport-core-adaptive-v2".getBytes(StandardCharsets.UTF_8);
@@ -131,7 +154,7 @@ final class TransportProtocol {
             mac.init(new SecretKeySpec(authSecretBytes, "HmacSHA256"));
             mac.update(HELLO_AUTH_DOMAIN);
             byte[] header = new byte[16];
-            header[0] = VERSION;
+            header[0] = wireVersionForFlags(flags);
             putShort(header, 1, flags);
             header[3] = egressCode;
             header[4] = (byte) (compLevel & 0xFF);
@@ -187,7 +210,7 @@ final class TransportProtocol {
             mac.update(ACK_AUTH_DOMAIN);
             byte[] header = new byte[rawStream ? 20 : 18];
             int p = 0;
-            header[p++] = VERSION;
+            header[p++] = wireVersionForFlags(flags);
             putShort(header, p, flags); p += 2;
             header[p++] = egressCode;
             header[p++] = (byte) (compLevel & 0xFF);
@@ -286,6 +309,8 @@ final class TransportProtocol {
                                int udpMtu, long sessionId, byte[] clientNonce, String peerId, byte[] authSecretBytes) {
         boolean auth = hasAuthSecretBytes(authSecretBytes);
         int wireFlags = auth ? (flags | FLAG_AUTH) : (flags & ~FLAG_AUTH);
+        validateCarrierFlags(wireFlags);
+        byte ver = wireVersionForFlags(wireFlags);
         byte egressCode = (egress == null ? EgressCodec.NONE : egress).wireCode();
         int safeComp = (wireFlags & FLAG_COMPRESS) != 0 ? Math.max(1, Math.min(9, compLevel)) : 0;
         byte[] peerBytes = peerId == null ? new byte[0] : peerId.getBytes(StandardCharsets.UTF_8);
@@ -293,7 +318,7 @@ final class TransportProtocol {
         int size = HELLO_FIXED_BYTES + peerLen + (auth ? AUTH_TAG_BYTES : 0);
         ByteBuf buf = alloc.ioBuffer(size, size);
         buf.writeInt(MAGIC);
-        buf.writeByte(VERSION);
+        buf.writeByte(ver);
         buf.writeShort(wireFlags & 0xFFFF);
         buf.writeByte(egressCode);
         buf.writeByte(safeComp);
@@ -326,7 +351,7 @@ final class TransportProtocol {
         }
         if (readable >= 5) {
             byte version = in.getByte(base + 4);
-            if (version != VERSION) {
+            if (version != VERSION && version != VERSION_V3) {
                 throw new IllegalArgumentException("Unsupported transport handshake" + (ack ? " ack" : "") + " version: " + version);
             }
         }
@@ -338,7 +363,13 @@ final class TransportProtocol {
             return null;
         }
         int base = in.readerIndex();
+        byte version = in.getByte(base + 4);
         int peekFlags = in.getUnsignedShort(base + 5);
+        if (version != wireVersionForFlags(peekFlags)) {
+            throw new IllegalArgumentException("Incompatible transport handshake version " + version
+                    + " for flags 0x" + Integer.toHexString(peekFlags) + " (enhanced profiles require v3)");
+        }
+        validateCarrierFlags(peekFlags);
         int peerLen = in.getUnsignedByte(base + HELLO_FIXED_BYTES - 1);
         if (peerLen > MAX_PEER_ID_BYTES) {
             throw new IllegalArgumentException("Transport peerId too long: " + peerLen);
@@ -383,6 +414,8 @@ final class TransportProtocol {
         boolean auth = hasAuthSecretBytes(authSecretBytes);
         boolean rawStream = (flags & FLAG_RAW_STREAM) != 0;
         int wireFlags = auth ? (flags | FLAG_AUTH) : (flags & ~FLAG_AUTH);
+        validateCarrierFlags(wireFlags);
+        byte ver = wireVersionForFlags(wireFlags);
         byte egressCode = (egress == null ? EgressCodec.NONE : egress).wireCode();
         int safeComp = (wireFlags & FLAG_COMPRESS) != 0 ? Math.max(1, Math.min(9, compLevel)) : 0;
         byte[] peerBytes = peerId == null ? new byte[0] : peerId.getBytes(StandardCharsets.UTF_8);
@@ -391,7 +424,7 @@ final class TransportProtocol {
         int size = fixedBytes + peerLen + (auth ? AUTH_TAG_BYTES : 0);
         ByteBuf buf = alloc.ioBuffer(size, size);
         buf.writeInt(MAGIC);
-        buf.writeByte(VERSION);
+        buf.writeByte(ver);
         buf.writeShort(wireFlags & 0xFFFF);
         buf.writeByte(egressCode);
         buf.writeByte(safeComp);
@@ -419,7 +452,13 @@ final class TransportProtocol {
             return null;
         }
         int base = in.readerIndex();
+        byte version = in.getByte(base + 4);
         int peekFlags = in.getUnsignedShort(base + 5);
+        if (version != wireVersionForFlags(peekFlags)) {
+            throw new IllegalArgumentException("Incompatible transport handshake ack version " + version
+                    + " for flags 0x" + Integer.toHexString(peekFlags));
+        }
+        validateCarrierFlags(peekFlags);
         boolean rawStream = (peekFlags & FLAG_RAW_STREAM) != 0;
         int fixedBytes = HELLO_ACK_FIXED_BYTES + (rawStream ? 2 : 0);
         if (in.readableBytes() < fixedBytes) {

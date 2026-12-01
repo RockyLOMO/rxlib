@@ -245,7 +245,7 @@ public final class RssServer {
 
         config.setUdpMtu(0);
         config.setDailyUdpMtu(SocksConfig.DEFAULT_DAILY_UDP_MTU);
-        config.setDailyUdpFeatures(31);
+        config.setDailyUdpFeatures(63);
     }
 
     static void serverInit() {

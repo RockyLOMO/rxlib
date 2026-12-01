@@ -60,6 +60,7 @@ public final class FecGroupEncoder {
     private int minShardLen = Integer.MAX_VALUE;
     private long firstPacketMillis = -1L;
     private int maxPayloadBytes = 1400;
+    private int wireHeadroom;
 
     public FecGroupEncoder(ByteBufAllocator alloc, RsFecProfile profile, LongSupplier clockMillis, FecStats stats) {
         this.alloc = alloc == null ? ByteBufAllocator.DEFAULT : alloc;
@@ -69,6 +70,19 @@ public final class FecGroupEncoder {
         this.dataSlots = new byte[profile.maxK()][];
         this.dataSlotLens = new int[profile.maxK()];
         this.paritySlots = new byte[Math.max(1, profile.maxM())][];
+    }
+
+    public void setWireHeadroom(int wireHeadroom) {
+        this.wireHeadroom = Math.max(0, wireHeadroom);
+    }
+
+    private ByteBuf allocWire(int bodyBytes) {
+        int cap = wireHeadroom + bodyBytes;
+        ByteBuf buf = alloc.ioBuffer(cap, cap + 16);
+        if (wireHeadroom > 0) {
+            buf.setIndex(wireHeadroom, wireHeadroom);
+        }
+        return buf;
     }
 
     public void updateMaxPayloadBytes(int maxPayloadBytes) {
@@ -122,7 +136,7 @@ public final class FecGroupEncoder {
         int gid = groupId;
 
         // 1. Emit systematic original packet IMMEDIATELY (zero added latency, zero padding on wire).
-        ByteBuf dataWire = alloc.ioBuffer(HEADER_BYTES + origLen);
+        ByteBuf dataWire = allocWire(HEADER_BYTES + origLen);
         dataWire.writeByte(VER_DATA);
         dataWire.writeInt(gid);
         dataWire.writeByte(0);
@@ -221,7 +235,7 @@ public final class FecGroupEncoder {
         stats.encodeNanos += Math.max(0L, System.nanoTime() - startNanos);
 
         for (int p = 0; p < actualM; p++) {
-            ByteBuf parityWire = alloc.ioBuffer(HEADER_BYTES + shardLen);
+            ByteBuf parityWire = allocWire(HEADER_BYTES + shardLen);
             parityWire.writeByte(VER_PARITY);
             parityWire.writeInt(gid);
             parityWire.writeByte(actualK);
@@ -236,7 +250,7 @@ public final class FecGroupEncoder {
     }
 
     private void emitBypass(ByteBuf payload, int origLen, Consumer<ByteBuf> wireOut) {
-        ByteBuf wire = alloc.ioBuffer(HEADER_BYTES + origLen);
+        ByteBuf wire = allocWire(HEADER_BYTES + origLen);
         wire.writeByte(VER_BYPASS);
         wire.writeInt(0);
         wire.writeByte(0);
