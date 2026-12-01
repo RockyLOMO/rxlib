@@ -426,13 +426,19 @@ public final class RssClient {
                 return false;
             }
         }
-        if (shouldScheduleDdns(conf) && !CollectionUtils.isEmpty(conf.ddnsDomains)) {
-            if (Strings.isEmpty(conf.ddnsApiKey)) {
+        if (!CollectionUtils.isEmpty(conf.ddnsDomains) || !Strings.isBlank(conf.ddnsApiKey)
+                || !Strings.isBlank(conf.ddnsApiProxy)) {
+            log.warn("Deprecated Dynadot DDNS provider configuration (ddnsDomains/ddnsApiKey/ddnsApiProxy) has been removed; remove those fields and configure ddnsLocalCommand instead");
+            return false;
+        }
+        if (conf.ddnsLocalCommand != null && conf.ddnsLocalCommand.length > 0) {
+            if (Strings.isBlank(conf.ddnsLocalCommand[0])) {
+                log.warn("Invalid ddnsLocalCommand: executable must be non-blank");
                 return false;
             }
-            for (String domain : conf.ddnsDomains) {
-                int dotIndex = domain == null ? -1 : domain.indexOf('.');
-                if (dotIndex <= 0 || dotIndex == domain.length() - 1) {
+            for (String arg : conf.ddnsLocalCommand) {
+                if (arg == null || arg.indexOf('\0') >= 0) {
+                    log.warn("Invalid ddnsLocalCommand: null or NUL-byte argument forbidden");
                     return false;
                 }
             }
@@ -1127,8 +1133,7 @@ public final class RssClient {
     }
 
     static boolean shouldScheduleDdns(RssClientConf conf) {
-        return conf != null && conf.ddnsJobSeconds > 0 && (!CollectionUtils.isEmpty(conf.ddnsDomains)
-                || conf.ddnsLocalCommand != null && conf.ddnsLocalCommand.length > 0);
+        return DdnsJob.shouldSchedule(conf);
     }
 
     static String observedWowPublicIp() {
@@ -1149,102 +1154,6 @@ public final class RssClient {
 
         log.info("shadow ingress enable SO_REUSEPORT endpoint={} bindCount={}",
                 config.getServerEndpoint(), bindCount);
-    }
-
-    @SneakyThrows
-    static String setDDns(String apiKey, String domain, List<String> subDomains, String ip) {
-        JSONObject curDns = getDDns(apiKey, domain);
-        JSONArray mDomains = Sys.readJsonValue(curDns, "data.name_server_settings.main_domains");
-        JSONArray sDomains = Sys.readJsonValue(curDns, "data.name_server_settings.sub_domains");
-
-        String url = "https://api.dynadot.com/restful/v1/domains/" + domain + "/records";
-        JSONObject requestBody = new JSONObject();
-        requestBody.put("ttl", 300);
-
-        if (mDomains == null) {
-            mDomains = new JSONArray();
-        }
-        for (int i = 0; i < mDomains.size(); i++) {
-            JSONObject md = mDomains.getJSONObject(i);
-            md.put("record_value1", md.getString("value"));
-        }
-        requestBody.put("dns_main_list", mDomains);
-
-        if (sDomains == null) {
-            sDomains = new JSONArray();
-        }
-        for (int i = 0; i < sDomains.size(); i++) {
-            JSONObject sd = sDomains.getJSONObject(i);
-            String subHost = sd.getString("sub_host");
-            int j;
-            if ((j = subDomains.indexOf(subHost)) != -1 && "a".equals(sd.getString("record_type"))) {
-                sd.put("record_value1", ip);
-                subDomains.remove(j);
-            } else {
-                sd.put("record_value1", sd.getString("value"));
-            }
-        }
-        for (String subDomain : subDomains) {
-            JSONObject sd = new JSONObject();
-            sd.put("sub_host", subDomain);
-            sd.put("record_type", "a");
-            sd.put("record_value1", ip);
-            sDomains.add(sd);
-        }
-        requestBody.put("sub_list", sDomains);
-
-        String body = requestBody.toString();
-        HttpClient.Request req = HttpClient.request(HttpMethod.POST, url)
-                .header(HttpHeaderNames.ACCEPT, "application/json")
-                .header(HttpHeaderNames.AUTHORIZATION, "Bearer " + apiKey)
-                .header("X-Signature", dynadotSign(apiKey, url, body))
-                .bytes(body.getBytes(StandardCharsets.UTF_8), "application/json");
-        req.timeoutMillis(5000);
-        try (HttpClient.Response response = RssSupport.DdnsHttp.CLIENT.execute(req)) {
-            JSONObject result = response.bodyAsJson();
-            if (response.code() < 200 || response.code() >= 300 || result == null || result.getIntValue("code") != 200)
-                throw new IllegalStateException("DDNS provider did not confirm success");
-            return result.toString();
-        }
-
-//        URL u = new URL(url);
-//        HttpURLConnection conn = (HttpURLConnection) u.openConnection();
-//        try {
-//            conn.setDoOutput(true);
-//            conn.setRequestMethod("POST");
-//            conn.setRequestProperty("Content-Type", "application/json");
-//            conn.setRequestProperty("Accept", "application/json");
-//            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
-//            conn.setRequestProperty("X-Signature", dynadotSign(apiKey, url, requestBody.toString()));
-//            try (OutputStream os = conn.getOutputStream()) {
-//                os.write(requestBody.toString().getBytes(StandardCharsets.UTF_8));
-//            }
-//            return DuplexStream.readString(conn.getInputStream(), StandardCharsets.UTF_8);
-//        } finally {
-//            conn.disconnect();
-//        }
-    }
-
-    static JSONObject getDDns(String apiKey, String domain) {
-        String url = "https://api.dynadot.com/restful/v1/domains/" + domain + "/records";
-        HttpClient.Request req = HttpClient.request(HttpMethod.GET, url)
-                .header(HttpHeaderNames.ACCEPT, "application/json")
-                .header(HttpHeaderNames.AUTHORIZATION, "Bearer " + apiKey)
-                .header("X-Signature", dynadotSign(apiKey, url, ""));
-        req.timeoutMillis(5000);
-        try (HttpClient.Response response = RssSupport.DdnsHttp.CLIENT.execute(req)) {
-            JSONObject result = response.bodyAsJson();
-            if (response.code() < 200 || response.code() >= 300 || result == null || result.getIntValue("code") != 200)
-                throw new IllegalStateException("DDNS provider did not confirm records");
-            return result;
-        }
-    }
-
-    static String dynadotSign(String apiKey, String url, String requestBody) {
-        int startIndex = url.indexOf("/", url.indexOf("//") + 2);
-        String fullPathAndQuery = startIndex != -1 ? url.substring(startIndex) : "/";
-        String stringToSign = apiKey + "\n" + fullPathAndQuery + "\n\n" + requestBody;
-        return CodecUtil.toHex(CodecUtil.hmacSHA256(apiKey, stringToSign));
     }
 
     static Map<String, Object> toShadowStorePayload(Map<String, ShadowUser> shadowStore) {

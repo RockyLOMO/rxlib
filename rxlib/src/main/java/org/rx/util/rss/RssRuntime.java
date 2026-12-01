@@ -84,8 +84,6 @@ final class RssRuntime implements AutoCloseable {
     volatile Integer rrpPort;
     volatile HttpServer httpServer;
     volatile RssUserTrafficStore trafficStore;
-    ScheduledFuture<?> ddnsTask;
-    int ddnsTaskPeriodSeconds;
     ScheduledFuture<?> autoWhiteListTask;
     int autoWhiteListTaskPeriodSeconds;
     final DdnsJob ddnsJob = DdnsJob.production(this::observedWowPublicIp);
@@ -556,28 +554,10 @@ final class RssRuntime implements AutoCloseable {
     }
 
     synchronized boolean configureDdnsSchedule(RssClientConf conf) {
-        boolean enabled = shouldScheduleDdns(conf);
-        int periodSeconds = enabled ? conf.ddnsJobSeconds : 0;
-        if (ddnsTask != null && (!enabled || ddnsTaskPeriodSeconds != periodSeconds)) {
-            ddnsTask.cancel(false);
-            ddnsTask = null;
-            ddnsTaskPeriodSeconds = 0;
-        }
-        if (!enabled || ddnsTask != null) {
-            return false;
-        }
-        ddnsTaskPeriodSeconds = periodSeconds;
-        ddnsTask = Tasks.schedulePeriod(this::runDdnsJob, periodSeconds * 1000L);
-        return true;
-    }
-
-    private void runDdnsJob() {
-        RuntimeGeneration gen = generation;
-        RssClientConf conf = gen != null ? gen.conf : activeConf;
-        if (!shouldScheduleDdns(conf)) {
-            return;
-        }
-        ddnsJob.run(conf);
+        return ddnsJob.configure(conf, () -> {
+            RuntimeGeneration gen = generation;
+            return gen != null ? gen.conf : activeConf;
+        });
     }
 
     private synchronized void configureRrpServer(RssClientConf conf) {

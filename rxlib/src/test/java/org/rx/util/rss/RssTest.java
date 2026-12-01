@@ -479,14 +479,17 @@ public class RssTest extends AbstractTester {
     }
 
     @Test
-    public void shouldScheduleDdns_RequiresPositivePeriodAndDomains() {
+    public void shouldScheduleDdns_RequiresPositivePeriodAndLocalCommand() {
         RssClientConf conf = new RssClientConf();
 
-        assertTrue(!RssClient.shouldScheduleDdns(conf));
+        assertFalse(RssClient.shouldScheduleDdns(conf));
         conf.ddnsDomains = Collections.singletonList("a.example.com");
-        assertTrue(!RssClient.shouldScheduleDdns(conf));
         conf.ddnsJobSeconds = 60;
+        assertFalse(RssClient.shouldScheduleDdns(conf));
+        conf.ddnsLocalCommand = new String[]{"echo", "ok"};
         assertTrue(RssClient.shouldScheduleDdns(conf));
+        conf.ddnsJobSeconds = 0;
+        assertFalse(RssClient.shouldScheduleDdns(conf));
     }
 
     @Test
@@ -1278,8 +1281,8 @@ public class RssTest extends AbstractTester {
         conf.rpcMaxSize = 1;
         conf.connectTimeoutSeconds = -1;
         conf.ddnsJobSeconds = 60;
-        conf.ddnsApiKey = "k";
-        conf.ddnsDomains = Collections.singletonList("a.example.com");
+        conf.ddnsLocalCommand = new String[]{"echo", "ok"};
+        conf.ddnsLocalCommandTimeoutSeconds = 999;
 
         assertTrue(RssClient.normalizeAndValidateRssConfig(conf));
 
@@ -1288,6 +1291,7 @@ public class RssTest extends AbstractTester {
         assertEquals(4, conf.rpcMinSize);
         assertEquals(4, conf.rpcMaxSize);
         assertEquals(1, conf.connectTimeoutSeconds);
+        assertEquals(60, conf.ddnsLocalCommandTimeoutSeconds);
         assertEquals(1, conf.socksServers.size());
     }
 

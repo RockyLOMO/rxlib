@@ -13,21 +13,8 @@ public final class RssSupport {
     public static final OptimalSettings SS_IN_OPS = new OptimalSettings((int) (1024 * 0.8), 30, 200, 2000, OptimalSettings.Mode.BALANCED);
     public static final int TCP_COMPRESSION_LEVEL = 3;
 
-    /** Dynadot、/hf 等复用，避免每次 new HttpClient */
+    /** /hf 等复用，避免每次 new HttpClient */
     static final HttpClient MAIN_HTTP_CLIENT = new HttpClient();
-
-    static final class DdnsHttp {
-        static final HttpClient CLIENT = create();
-        @lombok.SneakyThrows
-        private static HttpClient create() {
-            org.rx.net.http.HttpClientConfig config = new org.rx.net.http.HttpClientConfig().setTimeoutMillis(5000)
-                    .setSslContext(io.netty.handler.ssl.SslContextBuilder.forClient()
-                            .sslProvider(io.netty.handler.ssl.SslProvider.JDK).build());
-            config.setVerifyHostname(true);
-            config.setEnableLog(false); config.setFollowRedirects(false);
-            return new HttpClient(config);
-        }
-    }
 
     private RssSupport() {
     }
