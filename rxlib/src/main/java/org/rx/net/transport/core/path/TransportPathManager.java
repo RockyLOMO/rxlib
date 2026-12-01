@@ -7,9 +7,11 @@ import org.rx.net.transport.core.fec.FecEngine;
 import org.rx.net.transport.core.fec.NoopFecEngine;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCongestionControl;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
+import org.rx.net.transport.core.stream.BdpPacingCongestionControl;
 import org.rx.net.transport.core.stream.KcpEngine;
 import org.rx.net.transport.core.stream.KcpProfileParams;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
+import org.rx.net.transport.core.stream.SendBudget;
 import org.rx.net.transport.core.stream.StreamFrameCodec;
 import org.rx.net.transport.core.stream.StreamResumeBuffer;
 
@@ -97,6 +99,10 @@ public final class TransportPathManager implements AutoCloseable {
     private final FecEngine datagramFec;
     private final KcpEngine kcpEngine;
     private final StreamFrameCodec.Decoder tcpStreamDecoder;
+    private final SendBudget sendBudget;
+    private final BdpPacingCongestionControl pacingCc;
+    private long lastAccountedStreamParityBytes;
+    private long lastAccountedDgParityBytes;
 
     private final UdpFirstProtocol.PacketAuth.DecodedPacket decodedScratch = new UdpFirstProtocol.PacketAuth.DecodedPacket();
     private final Deque<QueuedDatagram> pendingDatagrams = new ArrayDeque<>();
@@ -263,6 +269,18 @@ public final class TransportPathManager implements AutoCloseable {
                 this.clockMillis
         );
 
+        if (kcpParams.usePacingCc) {
+            this.sendBudget = new SendBudget();
+            int mss = Math.max(1, kcpMtu - KcpCore.IKCP_OVERHEAD);
+            int maxCwnd = Math.max(8, Math.min(kcpParams.sndWnd, kcpParams.maxInflightBytes / mss));
+            boolean lowLatency = profileId == 3 || profileId == 4;
+            this.pacingCc = new BdpPacingCongestionControl(this.sendBudget, kcpParams.bdpGain, 8, maxCwnd, lowLatency);
+            this.kcpEngine.setCongestionControl(this.pacingCc);
+        } else {
+            this.sendBudget = null;
+            this.pacingCc = null;
+        }
+
         long now = this.clockMillis.getAsLong();
         this.health.initAt(now);
         this.state = PathState.UDP_ACTIVE;
@@ -319,6 +337,14 @@ public final class TransportPathManager implements AutoCloseable {
 
     public void setCongestionControl(KcpCongestionControl cc) {
         kcpEngine.setCongestionControl(cc);
+    }
+
+    public SendBudget sendBudget() {
+        return sendBudget;
+    }
+
+    public BdpPacingCongestionControl pacingCc() {
+        return pacingCc;
     }
 
     public void setDefaultDatagramTtlMillis(int ttlMillis) {
@@ -699,8 +725,24 @@ public final class TransportPathManager implements AutoCloseable {
         int wireBytes = sealed.readableBytes();
         if (business) {
             udpBusinessBytes += wireBytes;
+            if (sendBudget != null) {
+                long now = clockMillis.getAsLong();
+                long curStreamParity = streamFec.stats().parityBytes;
+                if (curStreamParity > lastAccountedStreamParityBytes) {
+                    sendBudget.chargeParityOrCopy((int) Math.min(Integer.MAX_VALUE, curStreamParity - lastAccountedStreamParityBytes), now);
+                    lastAccountedStreamParityBytes = curStreamParity;
+                }
+                long curDgParity = datagramFec.stats().parityBytes;
+                if (curDgParity > lastAccountedDgParityBytes) {
+                    sendBudget.chargeParityOrCopy((int) Math.min(Integer.MAX_VALUE, curDgParity - lastAccountedDgParityBytes), now);
+                    lastAccountedDgParityBytes = curDgParity;
+                }
+            }
         } else {
             udpControlBytes += wireBytes;
+            if (sendBudget != null) {
+                sendBudget.chargeControl(wireBytes, clockMillis.getAsLong());
+            }
         }
         udpPath.sendUdp(sealed);
     }
