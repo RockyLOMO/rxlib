@@ -6,7 +6,7 @@
 
 `rxlib` is a core Java foundation library designed for high-performance and high-concurrency scenarios. Built on top of Netty's low-level network programming, it provides extreme performance optimization and deep encapsulation for core components such as concurrency processing, I/O storage, network proxies, and RPC communication.
 
-### Maven [![Java CI](https://github.com/RockyLOMO/rxlib/actions/workflows/maven.yml/badge.svg)](https://github.com/RockyLOMO/rxlib/actions/workflows/maven.yml)
+### Maven [![JDK 8](https://github.com/RockyLOMO/rxlib/actions/workflows/test-jdk8.yml/badge.svg)](https://github.com/RockyLOMO/rxlib/actions/workflows/test-jdk8.yml)
 ```xml
 <dependency>
     <groupId>com.github.rockylomo</groupId>
@@ -52,7 +52,7 @@ A zero-allocation, low-latency, high-performance protocol stack based on Netty:
 
 `rxlib` 是一套为高性能、高并发场景设计的核心 Java 基础类库。它以 Netty 底层网络编程为基石，并对并发处理、I/O 存储、网络代理、RPC 通信等核心组件进行了极端的性能优化与深度封装。
 
-### Maven [![Java CI](https://github.com/RockyLOMO/rxlib/actions/workflows/maven.yml/badge.svg)](https://github.com/RockyLOMO/rxlib/actions/workflows/maven.yml)
+### Maven [![JDK 8](https://github.com/RockyLOMO/rxlib/actions/workflows/test-jdk8.yml/badge.svg)](https://github.com/RockyLOMO/rxlib/actions/workflows/test-jdk8.yml)
 ```xml
 <dependency>
     <groupId>com.github.rockylomo</groupId>

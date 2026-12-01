@@ -66,6 +66,7 @@
 
 ## 6. 测试与验收要求
 - **执行策略**：条件允许时，单元测试尽量走 GitHub Actions 运行，本地运行作为兜底。
+- **Actions 命名**：`.github/workflows/` 的文件名和顶层 `name` 按主要产出加功能前缀。文件名用小写 kebab-case，`name` 用对应方括号前缀。例如单元测试 `test-` / `[TEST]`，SSH 等服务部署 `deploy-` / `[DEPLOY]`，Maven 等制品发布 `publish-` / `[PUBLISH]`。一个 Workflow 兼有多类工作时，按最终主要产出归类。改名时同步 `workflow_call` 路径、README 徽章和相关文档；不改触发条件、步骤、环境变量、Secrets 和权限。
 - 小改动：必须补充对应单元测试并验证通过。
 - 大改动：必须补充单元测试 + 集成测试并验证通过。
 - 默认构建跳过测试；需要运行测试时必须显式传入 `-DskipTests=false`。

@@ -1,4 +1,4 @@
-name: Build & Push to ssh - rssServer
+name: "[DEPLOY] RSS Server"
 on:
   workflow_dispatch:    # 支持手动触发
     inputs:
@@ -16,7 +16,7 @@ permissions:
   contents: read
 jobs:
   publish:
-    uses: ./.github/workflows/rss-publish.yml
+    uses: ./.github/workflows/deploy-rss.yml
     with:
       role: server
       servers: ${{ inputs.servers }}

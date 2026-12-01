@@ -1,4 +1,4 @@
-name: Agent Commit Helper
+name: "[MAINTENANCE] Agent Commit Helper"
 
 # Manual-only workflow. Do not add push or pull_request triggers.
 on:
