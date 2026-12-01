@@ -111,7 +111,7 @@ public final class RssClient {
                 .setValidator(RssClient::validateForRuntime)
                 .setChangeDetector((oldConfig, newConfig) -> !Strings.hashEquals(toJsonString(oldConfig), toJsonString(newConfig))
                         || !Strings.hashEquals(oldConfig == null ? null : oldConfig.wowEndpointWriterKey, newConfig.wowEndpointWriterKey)
-                        || !java.util.Arrays.equals(oldConfig == null ? null : oldConfig.ddnsLocalCommand, newConfig.ddnsLocalCommand))
+                        || !sameLocalCommands(oldConfig == null ? null : oldConfig.ddnsLocalCommands, newConfig.ddnsLocalCommands))
                 .setDebounceMillis(RSS_RELOAD_DEBOUNCE_MILLIS);
         RssRuntime rt = null;
         try {
@@ -426,21 +426,33 @@ public final class RssClient {
                 return false;
             }
         }
-        if (!CollectionUtils.isEmpty(conf.ddnsDomains) || !Strings.isBlank(conf.ddnsApiKey)
-                || !Strings.isBlank(conf.ddnsApiProxy)) {
-            log.warn("Deprecated Dynadot DDNS provider configuration (ddnsDomains/ddnsApiKey/ddnsApiProxy) has been removed; remove those fields and configure ddnsLocalCommand instead");
-            return false;
-        }
-        if (conf.ddnsLocalCommand != null && conf.ddnsLocalCommand.length > 0) {
-            if (Strings.isBlank(conf.ddnsLocalCommand[0])) {
-                log.warn("Invalid ddnsLocalCommand: executable must be non-blank");
-                return false;
-            }
-            for (String arg : conf.ddnsLocalCommand) {
-                if (arg == null || arg.indexOf('\0') >= 0) {
-                    log.warn("Invalid ddnsLocalCommand: null or NUL-byte argument forbidden");
+        if (conf.ddnsLocalCommands != null) {
+            for (String[] cmd : conf.ddnsLocalCommands) {
+                if (cmd == null || cmd.length == 0 || Strings.isBlank(cmd[0])) {
+                    log.warn("Invalid ddnsLocalCommands: each command must have a non-blank executable");
                     return false;
                 }
+                for (String arg : cmd) {
+                    if (arg == null || arg.indexOf('\0') >= 0) {
+                        log.warn("Invalid ddnsLocalCommands: null or NUL-byte argument forbidden");
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    static boolean sameLocalCommands(List<String[]> a, List<String[]> b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null || a.size() != b.size()) {
+            return false;
+        }
+        for (int i = 0; i < a.size(); i++) {
+            if (!java.util.Arrays.equals(a.get(i), b.get(i))) {
+                return false;
             }
         }
         return true;

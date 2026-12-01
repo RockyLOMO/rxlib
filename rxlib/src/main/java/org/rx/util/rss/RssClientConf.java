@@ -211,20 +211,9 @@ public class RssClientConf {
 
     // ddns
     public int ddnsJobSeconds;
-    /** @deprecated Dynadot provider removed; retained only so legacy YAML configs fail validation with a migration message. */
-    @Deprecated
-    public List<String> ddnsDomains;
-    /** @deprecated Dynadot provider removed; retained only so legacy YAML configs fail validation with a migration message. */
-    @Deprecated
     @JSONField(serialize = false)
     @ToString.Exclude
-    public String ddnsApiKey;
-    /** @deprecated Dynadot provider removed; retained only so legacy YAML configs fail validation with a migration message. */
-    @Deprecated
-    public String ddnsApiProxy;
-    @JSONField(serialize = false)
-    @ToString.Exclude
-    public String[] ddnsLocalCommand;
+    public List<String[]> ddnsLocalCommands;
     public int ddnsLocalCommandTimeoutSeconds = 10;
 
     public boolean hasRouteFlag() {

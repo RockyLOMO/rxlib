@@ -24,12 +24,12 @@ import java.util.function.Supplier;
 
 /**
  * Cold worker job: public IPv4 observation (peer observation first, direct HTTPS fallback)
- * and non-reentrant execution of a configured local DDNS hook command.
+ * and non-reentrant execution of configured local DDNS hook commands.
  */
 @Slf4j
 final class DdnsJob implements AutoCloseable {
     interface PublicIp { String observe() throws Exception; }
-    interface Local { void run(RssClientConf conf, Map<String, String> environment) throws Exception; }
+    interface Local { void run(String[] command, RssClientConf conf, Map<String, String> environment) throws Exception; }
 
     private final PublicIp publicIp;
     private final Local local;
@@ -59,7 +59,7 @@ final class DdnsJob implements AutoCloseable {
 
     static boolean shouldSchedule(RssClientConf conf) {
         return conf != null && conf.ddnsJobSeconds > 0
-                && conf.ddnsLocalCommand != null && conf.ddnsLocalCommand.length > 0;
+                && conf.ddnsLocalCommands != null && !conf.ddnsLocalCommands.isEmpty();
     }
 
     synchronized boolean configure(RssClientConf conf, Supplier<RssClientConf> liveConfSupplier) {
@@ -117,15 +117,21 @@ final class DdnsJob implements AutoCloseable {
             if (ip != null) {
                 lastObservedIp = ip;
             }
-            if (conf.ddnsLocalCommand != null && conf.ddnsLocalCommand.length > 0) {
+            if (conf.ddnsLocalCommands != null && !conf.ddnsLocalCommands.isEmpty()) {
                 Map<String, String> environment = new LinkedHashMap<>();
                 environment.put("RSS_DDNS_IPV4", ip == null ? "" : ip);
                 environment.put("RSS_DDNS_CHANGED", changed ? "1" : "0");
                 environment.put("RSS_DDNS_OBSERVED_SUCCESS", ip != null ? "1" : "0");
-                try {
-                    local.run(conf, environment);
-                } catch (Exception error) {
-                    log.warn("ddns local hook failed type={}", error.getClass().getSimpleName());
+                for (int i = 0; i < conf.ddnsLocalCommands.size(); i++) {
+                    String[] cmd = conf.ddnsLocalCommands.get(i);
+                    if (cmd == null || cmd.length == 0) {
+                        continue;
+                    }
+                    try {
+                        local.run(cmd, conf, environment);
+                    } catch (Exception error) {
+                        log.warn("ddns local hook[{}] failed type={}", i, error.getClass().getSimpleName());
+                    }
                 }
             }
         } finally {
@@ -137,7 +143,7 @@ final class DdnsJob implements AutoCloseable {
     static final class LocalCommand {
         private LocalCommand() {}
 
-        static void run(RssClientConf conf, Map<String, String> environment) throws Exception {
+        static void run(String[] rawCommand, RssClientConf conf, Map<String, String> environment) throws Exception {
             boolean windows = File.separatorChar == '\\';
             List<String> command = new ArrayList<>();
             if (!windows) {
@@ -149,7 +155,7 @@ final class DdnsJob implements AutoCloseable {
                 // Java 8 Windows has no supported child PID API. Do not launch an unkillable process tree.
                 throw new UnsupportedOperationException("Windows process-tree supervision requires Java 9+");
             }
-            command.addAll(Arrays.asList(conf.ddnsLocalCommand.clone()));
+            command.addAll(Arrays.asList(rawCommand.clone()));
             for (String argument : command) {
                 if (argument == null || argument.indexOf('\0') >= 0) {
                     throw new IllegalArgumentException("invalid local command argument");
