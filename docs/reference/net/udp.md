@@ -1,6 +1,6 @@
 # UDP 能力使用说明
 
-本文整理 rxlib 当前 UDP 相关能力：基础 UDP channel、可靠消息、SOCKS/SS UDP relay、压缩、多倍发包、端口跳跃、udp2raw、FEC、打洞、Hybrid 传输、DNS/NTP 与 MTU/背压。当前项目按高性能模式维护，默认 Java 8，UDP 热点路径避免阻塞、反射、正则和无意义对象分配。
+本文整理 rxlib 当前 UDP 相关能力：基础 UDP channel、SOCKS/SS UDP relay、压缩、多倍发包、端口跳跃、udp2raw、FEC、DNS/NTP 与 MTU/背压。可靠字节流见 [transport.md](transport.md) 的 Transport Core；打洞见 [punch.md](punch.md)。`org.rx.net.transport.UdpClient*`、`KcpClient*`、`org.rx.net.udp.UdpHolePunch*` 和 `org.rx.net.transport.hybrid.*` 已删除或整文件注释，不是现行 API。配置字段 `udpClient` 和类 `UdpClientUpstream` 仍表示外部 UDP 映射，不要和已删除的 `UdpClient` 混用。当前项目按高性能模式维护，默认 Java 8，UDP 热点路径避免阻塞、反射、正则和无意义对象分配。
 
 ## 两套平面
 
@@ -9,25 +9,25 @@
 | 平面 | 类 | 谁在用 |
 | --- | --- | --- |
 | Resilience | `UdpResilienceEncoder` / `UdpResilienceDecoder` | `SocketConfig.udpResilience` 安装到通用 UDP channel。默认 3 个 DATA + 1 个 PARITY，5ms flush |
-| Daily | `UdpDailyFec`，外层 `DailyUdpWire` 或 `AdaptiveStream` | RSS `daily`。分组目标 0/4/8/16，flush 约 15–180ms |
+| Daily | `org.rx.net.rss.udp.AdaptiveUdpFec`，线头 `RssDatagramHandler`，TCP 修复 `AdaptiveTcpStream` | RSS `daily`。分组目标 0/4/8/16，flush 约 15–180ms |
 
-`java_fec.md` 里的动态 RS、14 字节头、拥塞熔断和平滑发送没有对应类，文件已删除。Daily FEC 尚未闭合的问题见 [2026-11-23 审查](../../rxlib_fec_review_20261123.md)。
+`java_fec.md` 里的动态 RS、14 字节头、拥塞熔断和平滑发送没有对应类，文件已删除。2026-11-23 审查原文不在当前文档树；下面保留的是当时的实验数字，不是现行性能保证。
 
 ## 能力总览
 
 | 能力 | 当前核心类 | 主要场景 | 是否自定义协议 | 默认建议 |
 |---|---|---|---|---|
 | UDP Bootstrap/写出口保护 | `Sockets.udpBootstrap`，`Sockets.writeUdp`，`UdpBackpressure*` | 所有 DatagramChannel 出入口 | 否 | 统一走 `Sockets.writeUdp` |
-| UDP 可靠消息/RPC | `org.rx.net.transport.UdpClient*`，`KcpClient*` | 无序可靠控制消息；有序可靠连续消息 | 是，`RXUP` / `RXKC + KCP` frame | 按顺序语义选择 |
+| 可靠字节流 | `TransportClient` / `TransportServer` | 有序可靠字节流 | 是，`RXTC` | 见 [transport.md](transport.md)。旧 `UdpClient` / `KcpClient` 已退役 |
 | SOCKS/SS UDP relay | `SocksUdpRelayHandler`，`SSUdpProxyHandler`，`SocksUdpUpstream` | SOCKS5 UDP ASSOCIATE、Shadowsocks UDP 转发 | SOCKS/SS 标准包 + 内部扩展 | 代理 UDP 主路径 |
 | UDP 压缩 | `org.rx.net.udp.UdpCompress*` | 大包、可压缩 payload、代理链路省带宽 | 是，`UCMP` header | 只在自有代理两端开启 |
 | UDP 多倍发包 | `UdpRedundant*`，以及 `UdpResilienceEncoder/Decoder` 里的固定倍率 | 短时突发丢包、运营商抖动 | 是，`RDNT` 或 `UdpResilience` header | 默认 1。按丢包率调整只在 `UdpRedundantStats` |
-| UDP FEC | `UdpResilience*` 或 `UdpDailyFec` | 自有链路轻微随机丢 1 包 | 是，两套头互不兼容 | Resilience 默认 3:1；Daily 按反馈选组 |
+| UDP FEC | `UdpResilience*` 或 `AdaptiveUdpFec` | 自有链路轻微随机丢 1 包 | 是，两套头互不兼容 | Resilience 默认 3:1；Daily 按反馈选组 |
 | UDP 端口跳跃 | `org.rx.net.udp.UdpPortHopping*`，`SocksUdpUpstream` | 单端口被限速、端口级抖动 | 控制面依赖 SOCKS/RPC relay | 默认关闭，确认端口限速再开 |
 | udp2raw 隧道 | `Udp2rawHandler`，`Udp2rawUpstream`，`Udp2rawCodec` | 把 UDP 代理 payload 包装到自有隧道 | 是，udp2raw frame | 需要 RPC 能力协商 |
 | UDP relay group/lease pool | `UdpRelayGroupManager`，`UdpRelayGroup*`，`UdpLeasePoolKey` | 一次打开一组 relay、端口跳跃、复用 UDP lease | RPC 控制面 | 由 SOCKS upstream 自动使用 |
-| UDP 打洞 | `org.rx.net.udp.UdpHolePunch*` | P2P NAT 穿透 | 使用 `UdpClient` 消息协议 | 适合同 NAT 友好网络 |
-| Hybrid TCP/UDP | `org.rx.net.transport.hybrid.*` | 小包走 UDP，大包/失败回 TCP | 内部 Hybrid 消息 | 默认 TCP 兜底 |
+| UDP 打洞 | `org.rx.net.rendezvous.PeerUdpPuncher` | 已验证路径上的 NAT 穿透 | 见 [punch.md](punch.md) | 旧 `UdpHolePunch*` 已删除 |
+| 原始 UDP | `DatagramTransport` | 无连接 datagram | 否 | 不是可靠消息协议 |
 | DNS/NTP/Nameserver | `Dns*`，`NtpClient`，`NameserverImpl` | DNS 查询、NTP、名称服务同步 | DNS/NTP 或内部包 | 按具体组件使用 |
 | MTU/背压 | `org.rx.net.udp.UdpFinalEgressGuardHandler`，`UdpBackpressure*` | 最终出口兜底 | 否 | 必须在所有 UDP header 后执行 |
 
@@ -57,7 +57,7 @@ udp2raw open/capability 协商
 
 ## Pipeline 顺序
 
-`Sockets.addUdpHandler(channel, config)` 是 UDP 能力统一入口，负责按配置安装压缩、多倍发包、`UdpResilience`、最终出口 guard 和网络指标；`Sockets.udpBootstrap(config, initChannel)` 创建的 channel 会自动执行该入口。handler 安装不等于对裸 UDP 目标启用能力：裸 UDP 在确认对端能力后调用 `Sockets.addUdpPeer(channel, config, remote)`；`UdpClient` 对发出的 RXUP 目标和成功解码的 RXUP 来源自动登记，`KcpClient` 对 RXKC 会话自动登记和清理已开启的优化能力。重复手动调用 `Sockets.addUdpPeer(...)` 仍是幂等兼容操作。`UdpResilienceConfig.resilienceAll=true` 表示 FEC 显式保护全部目标，不依赖 peer 登记。
+`Sockets.addUdpHandler(channel, config)` 是 UDP 能力统一入口，负责按配置安装压缩、多倍发包、`UdpResilience`、最终出口 guard 和网络指标；`Sockets.udpBootstrap(config, initChannel)` 创建的 channel 会自动执行该入口。handler 安装不等于对裸 UDP 目标启用能力：裸 UDP 在确认对端能力后调用 `Sockets.addUdpPeer(channel, config, remote)`。压缩和冗余只对登记 peer 生效；`UdpResilience` 在 `resilienceAll=false` 时也只对登记 peer 生效。重复手动调用 `Sockets.addUdpPeer(...)` 仍是幂等兼容操作。没有 `UdpClient` / `KcpClient` 自动登记。`UdpResilienceConfig.resilienceAll=true` 表示 FEC 显式保护全部目标，不依赖 peer 登记。
 
 只开压缩和多倍发包时，出站顺序：
 
@@ -161,109 +161,17 @@ if (result != Sockets.UdpWriteResult.ACCEPTED) {
 4. 所有自定义 header、FEC parity、多倍副本都必须在 final guard 前生成。
 ```
 
-## UDP 可靠消息/RPC
+## 已退役：UdpClient / KcpClient
 
-### UdpClient：无序可靠消息
+2026-11-28 起删除 `org.rx.net.transport.UdpClient`、`UdpClientConfig`、`UdpClientCodec`、`FuryUdpClientCodec`，以及 `UdpHolePunch*`、`Hybrid*`。`KcpClient` / `KcpClientConfig` 源文件整段注释，不能编译调用。`UdpSendResult.java` 还在，仓库内没有引用，不是可靠 UDP 客户端。
 
-当前类：
+现行替代：
 
-```text
-org.rx.net.transport.UdpClient
-org.rx.net.transport.UdpClientConfig
-org.rx.net.transport.UdpClientCodec
-org.rx.net.transport.FuryUdpClientCodec
-org.rx.net.transport.UdpSendResult
-org.rx.net.transport.protocol.UdpMessage
-org.rx.net.transport.protocol.UdpRpcResponse
-org.rx.net.transport.protocol.AckSync
-```
+- 有序可靠字节流：`TransportClient` / `TransportServer`（`RXTC`），见 [transport.md](transport.md)。
+- 无连接原始 UDP：`DatagramTransport`。
+- 外部固定 UDP 映射：`UdpClientUpstream` 和配置字段 `udpClient`。这不是已删除的 `UdpClient`。
 
-能力：
-
-```text
-1. 自有 RXUP frame。
-2. 支持 DATA / ACK。
-3. 支持 NONE / SEMI / FULL ACK 模式。
-4. 支持 request / requestAsync / reply / replyError。
-5. 支持 ByteBuf 分片、重组、重传和超时。
-6. 默认 codec 为 FuryUdpClientCodec。
-7. 每条消息独立 ACK/重传，不承诺不同消息之间的交付顺序。
-8. 配置压缩、冗余或 peer-scoped FEC 后，自动为已发送目标和成功解码的 RXUP 来源登记优化 peer。
-```
-
-关键配置：
-
-```text
-waitAckTimeoutMillis: 等 ACK 超时，默认 15000。
-fullSync: 是否默认 FULL ACK。
-maxResend: 最大重传次数。
-maxFragmentPayloadBytes: 单分片 payload 上限，默认 1024。
-maxFragmentCount: 最大分片数，默认 128。
-maxAutoPeers: 自动登记优化 peer 的上限，默认 4096；设为 0 时改为纯手动登记。
-```
-
-适用场景：
-
-```text
-1. 控制面、低 QPS 请求响应、打洞 rendezvous 消息。
-2. 需要 ACK 和重传，但不想引入 TCP 连接的内部协议。
-3. 不适合高频游戏帧热路径；游戏帧优先用原始 UDP + FEC/冗余。
-4. 自动 peer 依赖双方 `UdpClient` 的优化配置一致；普通第三方 UDP 目标仍应使用裸 UDP 并手动管理能力。
-```
-
-风险：
-
-```text
-1. FULL ACK 和重传会引入延迟，不适合每帧强同步。
-2. 分片重组需要限制 maxFragmentCount 和总 payload，防止内存被打爆。
-3. ReceiveAssembly 持有 ByteBuf，超时清理必须可靠。
-```
-
-### KcpClient：有序可靠消息
-
-当前类：
-
-```text
-org.rx.net.transport.KcpClient
-org.rx.net.transport.KcpClientConfig
-org.rx.net.transport.kcp.RxKcp
-```
-
-能力：
-
-```text
-1. 自有 RXKC datagram header，内部承载 KCP segment。
-2. 同一 remote / conv session 内严格按发送顺序交付 logical message。
-3. KCP 管理 ACK、窗口、RTT/RTO、快速重传与 MTU 分段。
-4. 支持 send、request / requestAsync、reply / replyError 和 UdpClientCodec。
-5. 所有出口仍通过 Sockets.writeUdp，可叠加压缩、多倍发包和 UdpResilience。
-6. KcpClient 在 RXKC 会话建立与释放时，通过 Sockets 统一入口自动登记和清理已开启的优化 peer。
-7. 可配置 `authenticationKey` 启用认证握手、报文防篡改/重放保护，以及认证通过后的 NAT rebinding 迁移。
-```
-
-关键配置：
-
-```text
-mtu: RXKC 外层 header 之前的 KCP packet MTU，默认 1200。
-noDelay / intervalMillis / fastResend / noCongestionControl: KCP 时延和重传参数。
-sendWindow / receiveWindow: KCP 窗口。
-maxPendingBytesPerSession / maxPendingMessagesPerSession: KCP 发送队列背压上限。
-sessionIdleTimeoutMillis / maxSessions: 空闲清理时间与单个 KcpClient 可持有的入站/出站会话总数上限。
-authenticationKey: 可选预共享密钥；设置后双方必须使用相同值，并使用 RXKC v2 认证报文。
-allowNatRebinding: 认证会话是否允许由有效的新源地址报文迁移 endpoint，默认 true；无密钥时不生效。
-```
-
-约束：
-
-```text
-1. KCP transport ACK 不表示 onReceive 业务处理成功；需要 FULL ACK 语义时继续使用 UdpClient。
-2. 有序传输会产生队头阻塞；需要无序可靠消息时使用 UdpClient。
-3. KcpClient 将 UDP bind 固定为一个 listener，使每个 KCP 控制块只在一个 EventLoop 上执行。
-4. RXKC 与 RXUP wire format 不兼容，不能混用对端。
-5. 未配置 `authenticationKey` 时保留 RXKC v1 兼容模式：不进行握手认证，也不允许 NAT rebinding；暴露到非可信网络时应配置密钥，并继续配合 ACL/限流。
-6. `maxSessions` 始终保留，用于限制 KCP 控制块与队列总量；认证可阻止无密钥报文创建 v2 会话，但不能替代对持有密钥的错误客户端或流量洪泛的资源限制。
-7. KCP 是 `KcpClient` 的传输类型选择，不是通用 UDP pipeline 开关；`Sockets` 统一入口管理其下层优化和 peer 生命周期。
-```
+不要再按 RXUP / RXKC 示例创建这些类。历史 wire 与参数留在删除提交 `26dc7870` 及更早的 Git 对象里。
 
 ## SOCKS/SS UDP Relay
 
@@ -456,21 +364,13 @@ config.setUdpResilience(cfg);
 Sockets.addUdpHandler(ch, config);
 ```
 
-对裸 UDP 手动登记目标能力，或对 `UdpClient` 进行显式覆盖登记：
+对裸 UDP 手动登记目标能力：
 
 ```java
 Sockets.addUdpPeer(channel, config, remoteAddress);
 ```
 
-`UdpClient` 配置优化能力后会在首次写出前登记目标，并在成功解码 RXUP 后登记来源，受 `maxAutoPeers` 限制；因此发送到的目标必须同样启用兼容配置。RXUP 不带认证，面向不可信网络仍需 ACL、限流与合理上限。`KcpClient` 也会自动执行 peer 登记；双方配置必须对齐。需要公网认证和 NAT rebinding 时，两端配置相同的 `authenticationKey`：
-
-```java
-KcpClientConfig config = new KcpClientConfig();
-config.setAuthenticationKey(preSharedKey);
-config.setAllowNatRebinding(true);
-```
-
-认证模式使用 RXKC v2：发起侧以签名 `OPEN` 建立带 `sessionId` 的会话，所有控制和 KCP data 报文携带方向位、单调序列及截断 HMAC；新源地址仅在 HMAC、方向与重放窗口校验通过后迁移。HMAC 会增加每个 datagram 的 CPU 和 32 字节线开销，应结合吞吐、P99 延迟、`transport.kcp.auth.fail.count`、`transport.kcp.rebind.count`、活动会话数和 direct/off-heap 使用量观测；拒绝类指标在攻击流量下做采样记录。
+发送到的目标必须同样启用兼容配置。自定义 UDP 头不带通用认证，面向不可信网络仍需 ACL、限流与合理上限。旧 `UdpClient` 的 RXUP 自动登记和 `KcpClient` 的 RXKC 认证 / NAT rebinding 已随这两类删除，不要再配置 `authenticationKey`。
 
 自定义 flowId：
 
@@ -494,7 +394,7 @@ cfg.setFlowIdResolver((channel, packet) -> {
 
 ## Daily FEC
 
-`UdpDailyFec` 绑定在一条已协商的双向链路上，由调用方的 EventLoop 驱动。`DailyUdpWire` 在 feature 位 `FEC=4` 时使用它；`AdaptiveStream` 在 UDP 已就绪时也使用它，并保留 TCP 修复通道。
+当前类是 `org.rx.net.rss.udp.AdaptiveUdpFec`，由调用方的 EventLoop 驱动。线头在 `RssDatagramHandler`，TCP 修复在 `AdaptiveTcpStream`，端口在 `AdaptiveUdpPort`。旧名 `UdpDailyFec`、`DailyUdpWire`、`AdaptiveStream` 已不在源码树中。下面常量框已对照 `AdaptiveUdpFec`。`AdaptiveTcpStream` 仍是 `MAX_UDP_FRAME = 1250`、`WINDOW = 64`、`REORDER_GRACE = 40ms`、`MIN_REPAIR = 80ms`。`RssDatagramHandler.HOP_NANOS` 仍是 30 秒。
 
 ```text
 类型：DATA=0，SHARD=1，PARITY=2，REPORT=3
@@ -507,9 +407,9 @@ MIN_SHARDS=2，MAX_SHARDS=16，MAX_SHARD_BYTES=1500
 
 `target==0` 或单包超过 1500 字节时只发 `DATA`，不产生校验。否则数据立即以 `SHARD` 发出，凑满当前 target 或 flush 到期后，在冗余预算足够时发一份 XOR。接收端每 32 个原始序号窗口回 `REPORT`。发送端按窗口内缺失数设置下一组大小：缺失不少于 4 则为 4，不少于 2 则为 8，否则 16。连续 3 个干净窗口，或 5 秒没有新报告，target 回到 0。每组只能恢复 1 个丢包。
 
-`AdaptiveStream` 把有序字节切成最多 1250 字节的 UDP 帧，未确认窗口和乱序窗口都是 64。最短 TCP 修复等待 80ms，乱序宽限初始 40ms，并按 RTT 调整。超时后把尚未累计确认的帧经 TCP 再送出去。
+`AdaptiveTcpStream` 把有序字节切成最多 1250 字节的 UDP 帧，窗口常量是 64。最短 TCP 修复等待 80ms，乱序宽限初始 40ms，并按 RTT 调整。超时后把尚未累计确认的帧经 TCP 再送出去。
 
-`DailyUdpWire` 另有 30 秒一轮的 primary/alias 端口跳跃，和下面的 SOCKS relay 端口跳跃不是同一套实现。RSS 用户字段见 [RSS 传输配置](../../rss-transport.md)。
+`RssDatagramHandler` 另有 30 秒一轮的 primary/alias 端口跳跃，和下面的 SOCKS relay 端口跳跃不是同一套实现。RSS 用户字段见 [RSS 传输配置](../../rss-transport.md)。
 
 ### Game 与 Weak
 
@@ -588,6 +488,8 @@ FEC 交付去重改用 512 个序号的环形位图。启用 FEC 的 UDP AES 会
 ```powershell
 mvn -f rxlib/pom.xml '-DskipTests=false' '-Dtest=UdpDailyFecCoverageTest' test
 ```
+
+`UdpDailyFecCoverageTest` 已不在当前测试树，这条命令不能直接跑。上面的覆盖率数字只作为 2026-11-23 历史记录。
 
 #### 运行指标与验收边界
 
@@ -736,110 +638,9 @@ udp2rawPeerRateLimitPerSecond / udp2rawPeerRateLimitBurst: peer 限速。
 3. 鉴权失败、rate limit、session 上限都必须打指标，避免被放大攻击拖垮。
 ```
 
-## UDP 打洞
+## UDP 打洞与 Hybrid
 
-当前类：
-
-```text
-org.rx.net.udp.UdpHolePunchServer
-org.rx.net.udp.UdpHolePunchClient
-org.rx.net.udp.UdpHolePunchSession
-org.rx.net.udp.UdpHolePunchPackets
-```
-
-基本流程：
-
-```text
-1. 两端都向 rendezvous server 注册 roomId + peerId。
-2. server 记录双方公网观测 endpoint。
-3. client 拿到对端 observed endpoint 后，同一本地 UDP 端口连续发送 DirectProbe。
-4. 任一端收到 DirectProbe 后回 DirectProbeAck。
-5. 收到第一发 `DirectProbe` 就完成 `directFuture` 并建立会话，同时回 `DirectProbeAck`。ACK 也会完成尚未完成的 future。之后直接向 `directRemoteEndpoint` 发送。
-```
-
-服务端示例：
-
-```java
-UdpHolePunchServer server = new UdpHolePunchServer(9000);
-```
-
-客户端示例：
-
-```java
-UdpHolePunchClient client = new UdpHolePunchClient(0);
-UdpHolePunchSession session = client.connect(
-        new InetSocketAddress("1.2.3.4", 9000),
-        "room-1",
-        "peer-a");
-session.send(myPacket);
-```
-
-关键参数：
-
-```text
-rendezvousPollIntervalMillis: 默认 200。
-peerWaitTimeoutMillis: 默认 30000。
-directConnectTimeoutMillis: 默认 5000。
-directProbeCount: 默认 8。
-directProbeIntervalMillis: 默认 120。
-rendezvousRequestTimeoutMillis: 默认 1500。
-```
-
-限制：
-
-```text
-1. 对称 NAT 成功率低。
-2. 必须复用同一个本地 UDP 端口。
-3. 打洞探测不能在 I/O 线程里做阻塞等待。
-4. 需要 session TTL 和 registry cleanup，避免房间状态泄漏。
-```
-
-## Hybrid TCP/UDP 传输
-
-当前类：
-
-```text
-org.rx.net.transport.hybrid.HybridClient
-org.rx.net.transport.hybrid.HybridServer
-org.rx.net.transport.hybrid.HybridConfig
-org.rx.net.transport.hybrid.HybridRoutePolicy
-org.rx.net.transport.hybrid.HybridUdpProbe
-org.rx.net.transport.hybrid.HybridUdpData
-org.rx.net.transport.hybrid.HybridRouteState
-org.rx.net.transport.hybrid.HybridSendOptions
-```
-
-能力：
-
-```text
-1. TCP 作为基础控制/兜底通道。
-2. UDP probe 建立直连可用性。
-3. UDP_READY 且 encodedBytes <= udpSmallPacketThresholdBytes 时小包走 UDP。
-4. 支持 forceTcp 发送选项。
-5. UDP 失败超过阈值后回退 TCP。
-6. 可结合 rendezvousEndpoint 做 UDP hole punch。
-```
-
-关键配置：
-
-```text
-udpBindPort: UDP 本地绑定端口。
-udpSmallPacketThresholdBytes: UDP 小包阈值，默认 8KiB。
-udpProbeTimeoutMillis / udpProbeIntervalMillis / udpProbeCount: UDP 探测参数。
-udpAckTimeoutMillis: UDP ACK 超时。
-maxUdpFailuresBeforeFallback: UDP 失败转 TCP 阈值。
-maxUdpInflightMessagesPerSession: 单 session UDP 在途限制。
-enableUdpDirect / enableUdpHolePunch: UDP 直连和打洞开关。
-rendezvousEndpoint: 打洞 rendezvous 地址。
-```
-
-使用建议：
-
-```text
-1. Hybrid 适合“控制可靠、数据低延迟”的内部传输。
-2. 大包默认走 TCP，避免 UDP 分片和重组压力。
-3. UDP in-flight 上限必须按 session 控制，避免弱网下无限堆积。
-```
+旧 `UdpHolePunchServer` / `UdpHolePunchClient` / `UdpHolePunchSession` 和 `org.rx.net.transport.hybrid.*` 已删除。当前打洞与直连优先选路见 [punch.md](punch.md)（`PeerUdpPuncher`、`PathSelector`、按需 `RrpServer` RAW 中继）。不要再使用 roomId、`DirectProbe` 或 `HybridClient` 示例。旧参数（探测次数、8 KiB 小包阈值、`enableUdpHolePunch`）不是现行配置键。
 
 ## DNS、NTP 与名称服务
 
@@ -848,9 +649,8 @@ rendezvousEndpoint: 打洞 rendezvous 地址。
 ```text
 org.rx.net.dns.DnsClient
 org.rx.net.dns.DnsServer
-org.rx.net.dns.DnsDatagramSourceHandler
-org.rx.net.NtpClient
-org.rx.net.NtpPacket
+org.rx.net.ntp.NtpClient
+org.rx.net.ntp.NtpPacket
 org.rx.net.nameserver.NameserverImpl
 org.rx.net.NetEventWait
 ```
@@ -858,9 +658,9 @@ org.rx.net.NetEventWait
 能力：
 
 ```text
-1. DNS client/server 使用 UDP datagram。
-2. NtpClient 使用 UDP 查询时间。
-3. NameserverImpl 使用 UDP 做局域网发现/同步类能力。
+1. DNS client/server 使用 UDP datagram。细节见 dns.md。
+2. NtpClient 在 org.rx.net.ntp，使用 UDP 查询时间。改时钟的是 org.rx.core.NtpClock。细节见 ntp.md。
+3. NameserverImpl 的副本同步是 registerPort 上的已鉴权 TCP RPC，不是 UDP。细节见 nameserver.md。
 4. NetEventWait 使用 UDP multicast 做事件等待。
 ```
 
@@ -940,7 +740,7 @@ FEC 4:1
 
 ```text
 堆外内存占用: PooledByteBufAllocator direct memory。
-连接 / peer 数: active UDP peer、protected peer、hole punch session。
+连接 / peer 数: active UDP peer、protected peer。打洞会话见 punch.md，不再使用已删除的 UdpHolePunch session。
 FEC: protected data、parity、recovered、decode drop、stale group、group limit drop。
 多倍发包: multiplier、duplicate drop、pending delayed copies、adaptive loss rate。
 压缩: applied、low gain bypass、decode failure、saved bytes。

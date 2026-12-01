@@ -22,6 +22,7 @@ import org.rx.util.rss.RssUserTrafficStore.LoginIpTrafficSummary;
 import org.rx.util.rss.RssUserTrafficStore.ProtocolTrafficSummary;
 import org.rx.util.rss.RssUserTrafficStore.UserTrafficSummary;
 
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import java.net.InetAddress;
 import java.net.SocketAddress;
@@ -117,8 +118,9 @@ public class RssClientHttpHandler implements HttpServer.Handler {
     }
 
     private final Supplier<Map<String, ShadowUser>> shadowStore;
-    private final RssUserTrafficStore trafficStore;
-    private final int memoryRetentionHours;
+    private final Supplier<RssUserTrafficStore> trafficStoreSupplier;
+    private final IntSupplier memoryRetentionHoursSupplier;
+    private final Supplier<List<RssUpstreamManager>> upstreamManagersSupplier;
 
     public RssClientHttpHandler(Map<String, ShadowUser> shadowStore) {
         this(shadowStore, null, RssAuthenticator.DEFAULT_MEMORY_RETENTION_HOURS);
@@ -134,9 +136,18 @@ public class RssClientHttpHandler implements HttpServer.Handler {
 
     RssClientHttpHandler(RssUserTrafficStore trafficStore, int memoryRetentionHours,
                          Supplier<Map<String, ShadowUser>> shadowStore) {
+        this(() -> trafficStore, () -> Math.max(1, memoryRetentionHours), shadowStore,
+                RssClientHttpHandler::currentUpstreamSnapshots);
+    }
+
+    RssClientHttpHandler(Supplier<RssUserTrafficStore> trafficStoreSupplier,
+                         IntSupplier memoryRetentionHoursSupplier,
+                         Supplier<Map<String, ShadowUser>> shadowStore,
+                         Supplier<List<RssUpstreamManager>> upstreamManagersSupplier) {
         this.shadowStore = shadowStore;
-        this.trafficStore = trafficStore;
-        this.memoryRetentionHours = Math.max(1, memoryRetentionHours);
+        this.trafficStoreSupplier = trafficStoreSupplier;
+        this.memoryRetentionHoursSupplier = memoryRetentionHoursSupplier;
+        this.upstreamManagersSupplier = upstreamManagersSupplier;
     }
 
     @Override
@@ -159,7 +170,12 @@ public class RssClientHttpHandler implements HttpServer.Handler {
             response.htmlBody(page("Authorization required", "<p>Use Basic Auth: <code>rxlib</code> / <code>app.rtoken</code>.</p>"));
             return;
         }
-        response.htmlBody(renderShadowUsersPage(shadowStore.get(), trafficStore, parseQuery(request), effectiveMemoryRetentionHours(memoryRetentionHours)));
+        response.htmlBody(renderShadowUsersPage(
+                shadowStore.get(),
+                trafficStoreSupplier.get(),
+                parseQuery(request),
+                effectiveMemoryRetentionHours(memoryRetentionHoursSupplier.getAsInt()),
+                upstreamManagersSupplier.get()));
     }
 
     static String renderShadowUsersPage(Map<String, ShadowUser> shadowStore) {
@@ -184,14 +200,14 @@ public class RssClientHttpHandler implements HttpServer.Handler {
     }
 
     static String renderShadowUsersPage(Map<String, ShadowUser> shadowStore, RssUserTrafficStore trafficStore, Query query,
-                                        int memoryRetentionHours, RssRuntime.UpstreamSnapshot upstreamSnapshot) {
-        List<RssRuntime.UpstreamSnapshot> snapshots = upstreamSnapshot == null
-                ? Collections.<RssRuntime.UpstreamSnapshot>emptyList() : Collections.singletonList(upstreamSnapshot);
-        return renderShadowUsersPage(shadowStore, trafficStore, query, memoryRetentionHours, snapshots);
+                                        int memoryRetentionHours, RssUpstreamManager upstreamManager) {
+        List<RssUpstreamManager> managers = upstreamManager == null
+                ? Collections.<RssUpstreamManager>emptyList() : Collections.singletonList(upstreamManager);
+        return renderShadowUsersPage(shadowStore, trafficStore, query, memoryRetentionHours, managers);
     }
 
     static String renderShadowUsersPage(Map<String, ShadowUser> shadowStore, RssUserTrafficStore trafficStore, Query query,
-                                        int memoryRetentionHours, List<RssRuntime.UpstreamSnapshot> upstreamSnapshots) {
+                                        int memoryRetentionHours, List<RssUpstreamManager> upstreamManagers) {
         int effectiveMemoryRetentionHours = effectiveMemoryRetentionHours(memoryRetentionHours);
         int effectiveRetentionDays = trafficStore == null ? 0 : trafficStore.retentionDays();
         List<UserTrafficSummary> historyUsers = trafficStore == null ? Collections.<UserTrafficSummary>emptyList()
@@ -211,7 +227,7 @@ public class RssClientHttpHandler implements HttpServer.Handler {
         List<Map<String, Object>> protocolRows = buildProtocolRows(protocolSummaries, shadowStore);
         List<Map<String, Object>> loginIpRows = buildHistoryLoginIpRows(historyIps, shadowStore);
         List<Map<String, Object>> liveIpRows = buildLiveLoginIpRows(shadowStore);
-        List<Map<String, Object>> upstreamRows = buildUpstreamRows(upstreamSnapshots);
+        List<Map<String, Object>> upstreamRows = buildUpstreamRows(upstreamManagers);
 
         LinkedHashMap<String, Object> vars = new LinkedHashMap<String, Object>();
         vars.put("path", SHADOW_USERS_PAGE_PATH);
@@ -352,31 +368,31 @@ public class RssClientHttpHandler implements HttpServer.Handler {
         return stats;
     }
 
-    static List<Map<String, Object>> buildUpstreamRows(RssRuntime.UpstreamSnapshot snapshot) {
-        if (snapshot == null) {
+    static List<Map<String, Object>> buildUpstreamRows(RssUpstreamManager manager) {
+        if (manager == null) {
             return Collections.emptyList();
         }
-        return buildUpstreamRows(Collections.singletonList(snapshot));
+        return buildUpstreamRows(Collections.singletonList(manager));
     }
 
-    static List<Map<String, Object>> buildUpstreamRows(List<RssRuntime.UpstreamSnapshot> snapshots) {
-        if (snapshots == null || snapshots.isEmpty()) {
+    static List<Map<String, Object>> buildUpstreamRows(List<RssUpstreamManager> managers) {
+        if (managers == null || managers.isEmpty()) {
             return Collections.emptyList();
         }
         List<Map<String, Object>> rows = new ArrayList<Map<String, Object>>();
         long now = System.currentTimeMillis();
-        for (RssRuntime.UpstreamSnapshot snapshot : snapshots) {
-            if (snapshot == null || snapshot.closed) {
+        for (RssUpstreamManager manager : managers) {
+            if (manager == null || manager.closed) {
                 continue;
             }
-            int snapshotActiveConnections = RssClient.activeConnectionCount(snapshot);
-            appendUpstreamRows(rows, "socks", snapshot, snapshot.socksServers, snapshot.configuredSocksServers,
+            int snapshotActiveConnections = manager.activeConnectionCount();
+            appendUpstreamRows(rows, "socks", manager, manager.socksServers, manager.configuredSocksServers,
                     now, snapshotActiveConnections);
         }
         return rows;
     }
 
-    private static void appendUpstreamRows(List<Map<String, Object>> rows, String type, RssRuntime.UpstreamSnapshot snapshot,
+    private static void appendUpstreamRows(List<Map<String, Object>> rows, String type, RssUpstreamManager snapshot,
                                            RandomList<UpstreamSupport> servers, List<?> configuredEndpoints,
                                            long now, int snapshotActiveConnections) {
         List<UpstreamSupport> supports = servers == null ? Collections.<UpstreamSupport>emptyList() : servers.readOnlySnapshot();
@@ -424,7 +440,7 @@ public class RssClientHttpHandler implements HttpServer.Handler {
         }
     }
 
-    private static void appendUpstreamRow(List<Map<String, Object>> rows, String type, RssRuntime.UpstreamSnapshot snapshot,
+    private static void appendUpstreamRow(List<Map<String, Object>> rows, String type, RssUpstreamManager snapshot,
                                           RandomList<UpstreamSupport> servers, String id, Object configuredEndpoint, AuthenticEndpoint endpoint,
                                           UpstreamSupport support, long now, int snapshotActiveConnections) {
         boolean healthy = support != null && support.isHealthy();
@@ -462,7 +478,7 @@ public class RssClientHttpHandler implements HttpServer.Handler {
         return value instanceof RssClientConf.SocksServer ? RssClient.weightOf((RssClientConf.SocksServer) value) : RssClient.weightOf(endpoint);
     }
 
-    private static String upstreamState(RssRuntime.UpstreamSnapshot snapshot) {
+    private static String upstreamState(RssUpstreamManager snapshot) {
         return snapshot != null && snapshot.closing ? "旧配置" : "当前配置";
     }
 
@@ -473,7 +489,7 @@ public class RssClientHttpHandler implements HttpServer.Handler {
         return configuredWeight > 0 ? "UNKNOWN" : "DISABLED";
     }
 
-    private static String releaseWait(RssRuntime.UpstreamSnapshot snapshot, long now, int snapshotActiveConnections) {
+    private static String releaseWait(RssUpstreamManager snapshot, long now, int snapshotActiveConnections) {
         if (snapshot == null || !snapshot.closing || snapshot.closed) {
             return "-";
         }
@@ -506,9 +522,9 @@ public class RssClientHttpHandler implements HttpServer.Handler {
         return Strings.isEmpty(endpoint.getUsername()) ? target : endpoint.getUsername() + "@" + target;
     }
 
-    private static List<RssRuntime.UpstreamSnapshot> currentUpstreamSnapshots() {
+    private static List<RssUpstreamManager> currentUpstreamSnapshots() {
         RssRuntime rt = RssClient.runtime;
-        return rt == null ? Collections.<RssRuntime.UpstreamSnapshot>emptyList() : rt.upstreamSnapshots();
+        return rt == null ? Collections.<RssUpstreamManager>emptyList() : rt.upstreamManagers();
     }
 
     private static Map<String, Object> summaryItem(String label, Object value, String meta) {

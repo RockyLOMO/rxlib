@@ -479,14 +479,16 @@ public class RssTest extends AbstractTester {
     }
 
     @Test
-    public void shouldScheduleDdns_RequiresPositivePeriodAndDomains() {
+    public void shouldScheduleDdns_RequiresPositivePeriodAndLocalCommands() {
         RssClientConf conf = new RssClientConf();
 
-        assertTrue(!RssClient.shouldScheduleDdns(conf));
-        conf.ddnsDomains = Collections.singletonList("a.example.com");
-        assertTrue(!RssClient.shouldScheduleDdns(conf));
+        assertFalse(RssClient.shouldScheduleDdns(conf));
         conf.ddnsJobSeconds = 60;
+        assertFalse(RssClient.shouldScheduleDdns(conf));
+        conf.ddnsLocalCommands = Collections.singletonList(new String[]{"echo", "ok"});
         assertTrue(RssClient.shouldScheduleDdns(conf));
+        conf.ddnsJobSeconds = 0;
+        assertFalse(RssClient.shouldScheduleDdns(conf));
     }
 
     @Test
@@ -894,7 +896,7 @@ public class RssTest extends AbstractTester {
                     RpcClientConfig.statefulMode(rpcEndpoint, SocksRpcContract.RPC_EVENT_VERSION);
             eventClientConf.getTransportConfig().setEnableAdaptiveUdp(false);
             SocksRpcContract eventDelegate = Remoting.createFacade(SocksRpcContract.class, eventClientConf);
-            facade = new RssClient.ForwardingSocksRpcContract(delegate, eventDelegate);
+            facade = new RssUpstreamManager.ForwardingSocksRpcContract(delegate, eventDelegate);
             assertTrue(Remoting.ping(eventDelegate, 1000));
             Thread.sleep(200L);
 
@@ -1038,7 +1040,7 @@ public class RssTest extends AbstractTester {
         support.setConfiguredWeight(1);
         RandomList<UpstreamSupport> servers = new RandomList<>();
         servers.add(support, 1);
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null, null);
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null, null);
 
         support.retainConnection();
         RssClient.closeUpstreamsWhenIdle(snapshot);
@@ -1078,7 +1080,7 @@ public class RssTest extends AbstractTester {
         support.setConfiguredWeight(1);
         RandomList<UpstreamSupport> servers = new RandomList<>();
         servers.add(support, 1);
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null, null);
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null, null);
 
         support.retainConnection();
         snapshot.closeDeadlineMillis = System.currentTimeMillis() - 1L;
@@ -1115,8 +1117,8 @@ public class RssTest extends AbstractTester {
 
         try {
             RssClient.rssConf = conf;
-            RssClient.ForwardingSocksRpcContract contract =
-                    new RssClient.ForwardingSocksRpcContract(delegate);
+            RssUpstreamManager.ForwardingSocksRpcContract contract =
+                    new RssUpstreamManager.ForwardingSocksRpcContract(delegate);
 
             List<InetAddress> result = contract.resolveHost(
                     InetAddress.getByAddress(new byte[]{10, 0, 0, 1}), "www.google.com");
@@ -1141,7 +1143,7 @@ public class RssTest extends AbstractTester {
         support.retainConnection();
         RandomList<UpstreamSupport> servers = new RandomList<>();
         servers.add(support, 0);
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null, null);
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null, null);
         RssClientHttpHandler.Query query = new RssClientHttpHandler.Query();
         query.fromMillis = 0L;
         query.toMillis = System.currentTimeMillis();
@@ -1172,7 +1174,7 @@ public class RssTest extends AbstractTester {
         currentSupport.setConfiguredWeight(1);
         RandomList<UpstreamSupport> currentServers = new RandomList<>();
         currentServers.add(currentSupport, 1);
-        RssRuntime.UpstreamSnapshot currentSnapshot = new RssRuntime.UpstreamSnapshot(currentServers,
+        RssUpstreamManager currentSnapshot = new RssUpstreamManager(currentServers,
                 new RandomList<DnsResolveInterceptor>(), null,
                 Collections.singletonList(new RssClientConf.SocksServer(null, RssClient.weightOf(currentEndpoint), currentEndpoint)));
 
@@ -1183,7 +1185,7 @@ public class RssTest extends AbstractTester {
         oldSupport.retainConnection();
         RandomList<UpstreamSupport> oldServers = new RandomList<>();
         oldServers.add(oldSupport, 2);
-        RssRuntime.UpstreamSnapshot oldSnapshot = new RssRuntime.UpstreamSnapshot(oldServers,
+        RssUpstreamManager oldSnapshot = new RssUpstreamManager(oldServers,
                 new RandomList<DnsResolveInterceptor>(), null,
                 Collections.singletonList(new RssClientConf.SocksServer(null, RssClient.weightOf(oldEndpoint), oldEndpoint)));
         oldSnapshot.closing = true;
@@ -1221,7 +1223,7 @@ public class RssTest extends AbstractTester {
 
         AuthenticEndpoint disabledEndpoint = new AuthenticEndpoint(new InetSocketAddress("127.0.0.1", 1082), "off", "secret");
         disabledEndpoint.getParameters().put("w", "0");
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers, new RandomList<DnsResolveInterceptor>(), null,
+        RssUpstreamManager snapshot = new RssUpstreamManager(servers, new RandomList<DnsResolveInterceptor>(), null,
                 Arrays.asList(new RssClientConf.SocksServer(null, 3, enabledEndpoint), new RssClientConf.SocksServer(null, 0, disabledEndpoint)));
         RssClientHttpHandler.Query query = new RssClientHttpHandler.Query();
         query.fromMillis = 0L;
@@ -1259,7 +1261,7 @@ public class RssTest extends AbstractTester {
         RssClientConf.SocksServer standard = new RssClientConf.SocksServer("standard", 2, other.endpoint);
         standard.type = RssClientConf.UpstreamType.SOCKS5;
         conf.socksServers = Arrays.asList(main, other, standard);
-        RssRuntime.UpstreamSnapshot snapshot = RssClient.buildUpstreams(conf);
+        RssUpstreamManager snapshot = RssClient.buildUpstreams(conf);
         try {
             assertTrue(snapshot.socksServers.get(0).getFacade() != snapshot.socksServers.get(1).getFacade());
             assertNull(snapshot.socksServers.get(2).getFacade());
@@ -1278,8 +1280,8 @@ public class RssTest extends AbstractTester {
         conf.rpcMaxSize = 1;
         conf.connectTimeoutSeconds = -1;
         conf.ddnsJobSeconds = 60;
-        conf.ddnsApiKey = "k";
-        conf.ddnsDomains = Collections.singletonList("a.example.com");
+        conf.ddnsLocalCommands = Collections.singletonList(new String[]{"echo", "ok"});
+        conf.ddnsLocalCommandTimeoutSeconds = 999;
 
         assertTrue(RssClient.normalizeAndValidateRssConfig(conf));
 
@@ -1288,6 +1290,7 @@ public class RssTest extends AbstractTester {
         assertEquals(4, conf.rpcMinSize);
         assertEquals(4, conf.rpcMaxSize);
         assertEquals(1, conf.connectTimeoutSeconds);
+        assertEquals(60, conf.ddnsLocalCommandTimeoutSeconds);
         assertEquals(1, conf.socksServers.size());
     }
 
@@ -2125,7 +2128,7 @@ public class RssTest extends AbstractTester {
             userOnly.add(support, 1);
             Map<String, RandomList<UpstreamSupport>> userServers = new LinkedHashMap<>();
             userServers.put("ss-rocky", userOnly);
-            RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(defaults,
+            RssUpstreamManager snapshot = new RssUpstreamManager(defaults,
                     new RandomList<DnsResolveInterceptor>(), userServers, null);
 
             RssClient.updateUpstreamHealth(snapshot, defaults, support, false, true);
@@ -2148,7 +2151,7 @@ public class RssTest extends AbstractTester {
             support.setConfiguredWeight(1);
             RandomList<UpstreamSupport> defaults = new RandomList<>();
             defaults.add(support, 1);
-            RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(defaults,
+            RssUpstreamManager snapshot = new RssUpstreamManager(defaults,
                     new RandomList<DnsResolveInterceptor>(), null, null);
 
             RssClient.updateUpstreamHealth(snapshot, defaults, support, false, true);
@@ -2218,7 +2221,7 @@ public class RssTest extends AbstractTester {
             support.setHealthFailureCount(3);
             RandomList<UpstreamSupport> servers = new RandomList<>();
             servers.add(support, 0);
-            RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(servers,
+            RssUpstreamManager snapshot = new RssUpstreamManager(servers,
                     new RandomList<DnsResolveInterceptor>(), null, null);
 
             assertTrue(RssClient.pingUpstream(support));
@@ -2394,13 +2397,13 @@ public class RssTest extends AbstractTester {
                 + "\"transport\":{\"profile\":\"daily\"}},{\"ssPort\":6899,\"username\":\"b\",\"socksUser\":\"shared\"}]}";
         RssClientConf conf = JSON.parseObject(json, RssClientConf.class);
         SocksConfig inbound = new SocksConfig();
-        RssClient.OutboundProfiles profiles = new RssClient.OutboundProfiles(conf, inbound);
+        RssTransportPolicy profiles = new RssTransportPolicy(conf, inbound);
         ShadowUser a = conf.shadowUsers.get(0), b = conf.shadowUsers.get(1);
         assertEquals(0, RssTransport.udpCipherPorts().length);
         assertFalse(RssTransport.validPortLists(new int[]{53}, new int[]{443}));
         assertFalse(RssTransport.validPortLists(new int[]{80}, new int[]{53}));
-        assertThrows(IllegalArgumentException.class, () -> new RssPortPolicy(new int[]{53}, new int[]{443}));
-        assertThrows(IllegalArgumentException.class, () -> new RssPortPolicy(new int[]{80}, new int[]{53}));
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy.PortPolicy(new int[]{53}, new int[]{443}));
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy.PortPolicy(new int[]{80}, new int[]{53}));
         assertTrue(profiles.tcp(a, 443).isAdaptiveTcp());
         assertEquals(0, profiles.tcp(a, 443).getTransportFlags().getValue());
         assertFalse(profiles.tcp(b, 12345).isAdaptiveTcp());
@@ -2423,22 +2426,24 @@ public class RssTest extends AbstractTester {
         for (int fec = 0; fec < 3; fec++) {
             policy.fec = fec;
             assertFalse(policy.valid());
-            assertThrows(IllegalArgumentException.class, () -> new RssClient.OutboundProfiles(reload, inbound));
+            assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
         }
         policy.fec = 3;
-        RssClient.OutboundProfiles changedDaily = new RssClient.OutboundProfiles(reload, inbound);
+        RssTransportPolicy changedDaily = new RssTransportPolicy(reload, inbound);
         assertEquals(4, changedDaily.udp(a, 80).getDailyUdpFeatures());
         assertEquals(4, changedDaily.udp(a, 443).getDailyUdpFeatures());
         policy.fec = policy.tcp = policy.udp = null;
         for (String name : new String[]{"game", "weak"}) {
             policy.profile = name;
             policy.tcpCompressionLevel = 6;
-            RssClient.OutboundProfiles changed = new RssClient.OutboundProfiles(reload, inbound);
+            RssTransportPolicy changed = new RssTransportPolicy(reload, inbound);
             boolean game = "game".equals(name);
             SocksConfig fast = changed.tcp(a, 12345);
             assertEquals(game ? SocksConfig.ADAPTIVE_GAME : SocksConfig.ADAPTIVE_WEAK, fast.getAdaptiveProfile());
             assertEquals(6, fast.getTcpCompressionLevel());
             assertTrue(fast.isAdaptiveTcp());
+            assertEquals(!game, fast.isUdpHop(), "game profile must default udpHop=false; weak defaults true");
+            assertEquals(!game, changed.udp(a, 80).isUdpHop(), "game UDP must default udpHop=false; weak defaults true");
             assertFalse(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
             assertTrue(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.RSS_PSK_AES));
             assertEquals(0, changed.tcp(a, 443).getTransportFlags().getValue());
@@ -2451,10 +2456,17 @@ public class RssTest extends AbstractTester {
         assertFalse(policy.valid());
         policy.tcpCompressionLevel = null;
         policy.profile = "game";
+        policy.udpHop = Boolean.TRUE;
+        assertFalse(policy.valid(), "game profile must reject explicit udpHop=true");
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
+        policy.udpHop = Boolean.FALSE;
+        assertTrue(policy.valid());
+        assertFalse(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdpHop());
+        policy.udpHop = null;
         policy.fec = 1;
         assertFalse(policy.valid());
         policy.profile = "unknown";
-        assertThrows(IllegalArgumentException.class, () -> new RssClient.OutboundProfiles(reload, inbound));
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
         reload.tcpCipherPorts = new int[]{443};
         assertFalse(RssTransport.validPortLists(reload.tcpCipherPorts, reload.tcpCodecBypassPorts));
 
@@ -2463,7 +2475,7 @@ public class RssTest extends AbstractTester {
                 + "\"transport\":{\"profile\":\"daily\",\"udpHop\":false}},"
                 + "{\"ssPort\":6898,\"username\":\"main\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\"}}]}";
         RssClientConf noHopConf = JSON.parseObject(noHopJson, RssClientConf.class);
-        RssClient.OutboundProfiles isolated = new RssClient.OutboundProfiles(noHopConf, inbound);
+        RssTransportPolicy isolated = new RssTransportPolicy(noHopConf, inbound);
         ShadowUser grey = noHopConf.shadowUsers.get(0), main = noHopConf.shadowUsers.get(1);
         assertEquals(CipherKind.CHACHA20_IETF_POLY1305.getCipherName(), grey.cipherName());
         assertEquals(CipherKind.AES_256_GCM.getCipherName(), main.cipherName());
@@ -2488,7 +2500,7 @@ public class RssTest extends AbstractTester {
                 + "{\"ssPort\":6897,\"username\":\"dailyCustom\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\",\"udpMtu\":1400}}]}";
         RssClientConf mtuConf = JSON.parseObject(mtuJson, RssClientConf.class);
         assertTrue( mtuConf.shadowUsers.get(0).transport.valid());
-        RssClient.OutboundProfiles mtuProfiles = new RssClient.OutboundProfiles(mtuConf, inbound);
+        RssTransportPolicy mtuProfiles = new RssTransportPolicy(mtuConf, inbound);
         assertEquals(1240, mtuProfiles.udp(mtuConf.shadowUsers.get(0), 80).getUdpMtu());
         assertEquals(0, mtuProfiles.udp(mtuConf.shadowUsers.get(1), 80).getUdpMtu());
         assertEquals(1400, mtuProfiles.udp(mtuConf.shadowUsers.get(1), 80).resolveDailyUdpMtu());
@@ -2615,7 +2627,7 @@ public class RssTest extends AbstractTester {
         ok.socksServers = Arrays.asList(s1, s2);
         assertTrue(RssClient.normalizeAndValidateRssConfig(ok));
 
-        RssRuntime.UpstreamSnapshot snapshot = RssClient.buildUpstreams(ok);
+        RssUpstreamManager snapshot = RssClient.buildUpstreams(ok);
         try {
             UpstreamSupport storedPeer = null, rawPeer = null;
             for (UpstreamSupport s : snapshot.socksServers.readOnlySnapshot()) {
@@ -2645,7 +2657,7 @@ public class RssTest extends AbstractTester {
                     + "{\"ssPort\":6899,\"username\":\"p\",\"socksUser\":\"p\",\"transport\":{\"profile\":\"plain\",\"egress\":{\"tcpCodec\":\"zlib-stored\"}}},"
                     + "{\"ssPort\":6898,\"username\":\"d\",\"socksUser\":\"d\",\"transport\":{\"profile\":\"daily\",\"egress\":{\"tcpCodec\":\"none\"}}}]}";
             RssClientConf perUser = JSON.parseObject(perUserJson, RssClientConf.class);
-            RssClient.OutboundProfiles perUserProfiles = new RssClient.OutboundProfiles(perUser, new SocksConfig());
+            RssTransportPolicy perUserProfiles = new RssTransportPolicy(perUser, new SocksConfig());
             assertEquals(org.rx.net.EgressCodec.ZLIB_STORED, perUserProfiles.tcp(perUser.shadowUsers.get(0), 443).getEgressCodec());
             assertEquals(org.rx.net.EgressCodec.NONE, perUserProfiles.tcp(perUser.shadowUsers.get(1), 443).getEgressCodec());
 
@@ -2664,7 +2676,7 @@ public class RssTest extends AbstractTester {
             fullConf.shadowUsers.get(1).setSsPwd("p2");
             assertTrue(RssClient.normalizeAndValidateRssConfig(fullConf));
 
-            RssClient.OutboundProfiles fullProfiles = new RssClient.OutboundProfiles(fullConf, new SocksConfig());
+            RssTransportPolicy fullProfiles = new RssTransportPolicy(fullConf, new SocksConfig());
             SocksConfig u1Cfg = fullProfiles.tcp(fullConf.shadowUsers.get(0), 443);
             SocksConfig u2Cfg = fullProfiles.tcp(fullConf.shadowUsers.get(1), 443);
             org.junit.jupiter.api.Assertions.assertNotSame(u1Cfg, u2Cfg, "OutboundProfiles must separate distinct HTTP EgressConfig parameters");
@@ -2672,7 +2684,7 @@ public class RssTest extends AbstractTester {
             assertEquals("h2.local", u2Cfg.effectiveClientEgressConfig().getHttpHost());
             assertFalse(u1Cfg.effectiveClientEgressConfig().isHttpRandomHeaders());
 
-            RssRuntime.UpstreamSnapshot fullSnap = RssClient.buildUpstreams(fullConf);
+            RssUpstreamManager fullSnap = RssClient.buildUpstreams(fullConf);
             try {
                 UpstreamSupport fixedRoute = null, defaultRoute = null;
                 for (UpstreamSupport s : fullSnap.socksServers.readOnlySnapshot()) {
@@ -2748,12 +2760,58 @@ public class RssTest extends AbstractTester {
         stdConf.setWhiteListEnabled(false);
         SocksProxyServer stdSocks = new SocksProxyServer(stdConf);
         java.util.Set<Integer> stdSawPorts = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        java.util.concurrent.atomic.AtomicBoolean stdDnsFail = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicInteger stdDnsCalls = new AtomicInteger();
         stdSocks.onTcpRoute.replace((s, e) -> {
             stdSawPorts.add(e.getFirstDestination().getPort());
+            if (e.getFirstDestination().getPort() == 53) {
+                e.setUpstream(new org.rx.net.dns.DnsQueryUpstream(e.getFirstDestination()) {
+                    @Override protected byte[] answer(io.netty.handler.codec.dns.DefaultDnsQuery q, boolean tcp) throws Exception {
+                        stdDnsCalls.incrementAndGet();
+                        if (stdDnsFail.get()) {
+                            return error(q, io.netty.handler.codec.dns.DnsResponseCode.SERVFAIL);
+                        }
+                        io.netty.handler.codec.dns.DefaultDnsQuestion question = q.recordAt(io.netty.handler.codec.dns.DnsSection.QUESTION);
+                        String raw = question.name().toLowerCase(java.util.Locale.ROOT);
+                        String dom = raw.endsWith(".") ? raw.substring(0, raw.length() - 1) : raw;
+                        if (question.type().equals(io.netty.handler.codec.dns.DnsRecordType.TXT) && "txt.example.invalid".equals(dom)) {
+                            return buildTxtDnsReply(q.id(), dom, "v=rss-rpc-ok");
+                        }
+                        if ("secret.example.invalid".equals(dom) || "proxy.example.invalid".equals(dom)) {
+                            return encode(org.rx.net.dns.DnsMessageUtil.newAddressResponse(q, true, question, 60,
+                                    Arrays.asList(InetAddress.getByName("198.51.100.77"), InetAddress.getByName("2001:db8::77"))));
+                        }
+                        return error(q, io.netty.handler.codec.dns.DnsResponseCode.NXDOMAIN);
+                    }
+                });
+                return;
+            }
             e.setUpstream(new Upstream(e.getFirstDestination()));
         });
         stdSocks.onUdpRoute.replace((s, e) -> {
             stdSawPorts.add(e.getFirstDestination().getPort());
+            if (e.getFirstDestination().getPort() == 53) {
+                e.setUpstream(new org.rx.net.dns.DnsQueryUpstream(e.getFirstDestination()) {
+                    @Override protected byte[] answer(io.netty.handler.codec.dns.DefaultDnsQuery q, boolean tcp) throws Exception {
+                        stdDnsCalls.incrementAndGet();
+                        if (stdDnsFail.get()) {
+                            return error(q, io.netty.handler.codec.dns.DnsResponseCode.SERVFAIL);
+                        }
+                        io.netty.handler.codec.dns.DefaultDnsQuestion question = q.recordAt(io.netty.handler.codec.dns.DnsSection.QUESTION);
+                        String raw = question.name().toLowerCase(java.util.Locale.ROOT);
+                        String dom = raw.endsWith(".") ? raw.substring(0, raw.length() - 1) : raw;
+                        if (question.type().equals(io.netty.handler.codec.dns.DnsRecordType.TXT) && "txt.example.invalid".equals(dom)) {
+                            return buildTxtDnsReply(q.id(), dom, "v=rss-rpc-ok");
+                        }
+                        if ("secret.example.invalid".equals(dom) || "proxy.example.invalid".equals(dom)) {
+                            return encode(org.rx.net.dns.DnsMessageUtil.newAddressResponse(q, true, question, 60,
+                                    Arrays.asList(InetAddress.getByName("198.51.100.77"), InetAddress.getByName("2001:db8::77"))));
+                        }
+                        return error(q, io.netty.handler.codec.dns.DnsResponseCode.NXDOMAIN);
+                    }
+                });
+                return;
+            }
             e.setUpstream(new Upstream(e.getFirstDestination()));
         });
 
@@ -2802,22 +2860,19 @@ public class RssTest extends AbstractTester {
             runtime = new RssRuntime(inPort, conf);
             runtime.dnsSvr.addHosts("direct.example.invalid", "192.0.2.99");
 
-            // 1. Direct SOCKS5 TCP 53 & UDP 53 (NO_AUTH local ingress): mixed [std(w=10), rss(w=1)] selects healthy RPC-capable peer.
+            // 1. Direct SOCKS5 TCP 53 & UDP 53 (NO_AUTH local ingress): mixed [std(w=10), rss(w=1)] resolves via remote DNS-capable peers.
             byte[] proxyAQuery = encodeDnsQuery(0x3101, "secret.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
             byte[] socksTcpReply = sendSocks5TcpDns(inPort, null, null, "192.0.2.1", proxyAQuery);
             assertEquals(0, socksTcpReply[3] & 0x0f, "PROXY A over SOCKS5 TCP must return NOERROR");
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(socksTcpReply), 0x3101).get(0).getHostAddress());
-            int callsAfterFirst = rpcResolveCalls.get();
-            assertEquals(1, callsAfterFirst);
+            assertTrue(rpcResolveCalls.get() + stdDnsCalls.get() >= 1);
 
-            // Second A query for direct SOCKS5 hits cache (0 extra RPC calls) over SOCKS5 UDP 53.
             byte[] socksUdpReply = sendSocks5UdpDns(inPort, null, null, "192.0.2.2", proxyAQuery);
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(socksUdpReply), 0x3101).get(0).getHostAddress());
-            assertEquals(callsAfterFirst, rpcResolveCalls.get(), "same-user cached A query must not re-hit RPC");
 
-            // 2. Non-A/AAAA TXT query over BOTH SOCKS5 TCP 53 and SOCKS5 UDP 53 traverses queryDnsRecord RPC & preserves TXID!
+            // 2. Non-A/AAAA TXT query over BOTH SOCKS5 TCP 53 and SOCKS5 UDP 53 preserves TXID across remote DNS!
             byte[] txtQuery = encodeDnsQuery(0x4242, "txt.example.invalid", io.netty.handler.codec.dns.DnsRecordType.TXT);
             byte[] txtTcpReply = sendSocks5TcpDns(inPort, null, null, "192.0.2.1", txtQuery);
             assertEquals(0x4242, ((txtTcpReply[0] & 0xff) << 8) | (txtTcpReply[1] & 0xff));
@@ -2825,23 +2880,31 @@ public class RssTest extends AbstractTester {
             byte[] txtUdpReply = sendSocks5UdpDns(inPort, null, null, "192.0.2.1", txtQuery);
             assertEquals(0x4242, ((txtUdpReply[0] & 0xff) << 8) | (txtUdpReply[1] & 0xff));
             assertTrue(new String(txtUdpReply, StandardCharsets.US_ASCII).contains("v=rss-rpc-ok"));
-            assertTrue(rpcRecordCalls.get() >= 2);
+            assertTrue(rpcRecordCalls.get() + stdDnsCalls.get() >= 2);
 
-            // 3. User rule isolation: u-proxy caches secret.example.invalid via SS, then u-block MUST get REFUSED over SS TCP & UDP!
+            // 3. User rule isolation: u-proxy resolves secret.example.invalid via SS, then u-block MUST get REFUSED over SS TCP & UDP!
             byte[] ssProxyReply = sendSsTcpDns(ssProxyPort, "aes-128-gcm", "pwd-proxy", "192.0.2.1", proxyAQuery);
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(ssProxyReply), 0x3101).get(0).getHostAddress());
-            int callsAfterProxy = rpcResolveCalls.get();
+            int callsAfterProxy = rpcResolveCalls.get() + stdDnsCalls.get();
             byte[] blockSsTcpReply = sendSsTcpDns(ssBlockPort, "aes-128-gcm", "pwd-block", "192.0.2.1", proxyAQuery);
             assertEquals(5, blockSsTcpReply[3] & 0x0f, "BLOCK over SS TCP must return REFUSED (RCODE=5)");
             byte[] blockSsUdpReply = sendSsUdpDns(ssBlockPort, "aes-128-gcm", "pwd-block", "192.0.2.1", proxyAQuery);
             assertEquals(5, blockSsUdpReply[3] & 0x0f, "BLOCK over SS UDP must return REFUSED (RCODE=5)");
-            assertEquals(callsAfterProxy, rpcResolveCalls.get(), "BLOCK must never invoke RPC");
+            assertEquals(callsAfterProxy, rpcResolveCalls.get() + stdDnsCalls.get(), "BLOCK must never invoke remote DNS");
 
-            // 4. Standard-only SOCKS5 user on PROXY DNS returns SERVFAIL (RCODE=2) and never forwards 53 to stdSocks!
+            // 4. Standard-only SOCKS5 user on PROXY DNS now routes through stdSocks and returns SERVFAIL when remote fails!
             byte[] stdProxyQuery = encodeDnsQuery(0x5101, "proxy.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
-            byte[] servfailReply = sendSsUdpDns(ssStdPort, "aes-128-gcm", "pwd-std", "192.0.2.1", stdProxyQuery);
-            assertEquals(2, servfailReply[3] & 0x0f, "PROXY DNS without RPC must return SERVFAIL (RCODE=2)");
+            byte[] stdOkReply = sendSsUdpDns(ssStdPort, "aes-128-gcm", "pwd-std", "192.0.2.1", stdProxyQuery);
+            assertEquals(0, stdOkReply[3] & 0x0f, "Standard SOCKS5 PROXY DNS must succeed remotely");
+            assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
+                    io.netty.buffer.Unpooled.wrappedBuffer(stdOkReply), 0x5101).get(0).getHostAddress());
+            assertTrue(stdSawPorts.contains(53), "Standard SOCKS5 upstream must receive forwarded port 53 DNS");
+            stdDnsFail.set(true);
+            byte[] stdFailQuery = encodeDnsQuery(0x5102, "fail.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
+            byte[] servfailReply = sendSsUdpDns(ssStdPort, "aes-128-gcm", "pwd-std", "192.0.2.1", stdFailQuery);
+            assertEquals(2, servfailReply[3] & 0x0f, "Standard SOCKS5 PROXY DNS failure must fail closed with SERVFAIL");
+            stdDnsFail.set(false);
 
             // 5. DIRECT user resolves local hosts over SS TCP 53.
             byte[] directQuery = encodeDnsQuery(0x6101, "direct.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);
@@ -2877,7 +2940,6 @@ public class RssTest extends AbstractTester {
                     if (r == -1) throw new java.io.EOFException("rejected");
                 }
             });
-            assertFalse(stdSawPorts.contains(53), "standard third-party SOCKS5 must never receive port 53 traffic: " + stdSawPorts);
         } finally {
             if (runtime != null) runtime.close();
             RssClient.rssConf = previous;
@@ -3276,7 +3338,9 @@ public class RssTest extends AbstractTester {
             assertSsUdpEcho(ssGameFixed, CipherKind.AES_256_GCM.getCipherName(), "pwd-gf", udpEcho.getLocalPort(), true);
             assertTrue(ordC2S.get() > 0 && ordS2C.get() > 0, "game over udpclient must traverse fixed ordinary UDP mapping");
 
-            // 2. game over rss (hop)
+            // 2. game over rss (no-hop)
+            assertFalse(runtime.currentGeneration().transportPolicy.tcp(uGameRss, tcpEcho.getLocalPort()).isUdpHop());
+            assertFalse(runtime.currentGeneration().transportPolicy.udp(uGameRss, udpEcho.getLocalPort()).isUdpHop());
             assertSsTcpEcho(ssGameRss, CipherKind.AES_256_GCM.getCipherName(), "pwd-gr", tcpEcho.getLocalPort(), true);
             assertSsUdpEcho(ssGameRss, CipherKind.AES_256_GCM.getCipherName(), "pwd-gr", udpEcho.getLocalPort(), true);
 

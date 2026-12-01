@@ -211,12 +211,9 @@ public class RssClientConf {
 
     // ddns
     public int ddnsJobSeconds;
-    public List<String> ddnsDomains;
-    public String ddnsApiKey;
-    public String ddnsApiProxy;
     @JSONField(serialize = false)
     @ToString.Exclude
-    public String[] ddnsLocalCommand;
+    public List<String[]> ddnsLocalCommands;
     public int ddnsLocalCommandTimeoutSeconds = 10;
 
     public boolean hasRouteFlag() {

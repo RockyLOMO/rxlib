@@ -20,7 +20,8 @@ public final class RssTransport implements Serializable {
     public RssClientConf.Egress egress;
 
     boolean udpHop() {
-        return RssProfile.named(profile) != RssProfile.PLAIN && !Boolean.FALSE.equals(udpHop);
+        RssProfile selected = RssProfile.named(profile);
+        return selected != null && selected.allowUdpHop && !Boolean.FALSE.equals(udpHop);
     }
 
     static boolean validUdpMtu(Integer mtu) {
@@ -58,7 +59,8 @@ public final class RssTransport implements Serializable {
             }
         }
         boolean plain = selected == RssProfile.PLAIN;
-        return (plain ? !Boolean.TRUE.equals(udpHop) && inRange(tcp, 3) : tcp == null || tcp == selected.tcpMask)
+        return (selected.allowUdpHop || !Boolean.TRUE.equals(udpHop))
+                && (plain ? inRange(tcp, 3) : tcp == null || tcp == selected.tcpMask)
                 && (tcpCompressionLevel == null || tcpCompressionLevel >= 1 && tcpCompressionLevel <= 9)
                 && validUdpMtu(udpMtu)
                 && inRange(udp, plain ? 0 : RssDatagramHandler.LZ4);
@@ -134,24 +136,6 @@ public final class RssTransport implements Serializable {
     }
 
     static boolean validPortLists(int[] cipher, int[] encrypted) {
-        if (!SocksConfig.validCipherPorts(cipher) || !SocksConfig.validCipherPorts(encrypted)) {
-            return false;
-        }
-        for (int port : cipher) {
-            if (port == org.rx.net.socks.SocksRpcContract.DNS_PORT) {
-                return false;
-            }
-        }
-        for (int port : encrypted) {
-            if (port == org.rx.net.socks.SocksRpcContract.DNS_PORT) {
-                return false;
-            }
-            for (int required : cipher) {
-                if (port == required) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return RssTransportPolicy.PortPolicy.validPortLists(cipher, encrypted);
     }
 }

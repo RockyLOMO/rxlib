@@ -2,44 +2,102 @@ package org.rx.util.rss;
 
 import io.netty.util.NetUtil;
 import lombok.extern.slf4j.Slf4j;
+import org.rx.core.Tasks;
 import org.rx.net.Sockets;
-import org.rx.net.http.HttpClient;
 
-import java.net.InetAddress;
-import java.net.Proxy;
+import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
-/** Cold worker job: direct HTTPS IP observation, deduplicated provider writes and an optional local hook. */
+/**
+ * Cold worker job: public IPv4 observation (peer observation first, direct HTTPS fallback)
+ * and non-reentrant execution of configured local DDNS hook commands.
+ */
 @Slf4j
-final class DdnsJob {
+final class DdnsJob implements AutoCloseable {
     interface PublicIp { String observe() throws Exception; }
-    interface Provider { boolean update(RssClientConf conf, String ip) throws Exception; }
-    interface Local { void run(RssClientConf conf, Map<String, String> environment) throws Exception; }
+    interface Local { void run(String[] command, RssClientConf conf, Map<String, String> environment) throws Exception; }
+
     private final PublicIp publicIp;
-    private final Provider provider;
     private final Local local;
     private final AtomicBoolean running = new AtomicBoolean();
-    private String lastObservedIp, providerIp, providerKey;
-    private List<String> providerDomains;
+    private String lastObservedIp;
+    private ScheduledFuture<?> task;
+    private int periodSeconds;
 
-    DdnsJob(PublicIp publicIp, Provider provider, Local local) {
-        this.publicIp = publicIp; this.provider = provider; this.local = local;
+    DdnsJob(PublicIp publicIp, Local local) {
+        this.publicIp = publicIp;
+        this.local = local;
     }
 
     static DdnsJob production() {
+        return production(RssClient::observedWowPublicIp);
+    }
+
+    static DdnsJob production(PublicIp peerObserver) {
         return new DdnsJob(() -> {
             try {
-                String peer = RssClient.observedWowPublicIp();
+                String peer = peerObserver == null ? null : peerObserver.observe();
                 if (peer != null) return peer;
             } catch (Exception ignored) { /* Explicit failover to validated independent HTTPS observers. */ }
             return Sockets.getPublicIp(false);
-        }, new DomainUpdater()::update, LocalDdnsCommand::run);
+        }, LocalCommand::run);
+    }
+
+    static boolean shouldSchedule(RssClientConf conf) {
+        return conf != null && conf.ddnsJobSeconds > 0
+                && conf.ddnsLocalCommands != null && !conf.ddnsLocalCommands.isEmpty();
+    }
+
+    synchronized boolean configure(RssClientConf conf, Supplier<RssClientConf> liveConfSupplier) {
+        boolean enabled = shouldSchedule(conf);
+        int nextPeriod = enabled ? conf.ddnsJobSeconds : 0;
+        if (task != null && (!enabled || periodSeconds != nextPeriod)) {
+            task.cancel(false);
+            task = null;
+            periodSeconds = 0;
+        }
+        if (!enabled || task != null) {
+            return false;
+        }
+        periodSeconds = nextPeriod;
+        task = Tasks.schedulePeriod(() -> {
+            RssClientConf current = liveConfSupplier == null ? conf : liveConfSupplier.get();
+            if (shouldSchedule(current)) {
+                run(current);
+            }
+        }, nextPeriod * 1000L);
+        return true;
+    }
+
+    synchronized void stop() {
+        if (task != null) {
+            task.cancel(false);
+            task = null;
+            periodSeconds = 0;
+        }
+    }
+
+    synchronized boolean isScheduled() {
+        return task != null && !task.isCancelled();
+    }
+
+    @Override
+    public void close() {
+        stop();
     }
 
     void run(RssClientConf conf) {
@@ -49,59 +107,126 @@ final class DdnsJob {
             try {
                 String observed = publicIp.observe();
                 if (observed != null && NetUtil.isValidIpV4Address(observed)
-                        && WowEndpointRegistry.publicIpv4(Sockets.parseIpAddress(observed))) ip = observed;
-            } catch (Exception error) { log.warn("ddns public IPv4 observation failed type={}", error.getClass().getSimpleName()); }
-            boolean changed = ip != null && !ip.equals(lastObservedIp);
-            if (ip != null) lastObservedIp = ip;
-            List<String> domains = conf.ddnsDomains == null ? Collections.emptyList() : conf.ddnsDomains;
-            if (!Objects.equals(providerDomains, domains) || !Objects.equals(providerKey, conf.ddnsApiKey)) {
-                providerDomains = new ArrayList<>(domains); providerKey = conf.ddnsApiKey; providerIp = null;
-            }
-            boolean updated = false, providerSuccess = domains.isEmpty();
-            if (ip != null && !domains.isEmpty()) {
-                providerSuccess = ip.equals(providerIp);
-                if (!providerSuccess) {
-                    try {
-                        providerSuccess = provider.update(conf, ip);
-                        updated = providerSuccess;
-                        if (providerSuccess) providerIp = ip;
-                    } catch (Exception error) { log.warn("ddns provider update failed type={}", error.getClass().getSimpleName()); }
+                        && WowEndpointRegistry.publicIpv4(Sockets.parseIpAddress(observed))) {
+                    ip = observed;
                 }
+            } catch (Exception error) {
+                log.warn("ddns public IPv4 observation failed type={}", error.getClass().getSimpleName());
             }
-            if (conf.ddnsLocalCommand != null && conf.ddnsLocalCommand.length > 0) {
+            boolean changed = ip != null && !ip.equals(lastObservedIp);
+            if (ip != null) {
+                lastObservedIp = ip;
+            }
+            if (conf.ddnsLocalCommands != null && !conf.ddnsLocalCommands.isEmpty()) {
                 Map<String, String> environment = new LinkedHashMap<>();
                 environment.put("RSS_DDNS_IPV4", ip == null ? "" : ip);
                 environment.put("RSS_DDNS_CHANGED", changed ? "1" : "0");
-                environment.put("RSS_DDNS_PROVIDER_UPDATED", updated ? "1" : "0");
-                environment.put("RSS_DDNS_PROVIDER_SUCCESS", ip != null && providerSuccess ? "1" : "0");
                 environment.put("RSS_DDNS_OBSERVED_SUCCESS", ip != null ? "1" : "0");
-                try { local.run(conf, environment); }
-                catch (Exception error) { log.warn("ddns local hook failed type={}", error.getClass().getSimpleName()); }
+                for (int i = 0; i < conf.ddnsLocalCommands.size(); i++) {
+                    String[] cmd = conf.ddnsLocalCommands.get(i);
+                    if (cmd == null || cmd.length == 0) {
+                        continue;
+                    }
+                    try {
+                        local.run(cmd, conf, environment);
+                    } catch (Exception error) {
+                        log.warn("ddns local hook[{}] failed type={}", i, error.getClass().getSimpleName());
+                    }
+                }
             }
-        } finally { running.set(false); }
+        } finally {
+            running.set(false);
+        }
     }
 
-    static final class DomainUpdater {
-        private String key;
-        private final Map<String, String> successfulIps = new LinkedHashMap<>();
+    /** Only owns its own process and (on Linux) its newly isolated process group. */
+    static final class LocalCommand {
+        private LocalCommand() {}
 
-        boolean update(RssClientConf conf, String ip) throws Exception {
-        if (!Objects.equals(key, conf.ddnsApiKey)) { key = conf.ddnsApiKey; successfulIps.clear(); }
-        Map<String, List<String>> domains = new LinkedHashMap<>();
-        for (String hostname : conf.ddnsDomains) {
-            int dot = hostname == null ? -1 : hostname.indexOf('.');
-            if (dot <= 0 || dot == hostname.length() - 1) throw new IllegalArgumentException("invalid DDNS hostname");
-            domains.computeIfAbsent(hostname.substring(dot + 1), k -> new ArrayList<>()).add(hostname.substring(0, dot));
+        static void run(String[] rawCommand, RssClientConf conf, Map<String, String> environment) throws Exception {
+            boolean windows = File.separatorChar == '\\';
+            List<String> command = new ArrayList<>();
+            if (!windows) {
+                File setsid = new File("/usr/bin/setsid");
+                if (!setsid.canExecute()) throw new UnsupportedOperationException("isolated process groups unavailable");
+                command.add(setsid.getPath());
+                command.add("--");
+            } else if (!modernPidAvailable()) {
+                // Java 8 Windows has no supported child PID API. Do not launch an unkillable process tree.
+                throw new UnsupportedOperationException("Windows process-tree supervision requires Java 9+");
+            }
+            command.addAll(Arrays.asList(rawCommand.clone()));
+            for (String argument : command) {
+                if (argument == null || argument.indexOf('\0') >= 0) {
+                    throw new IllegalArgumentException("invalid local command argument");
+                }
+            }
+            ProcessBuilder builder = new ProcessBuilder(command);
+            builder.environment().putAll(environment);
+            File nullFile = new File(windows ? "NUL" : "/dev/null");
+            builder.redirectOutput(nullFile);
+            builder.redirectError(nullFile);
+            builder.redirectInput(nullFile);
+            int timeout = Math.max(1, Math.min(60, conf.ddnsLocalCommandTimeoutSeconds));
+            Process process = builder.start();
+            try {
+                if (!process.waitFor(timeout, TimeUnit.SECONDS)) {
+                    terminate(process, windows);
+                    throw new TimeoutException("local hook exceeded configured deadline");
+                }
+                if (process.exitValue() != 0) {
+                    log.warn("ddns local hook exited code={}", process.exitValue());
+                }
+            } finally {
+                if (process.isAlive()) {
+                    terminate(process, windows);
+                }
+            }
         }
-        boolean success = true;
-        for (Map.Entry<String, List<String>> domain : domains.entrySet()) {
-            String scope = domain.getKey() + ":" + String.join(",", domain.getValue());
-            if (ip.equals(successfulIps.get(scope))) continue;
-            // Existing setDDns preserves other records and TTL=300; only selected A records change.
-            try { RssClient.setDDns(conf.ddnsApiKey, domain.getKey(), domain.getValue(), ip); successfulIps.put(scope, ip); }
-            catch (Exception error) { success = false; log.warn("ddns domain update failed type={}", error.getClass().getSimpleName()); }
+
+        private static boolean modernPidAvailable() {
+            try { Process.class.getMethod("pid"); return true; } catch (NoSuchMethodException ignored) { return false; }
         }
-        return success;
+
+        private static long pid(Process process) throws Exception {
+            try {
+                Method pid = Process.class.getMethod("pid");
+                return ((Number) pid.invoke(process)).longValue();
+            } catch (NoSuchMethodException ignored) {
+                Field pid = process.getClass().getDeclaredField("pid");
+                pid.setAccessible(true);
+                return pid.getLong(process);
+            }
+        }
+
+        private static void terminate(Process process, boolean windows) throws Exception {
+            // Require the original Process handle still alive before using its PID; no saved PID reuse.
+            if (!process.isAlive()) return;
+            try {
+                long pid = pid(process);
+                List<String> kill;
+                if (windows) {
+                    kill = Arrays.asList("taskkill.exe", "/PID", Long.toString(pid), "/T", "/F");
+                } else {
+                    String stat = new String(Files.readAllBytes(Paths.get("/proc/" + pid + "/stat")), StandardCharsets.US_ASCII);
+                    String[] fields = stat.substring(stat.lastIndexOf(')') + 2).split(" ");
+                    if (fields.length < 4 || !Long.toString(pid).equals(fields[2]) || !Long.toString(pid).equals(fields[3])) {
+                        process.destroyForcibly();
+                        throw new IllegalStateException("child process group isolation not confirmed");
+                    }
+                    kill = Arrays.asList("/bin/kill", "-KILL", "--", "-" + pid);
+                }
+                if (!process.isAlive()) return;
+                Process killer = new ProcessBuilder(kill)
+                        .redirectOutput(new File(windows ? "NUL" : "/dev/null"))
+                        .redirectError(new File(windows ? "NUL" : "/dev/null"))
+                        .start();
+                try { killer.waitFor(3, TimeUnit.SECONDS); }
+                finally { if (killer.isAlive()) killer.destroyForcibly(); }
+            } finally {
+                if (process.isAlive()) process.destroyForcibly();
+                process.waitFor(3, TimeUnit.SECONDS);
+            }
         }
     }
 }

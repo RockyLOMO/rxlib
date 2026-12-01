@@ -73,7 +73,7 @@ RSS 上游作为完整逻辑对象同时具备 TCP 与 UDP 能力，配置在 `s
 
 ## 4. 统一公共 TCP 出口包装（`EgressCodec`）
 
-真实 TCP 连续流出口包装已收敛为公共组件 `org.rx.net.EgressCodec` / `EgressConfig` / `EgressPipeline`（统一服务 RSS、`Transport Core v2`、`RrpServer`/`RrpClient` 与 `RendezvousService`，原 RSS 专属 `RssEgressCodec`、`RSZ\x01` 自定义前缀及旧 `HttpPseudoHeader*` 已删除），与业务实际压缩（`zlib 1..9`）完全解耦，**默认关闭（`none`），按需显式开启**。客户端 `egress` 严格支持 **`global → user → upstream` 局部继承**：省略字段（`null`）继承上级配置，显式设置 `tcpCodec: none` 覆盖关闭；客户端禁止填写 `allowedCodecs`（仅服务端 `AUTO` 支持）：
+真实 TCP 连续流出口包装已收敛为公共组件 `org.rx.net.EgressCodec` / `EgressConfig`（统一服务 RSS、`Transport Core v2`、`RrpServer`/`RrpClient` 与 `RendezvousService`，原 RSS 专属 `RssEgressCodec`、`RSZ\x01` 自定义前缀及旧 `HttpPseudoHeader*` 已删除），与业务实际压缩（`zlib 1..9`）完全解耦，**默认关闭（`none`），按需显式开启**。客户端 `egress` 严格支持 **`global → user → upstream` 局部继承**：省略字段（`null`）继承上级配置，显式设置 `tcpCodec: none` 覆盖关闭；客户端禁止填写 `allowedCodecs`（仅服务端 `AUTO` 支持）：
 
 ```yaml
 # 可配在 Client 顶层（全 RSS 路由默认）、shadowUsers[].transport 或单个 socksServers 条目下（支持局部字段继承）

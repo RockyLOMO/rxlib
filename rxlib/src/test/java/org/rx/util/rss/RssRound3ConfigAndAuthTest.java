@@ -75,7 +75,7 @@ class RssRound3ConfigAndAuthTest {
         assertTrue(RssClient.normalizeAndValidateRssConfig(conf));
 
         SocksConfig inbound = new SocksConfig(0);
-        RssClient.OutboundProfiles profiles = new RssClient.OutboundProfiles(conf, inbound);
+        RssTransportPolicy profiles = new RssTransportPolicy(conf, inbound);
 
         // Verify global -> user merge
         EgressConfig uPartialMerged = profiles.tcp(userPartial, 443).effectiveClientEgressConfig();
