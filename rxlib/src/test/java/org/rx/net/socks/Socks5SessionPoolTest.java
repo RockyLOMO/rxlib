@@ -52,11 +52,16 @@ class Socks5SessionPoolTest {
         config.setTcpCompressionLevel(1);
         TcpWarmPoolKey compressed = TcpWarmPoolKey.from(left, config, "reactor-a");
         assertNotEquals(weak, compressed);
+        config.setUdpHop(true);
+        TcpWarmPoolKey hopping = TcpWarmPoolKey.from(left, config, "reactor-a");
+        assertNotEquals(compressed, hopping);
         config.setUdpHop(false);
-        TcpWarmPoolKey fixed = TcpWarmPoolKey.from(left, config, "reactor-a");
-        assertNotEquals(compressed, fixed);
+        config.setUdp2raw(true);
+        TcpWarmPoolKey raw = TcpWarmPoolKey.from(left, config, "reactor-a");
+        assertNotEquals(compressed, raw);
+        assertNotEquals(hopping, raw);
         config.setDailyUdpMtu(512);
-        assertNotEquals(fixed, TcpWarmPoolKey.from(left, config, "reactor-a"));
+        assertNotEquals(raw, TcpWarmPoolKey.from(left, config, "reactor-a"));
         SocksConfig rssPlain = new SocksConfig(1080);
         rssPlain.setRssPrivateTransport(true);
         SocksConfig stdPlain = new SocksConfig(1080);
@@ -98,9 +103,15 @@ class Socks5SessionPoolTest {
         assertEquals(leftKey, rightKey);
         assertEquals(leftKey.hashCode(), rightKey.hashCode());
         config.setDailyUdpFeatures(4);
+        UdpLeasePoolKey dailyDirect = UdpLeasePoolKey.from(left, config, "reactor-b");
+        config.setUdpHop(true);
         UdpLeasePoolKey dailyHop = UdpLeasePoolKey.from(left, config, "reactor-b");
+        assertNotEquals(dailyDirect, dailyHop);
         config.setUdpHop(false);
-        assertNotEquals(dailyHop, UdpLeasePoolKey.from(left, config, "reactor-b"));
+        config.setUdp2raw(true);
+        UdpLeasePoolKey dailyRaw = UdpLeasePoolKey.from(left, config, "reactor-b");
+        assertNotEquals(dailyDirect, dailyRaw);
+        assertNotEquals(dailyHop, dailyRaw);
     }
 
     @Test

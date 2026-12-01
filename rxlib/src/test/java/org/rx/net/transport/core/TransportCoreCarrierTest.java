@@ -37,7 +37,7 @@ class TransportCoreCarrierTest {
                 EgressCodec.installServer(server.pipeline(), EgressConfig.serverAutoAll(), EgressCodec.InnerProtocol.TRANSPORT_CORE);
 
                 TransportCoreCarrier.ClientOptions cOpts = new TransportCoreCarrier.ClientOptions(
-                        "u1", PSK, true, true, 3, false, 0, true, null, 0, null, 5000, 1 << 22);
+                        "u1", PSK, true, true, 3, false, 0, false, null, 0, null, 5000, 1 << 22);
                 TransportCoreCarrier.ServerOptions sOpts = new TransportCoreCarrier.ServerOptions(
                         PSK, peer -> null, null, true, 1300, 3, replayCache, true, 5000, 1 << 22, false, false);
                 client.pipeline().addLast(TransportCoreCarrier.HANDLER_NAME, TransportCoreCarrier.clientHandler(cOpts));

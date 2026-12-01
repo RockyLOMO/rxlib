@@ -380,8 +380,9 @@ class RendezvousAndPathSelectorTest {
     }
 
     @Test
-    @Timeout(30)
+    @Timeout(40)
     void dualNatDirectTcpBlockedSimultaneousPunchPromotesUdpOverOnDemandRelayAndSurvivesMidStreamUdpBlackhole(@TempDir Path tempDir) throws Exception {
+        String prevDeadTimeout = System.setProperty("app.rss.udp.deadTimeoutMillis", "10000");
         NodeRegistry reg = openRegistry(tempDir);
 
         // Public VPS components sharing ONE NodeRegistry: RendezvousService + RrpServer RAW Relay
@@ -521,15 +522,20 @@ class RendezvousAndPathSelectorTest {
             assertTrue(rxLatch.get().await(8, TimeUnit.SECONDS), "echo over punched UDP fast path must complete");
             assertArrayEquals(fastPayload, rxData.get());
 
-            // 4) Mid-stream UDP blackhole -> unregister UDP peer -> AdaptiveTcpStream repairs seamlessly over Relay TCP!
+            // 4) Mid-stream UDP blackhole -> unregister UDP peer -> UDP-first waits udpDeadTimeoutMillis (10s) then switches cleanly over Relay TCP!
             udpA.unregister(selected.session().sessionId());
             rxLatch.set(new CountDownLatch(1));
             byte[] repairPayload = new byte[48 * 1024];
             new Random(202L).nextBytes(repairPayload);
             selected.session().send(Unpooled.wrappedBuffer(repairPayload));
-            assertTrue(rxLatch.get().await(10, TimeUnit.SECONDS), "mid-stream UDP blackhole must repair losslessly over Relay TCP");
+            assertTrue(rxLatch.get().await(18, TimeUnit.SECONDS), "mid-stream UDP blackhole must fail over losslessly to Relay TCP");
             assertArrayEquals(repairPayload, rxData.get());
         } finally {
+            if (prevDeadTimeout == null) {
+                System.clearProperty("app.rss.udp.deadTimeoutMillis");
+            } else {
+                System.setProperty("app.rss.udp.deadTimeoutMillis", prevDeadTimeout);
+            }
             if (selected != null) selected.close();
             acceptorB.close();
             puncherA.close();

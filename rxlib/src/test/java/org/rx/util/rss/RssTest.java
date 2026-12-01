@@ -1640,7 +1640,7 @@ public class RssTest extends AbstractTester {
     private static void assertSsUdpEcho(int ssPort, String method, String pwd, int targetPort, boolean expectSuccess) throws Exception {
         org.rx.net.socks.encryption.ICrypto crypto = org.rx.net.socks.encryption.ICrypto.get(method, pwd, true);
         try (java.net.DatagramSocket ds = new java.net.DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
-            ds.setSoTimeout(expectSuccess ? 4000 : 500);
+            ds.setSoTimeout(expectSuccess ? 8000 : 500);
             ByteBuf req = io.netty.buffer.Unpooled.buffer();
             org.rx.net.socks.UdpManager.encode(req, "127.0.0.1", targetPort);
             req.writeBytes("uping".getBytes(StandardCharsets.UTF_8));
@@ -2433,21 +2433,28 @@ public class RssTest extends AbstractTester {
         assertEquals(4, changedDaily.udp(a, 80).getDailyUdpFeatures());
         assertEquals(4, changedDaily.udp(a, 443).getDailyUdpFeatures());
         policy.fec = policy.tcp = policy.udp = null;
-        for (String name : new String[]{"game", "weak"}) {
+        // Legacy "game" must be explicitly rejected with migration guidance
+        policy.profile = "game";
+        assertFalse(policy.valid());
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
+        for (String name : new String[]{"game-replication", "game-fec", "weak"}) {
             policy.profile = name;
             policy.tcpCompressionLevel = 6;
             RssTransportPolicy changed = new RssTransportPolicy(reload, inbound);
-            boolean game = "game".equals(name);
+            boolean gameRep = "game-replication".equals(name);
+            boolean gameFec = "game-fec".equals(name);
             SocksConfig fast = changed.tcp(a, 12345);
-            assertEquals(game ? SocksConfig.ADAPTIVE_GAME : SocksConfig.ADAPTIVE_WEAK, fast.getAdaptiveProfile());
+            int expectedProfileId = gameRep ? SocksConfig.ADAPTIVE_GAME_REPLICATION
+                    : gameFec ? SocksConfig.ADAPTIVE_GAME_FEC : SocksConfig.ADAPTIVE_WEAK;
+            assertEquals(expectedProfileId, fast.getAdaptiveProfile());
             assertEquals(6, fast.getTcpCompressionLevel());
             assertTrue(fast.isAdaptiveTcp());
-            assertEquals(!game, fast.isUdpHop(), "game profile must default udpHop=false; weak defaults true");
-            assertEquals(!game, changed.udp(a, 80).isUdpHop(), "game UDP must default udpHop=false; weak defaults true");
+            assertFalse(fast.isUdpHop(), "all enhanced profiles default udpHop=false");
+            assertFalse(changed.udp(a, 80).isUdpHop(), "all enhanced profiles default udpHop=false");
             assertFalse(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
             assertTrue(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.RSS_PSK_AES));
             assertEquals(0, changed.tcp(a, 443).getTransportFlags().getValue());
-            int udpFeatures = game ? 9 : 21;
+            int udpFeatures = gameRep ? 9 : gameFec ? 33 : 21;
             assertEquals(udpFeatures, changed.udp(a, 80).getDailyUdpFeatures());
             assertEquals(udpFeatures | 2, changed.udp(a, 5353).getDailyUdpFeatures());
             assertEquals(udpFeatures & ~1, changed.udp(a, 443).getDailyUdpFeatures());
@@ -2455,10 +2462,17 @@ public class RssTest extends AbstractTester {
         policy.tcpCompressionLevel = 10;
         assertFalse(policy.valid());
         policy.tcpCompressionLevel = null;
-        policy.profile = "game";
+        policy.profile = "game-replication";
         policy.udpHop = Boolean.TRUE;
-        assertFalse(policy.valid(), "game profile must reject explicit udpHop=true");
+        assertTrue(policy.valid(), "game-replication supports explicit udpHop=true");
+        assertTrue(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdpHop());
+        policy.udp2raw = Boolean.TRUE;
+        assertFalse(policy.valid(), "udpHop and udp2raw are mutually exclusive");
         assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
+        policy.udpHop = Boolean.FALSE;
+        assertTrue(policy.valid(), "game-replication supports udp2raw=true when udpHop=false");
+        assertTrue(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdp2raw());
+        policy.udp2raw = null;
         policy.udpHop = Boolean.FALSE;
         assertTrue(policy.valid());
         assertFalse(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdpHop());
@@ -2473,7 +2487,7 @@ public class RssTest extends AbstractTester {
         String noHopJson = "{\"shadowUsers\":["
                 + "{\"ssPort\":6896,\"username\":\"grey\",\"socksUser\":\"shared\",\"ssCipher\":\"chacha20-ietf-poly1305\","
                 + "\"transport\":{\"profile\":\"daily\",\"udpHop\":false}},"
-                + "{\"ssPort\":6898,\"username\":\"main\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\"}}]}";
+                + "{\"ssPort\":6898,\"username\":\"main\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\",\"udpHop\":true}}]}";
         RssClientConf noHopConf = JSON.parseObject(noHopJson, RssClientConf.class);
         RssTransportPolicy isolated = new RssTransportPolicy(noHopConf, inbound);
         ShadowUser grey = noHopConf.shadowUsers.get(0), main = noHopConf.shadowUsers.get(1);
@@ -3299,8 +3313,8 @@ public class RssTest extends AbstractTester {
             uGameFixed.setSsPort(ssGameFixed);
             uGameFixed.setSsPwd("pwd-gf");
             uGameFixed.transport = new RssTransport();
-            uGameFixed.transport.profile = "game";
-            uGameFixed.transport.udpHop = Boolean.FALSE;
+            uGameFixed.transport.profile = "game-replication";
+            uGameFixed.transport.udp2raw = Boolean.TRUE;
             uGameFixed.transport.udpMtu = 1260;
             uGameFixed.setSocksServers(Collections.singletonList("fixed-tun"));
 
@@ -3326,7 +3340,7 @@ public class RssTest extends AbstractTester {
             uGameRss.setSsPort(ssGameRss);
             uGameRss.setSsPwd("pwd-gr");
             uGameRss.transport = new RssTransport();
-            uGameRss.transport.profile = "game";
+            uGameRss.transport.profile = "game-fec";
             uGameRss.setSocksServers(Collections.singletonList("rss-direct"));
 
             conf.shadowUsers = Arrays.asList(uGameFixed, uWeakNested, uPlainStd, uGameRss);

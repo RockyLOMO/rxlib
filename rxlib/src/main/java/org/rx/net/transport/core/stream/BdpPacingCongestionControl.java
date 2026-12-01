@@ -196,7 +196,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             kcp.setCwnd(backedOff);
             kcp.setIncr(backedOff * Math.max(1, kcp.mss()));
             if (maxDeliveryRateBytesPerSec > 0) {
-                sendBudget.setRateBytesPerSec(Math.round(maxDeliveryRateBytesPerSec * 0.70));
+                sendBudget.setRateBytesPerSec(Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * 0.70));
             }
         } else {
             // Random-loss timeout without standing queue: trim gently, never collapse to 1!
@@ -284,7 +284,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             cwndGain = bdpGain;
         }
 
-        long targetRate = Math.round(maxDeliveryRateBytesPerSec * pacingGain);
+        long targetRate = Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * pacingGain);
         sendBudget.setRateBytesPerSec(targetRate);
 
         int rtt = effectiveMinRtt();

@@ -1,21 +1,55 @@
 package org.rx.net.rss.tcp;
 
-import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
-
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
-import io.netty.channel.socket.ChannelInputShutdownEvent;
-import io.netty.channel.socket.DuplexChannel;
+import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import org.rx.diagnostic.DiagnosticMetrics;
+import org.rx.net.rss.profile.RssProfile;
+import org.rx.net.transport.core.path.PathState;
+import org.rx.net.transport.core.path.TransportPathManager;
+import org.rx.net.transport.core.path.UdpCarrierMode;
 
 import java.net.InetSocketAddress;
+import java.nio.channels.ClosedChannelException;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
-/** Below the RSS transport codecs: both paths carry the original encoded bytes. */
+/**
+ * Below the RSS transport codecs: carries enhanced TCP business streams UDP-first via KCP + FEC
+ * with strictly mutually exclusive TCP fallback on sustained dead UDP (§4, §5).
+ */
 public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
+    private static final int USER_WRITABILITY_INDEX = 1;
+    private static final int MAX_PENDING_WRITE_BYTES = 2 * 1024 * 1024;
+    private static final long CLOSE_DRAIN_TIMEOUT_MILLIS = Math.max(500L, Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis", 3_000L));
+    private static final long FLUSH_BARRIER_TIMEOUT_MILLIS = Math.max(500L, Long.getLong("app.rss.adaptive.flushBarrierTimeoutMillis", 5_000L));
+
+    private static final class PendingWrite {
+        final ByteBuf buf;
+        final ChannelPromise promise;
+
+        PendingWrite(ByteBuf buf, ChannelPromise promise) {
+            this.buf = buf;
+            this.promise = promise;
+        }
+    }
+
+    private static final class FlushBarrier {
+        final long targetOffset;
+        final ChannelPromise promise;
+        final long deadlineNanos;
+
+        FlushBarrier(long targetOffset, ChannelPromise promise, long deadlineNanos) {
+            this.targetOffset = targetOffset;
+            this.promise = promise;
+            this.deadlineNanos = deadlineNanos;
+        }
+    }
+
     private final long id;
     private final byte[] key;
     private final boolean server;
@@ -23,38 +57,54 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
     private final int primaryPort, aliasPort;
     private final int profile, udpFrameLimit;
     private final boolean udpHop;
+    private final boolean udp2raw;
     private final InetSocketAddress udpTarget;
     private final Consumer<Boolean> udpHealthListener;
+    private final boolean deferredUdp;
+
     private AdaptiveTcpStream stream;
-    private static final long CLOSE_DRAIN_TIMEOUT_MILLIS = Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis", 60_000L);
     private ChannelHandlerContext ctx;
     private ScheduledFuture<?> timer;
     private ScheduledFuture<?> closeDrainTimer;
     private ChannelPromise closePromise;
-    private boolean started, closing, udpReady;
+    private boolean closing;
+    private boolean localFinSent;
+    private boolean udpReady;
+    private boolean ownsPort;
+    private boolean streamWritability = true;
+    private boolean diagnosticsRecorded;
+
+    private final Deque<PendingWrite> pendingWrites = new ArrayDeque<>();
+    private final Deque<FlushBarrier> flushBarriers = new ArrayDeque<>();
+    private int pendingWriteBytes;
+    private final Deque<ByteBuf> pausedInbound = new ArrayDeque<>();
+
     // On the TCP EventLoop. UDP TX counts frames handed to the port, RX counts its authenticated deliveries.
     private long tcpTxBytes, tcpRxBytes, udpTxBytes, udpRxBytes;
     private long tcpTxFrames, tcpRxFrames, udpTxFrames, udpRxFrames;
 
-    private final boolean deferredUdp;
-    private boolean ownsPort;
-
     public static void install(Channel tcp, long id, byte[] key, AdaptiveUdpPort port, int primary, int alias, int profile) {
-        install(tcp, id, key, port, primary, alias, profile, primary != alias, null);
+        install(tcp, id, key, port, primary, alias, profile, primary != alias, false, null, 0, null);
     }
 
     public static void install(Channel tcp, long id, byte[] key, AdaptiveUdpPort port, int primary, int alias, int profile,
                                boolean udpHop, InetSocketAddress udpTarget) {
-        install(tcp, id, key, port, primary, alias, profile, udpHop, udpTarget, 0, null);
+        install(tcp, id, key, port, primary, alias, profile, udpHop, false, udpTarget, 0, null);
     }
 
     public static void install(Channel tcp, long id, byte[] key, AdaptiveUdpPort port, int primary, int alias, int profile,
                                boolean udpHop, InetSocketAddress udpTarget, int wireMtu) {
-        install(tcp, id, key, port, primary, alias, profile, udpHop, udpTarget, wireMtu, null);
+        install(tcp, id, key, port, primary, alias, profile, udpHop, false, udpTarget, wireMtu, null);
     }
 
     public static void install(Channel tcp, long id, byte[] key, AdaptiveUdpPort port, int primary, int alias, int profile,
                                boolean udpHop, InetSocketAddress udpTarget, int wireMtu,
+                               Consumer<Boolean> udpHealthListener) {
+        install(tcp, id, key, port, primary, alias, profile, udpHop, false, udpTarget, wireMtu, udpHealthListener);
+    }
+
+    public static void install(Channel tcp, long id, byte[] key, AdaptiveUdpPort port, int primary, int alias, int profile,
+                               boolean udpHop, boolean udp2raw, InetSocketAddress udpTarget, int wireMtu,
                                Consumer<Boolean> udpHealthListener) {
         int frameLimit = AdaptiveUdpPort.frameLimit(wireMtu);
         ChannelPipeline pipeline = tcp.pipeline();
@@ -70,11 +120,13 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             pipeline.addAfter(org.rx.net.EgressCodec.INNER_ANCHOR, "rssAdaptiveLength", decoder);
         }
         pipeline.addAfter("rssAdaptiveLength", "rssAdaptive",
-                new AdaptiveTcpHandler(id, key, port, primary, alias, profile, udpHop, udpTarget, frameLimit, udpHealthListener, false, port != null));
+                new AdaptiveTcpHandler(id, key, port, primary, alias, profile, udpHop, udp2raw, udpTarget,
+                        frameLimit, udpHealthListener, false, port != null));
     }
 
     /**
-     * Installs {@link AdaptiveTcpHandler} in deferred-UDP mode (TCP-only until a verified peer UDP path is attached,
+     * Installs {@link AdaptiveTcpHandler} in deferred-UDP mode (starts in {@code TCP_ACTIVE} until a verified
+     * peer UDP path is attached via {@link #attachVerifiedUdpPath(AdaptiveUdpPort, InetSocketAddress)},
      * e.g. when reliable transport runs over an in-process RRP RAW Relay {@code LocalChannel}).
      */
     public static void installDeferred(Channel tcp, long id, byte[] key, boolean serverRole, int wireMtu) {
@@ -88,22 +140,31 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             pipeline.addAfter(org.rx.net.EgressCodec.INNER_ANCHOR, "rssAdaptiveLength", decoder);
         }
         pipeline.addAfter("rssAdaptiveLength", "rssAdaptive",
-                new AdaptiveTcpHandler(id, key, null, 0, 0, org.rx.net.rss.profile.RssProfile.DAILY_ID,
-                        false, null, frameLimit, null, true, serverRole));
+                new AdaptiveTcpHandler(id, key, null, 0, 0, RssProfile.DAILY_ID,
+                        false, false, null, frameLimit, null, true, serverRole));
     }
 
     public int profile() {
         return profile;
     }
 
+    public PathState pathState() {
+        return stream == null ? PathState.CLOSED : stream.pathState();
+    }
+
+    public TransportPathManager pathManager() {
+        return stream == null ? null : stream.pathManager();
+    }
+
     private AdaptiveTcpHandler(long id, byte[] key, AdaptiveUdpPort port, int primaryPort, int aliasPort, int profile,
-                               boolean udpHop, InetSocketAddress udpTarget, int frameLimit,
+                               boolean udpHop, boolean udp2raw, InetSocketAddress udpTarget, int frameLimit,
                                Consumer<Boolean> udpHealthListener, boolean deferredUdp, boolean serverRole) {
         this.udpFrameLimit = frameLimit;
         this.profile = profile;
         this.primaryPort = primaryPort;
         this.aliasPort = aliasPort;
         this.udpHop = udpHop;
+        this.udp2raw = udp2raw;
         this.udpTarget = udpTarget;
         this.udpHealthListener = udpHealthListener;
         this.id = id;
@@ -113,25 +174,42 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         this.server = serverRole;
     }
 
-    @Override public void handlerAdded(ChannelHandlerContext ctx) {
+    @Override
+    public void handlerAdded(ChannelHandlerContext ctx) {
         this.ctx = ctx;
-        stream = new AdaptiveTcpStream(ctx.alloc(), this::writeTcp, this::writeUdp,
-                ctx::fireChannelRead, System::nanoTime, profile, AdaptiveTcpStream.UDP_TAIL, udpFrameLimit);
-        if (ctx.channel().remoteAddress() instanceof InetSocketAddress) {
-            InetSocketAddress remote = (InetSocketAddress) ctx.channel().remoteAddress();
-            if (remote.getAddress() != null) {
-                stream.setPathKey(remote.getAddress().getHostAddress() + (server ? ":s2c" : ":c2s"));
-            }
-        }
+        UdpCarrierMode carrier = UdpCarrierMode.resolve(false, udpHop, udp2raw);
+        this.stream = new AdaptiveTcpStream(
+                ctx.alloc(),
+                this::writeTcp,
+                this::writeUdp,
+                this::deliverInbound,
+                null,
+                profile,
+                udpFrameLimit,
+                server,
+                id,
+                key,
+                carrier,
+                deferredUdp,
+                null,
+                this::onStreamWritabilityChanged,
+                this::onPathStateChanged
+        );
+        this.udpReady = stream.usingUdp();
         if (deferredUdp) {
             return;
         }
         if (!server && !udpHop && udpTarget != null && udpTarget.isUnresolved()) {
             org.rx.net.Sockets.resolveUdpEndpointAsync(udpTarget, null).whenCompleteAsync((endpoint, error) -> {
-                if (closing || !ctx.channel().isActive()) return;
+                if (closing || !ctx.channel().isActive() || stream == null) {
+                    return;
+                }
                 if (error != null) {
                     DiagnosticMetrics.record("rss.tcp.adaptive.udpUnavailable", 1);
                     notifyUdpHealth(false);
+                    stream.onDeterministicUdpUnavailable("udp-dns-failed");
+                    ctx.flush();
+                    schedule();
                     return;
                 }
                 attachUdp(endpoint);
@@ -140,6 +218,7 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             return;
         }
         attachUdp(udpHop ? null : udpTarget);
+        schedule();
     }
 
     private void attachUdp(InetSocketAddress endpoint) {
@@ -151,19 +230,41 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
                 port = AdaptiveUdpPort.client(id, key, ctx.channel(), primaryPort, aliasPort,
                         endpoint, udpFrameLimit, this::receiveUdp);
                 ownsPort = true;
+                AdaptiveUdpPort boundPort = port;
+                boundPort.whenReady(ctx.channel(), () -> {
+                    if (stream == null || port != boundPort || !ctx.channel().isActive()) {
+                        return;
+                    }
+                    stream.sendInitialUdpProbe();
+                    stream.flush();
+                    schedule();
+                }, cause -> {
+                    if (stream == null || port != boundPort || !ctx.channel().isActive()) {
+                        return;
+                    }
+                    DiagnosticMetrics.record("rss.tcp.adaptive.udpUnavailable", 1);
+                    notifyUdpHealth(false);
+                    stream.onDeterministicUdpUnavailable("udp-bind-failed");
+                    ctx.flush();
+                    schedule();
+                });
             }
         } catch (RuntimeException unavailable) {
             port = null;
             ownsPort = false;
             DiagnosticMetrics.record("rss.tcp.adaptive.udpUnavailable", 1);
             notifyUdpHealth(false);
+            if (!server && stream != null) {
+                stream.onDeterministicUdpUnavailable("udp-attach-failed");
+                ctx.flush();
+            }
         }
     }
 
     /**
      * Attaches a bidirectionally verified peer UDP path (direct or NAT-punched) to this handler,
-     * preserving strict exact-peer source binding, per-stream HMAC-SHA256, replay window, and reliable
-     * TCP/Relay repair semantics. Safe to call from any thread (executes on the channel's EventLoop).
+     * triggering 2-challenge authenticated promotion from deferred {@code TCP_ACTIVE} to {@code UDP_ACTIVE}.
+     * Safe to call from any thread (executes on the channel's EventLoop).
      */
     public void attachVerifiedUdpPath(AdaptiveUdpPort sharedPort, InetSocketAddress verifiedPeer) {
         if (sharedPort == null || verifiedPeer == null || verifiedPeer.isUnresolved()
@@ -191,10 +292,7 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
                         server, udpFrameLimit, this::receiveUdp);
                 this.port = sharedPort;
                 this.ownsPort = false;
-                stream.setPathKey(verifiedPeer.getAddress().getHostAddress() + ":" + verifiedPeer.getPort()
-                        + (server ? ":s2c" : ":c2s"));
-                stream.resetProbeForNewPath();
-                started = true;
+                stream.onUdpPathAttached();
                 stream.tick();
                 currentCtx.flush();
                 schedule();
@@ -212,10 +310,66 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         }
     }
 
+    private void onPathStateChanged(PathState next) {
+        boolean ready = next.isUdpDataPath();
+        if (ready != udpReady) {
+            udpReady = ready;
+            DiagnosticMetrics.record("rss.tcp.adaptive.transition", 1, ready ? "path=udp" : "path=tcp");
+            notifyUdpHealth(ready);
+        }
+        drainPendingWrites();
+        checkCloseDrained();
+    }
+
+    private void onStreamWritabilityChanged() {
+        drainPendingWrites();
+        updateChannelWritability();
+    }
+
+    private void updateChannelWritability() {
+        if (ctx == null || stream == null) {
+            return;
+        }
+        boolean writable = !closing && stream.isWritable() && pendingWriteBytes < MAX_PENDING_WRITE_BYTES / 2;
+        if (writable != streamWritability) {
+            streamWritability = writable;
+            ChannelOutboundBuffer ob = ctx.channel().unsafe().outboundBuffer();
+            if (ob != null) {
+                ob.setUserDefinedWritability(USER_WRITABILITY_INDEX, writable);
+            }
+        }
+    }
+
     private void notifyUdpHealth(boolean healthy) {
         if (udpHealthListener != null) {
             udpHealthListener.accept(healthy);
         }
+    }
+
+    private void deliverInbound(ByteBuf data) {
+        if (ctx == null || closing || !ctx.channel().isActive()) {
+            data.release();
+            return;
+        }
+        if (!ctx.channel().config().isAutoRead()) {
+            pausedInbound.addLast(data);
+            return;
+        }
+        ctx.fireChannelRead(data);
+    }
+
+    @Override
+    public void read(ChannelHandlerContext ctx) throws Exception {
+        if (!pausedInbound.isEmpty()) {
+            while (!pausedInbound.isEmpty() && !closing && ctx.channel().isActive()) {
+                ctx.fireChannelRead(pausedInbound.pollFirst());
+                if (!ctx.channel().config().isAutoRead()) {
+                    break;
+                }
+            }
+            ctx.fireChannelReadComplete();
+        }
+        super.read(ctx);
     }
 
     private void writeUdp(ByteBuf frame) {
@@ -229,6 +383,10 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
     }
 
     private void writeTcp(ByteBuf frame) {
+        if (ctx == null || !ctx.channel().isActive()) {
+            frame.release();
+            return;
+        }
         tcpTxFrames++;
         tcpTxBytes += frame.readableBytes();
         ctx.write(ctx.alloc().buffer(2, 2).writeShort(frame.readableBytes()), ctx.voidPromise());
@@ -239,10 +397,16 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         try {
             udpRxFrames++;
             udpRxBytes += frame.readableBytes();
-            if (!started || closing || !ctx.channel().config().isAutoRead()) return;
+            if (stream == null || ctx == null || !ctx.channel().isActive()) {
+                return;
+            }
             stream.udp(frame);
-            ctx.fireChannelReadComplete();
+            drainPendingWrites();
+            if (!closing) {
+                ctx.fireChannelReadComplete();
+            }
             ctx.flush();
+            checkCloseDrained();
             schedule();
         } catch (RuntimeException e) {
             ctx.fireExceptionCaught(e);
@@ -252,19 +416,19 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         }
     }
 
-    @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) {
         ByteBuf frame = (ByteBuf) msg;
         try {
             tcpRxFrames++;
             tcpRxBytes += frame.readableBytes();
-            if (closing) {
-                // Drain trailing peer ACK/GAP/SACK control frames during half-close so Linux SO_RCVBUF
-                // stays empty and does not emit TCP RST while SO_SNDBUF finishes flushing.
+            if (stream == null) {
                 return;
             }
-            started = true;
             stream.tcp(frame);
+            drainPendingWrites();
             ctx.flush();
+            checkCloseDrained();
             schedule();
         } catch (RuntimeException e) {
             ctx.close();
@@ -274,39 +438,153 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         }
     }
 
-    @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+    @Override
+    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
         if (!(msg instanceof ByteBuf)) {
             ctx.write(msg, promise);
             return;
         }
         ByteBuf bytes = (ByteBuf) msg;
+        if (closing || stream == null) {
+            bytes.release();
+            promise.tryFailure(new ClosedChannelException());
+            return;
+        }
         try {
             if (!bytes.isReadable()) {
-                stream.drainToTcp();
-            } else {
-                started = true;
+                bytes.release();
+                // Under UDP-first, empty ByteBuf is an ordered delivery barrier (used before TCP half-close/close)
+                // — NEVER drains to TCP. Complete only after peer confirms delivery up to this stream offset.
+                if (pendingWrites.isEmpty()) {
+                    stream.flush();
+                    long targetOffset = stream.txNextOffset();
+                    if (stream.txConfirmedOffset() >= targetOffset) {
+                        ctx.write(Unpooled.EMPTY_BUFFER, promise);
+                    } else if (isLocalUdpDead()) {
+                        promise.tryFailure(new ClosedChannelException());
+                    } else {
+                        flushBarriers.addLast(new FlushBarrier(targetOffset, promise,
+                                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FLUSH_BARRIER_TIMEOUT_MILLIS)));
+                    }
+                } else {
+                    pendingWrites.addLast(new PendingWrite(Unpooled.EMPTY_BUFFER, promise));
+                }
+                schedule();
+                return;
+            }
+
+            if (pendingWrites.isEmpty()) {
                 stream.write(bytes);
             }
-            // Complete the caller's promise after previously enqueued TCP frames (including repairs).
-            ctx.write(Unpooled.EMPTY_BUFFER, promise);
+            if (!bytes.isReadable()) {
+                bytes.release();
+                ctx.write(Unpooled.EMPTY_BUFFER, promise);
+            } else {
+                // Backpressure: hold remaining bytes in FIFO queue instead of ever overflowing to TCP.
+                pendingWriteBytes += bytes.readableBytes();
+                pendingWrites.addLast(new PendingWrite(bytes, promise));
+            }
+            updateChannelWritability();
             schedule();
         } catch (RuntimeException e) {
+            if (bytes.refCnt() > 0) {
+                bytes.release();
+            }
             promise.tryFailure(e);
             ctx.close();
-        } finally {
-            bytes.release();
+        }
+    }
+
+    @Override
+    public void flush(ChannelHandlerContext ctx) {
+        if (stream != null) {
+            drainPendingWrites();
+            stream.flush();
+            schedule();
+        }
+        ctx.flush();
+    }
+
+    private void drainPendingWrites() {
+        if (stream == null) {
+            return;
+        }
+        while (!pendingWrites.isEmpty()) {
+            PendingWrite head = pendingWrites.peekFirst();
+            if (!head.buf.isReadable()) {
+                pendingWrites.pollFirst();
+                head.buf.release();
+                stream.flush();
+                long targetOffset = stream.txNextOffset();
+                if (stream.txConfirmedOffset() >= targetOffset) {
+                    head.promise.trySuccess();
+                } else if (isLocalUdpDead()) {
+                    head.promise.tryFailure(new ClosedChannelException());
+                } else {
+                    flushBarriers.addLast(new FlushBarrier(targetOffset, head.promise,
+                            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FLUSH_BARRIER_TIMEOUT_MILLIS)));
+                }
+                continue;
+            }
+            int before = head.buf.readableBytes();
+            int accepted = stream.write(head.buf);
+            if (accepted <= 0) {
+                break;
+            }
+            pendingWriteBytes -= (before - head.buf.readableBytes());
+            if (!head.buf.isReadable()) {
+                pendingWrites.pollFirst();
+                head.buf.release();
+                head.promise.trySuccess();
+            } else {
+                break;
+            }
+        }
+        completeSatisfiedFlushBarriers();
+        if (closing && pendingWrites.isEmpty() && !localFinSent) {
+            localFinSent = true;
+            stream.shutdownOutput();
+        }
+        updateChannelWritability();
+    }
+
+    private boolean isLocalUdpDead() {
+        return stream != null && stream.usingUdp() && (port == null || port.isClosed());
+    }
+
+    private void completeSatisfiedFlushBarriers() {
+        if (stream == null || flushBarriers.isEmpty()) {
+            return;
+        }
+        long confirmed = stream.txConfirmedOffset();
+        while (!flushBarriers.isEmpty() && flushBarriers.peekFirst().targetOffset <= confirmed) {
+            flushBarriers.pollFirst().promise.trySuccess();
+        }
+        if (flushBarriers.isEmpty()) {
+            return;
+        }
+        boolean udpDead = isLocalUdpDead();
+        long nowNanos = System.nanoTime();
+        while (!flushBarriers.isEmpty()) {
+            FlushBarrier head = flushBarriers.peekFirst();
+            if (udpDead || nowNanos - head.deadlineNanos >= 0L) {
+                flushBarriers.pollFirst().promise.tryFailure(new ClosedChannelException());
+            } else {
+                break;
+            }
         }
     }
 
     private void schedule() {
-        if (!started || closing || port == null) return;
-        boolean ready = stream.usingUdp();
-        if (ready != udpReady) {
-            udpReady = ready;
-            DiagnosticMetrics.record("rss.tcp.adaptive.transition", 1, ready ? "path=udp" : "path=tcp");
-            notifyUdpHealth(ready);
+        if (stream == null || ctx == null || !ctx.channel().isActive()) {
+            return;
         }
         long delay = stream.nextDelayMillis();
+        if (!flushBarriers.isEmpty()) {
+            long remMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(
+                    flushBarriers.peekFirst().deadlineNanos - System.nanoTime()));
+            delay = delay < 0 ? remMs : Math.min(delay, remMs);
+        }
         if (delay < 0) {
             if (timer != null) {
                 timer.cancel(false);
@@ -314,19 +592,27 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             }
             return;
         }
-        if (timer != null && timer.getDelay(TimeUnit.MILLISECONDS) <= delay) return;
-        if (timer != null) timer.cancel(false);
+        if (timer != null && timer.getDelay(TimeUnit.MILLISECONDS) <= delay) {
+            return;
+        }
+        if (timer != null) {
+            timer.cancel(false);
+        }
         timer = ctx.executor().schedule(() -> {
             timer = null;
-            if (closing || !ctx.channel().isActive()) return;
+            if (stream == null || !ctx.channel().isActive()) {
+                return;
+            }
             stream.tick();
+            drainPendingWrites();
             ctx.flush();
+            checkCloseDrained();
             schedule();
         }, delay, TimeUnit.MILLISECONDS);
     }
 
     public boolean usingUdp() {
-        return stream.usingUdp();
+        return stream != null && stream.usingUdp();
     }
 
     public boolean isUdpHopping() {
@@ -337,8 +623,9 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         return port == null ? null : port.peerAddress(id);
     }
 
-    @Override public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
-        if (closing || !ctx.channel().isActive()) {
+    @Override
+    public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
+        if (closing || !ctx.channel().isActive() || stream == null) {
             cancelCloseDrainTimer();
             ChannelPromise pending = closePromise;
             closePromise = null;
@@ -352,66 +639,43 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             return;
         }
         closing = true;
+        closePromise = promise;
+        drainPendingWrites();
+        if ((pendingWrites.isEmpty() && !stream.hasPendingOutbound()) || isLocalUdpDead()) {
+            // Idle, already fully acknowledged, or local UDP port already closed: close immediately.
+            finishClose(ctx);
+            return;
+        }
+        if (pendingWrites.isEmpty() && !localFinSent) {
+            localFinSent = true;
+            stream.shutdownOutput();
+        }
+        ctx.flush();
+        schedule();
+        if (pendingWrites.isEmpty() && stream.isOutputDrained()) {
+            finishClose(ctx);
+            return;
+        }
+        long timeoutMs = CLOSE_DRAIN_TIMEOUT_MILLIS;
+        closeDrainTimer = ctx.executor().schedule(() -> {
+            closeDrainTimer = null;
+            finishClose(ctx);
+        }, timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void checkCloseDrained() {
+        if (closing && ctx != null && stream != null
+                && ((pendingWrites.isEmpty() && stream.isOutputDrained()) || isLocalUdpDead())) {
+            finishClose(ctx);
+        }
+    }
+
+    private void finishClose(ChannelHandlerContext ctx) {
+        cancelCloseDrainTimer();
         if (timer != null) {
             timer.cancel(false);
             timer = null;
         }
-        stream.drainToTcp();
-        ctx.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(f -> {
-            if (!ctx.channel().isOpen()) {
-                promise.trySuccess();
-                return;
-            }
-            if (!f.isSuccess() || !ctx.channel().isActive() || tcpTxFrames == 0
-                    || !(ctx.channel() instanceof DuplexChannel)
-                    || ctx.channel().eventLoop().isShuttingDown()) {
-                ctx.close(promise);
-                return;
-            }
-            DuplexChannel duplex = (DuplexChannel) ctx.channel();
-            if (duplex.isInputShutdown()) {
-                ctx.close(promise);
-                return;
-            }
-            // Half-close write side first so kernel delivers all buffered TCP bytes + FIN while
-            // we continue draining any peer ACK/GAP/SACK control frames instead of triggering TCP RST.
-            closePromise = promise;
-            if (!ctx.channel().config().isAutoRead()) {
-                ctx.channel().config().setAutoRead(true);
-            }
-            duplex.shutdownOutput().addListener(sf -> {
-                if (!sf.isSuccess() && ctx.channel().isOpen()) {
-                    finishHalfClose(ctx);
-                }
-            });
-            long timeoutMs = Math.max(1000L, CLOSE_DRAIN_TIMEOUT_MILLIS);
-            closeDrainTimer = ctx.executor().schedule(() -> {
-                closeDrainTimer = null;
-                finishHalfClose(ctx);
-            }, timeoutMs, TimeUnit.MILLISECONDS);
-        });
-    }
-
-    @Override public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
-        if (closing && evt instanceof ChannelInputShutdownEvent) {
-            finishHalfClose(ctx);
-            return;
-        }
-        super.userEventTriggered(ctx, evt);
-    }
-
-    @Override public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-        cancelCloseDrainTimer();
-        ChannelPromise pending = closePromise;
-        closePromise = null;
-        if (pending != null) {
-            pending.trySuccess();
-        }
-        super.channelInactive(ctx);
-    }
-
-    private void finishHalfClose(ChannelHandlerContext ctx) {
-        cancelCloseDrainTimer();
         ChannelPromise pending = closePromise;
         closePromise = null;
         if (ctx.channel().isOpen()) {
@@ -429,6 +693,31 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         }
     }
 
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        releaseResources();
+        super.channelInactive(ctx);
+    }
+
+    private void failPendingWrites() {
+        ClosedChannelException err = new ClosedChannelException();
+        while (!pendingWrites.isEmpty()) {
+            PendingWrite pw = pendingWrites.pollFirst();
+            pw.buf.release();
+            pw.promise.tryFailure(err);
+        }
+        while (!flushBarriers.isEmpty()) {
+            flushBarriers.pollFirst().promise.tryFailure(err);
+        }
+        pendingWriteBytes = 0;
+    }
+
+    private void releasePausedInbound() {
+        while (!pausedInbound.isEmpty()) {
+            pausedInbound.pollFirst().release();
+        }
+    }
+
     private static void recordFrames(String path, long txFrames, long txBytes, long rxFrames, long rxBytes) {
         DiagnosticMetrics.record("rss.tcp.adaptive.tx.frames", txFrames, path);
         DiagnosticMetrics.record("rss.tcp.adaptive.tx.frameBytes", txBytes, path);
@@ -436,32 +725,43 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         DiagnosticMetrics.record("rss.tcp.adaptive.rx.frameBytes", rxBytes, path);
     }
 
-    @Override public void handlerRemoved(ChannelHandlerContext ctx) {
+    private void releaseResources() {
         closing = true;
         if (timer != null) {
             timer.cancel(false);
             timer = null;
         }
         cancelCloseDrainTimer();
+        failPendingWrites();
+        releasePausedInbound();
         ChannelPromise pending = closePromise;
         closePromise = null;
         if (pending != null) {
             pending.trySuccess();
         }
-        if (stream != null) stream.close();
-        if (DiagnosticMetrics.isEnabled()) {
+        if (stream != null) {
+            stream.close();
+            stream = null;
+        }
+        if (!diagnosticsRecorded && DiagnosticMetrics.isEnabled()) {
+            diagnosticsRecorded = true;
             recordFrames("path=tcp", tcpTxFrames, tcpTxBytes, tcpRxFrames, tcpRxBytes);
             recordFrames("path=udp", udpTxFrames, udpTxBytes, udpRxFrames, udpRxBytes);
-            // LengthFieldBasedFrameDecoder strips this prefix before channelRead.
             DiagnosticMetrics.record("rss.tcp.adaptive.tx.transportBytes", tcpTxBytes + 2 * tcpTxFrames, "path=tcp");
             DiagnosticMetrics.record("rss.tcp.adaptive.rx.transportBytes", tcpRxBytes + 2 * tcpRxFrames, "path=tcp");
         }
         if (port != null) {
-            port.unregister(id);
+            AdaptiveUdpPort p = port;
+            port = null;
+            p.unregister(id);
             if (ownsPort) {
-                port.close();
+                p.close();
             }
         }
-        // Server registrations are removed by the TCP close future using peer identity.
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        releaseResources();
     }
 }

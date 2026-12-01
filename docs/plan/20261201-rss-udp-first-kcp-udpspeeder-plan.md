@@ -203,13 +203,14 @@ org.rx.net.transport.core
 
 ## 10. 实施顺序（每阶段独立 commit）
 
-- [ ] P0-0：记录旧版真实 VPS A/B（plain/daily/weak/game、Hysteria2、UDP/TCP 双向 RTT、丢包、IP bytes、CC 配置、CPU/cgroup），冻结 baseline；许可证审查与源码候选确认。
-- [ ] P0-1：内置 KCP 最小核心，C/Java 差分或固定 golden vectors，双 JDK 测试；只用纯 UDP 无 FEC，先证明可靠流长下载、背压、FIN。
-- [ ] P0-2：UDP-first 协商与互斥路径状态机，先完成 daily XOR 接入；验证 UDP 黑洞后 TCP、恢复后 UDP、切换无丢/重复，普通 UDP fallback 保持边界。
-- [ ] P1-1：源码内置 RS + UDPspeeder 分组管理；weak 固定 20:10 与 10:5；独立 game-fec（RS 2:4）与 game-replication（现有复制）。两类业务统一接口但不互相阻塞。
-- [ ] P1-2：动态窗口、pacing、weak 参数节流、两个 game profile 尾延迟优化；如 KCP 无 FEC 吞吐已很高，FEC 仅按实测增益启用调优。
-- [ ] P1-3：四个增强档的普通 UDP、端口跳跃、udp2raw 载体支持与互斥校验；验证固定映射的 MTU、安全、独立 TCP 兜底和恢复；补齐五档 wire ID、配置与缓存键测试。
-- [ ] P2：完整 RSS 上游/安全/资源回归，移除旧 TCP repair、尾包 TCP probe、bulk/window fallback 及只服务旧实现的参数。保留 plain 原行为；确认文档和配置迁移，不默认启用未经验证的路径。
+- [x] P0-0（`06898b92`）：完成上游源码许可证审查并固化 `THIRD-PARTY-LICENSES.md`（MIT KCP + MIT Backblaze RS + MIT UDPspeeder 协议模型，排除含未授权 JDK 类的 `java-Kcp`）。*注：旧版真实公网 VPS A/B 基线抓包暂未在远端执行，留待公网验收窗口统一对照。*
+- [x] P0-1（`15edb03d`）：源码内置 MIT KCP 核心（`internal/vendor/kcp`）及可靠流引擎（`KcpEngine`、`StreamResumeBuffer`、`StreamFrameCodec`、`RecoveryMemoryBudget`），24 B 线格式 Golden Vector 校验，双 JDK 测试通过（纯 UDP 长下载、背压、FIN、恢复缓存归零）。
+- [x] P0-2（`15b8a9c9`）：实现 UDP-first v3 协议（`UdpFirstProtocol`）、互斥路径状态机（`TransportPathManager`、`PathHealthMonitor`）与 `daily` XOR FEC 适配（`XorFecEngine`）；验证黑洞切 TCP、双认证探针回 UDP、零双路径重叠、原生 UDP 边界与 TTL。
+- [x] P1-1（`425b98e8`）：源码内置 Backblaze GF(2^8) RS（`internal/vendor/rs`）与 UDPspeeder Mode-1 分组编解码（`ReedSolomonFecEngine`、`FecGroupEncoder/Decoder`、`RsFecProfile`），覆盖 `weak`（20:10 / 10:5 / 8ms）、`game-fec`（2:4 / 1ms）与独立 `game-replication`（`ReplicationFecEngine`）。
+- [x] P1-2（`51b2d65f`）：实现 `SendBudget`（含 `wireOverheadMultiplier` 防 FEC 冗余反馈螺旋）与 `BdpPacingCongestionControl`（经 `IKCPOPS` 注入 KCP），完成模拟网络多档吞吐/尾延迟调优验证。
+- [x] P1-3（`7eb3e506`）：固化五档独立契约（拒绝旧 `"game"` 并给出迁移提示）、`udpHop`/`udp2raw` 互斥且默认 `false`、4-bit v3 wire（`RXTC` v3 / `0x8c` v3 / RPC v2）、`RssDatagramHandler` 接入 RS、预热/租约/中继缓存键隔离及 13 合法组合矩阵测试。
+- [x] P2（本轮提交）：`AdaptiveTcpStream`/`AdaptiveTcpHandler` 全量接入 UDP-first KCP+FEC，彻底移除旧 TCP repair / bulk overflow / 尾包 TCP 探测与 30s UDP 退避；保留 `plain` 兼容；修复 `UdpRelayGroupManager` v2 协商与 `FlushBarrier` 有界关闭排空；完成 JDK 21 + Temurin JDK 8 27 类 `287/287`（5 跳过）`PARANOID LEAK=0` 全量回归与 `docs/rss-transport.md` / `docs/test-benchmarks.md` / `docs/roadmap-plan.md` 同步。
+- [ ] **公网真机验收（待用户确认窗口后执行）**：VPS `182.255.85.247` 新旧版本 & Hysteria2 同条件多随机种子 A/B、外部 `udp2raw` 实机抓包、`1 vCPU / 768 MiB` 24h 长稳压测（见 §11 与 [test-benchmarks.md](../test-benchmarks.md#9-2026-12-01--rss-udp-first内置-mit-kcp--udpspeeder-rs-fec--五档互斥载体双-jdk-paranoid-回归与本地模拟验证) §9.4）。
 
 ## 11. 验收矩阵与上线门槛
 
@@ -246,4 +247,4 @@ org.rx.net.transport.core
 
 ## 13. 非目标与风险
 
-不重写完整 QUIC/Hysteria2，不承诺 KCP+FEC 必然跑赢 Brutal；不加入强制外部依赖或由 rxlib 启动的服务进程（udp2raw 是独立部署的可选载体），不顺手修改 DNS、全局限速、业务压缩、公共 NAT 体系。KCP 本身不提供加密、跨路径会话迁移或适合游戏 datagram 的语义，必须由 Transport Core 补足；TCP fallback 带来的 HOL 无法完全消除。源码 copy 的许可和后续维护成本、RS 实测 CPU、拥塞控制、实际公网丢包分布、独立控制面迁移是实施前后的明确验证项。本文仅计划，未运行测试、未修改 Java 或 POM。
+不重写完整 QUIC/Hysteria2，不承诺 KCP+FEC 必然跑赢 Brutal；不加入强制外部依赖或由 rxlib 启动的服务进程（udp2raw 是独立部署的可选载体），不顺手修改 DNS、全局限速、业务压缩、公共 NAT 体系。KCP 本身不提供加密、跨路径会话迁移或适合游戏 datagram 的语义，必须由 Transport Core 补足；TCP fallback 带来的 HOL 无法完全消除。源码 copy 的许可和后续维护成本、RS 实测 CPU、拥塞控制、实际公网丢包分布、独立控制面迁移是实施前后的明确验证项。截至 2026-12-01，P0-0 至 P2 代码落地与双 JDK 27 类 `PARANOID LEAK=0` 回归及本地模拟验证已完成（零新增 POM 依赖），真实公网 VPS A/B 与 24h `768 MiB` 长稳压测待远端窗口执行。

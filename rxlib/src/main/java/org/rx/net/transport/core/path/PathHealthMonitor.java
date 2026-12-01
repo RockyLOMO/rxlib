@@ -48,6 +48,7 @@ public final class PathHealthMonitor {
     private int consecutiveRecoveryAcks;
     private long recoveryChallenge;
     private boolean hasPendingRecoveryProbe;
+    private boolean fastInitialPromotion;
 
     private boolean deterministicLocalUdpFailure;
     private String deterministicFailureReason;
@@ -142,7 +143,8 @@ public final class PathHealthMonitor {
                 consecutiveRecoveryAcks++;
                 if (consecutiveRecoveryAcks < RECOVERY_REQUIRED_CONSECUTIVE) {
                     // Promptly verify second independent challenge after a short spacing.
-                    nextTcpRecoveryProbeMillis = nowMillis + Math.min(1000L, activeProbeIntervalMillis);
+                    long spacing = fastInitialPromotion ? 250L : Math.min(1000L, activeProbeIntervalMillis);
+                    nextTcpRecoveryProbeMillis = nowMillis + spacing;
                 }
                 return true;
             }
@@ -248,11 +250,31 @@ public final class PathHealthMonitor {
      * Enters {@code TCP_ACTIVE} recovery probe schedule (5s initial, exponential backoff to 30s with jitter).
      */
     public void enterTcpActive(long nowMillis) {
+        fastInitialPromotion = false;
         tcpRecoveryIntervalMillis = TCP_RECOVERY_INITIAL_MILLIS;
         consecutiveRecoveryAcks = 0;
         hasPendingRecoveryProbe = false;
         pendingProbeSentMillis = -1L;
         nextTcpRecoveryProbeMillis = nowMillis + withJitter(tcpRecoveryIntervalMillis);
+    }
+
+    /**
+     * Schedules an immediate UDP recovery probe (used when a verified UDP path is freshly attached
+     * to a deferred TCP-only session, while still requiring 2 consecutive authenticated challenges).
+     */
+    public void scheduleImmediateRecoveryProbe(long nowMillis) {
+        deterministicLocalUdpFailure = false;
+        deterministicFailureReason = null;
+        fastInitialPromotion = true;
+        tcpRecoveryIntervalMillis = 500L;
+        consecutiveRecoveryAcks = 0;
+        hasPendingRecoveryProbe = false;
+        pendingProbeSentMillis = -1L;
+        nextTcpRecoveryProbeMillis = nowMillis;
+    }
+
+    public long peekFreshChallenge() {
+        return nextChallenge();
     }
 
     public boolean shouldSendTcpRecoveryProbe(long nowMillis) {
@@ -325,7 +347,8 @@ public final class PathHealthMonitor {
     private long withJitter(long baseMillis) {
         // ±15% uniform jitter
         double factor = 0.85 + jitterRng.nextDouble() * 0.30;
-        return Math.max(1000L, Math.round(baseMillis * factor));
+        long floor = fastInitialPromotion ? 200L : 1000L;
+        return Math.max(floor, Math.round(baseMillis * factor));
     }
 
     private long nextChallenge() {

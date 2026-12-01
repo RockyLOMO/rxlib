@@ -24,6 +24,9 @@ public final class SendBudget {
     private long totalControlChargedBytes;
     private long totalParityChargedBytes;
     private long pacingThrottledEvents;
+    // Rolling EMA for actual wire-to-bulk multiplier so FEC parity / replication never causes a pacing death spiral.
+    private double ewmaBulkBytes = 4096.0;
+    private double ewmaWireBytes = 4096.0;
 
     public SendBudget(long initialRateBytesPerSec, long minRateBytesPerSec, long maxRateBytesPerSec, int maxBurstMillis) {
         this.minRateBytesPerSec = Math.max(8192L, minRateBytesPerSec);
@@ -95,6 +98,7 @@ public final class SendBudget {
         }
         refill(nowMillis);
         totalControlChargedBytes += wireBytes;
+        ewmaWireBytes = ewmaWireBytes * 0.995 + wireBytes;
         double floor = -maxBurstBytes();
         tokensBytes = Math.max(floor, tokensBytes - wireBytes);
     }
@@ -108,6 +112,7 @@ public final class SendBudget {
         }
         refill(nowMillis);
         totalParityChargedBytes += wireBytes;
+        ewmaWireBytes = ewmaWireBytes * 0.995 + wireBytes;
         double floor = -maxBurstBytes();
         tokensBytes = Math.max(floor, tokensBytes - wireBytes);
     }
@@ -121,8 +126,23 @@ public final class SendBudget {
         }
         refill(nowMillis);
         totalBulkChargedBytes += wireBytes;
+        ewmaBulkBytes = ewmaBulkBytes * 0.995 + wireBytes;
+        ewmaWireBytes = ewmaWireBytes * 0.995 + wireBytes;
         double floor = -maxBurstBytes();
         tokensBytes = Math.max(floor, tokensBytes - wireBytes);
+    }
+
+    /**
+     * Rolling ratio of total wire bytes (bulk + FEC parity/copies + control) to KCP bulk bytes.
+     * Ensures {@link BdpPacingCongestionControl} translates delivered goodput rate to wire pacing rate
+     * without feedback collapse when FEC parity or replication overhead is active.
+     */
+    public double wireOverheadMultiplier() {
+        if (ewmaBulkBytes <= 1.0) {
+            return 1.1;
+        }
+        double ratio = ewmaWireBytes / ewmaBulkBytes;
+        return Math.max(1.05, Math.min(4.0, ratio));
     }
 
     public long totalBulkChargedBytes() {

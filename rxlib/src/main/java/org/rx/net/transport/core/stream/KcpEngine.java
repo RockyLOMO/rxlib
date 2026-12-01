@@ -248,6 +248,9 @@ public final class KcpEngine implements AutoCloseable {
                 src.readerIndex(src.readerIndex() - chunkLen);
                 break;
             }
+            if (totalAccepted == 0 && deliveryAckDueMillis >= 0) {
+                enqueueDeliveryAckNoFlush();
+            }
             enqueueDataFrameToKcp(offset, view, view.readerIndex(), chunkLen);
             totalAccepted += chunkLen;
         }
@@ -296,6 +299,7 @@ public final class KcpEngine implements AutoCloseable {
         }
         long finOffset = resumeBuffer.markLocalFin();
         if (finOffset >= 0) {
+            enqueueDeliveryAckNoFlush();
             ByteBuf frame = alloc.ioBuffer(9);
             try {
                 StreamFrameCodec.writeFin(frame, finOffset);
@@ -411,16 +415,16 @@ public final class KcpEngine implements AutoCloseable {
         if (unacked >= threshold) {
             sendDeliveryAckNow(now);
         } else if (unacked > 0 && deliveryAckDueMillis < 0) {
-            deliveryAckDueMillis = now + 40L;
+            deliveryAckDueMillis = now + 15L;
         }
     }
 
-    private void sendDeliveryAckNow(long now) {
+    private boolean enqueueDeliveryAckNoFlush() {
         long cur = resumeBuffer.rxDeliveredOffset();
         boolean finDone = resumeBuffer.isRemoteFinDelivered();
         if (cur == lastAckedDeliveredOffset && finDone == lastAckedRemoteFin) {
             deliveryAckDueMillis = -1L;
-            return;
+            return false;
         }
         lastAckedDeliveredOffset = cur;
         lastAckedRemoteFin = finDone;
@@ -432,7 +436,11 @@ public final class KcpEngine implements AutoCloseable {
         } finally {
             frame.release();
         }
-        if (params.immediateFlushOnWrite || finDone) {
+        return true;
+    }
+
+    private void sendDeliveryAckNow(long now) {
+        if (enqueueDeliveryAckNoFlush()) {
             kcp.flushNow((int) now);
         }
     }

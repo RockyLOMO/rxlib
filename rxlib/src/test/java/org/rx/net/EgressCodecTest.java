@@ -659,7 +659,8 @@ class EgressCodecTest {
                         },
                         bytes -> clientInner.writeInbound(bytes),
                         clock::get,
-                        org.rx.net.rss.tcp.AdaptiveTcpStream.WEAK);
+                        org.rx.net.rss.tcp.AdaptiveTcpStream.WEAK,
+                        false);
 
                 serverStream = new org.rx.net.rss.tcp.AdaptiveTcpStream(
                         io.netty.buffer.UnpooledByteBufAllocator.DEFAULT,
@@ -676,7 +677,8 @@ class EgressCodecTest {
                             serverInner.writeInbound(bytes);
                         },
                         clock::get,
-                        org.rx.net.rss.tcp.AdaptiveTcpStream.WEAK);
+                        org.rx.net.rss.tcp.AdaptiveTcpStream.WEAK,
+                        true);
 
                 // Client initiates physical TCP handshake ("RXTC") first so server AUTO selects outerMode before AdaptiveTcpStream runs
                 clientTcp.writeOutbound(Unpooled.wrappedBuffer(new byte[]{'R', 'X', 'T', 'C'}));
@@ -684,12 +686,10 @@ class EgressCodecTest {
                 assertArrayEquals(new byte[]{'R', 'X', 'T', 'C'}, takeInbound(serverTcp, 4));
                 assertEquals(outerMode, serverTcp.attr(EgressCodec.ATTR_SELECTED).get());
 
-                // Activate AdaptiveTcpStream UDP fast path via PING/PONG
-                clientStream.tick();
-                serverStream.tick();
+                // Both endpoints start in UDP_ACTIVE under UDP-first contract
+                clientStream.sendInitialUdpProbe();
                 drainAdaptiveUdp(c2sUdp, serverStream);
                 drainAdaptiveUdp(s2cUdp, clientStream);
-                drainAdaptiveUdp(c2sUdp, serverStream);
                 assertTrue(clientStream.usingUdp());
                 assertTrue(serverStream.usingUdp());
 
@@ -702,8 +702,8 @@ class EgressCodecTest {
                 clientInner.writeOutbound(Unpooled.wrappedBuffer(expected, 8192, 8192));
                 clientInner.writeOutbound(Unpooled.wrappedBuffer(expected, 16384, 8192));
 
-                // Pump inner -> adaptive -> UDP/TCP until handshake & business payload complete
-                for (int round = 0; round < 12; round++) {
+                // Pump inner -> adaptive -> UDP: single UDP packet loss recovers purely via KCP+RS on UDP (zero TCP bytes!)
+                for (int round = 0; round < 30; round++) {
                     ByteBuf outBuf;
                     while ((outBuf = clientInner.readOutbound()) != null) {
                         try {
@@ -719,29 +719,54 @@ class EgressCodecTest {
                             outBuf.release();
                         }
                     }
-                    // Drop 1 UDP packet intentionally on round 2 to force TCP repair over outer EgressCodec!
+                    clientStream.flush();
+                    serverStream.flush();
+                    // Drop 1 UDP packet intentionally on round 2: KCP+RS must recover on UDP without touching TCP!
                     if (round == 2 && !c2sUdp.isEmpty()) {
                         c2sUdp.poll().release();
                     }
                     drainAdaptiveUdp(c2sUdp, serverStream);
                     drainAdaptiveUdp(s2cUdp, clientStream);
-                    tcpWireBytes[0] += transfer(clientTcp, serverTcp, 73);
-                    transfer(serverTcp, clientTcp, 73);
-                    drainAdaptiveTcp(serverTcp, c2sTcpRx, serverStream);
-                    drainAdaptiveTcp(clientTcp, s2cTcpRx, clientStream);
-                    clock.addAndGet(150_000_000L);
+                    clock.addAndGet(20_000_000L);
                     clientStream.tick();
                     serverStream.tick();
                 }
 
                 assertEquals(3, compressCalls.get(), "Business compression runs exactly once per write above AdaptiveTcpStream");
                 assertTrue(udpFramesSent[0] > 0, "UDP fast path must carry business frames directly");
-                assertTrue(tcpInnerBytes[0] > 0 && tcpWireBytes[0] > tcpInnerBytes[0],
-                        "Physical TCP repair must pass through outer " + outerMode + " egress");
+                assertEquals(0L, tcpInnerBytes[0], "Single UDP loss must stay strictly on UDP (zero TCP repair)");
                 assertEquals(outerMode, serverTcp.attr(EgressCodec.ATTR_SELECTED).get());
                 assertTrue(org.rx.net.transport.core.TransportCoreCarrier.isAeadAuthenticated(serverInner.pipeline()));
                 assertTrue(deliveredToServerInner.size() < expected.length / 4, "Inner business stream must stay compressed");
                 assertArrayEquals(expected, takeInbound(serverInner, expected.length));
+
+                // Sustained UDP blackhole (> udpDeadTimeoutMillis) must switch cleanly to physical TCP through outer EgressCodec!
+                byte[] fallbackPayload = "fallback-through-outer-egress".getBytes(StandardCharsets.UTF_8);
+                clientInner.writeOutbound(Unpooled.wrappedBuffer(fallbackPayload));
+                for (int round = 0; round < 40; round++) {
+                    ByteBuf outBuf;
+                    while ((outBuf = clientInner.readOutbound()) != null) {
+                        try {
+                            clientStream.write(outBuf);
+                        } finally {
+                            outBuf.release();
+                        }
+                    }
+                    // Drop all UDP packets (sustained blackhole)
+                    while (!c2sUdp.isEmpty()) c2sUdp.poll().release();
+                    while (!s2cUdp.isEmpty()) s2cUdp.poll().release();
+                    tcpWireBytes[0] += transfer(clientTcp, serverTcp, 73);
+                    transfer(serverTcp, clientTcp, 73);
+                    drainAdaptiveTcp(serverTcp, c2sTcpRx, serverStream);
+                    drainAdaptiveTcp(clientTcp, s2cTcpRx, clientStream);
+                    clock.addAndGet(750_000_000L);
+                    clientStream.tick();
+                    serverStream.tick();
+                }
+                assertFalse(clientStream.usingUdp(), "Sustained UDP blackhole must fall back to TCP_ACTIVE");
+                assertTrue(tcpInnerBytes[0] > 0 && tcpWireBytes[0] > tcpInnerBytes[0],
+                        "Physical TCP fallback must pass through outer " + outerMode + " egress");
+                assertArrayEquals(fallbackPayload, takeInbound(serverInner, fallbackPayload.length));
             } finally {
                 c2sTcpRx.release();
                 s2cTcpRx.release();

@@ -109,6 +109,7 @@ public final class TransportPathManager implements AutoCloseable {
 
     private PathState state;
     private int activeEpoch = 1;
+    private boolean udpPathAttached = true;
     private boolean tcpNeedExplicitOffset = true;
     private long tcpLastAckedOffset;
     private boolean tcpLastAckedFin;
@@ -351,6 +352,75 @@ public final class TransportPathManager implements AutoCloseable {
         this.defaultDatagramTtlMillis = Math.max(20, ttlMillis);
     }
 
+    /**
+     * Starts this session in deferred TCP-only mode (e.g. in-process RRP {@code LocalChannel} before
+     * a verified peer UDP path is attached). Zero UDP probes are sent until {@link #notifyUdpPathAttached()}.
+     */
+    public void startInDeferredTcpMode() {
+        if (closed) {
+            return;
+        }
+        this.udpPathAttached = false;
+        this.tcpNeedExplicitOffset = true;
+        this.state = PathState.TCP_ACTIVE;
+    }
+
+    /**
+     * Notifies the path manager that a verified UDP path is now attached; if currently in
+     * {@code TCP_ACTIVE} on the client side, schedules immediate 2-challenge authenticated promotion to UDP.
+     */
+    public void notifyUdpPathAttached() {
+        if (closed) {
+            return;
+        }
+        this.udpPathAttached = true;
+        long now = clockMillis.getAsLong();
+        if (!serverRole && state == PathState.TCP_ACTIVE) {
+            health.scheduleImmediateRecoveryProbe(now);
+        }
+    }
+
+    /**
+     * Sends an initial authenticated UDP probe from client so the server immediately binds
+     * the client's UDP source address and can flush any server-first stream bytes over UDP.
+     */
+    public void sendInitialUdpProbe() {
+        if (closed || serverRole || !udpPathAttached || !state.isUdpDataPath()) {
+            return;
+        }
+        sendProbe(health.peekFreshChallenge());
+    }
+
+    /**
+     * Flushes any queued KCP segments on UDP immediately (e.g. on Netty {@code flush()}).
+     */
+    public void flushStreamNow() {
+        if (closed || !state.isUdpDataPath()) {
+            return;
+        }
+        if (kcpEngine.kcp().sndQueueBytes() > 0) {
+            kcpEngine.kcp().flushNow((int) clockMillis.getAsLong());
+        }
+    }
+
+    public boolean isOutputDrained() {
+        StreamResumeBuffer rb = kcpEngine.resumeBuffer();
+        if (rb.hasUnconfirmedData()) {
+            return false;
+        }
+        if (rb.isLocalFin() && !rb.isLocalFinConfirmed()) {
+            return false;
+        }
+        return !state.isUdpDataPath() || !kcpEngine.kcp().hasPendingWork();
+    }
+
+    public boolean hasPendingOutbound() {
+        StreamResumeBuffer rb = kcpEngine.resumeBuffer();
+        return rb.hasUnconfirmedData()
+                || (rb.isLocalFin() && !rb.isLocalFinConfirmed())
+                || (state.isUdpDataPath() && kcpEngine.kcp().hasPendingWork());
+    }
+
     public void updateWireMtu(int newWireMtu) {
         int kcpMtu = computeKcpMtu(newWireMtu, streamFec.maxOverheadBytes());
         kcpEngine.updateMtu(kcpMtu);
@@ -493,7 +563,9 @@ public final class TransportPathManager implements AutoCloseable {
         if (closed) {
             return;
         }
+        long now = clockMillis.getAsLong();
         if (state.isUdpDataPath()) {
+            health.updateActivity(now, true);
             kcpEngine.shutdownOutput();
         } else if (state == PathState.TCP_ACTIVE) {
             long finOffset = kcpEngine.resumeBuffer().markLocalFin();
@@ -806,6 +878,9 @@ public final class TransportPathManager implements AutoCloseable {
                 } else if (state == PathState.UDP_ACTIVE) {
                     health.onAuthenticatedUdpRx(now);
                 }
+                if (serverRole && state.isUdpDataPath() && kcpEngine.kcp().hasPendingWork()) {
+                    kcpEngine.kcp().flushNow((int) now);
+                }
                 return true;
             }
             if (pktType == UdpFirstProtocol.PKT_PROBE_ACK) {
@@ -923,6 +998,7 @@ public final class TransportPathManager implements AutoCloseable {
             }
             if (pktType == UdpFirstProtocol.PKT_TCP_STREAM) {
                 tcpStreamDecoder.feed(payload, tcpStreamListener);
+                sendTcpDeliveryAck(false);
             } else if (pktType == UdpFirstProtocol.PKT_TCP_DATAGRAM) {
                 if (payload.readableBytes() >= 4) {
                     int ridx = payload.readerIndex();
@@ -1053,12 +1129,13 @@ public final class TransportPathManager implements AutoCloseable {
             pendingServerChallenge = serverChallenge;
             lastRemoteDeliveredOffset = remoteDelivered;
 
-            // Commit epoch locally and send SWITCH_COMMIT
+            // Send SWITCH_COMMIT BEFORE replaying epoch data so FIFO TCP peer commits first!
+            auth.advanceTxEpoch(newEpoch);
+            sendSwitchCommit(newEpoch, targetPath, serverChallenge, targetPath == UdpFirstProtocol.PATH_TCP);
             commitSwitch(newEpoch, targetPath, remoteDelivered, now);
             waitingCommitAck = true;
             switchAttempts = 1;
             nextSwitchRetryMillis = now + SWITCH_RETRY_MILLIS;
-            sendSwitchCommit(newEpoch, targetPath, serverChallenge, targetPath == UdpFirstProtocol.PATH_TCP);
         } else if (pktType == UdpFirstProtocol.PKT_SWITCH_COMMIT) {
             if (!serverRole || payload.readableBytes() < 21) {
                 return;
@@ -1348,7 +1425,7 @@ public final class TransportPathManager implements AutoCloseable {
                     sendSwitchCommit(activeEpoch, UdpFirstProtocol.PATH_TCP, pendingServerChallenge, true);
                 }
             }
-            if (!serverRole && health.shouldSendTcpRecoveryProbe(nowMillis)) {
+            if (!serverRole && udpPathAttached && health.shouldSendTcpRecoveryProbe(nowMillis)) {
                 long challenge = health.recordTcpRecoveryProbeSent(nowMillis);
                 sendProbe(challenge);
             }
@@ -1428,9 +1505,11 @@ public final class TransportPathManager implements AutoCloseable {
                 min = Math.min(min, hDelay);
             }
         } else if (state == PathState.TCP_ACTIVE) {
-            long hDelay = health.nextDeadlineMillis(nowMillis, state, true);
-            if (hDelay >= 0) {
-                min = Math.min(min, hDelay);
+            if (!serverRole && udpPathAttached) {
+                long hDelay = health.nextDeadlineMillis(nowMillis, state, true);
+                if (hDelay >= 0) {
+                    min = Math.min(min, hDelay);
+                }
             }
         }
         if ((state.isSwitching() || waitingCommitAck) && nextSwitchRetryMillis >= 0) {

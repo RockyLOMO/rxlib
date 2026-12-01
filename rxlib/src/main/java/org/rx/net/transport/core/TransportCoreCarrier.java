@@ -681,7 +681,7 @@ public final class TransportCoreCarrier {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                                 opts.authSecretBytes, sessionId, clientNonce, ack.serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), sessionId, adaptiveKey, null,
-                                ack.serverUdpPort, ack.serverUdpAliasPort, ackProfile, ackUdpHop,
+                                ack.serverUdpPort, ack.serverUdpAliasPort, ackProfile, ackUdpHop, ackUdp2raw,
                                 opts.adaptiveUdpTarget, ack.udpMtu, opts.udpHealthListener);
                         firstPostHandler = "rssAdaptiveLength";
                     }
@@ -1001,7 +1001,7 @@ public final class TransportCoreCarrier {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                                 authSecretBytes, hello.sessionId, hello.clientNonce, serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), hello.sessionId, adaptiveKey, opts.adaptivePort,
-                                primaryPort, aliasPort, profile, effectiveHop, null, negotiatedMtu, null);
+                                primaryPort, aliasPort, profile, effectiveHop, effectiveUdp2raw, null, negotiatedMtu, null);
                         firstPostHandler = "rssAdaptiveLength";
                     }
                     if (wantAead) {
@@ -1252,7 +1252,7 @@ public final class TransportCoreCarrier {
                 byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                         st.authSecretBytes, st.sessionId, st.clientNonce, ack.serverNonce);
                 AdaptiveTcpHandler.install(ctx.channel(), st.sessionId, adaptiveKey, null,
-                        ack.primaryPort, ack.aliasPort, ackProfile, ackUdpHop,
+                        ack.primaryPort, ack.aliasPort, ackProfile, ackUdpHop, ackUdp2raw,
                         st.adaptiveUdpTarget, ack.negotiatedMtu, adaptiveUdpHealthListener(upstreamSupport));
             }
             if (ackCompress) {
@@ -1518,7 +1518,7 @@ public final class TransportCoreCarrier {
                     if (enableAdaptive) {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(secret, sessionId, clientNonce, serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), sessionId, adaptiveKey, adaptivePort,
-                                primaryPort, aliasPort, profile, effectiveHop, null, negotiatedMtu, null);
+                                primaryPort, aliasPort, profile, effectiveHop, effectiveUdp2raw, null, negotiatedMtu, null);
                         firstPostHandler = "rssAdaptiveLength";
                     }
                     if (enableCompress) {

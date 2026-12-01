@@ -93,7 +93,8 @@ class RssDatagramHandlerTest {
     void noHopSinglePortKeepsFecAndCompressionWithoutRotatingPort() throws Exception {
         InetAddress ip = InetAddress.getByName("127.0.0.1");
         SocksConfig config = new SocksConfig(new LocalAddress(UUID.randomUUID().toString()));
-        config.setDailyUdpFeatures(31);
+        config.setDailyUdpFeatures(63);
+        config.setUdpHop(true);
         int flags = RssDatagramHandler.WEAK | RssDatagramHandler.FEC | RssDatagramHandler.LZ4;
         try (DatagramSocket target = new DatagramSocket(new InetSocketAddress(ip, 0));
              SocksProxyServer server = new SocksProxyServer(config)) {
@@ -166,7 +167,8 @@ class RssDatagramHandlerTest {
         boolean lz4 = (flags & RssDatagramHandler.LZ4) != 0;
         boolean profiled = (flags & (RssDatagramHandler.GAME | RssDatagramHandler.WEAK)) != 0;
         SocksConfig config = new SocksConfig(new LocalAddress(UUID.randomUUID().toString()));
-        config.setDailyUdpFeatures(31);
+        config.setDailyUdpFeatures(63);
+        config.setUdpHop(true);
         config.setDailyUdpMtu(serverMtu);
         try (DatagramSocket target = new DatagramSocket(new InetSocketAddress(ip, 0));
              SocksProxyServer server = new SocksProxyServer(config)) {
@@ -220,7 +222,13 @@ class RssDatagramHandlerTest {
                 maxTxWire.set(0);
                 byte[] small = new byte[]{1, 2, 3, 4, 5, 6, 7, 8};
                 sendAndAssertEcho(client, primary, target, targetAddr, small, delivered, effectiveMtu, maxTxWire);
-                assertEquals(1L, txPacketCount.get());
+                boolean rsProfile = (flags & (RssDatagramHandler.WEAK | RssDatagramHandler.GAME_FEC)) != 0;
+                if (rsProfile) {
+                    assertTrue(txPacketCount.get() >= 1L && txPacketCount.get() <= 5L,
+                            "RS small datagram must stay unfragmented (tx=" + txPacketCount.get() + ")");
+                } else {
+                    assertEquals(1L, txPacketCount.get());
+                }
 
                 // 2. Compressible 4096B packet under LZ4: shrinks below MTU and sends WITHOUT fragmentation!
                 if (lz4) {
@@ -229,7 +237,13 @@ class RssDatagramHandlerTest {
                     byte[] compressible = new byte[4096];
                     java.util.Arrays.fill(compressible, (byte) 'A');
                     sendAndAssertEcho(client, primary, target, targetAddr, compressible, delivered, effectiveMtu, maxTxWire);
-                    assertEquals(1L, txPacketCount.get(), "compressible 4096B datagram must not fragment");
+                    if (rsProfile) {
+                        // RS 8ms/1ms parity flush may emit parity shard(s) alongside the single unfragmented data shard.
+                        assertTrue(txPacketCount.get() >= 1L && txPacketCount.get() <= 5L,
+                                "RS compressible 4096B must stay unfragmented (tx=" + txPacketCount.get() + ")");
+                    } else {
+                        assertEquals(1L, txPacketCount.get(), "compressible 4096B datagram must not fragment");
+                    }
                     assertTrue(maxTxWire.get() < 250, "compressed wire bytes=" + maxTxWire.get());
                 }
 
@@ -769,7 +783,8 @@ class RssDatagramHandlerTest {
         boolean plainAes = flags == RssDatagramHandler.AES;
         boolean lz4 = (flags & RssDatagramHandler.LZ4) != 0;
         SocksConfig config = new SocksConfig(new LocalAddress(UUID.randomUUID().toString()));
-        config.setDailyUdpFeatures(31);
+        config.setDailyUdpFeatures(63);
+        config.setUdpHop(true);
         String redirectedRange = System.getenv("RSS_TEST_REDIRECTED_RANGE");
         if (redirectedRange != null) {
             config.setDailyPortRange(redirectedRange);

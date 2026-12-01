@@ -270,6 +270,35 @@ public final class AdaptiveUdpPort implements AutoCloseable {
         peers.remove(id);
     }
 
+    /** Notifies on {@code tcp.eventLoop()} when the primary UDP bind completes (or fails deterministically). */
+    void whenReady(Channel tcp, Runnable onBound, Consumer<Throwable> onFailed) {
+        bind.addListener((ChannelFuture f) -> {
+            if (!tcp.isActive()) {
+                return;
+            }
+            Runnable task = () -> {
+                if (!tcp.isActive()) {
+                    return;
+                }
+                if (f.isSuccess()) {
+                    if (onBound != null) {
+                        onBound.run();
+                    }
+                } else if (onFailed != null) {
+                    onFailed.accept(f.cause());
+                }
+            };
+            if (tcp.eventLoop().inEventLoop()) {
+                task.run();
+            } else {
+                try {
+                    tcp.eventLoop().execute(task);
+                } catch (RejectedExecutionException ignored) {
+                }
+            }
+        });
+    }
+
     /** Always consumes frame. Packets lost to backpressure are recovered by the stream protocol. */
     public void send(long id, ByteBuf frame) {
         Channel udp = bind.channel();
@@ -422,6 +451,10 @@ public final class AdaptiveUdpPort implements AutoCloseable {
         if (count.incrementAndGet() <= QUEUE_LIMIT) return true;
         count.decrementAndGet();
         return false;
+    }
+
+    public boolean isClosed() {
+        return closed;
     }
 
     @Override public void close() {

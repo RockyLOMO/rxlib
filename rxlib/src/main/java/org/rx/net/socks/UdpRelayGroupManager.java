@@ -219,7 +219,7 @@ final class UdpRelayGroupManager extends Disposable {
             result.setUdpMtu(negotiatedMtu);
         }
         if (profiled) {
-            result.setProfileVersion(1);
+            result.setProfileVersion(request.getProfileVersion());
             result.setSelectedFeatures(features);
         }
         if (group.authSecret != null) {
