@@ -16,7 +16,7 @@
         <commons-lang3.version>3.20.0</commons-lang3.version>
         <commons-collections4.version>4.5.0</commons-collections4.version>
         <commons-io.version>2.22.0</commons-io.version>
-        <byte-buddy.version>1.17.8</byte-buddy.version>
+        <byte-buddy.version>1.18.8</byte-buddy.version>
         <caffeine.version>2.9.3</caffeine.version>
         <h2.version>2.2.224</h2.version>
         <sshd.version>2.16.0</sshd.version>
