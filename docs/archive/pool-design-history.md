@@ -2,7 +2,7 @@
 
 本索引归档已经被后续版本替代的计划，不把旧方案作为当前实施要求。完整历史原文均固定在提交 [c5d62dc](https://github.com/RockyLOMO/rxlib/commit/c5d62dcfa79318e7a477284461ecf65c108e06bc)，可从 Git 历史恢复，不丢失原始设计、源码定位、测试与风险记录。
 
-当前入口：[V5 合并设计](../pool-v5-resource-pressure-hardening-plan.md)；[R7 待修复 Review 与计划](../plan/20261130-pool-r7-review.md)；[ThreadPool 参考](../reference/ThreadPool.md)；[ObjectPool 参考](../reference/ObjectPool.md)；[Thread/Timer ADR](../../.memory/thread_and_timer.md)、[Memory/Pool ADR](../../.memory/memory_and_pool.md)。
+当前入口：[ThreadPool 参考](../reference/ThreadPool.md)；[ObjectPool 参考](../reference/ObjectPool.md)；[R7 待修复](../plan/20261130-pool-r7-review.md)；[Thread/Timer ADR](../../.memory/thread_and_timer.md)、[Memory/Pool ADR](../../.memory/memory_and_pool.md)。V5 合并计划已收进这两份参考和 R7，全文在 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/pool-v5-resource-pressure-hardening-plan.md)。
 
 | 历史原文（固定 SHA） | 主要决策及现行归属 |
 |---|---|
@@ -13,6 +13,7 @@
 | [V4 ObjectPool/NetObjectPool](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/objectpool-netobjectpool-v4-refactor-plan.md) | 通用 Lease、薄网络层、可选强退、Transport Core 统一、TCP WarmPool 专用队列；Finalizer 预留机制已由 V5 删除 |
 | [V5 动态准入容量补充原文](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/objectpool-v5-dynamic-capacity-plan.md) | capacity、按需创建、硬上限、资源成本估算；已完整合并至 V5 §7 与测试矩阵 |
 | [V5 主计划合并前原文](https://github.com/RockyLOMO/rxlib/blob/c5d62dcfa79318e7a477284461ecf65c108e06bc/docs/pool-v5-resource-pressure-hardening-plan.md) | 保留原 R6 修复与设计上下文；旧 targetSize 预热语义已废弃 |
+| [V5 合并计划删除前全文](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/pool-v5-resource-pressure-hardening-plan.md) | 已收进 ThreadPool / ObjectPool 参考；未关闭项在 R7 |
 
 ## 当前有效原则
 

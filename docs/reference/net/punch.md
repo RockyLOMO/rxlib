@@ -1,6 +1,6 @@
 # 双 NAT 打洞、直连优先选路与公网按需 TCP 中继
 
-> **状态更新（2026-11-28）**：旧版无鉴权 `org.rx.net.transport.UdpClient`、`UdpHolePunch*` 与 `Hybrid*` 已彻底退役删除。新版基于 `NodeRegistry` + `Transport Core v2` + 统一 `EgressCodec` + `RrpServer` RAW 中继 + `org.rx.net.rendezvous` 的**直连优先双 NAT 互通与按需公网 TCP 中继体系**已全部实现并完成第二轮安全/并发/资源加固、双 JDK 28 类 `PARANOID` 回归与跨局域网双 NAT 实测（见 [test-benchmarks.md](../../test-benchmarks.md) §6–§7）。
+> 旧版无鉴权 `UdpClient`、`UdpHolePunch*` 与 `Hybrid*` 已删除。当前体系是 `NodeRegistry` + Transport Core + `EgressCodec` + `RrpServer` RAW + `org.rx.net.rendezvous`。跨局域网短测见 [test-benchmarks.md](../../test-benchmarks.md) §6–§7。24 小时、1024 节点和两端锥型 NAT 仍未完成，见 [roadmap](../../roadmap-plan.md) 的「双 NAT 未完成验收」。2026-11-28 设计全文在提交 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/noderegistry-nat-relay-plan.md)。
 
 ## 架构分层与核心组件
 

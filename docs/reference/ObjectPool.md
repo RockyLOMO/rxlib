@@ -10,7 +10,8 @@ V5 将旧版 `insureTargetSize()` 主动填满预热替换为统一的**动态�
 1. **容量与存量分离**：
    - `minIdleSize`（默认 `0`）：正常压力下的空闲预热意图，非绝对存量下限；`HIGH`/`CRITICAL` 内存压力（或网络池 `cpuAwareWarmup` 下的高 CPU 压力）可将有效 `effectiveMinIdle` 临时降至 `0`。
    - `capacity()`（只读，初始为 `minIdleSize`）：允许创建的总准入窗口，**不等于已创建对象数，也不主动填满**。无业务需求时即使 `maxPoolSize=10000` 且内存充裕也保持 `0` 不增长。
-   - `maxPoolSize`（默认 `10`）：硬上限，任何控制器绝不自动抬高。V5 构造与 `setMinIdleSize` 严格校验 `maxPoolSize >= 1`、`0 <= minIdleSize <= maxPoolSize`、`idleTimeout >= 0`（移除 10s 强制下限）、`estimatedObjectBytes >= 0` 及有限非负 `demandFactor`，彻底删除旧构造 `Math.max(minIdle, maxPool)` 反向抬高硬上限行为。
+   - `maxPoolSize`（默认 `10`）：硬上限，任何控制器绝不自动抬高。字段默认还有 `idleTimeout = 600000` ms、`validationPeriod = 30000` ms（setter 最低夹到 `250` ms）、`demandFactor = 2.0`。V5 构造与 `setMinIdleSize` 严格校验 `maxPoolSize >= 1`、`0 <= minIdleSize <= maxPoolSize`、`idleTimeout >= 0`（移除 10s 强制下限）、`estimatedObjectBytes >= 0` 及有限非负 `demandFactor`，彻底删除旧构造 `Math.max(minIdle, maxPool)` 反向抬高硬上限行为。
+   - `estimatedObjectBytes` 对照的是快照里的 `availablePoolBudgetBytes`，不是跨池共享预留。多个池可以同时用同一份余额（R7-01，master `ec80efa1` 仍未改）。共享 `AdmissionBudget` 的在途上限满时，`canAttemptCreateNow()` 只看总量 `remainingAllowance()`，仍可能返回 true 并忙等（R7-02）。修复要求见 [R7 Review](../plan/20261130-pool-r7-review.md)。
 2. **单一线性化准入路径 `reserveSlot(boolean forIdleWarmup)`**：
    - `doCreate`、`doCreateIdle`、`insureMinIdle` 与按需借用统一经 `capacityLock` 线性化校验 `totalCount`、`capacity`、`maxPoolSize`、共享缓存 `ResourcePressure.Snapshot`（零热路径 I/O 与分配）、每池并发 `inFlightCreates` 上限（`2..8`）、可选 `estimatedObjectBytes` 与可选 `AdmissionBudget`（仅慢创建/销毁路径计费，热路径空闲命中零额外锁/CAS）。
    - **首次借用即时增长**：`capacity == 0` 时的首个真实 `borrow`/`borrowLease` 立即按需增长至 `>= 1`（微秒级，不等待 30s `validationPeriod`）。

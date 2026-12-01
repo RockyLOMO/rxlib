@@ -49,8 +49,8 @@
    - Profile 体系：`plain`（纯直通/仅可选加密）、`daily`（日常均衡双轨+低开销 FEC）、`weak`（高丢包交互优先、大流直通 TCP 降放大与尾包探测）、`game`（低延迟动态 1x~3x 冗余复制）。详见 [rss-transport.md](rss-transport.md)。
 
 3. **基础 TCP / SFTP 传输（`org.rx.net.transport`）**
-   - `TcpServer`、`DefaultTcpClient`、`AbstractTcpReconnectClient`、`TcpChannelCodec`：原生 Netty TCP 服务端与自动重连客户端。
-   - `SftpClient`：提供 SSHD SFTP 支持。旧版 `UdpClient` / `UdpHolePunch*` 与 `Hybrid*` 已彻底删除；`KcpClient` / `KcpClientConfig` 已归档。
+   - `AbstractTcpReconnectClient`、`TcpClientConfig`、`TcpServerConfig`：仍在使用的重连基类与 TCP 配置。私有可靠字节流走 `org.rx.net.transport.core`，不是旧对象协议。
+   - `SftpClient`：提供 SSHD SFTP 支持。旧版 `TcpClient` / `DefaultTcpClient` / `TcpServer` / `TcpChannelCodec`、`UdpClient` / `UdpHolePunch*`、`Hybrid*` 与 `KcpClient` / `KcpClientConfig` 均已删除或整文件注释，不是现行入口。
 
 ---
 
@@ -58,7 +58,7 @@
 
 - **协议标志与加密/出口包装管道（`org.rx.net`）**：
   - `TransportFlags` 与 `TransportCoreCarrier`（已取代旧版 `RssHopAes`、`RssTcpCodecSelector`、`SocksAdaptiveHandshake`）统一控制 RSS 私有增强 TCP 链路的端口级保护、单层 AEAD（基于 `RSS_TCP_AES_KEY` PSK 或认证密码派生）、业务 `zlib 1..9` 压缩与自适应 UDP 装配。
-  - 统一公共 TCP 出口包装 `EgressCodec` / `EgressConfig` / `EgressPipeline`（取代旧版 `RssEgressCodec` 与 `HttpPseudoHeader*`）：支持 `NONE`（零额外开销）、纯 RFC 1950 `ZLIB_STORED`（无 `RSZ` 自定义头）与方案 A 零拷贝全双工 `HTTP`（同时支持旧版随机 Host/URL Path/Query、80% `GET` / 20% `POST`、Chrome 137 / `Accept` / `Connection` / UTC `Date` / `Server: Tengine` 模板与显式固定 Host/Path 模式，以及可选 `deflate` body）；Server 端支持单端口 1-shot `EgressAutoDetector`（区分首部与载荷预算、防合并读误拒与慢首部超时）按白名单 `allowedCodecs` 自动识别，严格位于加密层最外侧。
+  - 统一公共 TCP 出口包装 `EgressCodec` / `EgressConfig`（取代旧版 `RssEgressCodec` 与 `HttpPseudoHeader*`）：支持 `NONE`（零额外开销）、纯 RFC 1950 `ZLIB_STORED`（无 `RSZ` 自定义头）与方案 A 零拷贝全双工 `HTTP`（同时支持旧版随机 Host/URL Path/Query、80% `GET` / 20% `POST`、Chrome 137 / `Accept` / `Connection` / UTC `Date` / `Server: Tengine` 模板与显式固定 Host/Path 模式，以及可选 `deflate` body）；Server 端支持单端口 1-shot `EgressAutoDetector`（区分首部与载荷预算、防合并读误拒与慢首部超时）按白名单 `allowedCodecs` 自动识别，严格位于加密层最外侧。
 - **UDP 抗丢包与压缩（`org.rx.net.udp`）**：
   - `UdpResilience*` / `FecEncodeGroup` / `FecDecodeGroup`、`UdpCompress*`（LZ4 自适应旁路）、`UdpPortHoppingConfig`。详见 [udp.md](reference/net/udp.md) · [punch.md](reference/net/punch.md)。
 - **流控、用户级带宽限速、背压与诊断（`org.rx.net`）**：

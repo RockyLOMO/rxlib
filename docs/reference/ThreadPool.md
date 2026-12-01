@@ -13,15 +13,15 @@
 - **精简有界离线终结器（V5 R6-01，`Tasks.dispatchCriticalFinalization`，非通用业务池）**：
   - 严格维持固定上限 **`0..2` 懒加载守护线程 / 30s 空闲回收 / `1024` 标准 `LinkedBlockingQueue`**，绝不扩张为第三个业务池。
   - **V5 破坏性精简**：删除高复杂度的 `Tasks.FinalizationPermit`、`tryReserveFinalization()` 与 `isFinalizerSaturated()` 全局接纳拒流闸门（单类业务回调阻塞不应误伤无关业务）。保留内部清理与用户通知分离：`Tasks.dispatchCriticalFinalization(internalCleanup, userDelivery, context)` 立即执行 O(1) 内部状态清理（`AtomicBoolean` 至多一次），仅将用户回调投递至离线终结器；瞬时队列满时通过 `WheelTimer` 执行有界非阻塞重投退避（`MAX_PENDING_RETRIES = 256`、`MAX_RETRY_ATTEMPTS = 10`），**绝不在 `WheelTimer` 线程执行用户同步回调**。
-  - 暴露只读观测：`finalizerQueueSize()` / `finalizerPendingRetries()` / `finalizerDroppedCount()` / `finalizerRetriedCount()` / `finalizerExhaustedCount()`。在极端所有终结器与业务线程永久死锁时，系统保证内部状态清理与 `SerialChain`（`advanceSerialChainBoundedOnTimer` 有界 O(1) 推进）绝不永久卡死且时间轮不阻塞，同时明确无法承诺阻塞用户回调自身的最终交付。
+  - 暴露只读观测：`finalizerQueueSize()` / `finalizerPendingRetries()` / `finalizerDroppedCount()` / `finalizerRetriedCount()` / `finalizerExhaustedCount()`。在极端所有终结器与业务线程永久死锁时，系统保证内部状态清理与 `SerialChain`（`advanceSerialChainBoundedOnTimer` 有界 O(1) 推进）绝不永久卡死且时间轮不阻塞，同时明确无法承诺阻塞用户回调自身的最终交付。内部清理不能只把后继 `task` 置空而不解除链阻塞，也不能越过仍在执行的同 `taskId` 任务。极端重试耗尽可以丢失用户通知并记指标，这不是普通可恢复饱和时静默丢任务。
 - **共享池防误关闭**：`Tasks.pool()` 与 `Sockets.scheduler()` 标记为 `sharedManaged = true`，外部直接调用 `shutdown()` / `shutdownNow()` 仅打印告警并忽略；`Tasks.executor()` / `Sockets.executor()` 返回非持有包装器。
 
 ---
 
 ## 2. 自适应扩缩容与统一资源采样模型（`ResourceWatchman` / `ResourcePressure` V5）
 
-V5 将原 `ResourceWatchman` **直接重命名演化为 `ResourceWatchman`**（破坏性变更，删除旧类，不保留兼容 facade），在同一单守护控制线程（`℞Threads-watchman`，优先级 `NORM_PRIORITY + 1`）上完整保留原 ThreadPool 自适应 CPU / Worker-EWMA / Managed Blocking / `BudgetGroup` 调度算法，同时通过统一只读接口 **`ResourcePressure`**（`ResourceWatchman.pressure()`）向 `ObjectPool` / `NetObjectPool` / `TcpWarmPool` 发布不可变 volatile 快照 `ResourcePressure.Snapshot`：
-- **独立多频低开销采样（不增线程、不触发 Global/Net 初始化）**：CPU（活跃 `200ms` / 空闲 `3000ms`）、JVM Heap（`1s`，首次访问懒采样 ~50ns 零 I/O）、cgroup v1/v2 容器内存（用量 `2.5s` 扣减 `inactive_file` / 限额 `30s`）、Direct Memory（`3s`，经 `ResourceWatchman.registerDirectMemoryProvider` 接入 Netty `PlatformDependent`，保持 `org.rx.core` 零 Netty 依赖）、辅助宿主机物理内存（`5s`）与可选 Unix FD（`10s`），空闲期控制线程休眠对齐 `2s`，绝不拖慢 ThreadPool 紧急需求唤醒（紧急信号周期跳过慢内存采样）。
+V5 将原 `CpuWatchman` **直接重命名演化为 `ResourceWatchman`**（破坏性变更，删除旧类，不保留兼容 facade），在同一单守护控制线程（`℞Threads-watchman`，优先级 `NORM_PRIORITY + 1`）上完整保留原 ThreadPool 自适应 CPU / Worker-EWMA / Managed Blocking / `BudgetGroup` 调度算法，同时通过统一只读接口 **`ResourcePressure`**（`ResourceWatchman.pressure()`）向 `ObjectPool` / `NetObjectPool` / `TcpWarmPool` 发布不可变 volatile 快照 `ResourcePressure.Snapshot`：
+- **独立多频低开销采样（不增线程、不触发 Global/Net 初始化）**：CPU（活跃 `200ms` / 空闲 `3000ms`）、JVM Heap（`1s`，首次访问懒采样 ~50ns 零 I/O）、cgroup v1/v2 容器内存（用量 `2.5s` 扣减 `inactive_file` / 限额 `30s`）、Direct Memory（`3s`，经 `ResourceWatchman.registerDirectMemoryProvider` 接入 Netty `PlatformDependent`，保持 `org.rx.core` 零 Netty 依赖）、辅助宿主机物理内存（`5s`）与可选 Unix FD（`10s`），空闲期控制线程休眠对齐 `2s`。当前实现里，存在紧急信号时会跳过 `sampleResourceMetricsIfDue`。这不是已关闭的设计：持续紧急信号可以把内存采样拖过 15s，快照变成 `UNKNOWN`（R7-03，master `ec80efa1` 仍未改）。cgroup 目前只读固定的 `/sys/fs/cgroup` 路径，不一定是进程真实 cgroup（R7-04）。综合 `memorySampleNanos` 取 heap / container / direct 时间戳的最大值，新的 heap 样本可能让更旧的 container 样本仍显示为新鲜（R7-05）。这三项的修复要求在 [R7 Review](../plan/20261130-pool-r7-review.md)，本文件不把它写成已修复。
 - **独立时间戳与防抖迟滞**：每个指标族维护独立采样时间戳（CPU `10s` / Memory `15s` 过期），快 CPU 采样绝不掩盖过期内存；升级 `HIGH`/`CRITICAL` 需连续 2 样本确认抑制 GC 前瞬时毛刺，回落带 5% 迟滞；不可用/过期时返回 `Level.UNKNOWN`（保守缩放 `0.50`）。
 - **配置防溢出与硬上限保护**：`RxConfig.ThreadPoolConfig.resolveGlobalMaxThreads()`、`ThreadPool.adaptive(...)`、`createGlobalPool()` 与 `createNetPool()` 全面使用 `long` 夹紧防整数溢出，且 `minIdleSize` 绝不反向抬高显式 `maxPoolSize`/`hardMaxPoolSize`。
 
@@ -158,7 +158,7 @@ app:
     netControlReserve: 16
 ```
 
-1 vCPU / 768 MiB 基线默认预算：Global（`minIdle=1, normalMax=4, compMax=4, hardMax=8`）+ Net（`minIdle=1, normalMax=8, compMax=8, hardMax=16, queueCap=1024, controlReserve=16`），共享总预算上限 `24`；多核环境按 `effectiveCpuCores` 线性扩展。
+1 vCPU / 768 MiB 基线默认预算：Global（`minIdle=1, normalMax=4, compMax=4, hardMax=8`）+ Net（`minIdle=1, normalMax=8, compMax=8, hardMax=16, queueCap=1024, controlReserve=16`），共享总预算上限 `24`；多核环境按 `effectiveCpuCores` 线性扩展。`maxPoolSize` 默认 `1000`，只在它小于上面算出的 `hardMax` 时才把 Global/Net 的硬上限压下来；1 核时 `8` 和 `16` 都小于 `1000`，这项不生效。
 
 ---
 

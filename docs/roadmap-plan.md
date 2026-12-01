@@ -1,14 +1,84 @@
 # rxlib 未来规划与待实现计划（Roadmap）
 
+> 阅读状态（2026-11-30，master `ec80efa1`）：下文 `[x]` 只表示该轮编码、当时的双 JDK 回归和文中引用的公网短测已经落地。Round 4 未关闭缺陷见本文「Round 4 未关闭缺陷」。DNS 职责收口仍是待实施，见 [plan/20261130-rss-dns-routing-refactor.md](plan/20261130-rss-dns-routing-refactor.md)，不要把 `RssRouter` 写成现行入口。Pool 现行契约见 [ThreadPool](reference/ThreadPool.md) 与 [ObjectPool](reference/ObjectPool.md)；未修复项见 [R7](plan/20261130-pool-r7-review.md)。双 NAT 现行行为见 [punch.md](reference/net/punch.md)，未完成验收见本文「双 NAT 未完成验收」。
+
 > 本文档仅记录**尚未实现、待验证或未来规划**的演进事项与设计思路。2026-11-28 第一轮、第二轮（P1 §3–§5，提交 `29bd0e65`..`0c47859f`）与第三轮（P1 §8–§12，提交 `3044e7c5`..`927475a6`）的工程落地项——含 Nameserver 强制认证 v2 AEAD 与共享 `NodeRegistry` 子系统会话隔离、具体会话 UDP 路径绑定、统一 `PathAttempt` 原子取消、`RendezvousService`/`PeerUdpPuncher` 资源预算、公开 `RrpServer`/`RrpClient` 空 token fail-closed、`EgressCodec` 恢复旧 HTTP 随机模板与局部继承修复、认证 fail-closed 与独立业务解压预算、**统一 `SecurityMode`（默认固定 `FAST` = `AES-128-GCM` + `HMAC-SHA256`）与 RSS 轻量握手（`HandshakeMode.LIGHTWEIGHT` 默认：纯 `plain` 无 AEAD 零 `RXTC`/零重放缓存，非 AEAD `plain+zlib`/增强模式经 SOCKS5 `0x8c` 零新增 RTT 捎带协商且 `AUTO` 零歧义）**、**`SocksRpcCapabilitiesCache` 单飞缓存 + `plain` UDP 私有 RSS 优先 RPC Relay Group（零专用 SOCKS5 TCP 控制连接）+ `UdpRelayGroupManager` 原子容量预留与幂等**，以及按需收缩的共享调度 TCP Warm Pool 与 `rpcMinSize=1`（支持 `0`）——均已完成编码、双 JDK 32 类 389 项 `PARANOID LEAK=0` 回归及公网高丢包 VPS A/B 实测，实测数据见 [测试与基准记录](test-benchmarks.md) §6–§8。本文件继续保留长期压测、外部载体/生产切换及 P2/P3 演进项。
 
 ---
 
 ## Pool / 并发当前工作入口（2026-11-30）
 
-- [R7 Review 与精简加固计划](plan/20261130-pool-r7-review.md)：共享预算空转、采样与 cgroup 有效性、SERIAL 无主链、非阻塞边界等；尚待修复/复现，不重复复制完整问题清单。
-- [V5 合并设计](pool-v5-resource-pressure-hardening-plan.md)：现行容量与生命周期方案；真实 Linux 1 vCPU / 768 MiB 整机验收仍待执行。
-- [历史 Pool 设计索引](archive/pool-design-history.md)。
+- [R7 Review 与精简加固计划](plan/20261130-pool-r7-review.md)：共享预算空转、采样与 cgroup 有效性、SERIAL 无主链、非阻塞边界等；尚待修复/复现。V5 已落地的容量、采样和终结器契约在参考手册里，不再单列一份设计计划。
+- 真实 Linux 1 vCPU / 768 MiB 整机验收仍未执行。开发机 10 轮同 JAR A/B：V4 中位 `7,870 req/s`，V5 中位 `7,687.5 req/s`（`-2.3%`），P95 `194.2 vs 194.6 us`，P99 `252.6 vs 258.6 us`，`0 GC`，direct `12 MiB`。这不是整机验收，也不能用 `-Xmx192m` 代替。
+- [历史 Pool 设计索引](archive/pool-design-history.md)。V5 合并计划原文在提交 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/pool-v5-resource-pressure-hardening-plan.md)。
+
+## Round 4 未关闭缺陷
+
+审查基线 [`55aff29f`](https://github.com/RockyLOMO/rxlib/commit/55aff29f563802463b38085de1e379c926c18a3d)。原文在 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/rss-launcher-round4-review-20261128.md)。下面是仍未勾完的要求和验收。没有证据证明某次生产会话已被窃听。顺序：P1-01，然后 P1-03 再 P1-02，然后 P1-04，P2-05，最后 P2-06。全部 P1 完成、无已知安全降级、双 JDK 回归和资源验收之前，不视为可发布。
+
+### P1-01 FAST 枚举不等于已经加密
+
+`SecurityMode.FAST` 与 `enableEncryption`、`authSecret` 是分开的。基线里 `enableEncryption` 默认 false；RSS RPC 创建入口没有逐项证明 Core AEAD 已打开。`verifyHelloAuth` 的 String secret 为空时返回 true，ByteArray 版本拒绝空 secret。GFW、`CIPHER_BOTH`、`sensitiveMethods` 和 RPC token 不能当成 Core AEAD 已启用。旧 cipher handler 仍在，所以也不能把缺口写成「RPC 一定完全明文」。
+
+- [ ] 盘点 RSS pooled/stateful client、server、外层 SOCKS carrier、Nameserver 复制、RRP、Rendezvous。记下每条入口的 `enableEncryption`、secret 来源、旧 cipher、是否必须保护、真实协商套件。
+- [ ] 必须保护的私有控制面显式打开 FAST + `authSecret` + `enableEncryption=true`。缺密钥、错误套件、鉴权失败、降级或未知版本时 fail closed。服务端在 bind 前校验；客户端在创建 facade 前校验，包括 `minPoolSize=0`。热更新失败保留上一份有效配置。
+- [ ] 密钥要有强度、轮换和节点身份。不用空值、公开默认值，不记明文。RPC 传输密钥、业务 token、UDP data-plane secret 分开。共享 PSK 只证明共享组身份。
+- [ ] 协议保持 AES-128-GCM + HMAC-SHA256。不自动降级到未认证旧协议，也不把所有 `TransportConfig` 一刀切成必须加密。合法 plain、lightweight、端口加密和第三方 SOCKS5 保留。
+- [ ] 敏感 RPC 的请求和响应都要保护，尤其 `openUdpRelayGroup` 返回的密钥。日志和异常不得泄露 token、PSK 或 secret。认证前的帧长、握手超时和反序列化仍然有界。
+
+验收：双 JDK 真实建连，覆盖 pooled（min=0 和 min>0）、event/stateful、直连、嵌套 carrier、server。看协商出的 AEAD flag 和实际 handler，不只看枚举。覆盖缺密钥、错误密钥、未认证、NONE、降级、重连、热更回滚。失败时不得执行敏感方法或分配 Group。
+
+### P1-02 UDP Group 并发幂等
+
+基线是先读幂等缓存、分配资源、最后 put，没有在途 single-flight。相同请求的并发副本可能各自 bind，最后只缓存一个结果。现有重复请求测试是串行的。
+
+- [ ] 已认证 principal + 结构化 requestId 做键。校验长度和规范化，避免拼接碰撞。相同 ID、不同参数必须拒绝。
+- [ ] 有界 in-flight single-flight。唯一 owner 做分配，其他调用共享结果。不要拿全局锁 bind，也不要阻塞 EventLoop。一个 waiter 取消不能取消其他调用。
+- [ ] 成功结果和活跃 Group 的生命周期一致。写明 TTL、关闭、过期、失败重试和容量满。不要为了新请求淘汰仍需幂等的活跃条目。异常、取消、晚到 bind 和 dispose 都要回收。
+- [ ] 客户端一次逻辑 open 只用一个 requestId，重试复用它。不承诺跨重启 exactly-once。
+
+验收：32 路相同已授权请求并发，全部指向同一 Group，实际 bind 只有一次。不同参数、不同 principal、丢响应重试、超时、取消、失败重试、关闭和上限都没有孤儿资源。
+
+### P1-03 UDP Group 身份与配额
+
+`clientId` 来自请求自己。open/add/remove/heartbeat/close 校验的是共享 RPC token，没有逐 Group 的 principal。持有 token 不等于可以操作别人的 Group。
+
+- [ ] principal 来自认证上下文。`clientId` 只作声明或诊断。不能凭自报用户 ID 划用户边界，也不能用 socket 地址或 NAT IP 当身份。
+- [ ] 创建、续租、扩容、移除、关闭和幂等返回都检查 owner。管理员跨 owner 要单独授权。认证失败不分配资源、不返回密钥。
+- [ ] 同一 principal 的增减和删零必须在一次原子更新里完成。先减到 0 再 `remove` 会和并发 acquire 交错，使配额和实际组数不一致。
+- [ ] 每个 Group 的 relay 上限要原子预留。全局 CAS 不能代替单 Group 上限。close 在 socket 真正关闭前释放配额时，要把 closing/reserved 算进硬上限。
+- [ ] 默认 Group 4096、每 Client 256、Relay 8192 只是逻辑上限，不代表 768 MiB 机器承载得住。不要凭推测上调。
+
+验收：同一 principal 的 0 到 1 交错；跨 owner 被拒绝；并发 add 不超过每 Group cap；三级预算打满后拒绝且不再打开 socket；失败、关闭和晚到回调后，实际 FD 与计数一起回到零。
+
+### P1-04 TCP Warm Pool 生命周期
+
+默认：pool key 64，全局 warm channel 预算 64，并发建连 8，维护调度全局共享。
+
+- [ ] refill 在 `isClosed` 检查和入队之间仍可能把新 Channel 放进已关闭的池。入队后要重新校验，由成功 `remove` 的一方负责释放。borrow 不能交出已关闭或已淘汰 generation 的连接。
+- [ ] 建连或认证超时后，Future 可能还没完成。要保留 connect/channel 引用，取消、关闭，并处理晚到成功。认证失败、超时、取消、拒绝和 dispose 都归还 inFlight 与 warm reservation，且只归还一次。
+- [ ] `maxTcpPools` 的新 key 插入已在 `tcpRegistryLock` 内拒绝超额 put。128 个不同 key 并发、关闭后 FD 归零、空闲后取消调度、下一次需求能恢复，这些验收还没跑。已有 pool 的借用不要加全局锁。没有可淘汰 pool 时走冷连接，不阻塞数据面。
+
+验收：poolCount、warm reservation、inFlight 都不超过上面的默认上限。按实际关闭状态统计，不以计数归零代替 socket 已关闭。保留冷连接、预热命中、用户/路由/安全模式隔离、自适应健康回调和合法半关闭。
+
+### P2-05 capabilities 双缓存
+
+`SocksUdpUpstream.forFacade` 和 `ForwardingSocksRpcContract.capabilitiesCache` 有两层。mismatch 可能只清外层，内层仍返回旧结果。`invalidateAll` 清 entries 时，在途 loader 仍可能事后写回。普通 capability 不是授权。
+
+- [ ] 每个 facade/token 只留一份缓存。按 peer、凭据和 generation 隔离。正/负 TTL 有界。瞬时错误和认证异常不缓存。
+- [ ] invalidate、断线、重启、热更和 mismatch 与 loader 发布用 generation 对齐。旧在途结果不能写入新 generation。失效后的新调用不加入旧 in-flight。
+- [ ] in-flight 有界，不阻塞 EventLoop，不新增线程或定时器。RPC 不可用时 AUTO 的既有回落可以保留，但不能绕过必须保护的路径。
+
+验收：并发第一次查询只打一次真实 RPC。执行中 invalidate、断线、热更、token 轮换之后，下一次请求必须重新查询。旧 loader 晚到不能覆盖新值。
+
+### P2-06 低配与长稳验收
+
+已有双 JDK 389 项和公网短测只证明功能覆盖和短连接字节下降，不证明交错、FD 生命周期或 768 MiB 长稳。lightweight 每组只有 10 次，部分 P50/P95 反而上升。Plain UDP Group 的 7/10 与 8/10 不能比较可靠性。VPS 短测整机峰值 414/960 MiB，不是 768 MiB / 1024 节点 / 24h。
+
+- [ ] 真实 1 vCPU / 768 MiB 整机（含 OS），1024 节点，至少 24 小时。分开记注册节点、活跃 session、UDP Group 和 socket。超预算拒绝并可恢复，不 OOM。
+- [ ] 记录 IP 字节、成功/失败/超时、P50/P95/P99/Max、CPU、cgroup/OS 峰值、FD 回收。加入连接风暴、断网、热更、密钥轮换和重连。固定 seed，多轮交错 A/B。
+- [ ] Java 8 和 21、PARANOID、RSS/Core/SOCKS/RPC/Nameserver/RRP/SS。输出 commit、命令和 Surefire 数字。非 ByteBuf 泄漏单独看。
+- [ ] 受保护 RPC 的成本单独记录。禁止为了旧性能跳过认证或加密。plain 零额外 Core 状态、`0x8c` 轻量协商、按需池和 UDP Group 复用保持。
 
 ## P1 · 近期优先（真机验收与运维切换）
 
@@ -30,13 +100,13 @@
 
 ## 2026-11-28 第二轮 Review 与后续实施计划（实施状态）
 
-源码基线：[7b858624](https://github.com/RockyLOMO/rxlib/commit/7b858624f4b37676ce3994e7c1390b91a370cd72)；对比重构前 [6af56245](https://github.com/RockyLOMO/rxlib/commit/6af562450dca67d67884f19119b66213de70fe9f)；本轮落地提交：`29bd0e65`..`0c47859f`。上一轮详细设计 [noderegistry-nat-relay-plan.md](noderegistry-nat-relay-plan.md) 为历史设计基线；本节记录 P1 §3–§5 实施状态及仍留待长期/运维验证的剩余项。测试实测数据集中在 [test-benchmarks.md](test-benchmarks.md) §6–§7。
+源码基线：[7b858624](https://github.com/RockyLOMO/rxlib/commit/7b858624f4b37676ce3994e7c1390b91a370cd72)；对比重构前 [6af56245](https://github.com/RockyLOMO/rxlib/commit/6af562450dca67d67884f19119b66213de70fe9f)；本轮落地提交：`29bd0e65`..`0c47859f`。现行行为见 [punch.md](reference/net/punch.md)。2026-11-28 设计全文在 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/noderegistry-nat-relay-plan.md)。本节记录 P1 §3–§5 实施状态及仍留待长期/运维验证的剩余项。测试实测数据集中在 [test-benchmarks.md](test-benchmarks.md) §6–§8。
 
 本轮用户决策：恢复 HTTP Pseudo 原有随机 Host/URL Path/Query、请求头与响应头生成行为，沿用旧内置参数而不要求用户配置自己的域名，公共 EgressCodec 继续作为唯一实现；RSS 私有增强链路统一 Transport Core；RRP UDP over TCP 记录后续实施，本阶段不开发。不恢复旧私有 wire、RSZ、UdpClient/UdpHolePunch* 或独立 HTTP Pseudo handler。全局限速旧问题继续暂缓。优先正确性/安全/稳定性，再减少实际公网流量和 CPU；资源有界，RSS Server 1vCPU/768MiB 整机约束不变。
 
 ### P1 · 3. 上一轮 Review 的正确性、安全和资源边界
 
-- [x] **Nameserver 强制认证传输**（`29bd0e65`）：`NameserverImpl` / `NameserverClient` / 副本连接在启用凭据或 `NodeRegistry` 时强制使用 v2 AEAD（`authToken` / `replicaAuthToken`），凭据禁止明文会话传输；副本鉴权绑定身份与来源白名单；共享 `NodeRegistry` 通过子系统会话（`authenticateAndAttachSession`/`detachSubsystemSession`）隔离 `NameserverImpl` / `RendezvousService` / `RrpServer`，单子系统下线不误踢其他子系统，禁用/改密跨子系统立刻吊销；标准 DNS TCP/UDP 保持不变。
+- [x] **Nameserver 强制认证传输**（`29bd0e65`）：`NameserverImpl` / `NameserverClient` / 副本连接在启用凭据或 `NodeRegistry` 时强制使用 v2 AEAD（现行字段是 `transportAuthToken`，空则回落 `replicaAuthToken`；当时记录里的 `authToken` 已不存在），凭据禁止明文会话传输；副本鉴权绑定身份与来源白名单；共享 `NodeRegistry` 通过子系统会话（`authenticateAndAttachSession`/`detachSubsystemSession`）隔离 `NameserverImpl` / `RendezvousService` / `RrpServer`，单子系统下线不误踢其他子系统，禁用/改密跨子系统立刻吊销；标准 DNS TCP/UDP 保持不变。
 - [x] **具体会话的 UDP 路径绑定**（`fb06888a`）：`PathSelector` / `PeerEndpointAcceptor` 将已验证 UDP 路径从单纯 `nodeId` 键升级为复合键 `(initiatorNodeId, correlationId/attemptId)` + 服务名 + 有效期 + 会话代际绑定，并消除 `punchSessionId` 与 `peerIdTag`/`SelectedConnection` 构造时间错位；路径先到/会话先到均正确，禁止旧路径跨会话复用，有界缓存并在撤销/断开/过期时清理。
 - [x] **RSS AUTO 业务 zlib 歧义**（`ecc594b2` + 真机 `182.255.85.247:18915` 实测）：通过 §5 的 `TransportCoreCarrier`（`RXTC` v2 统一握手帧在 `EgressCodec` 内层、业务 `zlib` 之前出现）彻底消除 `AUTO` 识别出口 `ZLIB_STORED` 与无加密内层业务 `zlib` 的首字节歧义；单元测试与公网真机 3 组无 AEAD `plain + zlib 3`（`NONE`/`ZLIB_STORED`/`HTTP_RANDOM`）在单端口 `AUTO` 下全部无歧义通过且 `LEAK=0`。
 - [x] **PathAttempt 生命周期**（`fb06888a`）：统一 `PathAttempt` 原子取消/失败/超时/所有权转移，覆盖未赢 TCP 连接、UDP 检查、未消费 RAW carrier、定时器、pending future、`inFlightClients`/`uncheckedReasons` 并发边界，以及 `SelectedConnection.close()` 联动清理；专项测试验证调用方取消、晚到协调、Relay 后握手失败与短连接风暴无泄漏。
@@ -46,6 +116,24 @@
 - [x] **直连优先与路径恢复**（`fb06888a`）：保留 16 TCP / 32 UDP 候选与 64 KiB 探测预算默认基线；实现多网卡轮询公平性截断（避免次网卡被主网卡多地址挤掉）、通配绑定 `UDP_MAPPED` 优先级加权、网络 generation 变更触发缓存重验；可用直连时不创建 Relay。
 - [x] **验收补齐（双 JDK 28 类超集 + 30 轮 HTTP 基准 + 跨网双 NAT 诊断）**（`0c47859f` + §7）：已完成 JDK 21 与 Temurin JDK 8 全量 28 类 373 项 `PARANOID LEAK=0` 超集回归；完成 `182.255.85.247` 30 轮 `AUTO` 出口（`NONE`/`ZLIB_STORED`/`HTTP_FIXED`/`HTTP_RANDOM`，含小包交互/4 并发/大流）与 6 组 RSS v2 真机实测；完成 `YOUFAN-PC`（PRC NAT）↔ `AnZhi-PC`（Symmetric NAT）RFC 5780 诊断与双向同时打洞/按需中继实测。
 - [ ] **验收遗留（需长期窗口 / 外部硬件条件）**：① 1024 在线节点 + 慢消费者 + 多并发 Relay 的 **≥24h 稳态压测**（按 `768 MiB` 整机红线持续采样峰值 RSS/堆外/cgroup/CPU/IP 字节）；② **两端均为锥型 NAT** 的独立运营商公网跨 ISP UDP 打洞直连升轨验收；③ 保留 §1 的外部载体（`udpclient`/Hysteria2）、multi-upstream、QUIC/HTTP3、WoW 及 SS 生产切换验证；不修改全局限速旧问题，不在无实测瓶颈时重写 FEC。
+
+### 双 NAT 未完成验收
+
+`NodeRegistry`、`RendezvousService`、`PeerUdpPuncher`、`PathSelector` 和 `RrpServer` RAW 已在 master。下面这张表还没跑完，不能把代码存在写成生产已验收。进程 VmHWM 不能代替整机 768 MiB。中继节点要单独记双向转发流量。未启用这些模块的普通 RSS Server 不应因此增加常驻资源。
+
+| 测试 | 必须验证 |
+|---|---|
+| 双 NAT 拓扑 | A/B 都无公网入站，公网节点可达；UDP 成功及 UDP 完全阻断时可靠传输 |
+| 多候选与中继流量 | 多网卡候选、独立 UDP/TCP 路径；可靠直连时 Relay 业务通道和业务字节均为 0；控制流量单列 |
+| 局域网 / IPv4 / IPv6 | 同 LAN、不同 NAT、可直接 TCP、UDP 映射变化、网络切换；不保证所有 NAT 可打通 |
+| Relay 故障 | 任一端断线、公网节点重启、半关闭、慢消费者、权限撤销、超额和积压 |
+| 认证安全 | 未授权、过期、重放、伪造身份、候选替换、越权目标、坏帧；公开模式无明文凭据 |
+| 传输一致性 | 同一逻辑流 UDP 与 TCP 切换、在途修复、乱序/丢包、无重复交付；RPC 非幂等失败语义 |
+| 资源 | 0/100/1024 在线节点、慢 H2、满盘、分页、并发配额；Relay 待写、堆外、CPU |
+| 既有功能 | Nameserver 多节点、RPC、RRP SOCKS、RSS 4 profile、SS 用户限速、DNS/Geo |
+| 构建 | Java 8 与 JDK 21，`-DskipTests=false`，PARANOID leak |
+
+旧全局限速继续 deferred。DNS RR TTL、Question 校验和 Geo 热路径如果和 [DNS 计划](plan/20261130-rss-dns-routing-refactor.md) 交叉，以该计划和源码为准，不在这里另开一套路由重构。
 
 ### P1 · 4. HTTP 出口能力恢复及重构遗漏核对
 
@@ -145,7 +233,9 @@
 
 ### 6. 现有全局流量整形（`NetworkFlowControl` `GlobalChannelTrafficShapingHandler`）治理（暂缓）
 - **现状**：为避免影响现有线上默认行为，本次未修改全局 `GlobalChannelTrafficShapingHandler`（用户级带宽限速已通过独立 `BandwidthLimiter` / `TcpBandwidthPacer` 实现，RRP RAW Relay 已具备独立 4 级待发字节预算与轮询调度）。
-- **已识别风险**：`refresh()` 全量遍历更新、高并发连接下共享写缓冲延迟、以及与 `TcpBackpressureHandler` 的叠加行为；后续仅在开启全局限速且出现真实瓶颈时再做专项重构。
+- **已识别风险**：`refresh()` 全量遍历更新、高并发连接下共享写缓冲延迟，以及与 `TcpBackpressureHandler` 的叠加。全局 handler 还可能装在同一次代理的多个 Channel 上，造成重复计费；从禁用热开启后，`refresh()` 只更新已经安装的 handler，已有 Channel 可能不会装上新限速。本项继续 deferred，不重构 `GlobalChannelTrafficShapingHandler`，也不阻塞已经落地的用户级 `BandwidthLimiter` / `TcpBandwidthPacer`。
+- **SS 用户限速验收仍未勾完**（实现已在，下列不是已通过的证明）：单用户多 TCP/UDP 不能倍增额度；上下行、未配置、超额 UDP 与压缩/FEC/重传不重复计费；只在 SS 入口限速；热更新不重启 listener，失败回滚；关闭旧全局限速后单独证明用户额度。无用户限速时的 CPU/流量/内存基线回退没有在本轮重测。
+- **Geo 热更新验收仍未勾完**：2026-11-28 Review 记录定时 `reloadAsync` 未必换掉远端文件，已编译的用户 matcher 可能继续用旧数据。代码后来有更新，但还没有一次「热更新后规则立即生效、旧 matcher 不再被持有」的验收。不要把当时的行号当成当前缺陷位置。
 
 ---
 

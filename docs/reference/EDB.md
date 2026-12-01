@@ -14,7 +14,7 @@ public void h2Db() {
 
     EntityQueryLambda<PersonBean> queryLambda = new EntityQueryLambda<>(PersonBean.class).eq(PersonBean::getName, "乐之")
             .orderBy(PersonBean::getId)
-            .limit(1, 10);
+            .limit(1, 10); // limit(offset, limit)，第一个参数是偏移不是页码
     assert db.exists(queryLambda);
     db.commit();
 
@@ -23,7 +23,7 @@ public void h2Db() {
     List<PersonBean> list = db.findBy(queryLambda);
     System.out.println(toJsonString(list));
     assert !list.isEmpty() && list.get(0).getName().equals("乐之");
-    UUID pk = list.get(0).getId();
+    ULID pk = list.get(0).getId();
     assert db.existsById(PersonBean.class, pk);
     PersonBean byId = db.findById(PersonBean.class, pk);
     System.out.println(byId);
@@ -41,7 +41,7 @@ public void h2Db() {
             .ne(PersonBean::getAge, 11))
             .or(q.newClause()
                     .ne(PersonBean::getAge, 12)
-                    .ne(PersonBean::getAge, 13).orderByDescending(PersonBean::getMoney)).orderBy(PersonBean::getAge)
+                    .ne(PersonBean::getAge, 13).orderByDescending(PersonBean::getCash)).orderBy(PersonBean::getAge)
             .limit(100);
     System.out.println(q.toString());
     List<Object> params = new ArrayList<>();

@@ -21,7 +21,7 @@ public void snowflake() {
 
 ### ULID
 
-`org.rx.bean.ULID` 是 48 bit 时间加 80 bit 随机（或由名字派生）的有序标识。`ULID.randomULID()` 用当前毫秒和安全随机字节；`ULID.nameULID(name)` / `ULID.newULID(name, timestamp)` 由名字生成。没有 `App.orderedUUID`。
+`org.rx.bean.ULID` 是 16 字节标识。`randomULID()` 和 `newULID(name, timestamp)` 把毫秒写入前 48 bit，后 80 bit 分别是安全随机或名字的 MD5。`nameULID(name)` 是整段 MD5，不写生成时间。`compareTo` 只比时间戳，同一毫秒内不同随机段会判为相等；`equals` 比较全部 16 字节。没有 `App.orderedUUID`。
 
 ## 随机
 

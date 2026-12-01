@@ -75,7 +75,8 @@ interface PersonMapper {
     class DateToIntConvert implements BeanMapConverter<Date, Integer> {
         @Override
         public Integer convert(Date sourceValue, Class<Integer> targetType, String propertyName) {
-            return (int) (sourceValue.getTime() - DateTime.MIN.getTime());
+            // DateTime 没有 MIN 常量
+            return (int) (sourceValue.getTime() / 1000L);
         }
     }
 
@@ -106,7 +107,7 @@ public void defineMapBean() {
     System.out.println(toJsonString(target));
     assert source.getIndex2() == target.getIndex();
     assert source.getIndex2() == target.getLuckyNum();
-    assert source.getMoney().eq(target.getMoney().doubleValue());
+    assert source.getCash().eq(target.getCash().doubleValue());
 
     target = new GirlBean();
     PersonMapper.INSTANCE.toTargetWith(source, target);
@@ -118,16 +119,16 @@ public void defineMapBean() {
 public void normalMapBean() {
     PersonBean f = new PersonBean();
     f.setIndex(2);
-    f.setName(TConfig.NAME_WYF);
+    f.setName("wyf");
     f.setAge(6);
-    f.setBirth(new DateTime(2020, 2, 20));
+    f.setBirth(new DateTime(2020, Month.FEBRUARY, 20, 0, 0, 0, TimeZone.getDefault()));
     f.setGender(PersonGender.BOY);
-    f.setMoneyCent(200L);
+    f.setCashCent(200L);
     GirlBean t = new GirlBean();
     t.setKids(10L);
 
     //普通用法，属性名一致
-    BeanMapper mapper = BeanMapper.INSTANCE;
+    BeanMapper mapper = BeanMapper.DEFAULT;
       mapper.map(f, t, BeanMapFlag.THROW_ON_MISS_MAPPING.flags());  //target对象没有全部set或ignore则会抛出异常
     mapper.map(f, t, BeanMapFlag.LOG_ON_MISS_MAPPING.flags());  //target对象没有全部set或ignore则会记录WARN日志：Map PersonBean to TargetBean missed properties: kids, info, luckyNum
     System.out.println(toJsonString(f));

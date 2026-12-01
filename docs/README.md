@@ -5,6 +5,7 @@
 ## 1. 介绍文档（Architecture & Reference）
 
 - [org.rx.net 整体架构介绍](net-architecture.md)（含高清架构图 [PNG](org-rx-net-architecture.png) / [SVG](org-rx-net-architecture.svg)）
+- [自适应线程池与资源池全景图](rxlib%20自适应线程与资源池全景图.png)，合并版 [rxlib-adaptive-thread-pool-panorama-merged.png](rxlib-adaptive-thread-pool-panorama-merged.png)（对照 [ThreadPool](reference/ThreadPool.md) / [ObjectPool](reference/ObjectPool.md)；图中数字以参考手册和源码为准）
 - [RSS 内置跳传输与配置说明](rss-transport.md)
 - [WoW 直连端点与 DDNS 运维说明](rss-wow-endpoint.md)
 - 模块参考手册（`reference/`）：
@@ -22,13 +23,13 @@
 
 ### Pool / 并发
 
-- [R7 Review 与加固计划（2026-11-30）](plan/20261130-pool-r7-review.md)：当前优先修复项、静态证据、测试和回滚。
-- [V5 Pool 合并设计](pool-v5-resource-pressure-hardening-plan.md)：ResourceWatchman、动态 capacity、网络预算和 R6 生命周期设计；开发机已实施，R7 及真实 Linux 整机验收未闭环。
+- [R7 Review 与加固计划（2026-11-30）](plan/20261130-pool-r7-review.md)：当前优先修复项、静态证据、测试和回滚。已落地的 V5 契约在 [ThreadPool](reference/ThreadPool.md) 与 [ObjectPool](reference/ObjectPool.md)。
 
 ### RSS / 网络演进
 
-- [NodeRegistry、NAT 打洞与 TCP Relay 计划](noderegistry-nat-relay-plan.md)：详细设计与验收要求。
-- [2026-11-28 rxlib Review](rxlib-review-20261128.md)、[RSS Launcher Round 4 Review](rss-launcher-round4-review-20261128.md)：保留完整审查证据和安全要求；状态以 roadmap、源码及后续记录核对，不自动判定全部完成。
+- 双 NAT、NodeRegistry 与 RRP RAW 的现行说明在 [punch.md](reference/net/punch.md)。未完成验收在 [roadmap](roadmap-plan.md)。
+- [RSS 职责收口与 DNS 53 修复计划](plan/20261130-rss-dns-routing-refactor.md)：待实施。不要把其中的 `RssRouter` / `RssUpstreamManager` 当成现行入口。
+- Round 4 未关闭的 FAST 实际加密、UDP Group 幂等/身份/配额、TCP Warm Pool 和 capabilities 缓存，写在 [roadmap](roadmap-plan.md) 的「Round 4 未关闭缺陷」。`maxTcpPools` 插入路径已收口，验收用例未单独跑过。2026-11-28 第一轮 Review 里仍有效的全局限速 deferred 和 SS 用户限速验收也在 roadmap §6。
 
 ## 4. 历史归档
 
