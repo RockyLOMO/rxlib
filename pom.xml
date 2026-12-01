@@ -56,14 +56,14 @@
         <gpg.skip>true</gpg.skip>
         <maven.gpg.skip>${gpg.skip}</maven.gpg.skip>
 
-        <lombok.version>1.18.46</lombok.version>
-        <junit.version>5.14.4</junit.version>
+        <lombok.version>1.18.48</lombok.version>
+        <junit.version>5.14.5</junit.version>
         <jmh.version>1.37</jmh.version>
-        <mockito.version>4.11.0</mockito.version>
+        <mockito.version>5.25.0</mockito.version>
         <surefire.version>3.5.4</surefire.version>
         <netty.version>4.2.21.Final</netty.version>
-        <slf4j-api.version>2.0.19</slf4j-api.version>
-        <logback.version>1.3.15</logback.version>
+        <slf4j-api.version>2.0.20</slf4j-api.version>
+        <logback.version>1.6.8</logback.version>
     </properties>
 
     <dependencyManagement>
