@@ -479,14 +479,13 @@ public class RssTest extends AbstractTester {
     }
 
     @Test
-    public void shouldScheduleDdns_RequiresPositivePeriodAndLocalCommand() {
+    public void shouldScheduleDdns_RequiresPositivePeriodAndLocalCommands() {
         RssClientConf conf = new RssClientConf();
 
         assertFalse(RssClient.shouldScheduleDdns(conf));
-        conf.ddnsDomains = Collections.singletonList("a.example.com");
         conf.ddnsJobSeconds = 60;
         assertFalse(RssClient.shouldScheduleDdns(conf));
-        conf.ddnsLocalCommand = new String[]{"echo", "ok"};
+        conf.ddnsLocalCommands = Collections.singletonList(new String[]{"echo", "ok"});
         assertTrue(RssClient.shouldScheduleDdns(conf));
         conf.ddnsJobSeconds = 0;
         assertFalse(RssClient.shouldScheduleDdns(conf));
@@ -1281,7 +1280,7 @@ public class RssTest extends AbstractTester {
         conf.rpcMaxSize = 1;
         conf.connectTimeoutSeconds = -1;
         conf.ddnsJobSeconds = 60;
-        conf.ddnsLocalCommand = new String[]{"echo", "ok"};
+        conf.ddnsLocalCommands = Collections.singletonList(new String[]{"echo", "ok"});
         conf.ddnsLocalCommandTimeoutSeconds = 999;
 
         assertTrue(RssClient.normalizeAndValidateRssConfig(conf));
