@@ -1,0 +1,259 @@
+/*
+ * Mode-1 systematic FEC grouping adapted from wangyu-/UDPspeeder (fec_manager.cpp / fec_manager.h)
+ * Upstream commit: 2e39fbc94ec1f54f899801e60d5196c41bc6fa98
+ * Upstream license: MIT License
+ * Copyright (c) 2017 Yu Wang (wangyucn at gmail.com)
+ *
+ * Modifications for rxlib:
+ * - Java 8 systematic encoder backed by vendored Backblaze ReedSolomon (GF(256)).
+ * - Original data packets are transmitted immediately with zero padding on the wire.
+ * - Unfilled groups flushed by timeout use exact actualK and fine-grained actualM.
+ * - Optional padding guard splits mixed tiny/large packet groups to control padding overhead.
+ */
+package org.rx.net.transport.core.fec;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import org.rx.net.transport.core.internal.vendor.rs.ReedSolomon;
+
+import java.util.Arrays;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+
+/**
+ * Systematic mode-1 Reed-Solomon group encoder.
+ *
+ * <p>Wire header (10 bytes):
+ * {@code [verFlags:1B][groupId:4B][k:1B][m:1B][shardIdx:1B][len:2B]}
+ * <ul>
+ *   <li>Data shard: {@code verFlags = 0x10}, {@code k = 0, m = 0, shardIdx = 0..k-1, len = origPayloadLen},
+ *       followed by exact unpadded payload bytes.</li>
+ *   <li>Parity shard: {@code verFlags = 0x11}, {@code k = actualK, m = actualM, shardIdx = k..k+m-1, len = shardLen},
+ *       followed by {@code shardLen} parity bytes computed over {@code [origLen:2B][payload][0-padding]}.</li>
+ *   <li>Bypass frame: {@code verFlags = 0x12}, {@code groupId = 0, k = 0, m = 0, shardIdx = 0, len = origLen}.</li>
+ * </ul>
+ * </p>
+ */
+public final class FecGroupEncoder {
+    public static final int VERSION = 1;
+    public static final int HEADER_BYTES = 10;
+    public static final int FLAG_PARITY = 1;
+    public static final int FLAG_BYPASS = 1 << 1;
+    public static final int FLAG_FEEDBACK = 1 << 2;
+    public static final int VER_DATA = (VERSION << 4);
+    public static final int VER_PARITY = (VERSION << 4) | FLAG_PARITY;
+    public static final int VER_BYPASS = (VERSION << 4) | FLAG_BYPASS;
+    public static final int VER_FEEDBACK = (VERSION << 4) | FLAG_FEEDBACK;
+
+    private final ByteBufAllocator alloc;
+    private final RsFecProfile profile;
+    private final LongSupplier clockMillis;
+    private final FecStats stats;
+
+    private final byte[][] dataSlots;
+    private final int[] dataSlotLens;
+    private final byte[][] paritySlots;
+
+    private int groupId = 1;
+    private int count;
+    private int maxShardLen;
+    private int minShardLen = Integer.MAX_VALUE;
+    private long firstPacketMillis = -1L;
+    private int maxPayloadBytes = 1400;
+
+    public FecGroupEncoder(ByteBufAllocator alloc, RsFecProfile profile, LongSupplier clockMillis, FecStats stats) {
+        this.alloc = alloc == null ? ByteBufAllocator.DEFAULT : alloc;
+        this.profile = profile;
+        this.clockMillis = clockMillis == null ? () -> System.nanoTime() / 1_000_000L : clockMillis;
+        this.stats = stats == null ? new FecStats() : stats;
+        this.dataSlots = new byte[profile.maxK()][];
+        this.dataSlotLens = new int[profile.maxK()];
+        this.paritySlots = new byte[Math.max(1, profile.maxM())][];
+    }
+
+    public void updateMaxPayloadBytes(int maxPayloadBytes) {
+        this.maxPayloadBytes = Math.max(64, maxPayloadBytes);
+    }
+
+    public int pendingCount() {
+        return count;
+    }
+
+    public long bufferedBytes() {
+        if (count == 0) {
+            return 0L;
+        }
+        long total = 0L;
+        for (int i = 0; i < count; i++) {
+            total += dataSlotLens[i];
+        }
+        return total;
+    }
+
+    public void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut) {
+        int origLen = payload.readableBytes();
+        stats.rawPackets++;
+        stats.rawBytes += origLen;
+
+        if (bypassFec || origLen == 0 || origLen > maxPayloadBytes || profile.targetM() == 0) {
+            emitBypass(payload, origLen, wireOut);
+            return;
+        }
+
+        int encodedShardLen = 2 + origLen;
+        // Padding guard for weak mode: avoid grouping tiny packets with MTU-sized packets.
+        if (profile.paddingGuard() && count >= 4) {
+            int candidateMax = Math.max(maxShardLen, encodedShardLen);
+            int candidateMin = Math.min(minShardLen, encodedShardLen);
+            long candidatePadding = (long) (candidateMax - candidateMin) * (count + 1);
+            if (candidateMax > candidateMin * 2 && candidatePadding > 256L * (count + 1)) {
+                flushParity(false, wireOut);
+            }
+        }
+
+        long now = clockMillis.getAsLong();
+        if (count == 0) {
+            firstPacketMillis = now;
+            maxShardLen = 0;
+            minShardLen = Integer.MAX_VALUE;
+        }
+
+        int idx = count;
+        int gid = groupId;
+
+        // 1. Emit systematic original packet IMMEDIATELY (zero added latency, zero padding on wire).
+        ByteBuf dataWire = alloc.ioBuffer(HEADER_BYTES + origLen);
+        dataWire.writeByte(VER_DATA);
+        dataWire.writeInt(gid);
+        dataWire.writeByte(0);
+        dataWire.writeByte(0);
+        dataWire.writeByte(idx);
+        dataWire.writeShort(origLen);
+        dataWire.writeBytes(payload, payload.readerIndex(), origLen);
+        wireOut.accept(dataWire);
+
+        // 2. Stage [origLen:2B][payload] into reusable slot buffer for RS parity generation.
+        byte[] slot = dataSlots[idx];
+        if (slot == null || slot.length < encodedShardLen) {
+            slot = new byte[Math.max(encodedShardLen, maxShardLen)];
+            dataSlots[idx] = slot;
+        }
+        slot[0] = (byte) ((origLen >>> 8) & 0xFF);
+        slot[1] = (byte) (origLen & 0xFF);
+        payload.getBytes(payload.readerIndex(), slot, 2, origLen);
+        dataSlotLens[idx] = encodedShardLen;
+        if (encodedShardLen > maxShardLen) {
+            maxShardLen = encodedShardLen;
+        }
+        if (encodedShardLen < minShardLen) {
+            minShardLen = encodedShardLen;
+        }
+        count++;
+
+        if (count >= profile.targetK() || profile.timeoutMillis() == 0) {
+            flushParity(false, wireOut);
+        }
+    }
+
+    public void tick(long nowMillis, Consumer<ByteBuf> wireOut) {
+        if (count > 0 && firstPacketMillis >= 0 && (nowMillis - firstPacketMillis) >= profile.timeoutMillis()) {
+            flushParity(true, wireOut);
+        }
+    }
+
+    public long nextDelayMillis(long nowMillis) {
+        if (count == 0 || firstPacketMillis < 0) {
+            return -1L;
+        }
+        long due = firstPacketMillis + profile.timeoutMillis();
+        return Math.max(0L, due - nowMillis);
+    }
+
+    public void flushParity(boolean fromDeadline, Consumer<ByteBuf> wireOut) {
+        if (count == 0) {
+            return;
+        }
+        int actualK = count;
+        int actualM = profile.parityForActualK(actualK);
+        int shardLen = maxShardLen;
+        int gid = groupId;
+        groupId++;
+        if (groupId == 0) {
+            groupId = 1;
+        }
+        count = 0;
+        firstPacketMillis = -1L;
+        maxShardLen = 0;
+        minShardLen = Integer.MAX_VALUE;
+
+        if (fromDeadline) {
+            stats.deadlineFlushes++;
+        }
+        stats.lastEffectiveK = actualK;
+        stats.lastEffectiveM = actualM;
+        if (actualM <= 0 || shardLen <= 0) {
+            return;
+        }
+
+        long startNanos = System.nanoTime();
+        // Zero-pad shorter data shards in memory only, ensuring equal backing capacity >= shardLen.
+        for (int i = 0; i < actualK; i++) {
+            byte[] slot = dataSlots[i];
+            int len = dataSlotLens[i];
+            if (slot.length < shardLen) {
+                slot = Arrays.copyOf(slot, shardLen);
+                dataSlots[i] = slot;
+            }
+            if (len < shardLen) {
+                Arrays.fill(slot, len, shardLen, (byte) 0);
+                stats.paddingBytes += (shardLen - len);
+            }
+        }
+        for (int p = 0; p < actualM; p++) {
+            byte[] pSlot = paritySlots[p];
+            if (pSlot == null || pSlot.length < shardLen) {
+                paritySlots[p] = new byte[shardLen];
+            }
+        }
+
+        ReedSolomon rs = ReedSolomon.cached(actualK, actualM);
+        rs.encodeParity(dataSlots, paritySlots, 0, shardLen);
+        stats.encodeNanos += Math.max(0L, System.nanoTime() - startNanos);
+
+        for (int p = 0; p < actualM; p++) {
+            ByteBuf parityWire = alloc.ioBuffer(HEADER_BYTES + shardLen);
+            parityWire.writeByte(VER_PARITY);
+            parityWire.writeInt(gid);
+            parityWire.writeByte(actualK);
+            parityWire.writeByte(actualM);
+            parityWire.writeByte(actualK + p);
+            parityWire.writeShort(shardLen);
+            parityWire.writeBytes(paritySlots[p], 0, shardLen);
+            stats.parityPackets++;
+            stats.parityBytes += HEADER_BYTES + shardLen;
+            wireOut.accept(parityWire);
+        }
+    }
+
+    private void emitBypass(ByteBuf payload, int origLen, Consumer<ByteBuf> wireOut) {
+        ByteBuf wire = alloc.ioBuffer(HEADER_BYTES + origLen);
+        wire.writeByte(VER_BYPASS);
+        wire.writeInt(0);
+        wire.writeByte(0);
+        wire.writeByte(0);
+        wire.writeByte(0);
+        wire.writeShort(origLen);
+        if (origLen > 0) {
+            wire.writeBytes(payload, payload.readerIndex(), origLen);
+        }
+        wireOut.accept(wire);
+    }
+
+    public void resetEpoch() {
+        count = 0;
+        firstPacketMillis = -1L;
+        maxShardLen = 0;
+        minShardLen = Integer.MAX_VALUE;
+        groupId = 1;
+    }
+}
