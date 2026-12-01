@@ -58,7 +58,20 @@
         <lombok.version>1.18.46</lombok.version>
         <junit.version>5.9.1</junit.version>
         <jmh.version>1.36</jmh.version>
+        <netty.version>4.2.21.Final</netty.version>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>

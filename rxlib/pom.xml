@@ -19,12 +19,8 @@
         <commons-collections4.version>4.4</commons-collections4.version>
         <commons-io.version>2.18.0</commons-io.version>
         <byte-buddy.version>1.17.8</byte-buddy.version>
-        <!-- <zip4j.version>2.11.3</zip4j.version> -->
         <caffeine.version>2.9.3</caffeine.version>
         <h2.version>2.2.224</h2.version>
-        <netty.version>4.2.21.Final</netty.version>
-        <!--1.78.1有问题-->
-        <bcprov.version>1.78</bcprov.version>
         <sshd.version>2.16.0</sshd.version>
         <geoip2.version>2.17.0</geoip2.version>
         <fury.version>0.10.3</fury.version>
@@ -122,11 +118,6 @@
             <artifactId>commons-io</artifactId>
             <version>${commons-io.version}</version>
         </dependency>
-        <!-- <dependency>
-            <groupId>net.lingala.zip4j</groupId>
-            <artifactId>zip4j</artifactId>
-            <version>${zip4j.version}</version>
-        </dependency> -->
         <dependency>
             <groupId>io.netty</groupId>
             <artifactId>netty-all</artifactId>
@@ -163,13 +154,6 @@
             </exclusions>
         </dependency>
         <!-- Shadowsocks only supports aes-256-gcm JDK/JCE path now; keep BC disabled. -->
-        <!--
-        <dependency>
-            <groupId>org.bouncycastle</groupId>
-            <artifactId>bcprov-jdk18on</artifactId>
-            <version>${bcprov.version}</version>
-        </dependency>
-        -->
         <dependency>
             <groupId>org.apache.sshd</groupId>
             <artifactId>sshd-netty</artifactId>
