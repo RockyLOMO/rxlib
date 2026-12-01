@@ -12,8 +12,6 @@
     <description>A set of utilities for Java</description>
 
     <properties>
-        <maven.compiler.source>8</maven.compiler.source>
-        <maven.compiler.target>8</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <mysql.version>5.1.49</mysql.version>
         <HikariCP.version>4.0.3</HikariCP.version>
@@ -100,7 +98,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.2.5</version>
+                <version>${surefire.version}</version>
                 <configuration>
                     <systemPropertyVariables>
                         <app.diagnostic.enabled>false</app.diagnostic.enabled>

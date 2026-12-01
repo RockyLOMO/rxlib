@@ -51,13 +51,16 @@
         <skipTests>true</skipTests>
         <maven.test.skip>${skipTests}</maven.test.skip>
         <java.version>1.8</java.version>
+        <maven.compiler.release>8</maven.compiler.release>
         <jdk.module.args></jdk.module.args>
         <gpg.skip>true</gpg.skip>
         <maven.gpg.skip>${gpg.skip}</maven.gpg.skip>
 
         <lombok.version>1.18.46</lombok.version>
-        <junit.version>5.9.1</junit.version>
-        <jmh.version>1.36</jmh.version>
+        <junit.version>5.14.4</junit.version>
+        <jmh.version>1.37</jmh.version>
+        <mockito.version>4.11.0</mockito.version>
+        <surefire.version>3.5.4</surefire.version>
         <netty.version>4.2.21.Final</netty.version>
     </properties>
 
@@ -89,6 +92,12 @@
         </dependency>
         <dependency>
             <groupId>org.openjdk.jmh</groupId>
+            <artifactId>jmh-core</artifactId>
+            <version>${jmh.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.openjdk.jmh</groupId>
             <artifactId>jmh-generator-annprocess</artifactId>
             <version>${jmh.version}</version>
             <scope>test</scope>
@@ -100,7 +109,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-javadoc-plugin</artifactId>
-                <version>3.2.0</version>
+                <version>3.12.0</version>
                 <configuration>
                     <skip>${gpg.skip}</skip>
                     <failOnError>false</failOnError>
@@ -130,7 +139,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-source-plugin</artifactId>
-                <version>3.3.1</version>
+                <version>3.4.0</version>
                 <executions>
                     <execution>
                         <id>attach-sources</id>
@@ -180,10 +189,8 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
-                <version>3.8.1</version>
+                <version>3.14.1</version>
                 <configuration>
-                    <source>${java.version}</source>
-                    <target>${java.version}</target>
                     <encoding>UTF-8</encoding>
                 </configuration>
                 <executions>
@@ -222,7 +229,7 @@
             </plugin>
             <plugin>
                 <artifactId>maven-assembly-plugin</artifactId>
-                <version>2.6</version>
+                <version>3.7.1</version>
             </plugin>
         </plugins>
     </build>
