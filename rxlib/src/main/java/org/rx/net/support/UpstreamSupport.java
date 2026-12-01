@@ -19,7 +19,9 @@ public class UpstreamSupport {
         TCP,
         UDP,
         ADAPTIVE_UDP,
-        RPC
+        RPC,
+        DNS_UDP,
+        DNS_TCP
     }
 
     private static final class CapabilityHealth {
@@ -62,12 +64,15 @@ public class UpstreamSupport {
     }
     private UpstreamSupport connectionTracker;
     private final AtomicInteger activeConnections = new AtomicInteger();
-    private final CapabilityHealth[] capabilityHealth = new CapabilityHealth[]{
-            new CapabilityHealth(),
-            new CapabilityHealth(),
-            new CapabilityHealth(),
-            new CapabilityHealth()
-    };
+    private final CapabilityHealth[] capabilityHealth = initCapabilityHealth();
+
+    private static CapabilityHealth[] initCapabilityHealth() {
+        CapabilityHealth[] states = new CapabilityHealth[Capability.values().length];
+        for (int i = 0; i < states.length; i++) {
+            states[i] = new CapabilityHealth();
+        }
+        return states;
+    }
 
     public UpstreamSupport(AuthenticEndpoint endpoint, SocksRpcContract facade) {
         this.endpoint = endpoint;
@@ -117,10 +122,17 @@ public class UpstreamSupport {
         if (capability == Capability.ADAPTIVE_UDP) {
             return !isCapabilityDegraded(Capability.ADAPTIVE_UDP);
         }
+        if (capability == Capability.RPC && facade == null) {
+            return false;
+        }
         if (!healthy) {
             return false;
         }
         return !isCapabilityDegraded(capability);
+    }
+
+    public boolean isDnsCapable() {
+        return standardSocks5 || facade != null;
     }
 
     public int capabilityFailureCount(Capability capability) {

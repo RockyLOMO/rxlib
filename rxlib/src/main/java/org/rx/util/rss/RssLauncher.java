@@ -3,6 +3,7 @@ package org.rx.util.rss;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.core.Reflects;
 import org.rx.core.Sys;
+import org.rx.diagnostic.DiagnosticMonitor;
 
 import java.util.Map;
 
@@ -12,9 +13,14 @@ import static org.rx.core.Extends.eq;
 public final class RssLauncher {
     private RssLauncher() {}
 
+    static void bootstrapRuntime() throws ClassNotFoundException {
+        Class.forName(Sys.class.getName());
+        DiagnosticMonitor.startDefault();
+    }
+
     public static void main(String[] args) {
         try {
-            RssSupport.bootstrapRuntime();
+            bootstrapRuntime();
 
             Map<String, String> options = Sys.mainOptions(args);
             Integer port = Reflects.convertQuietly(options.get("port"), Integer.class);

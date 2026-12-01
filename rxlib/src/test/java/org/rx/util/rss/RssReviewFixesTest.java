@@ -120,7 +120,7 @@ class RssReviewFixesTest {
             assertSame(genBefore, runtime.currentGeneration());
             assertSame(conf1, runtime.activeConf);
             assertSame(conf1, RssClient.rssConf);
-            assertSame(genBefore.upstreamSnapshot, runtime.upstreamSnapshot);
+            assertSame(genBefore.upstreamManager, runtime.upstreamManager);
             assertSame(genBefore.dnsServer, runtime.dnsSvr);
             assertEquals("test-pwd", runtime.authenticator.getSocksPassword());
             assertTrue(runtime.authenticator.getShadowStore().containsKey("user-v1"));
@@ -167,7 +167,7 @@ class RssReviewFixesTest {
         servers.add(stdSocks5, 1000);
         servers.add(rssPeer, 1);
         servers.add(udpClientPeer, 1000);
-        RssRuntime.UpstreamSnapshot snapshot = new RssRuntime.UpstreamSnapshot(
+        RssUpstreamManager snapshot = new RssUpstreamManager(
                 servers, new RandomList<DnsResolveInterceptor>(), null, null);
         assertTrue(snapshot.hasRestrictedUpstreams);
 
@@ -223,7 +223,7 @@ class RssReviewFixesTest {
         // Only stdSocks5 + protected TCP -> explicit InvalidException before route execution
         RandomList<UpstreamSupport> onlyStd = new RandomList<>();
         onlyStd.add(stdSocks5, 10);
-        RssRuntime.UpstreamSnapshot stdOnlySnap = new RssRuntime.UpstreamSnapshot(
+        RssUpstreamManager stdOnlySnap = new RssUpstreamManager(
                 onlyStd, new RandomList<DnsResolveInterceptor>(), null, null);
         assertThrows(InvalidException.class,
                 () -> RssClient.selectCompatibleUpstream(stdOnlySnap, null, ctx, protectedTcp, true, false));
@@ -314,12 +314,12 @@ class RssReviewFixesTest {
             rpcPeer.setConfiguredWeight(10);
             RandomList<UpstreamSupport> rpcList = new RandomList<>();
             rpcList.add(rpcPeer, 10);
-            RssRuntime.UpstreamSnapshot customSnap = new RssRuntime.UpstreamSnapshot(
+            RssUpstreamManager customSnap = new RssUpstreamManager(
                     rpcList, new RandomList<DnsResolveInterceptor>(), null, conf1.socksServers);
             RssRuntime.RuntimeGeneration oldGen = runtime.currentGeneration();
             runtime.generation = new RssRuntime.RuntimeGeneration(
-                    conf1, customSnap, oldGen.dnsServer, oldGen.outboundProfiles, oldGen.standardConf);
-            runtime.upstreamSnapshot = customSnap;
+                    conf1, customSnap, oldGen.dnsServer, oldGen.transportPolicy, oldGen.standardConf);
+            runtime.upstreamManager = customSnap;
 
             ShadowUser authenticatedUser = runtime.authenticator.getShadowStore().get("dns-user");
             assertNotNull(authenticatedUser);

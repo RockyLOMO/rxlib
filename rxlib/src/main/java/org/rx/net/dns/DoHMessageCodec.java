@@ -21,22 +21,28 @@ public final class DoHMessageCodec {
     }
 
     public static void encodeQuery(ByteBuf out, int id, String name, DnsRecordType type, int ednsUdpPayloadSize) {
-        boolean edns = ednsUdpPayloadSize > 512;
+        encodeQuery(out, id, name, type, DnsRecord.CLASS_IN, 0x0100, ednsUdpPayloadSize, false);
+    }
+
+    public static void encodeQuery(ByteBuf out, int id, String name, DnsRecordType type, int dnsClass,
+                                   int flags, int ednsUdpPayloadSize, boolean dnssecOk) {
+        boolean edns = ednsUdpPayloadSize > 512 || dnssecOk;
         out.writeShort(id & 0xffff);
-        out.writeShort(0x0100);
+        out.writeShort(flags & 0x7fff);
         out.writeShort(1);
         out.writeShort(0);
         out.writeShort(0);
         out.writeShort(edns ? 1 : 0);
         writeName(out, name);
         out.writeShort(type.intValue());
-        out.writeShort(DnsRecord.CLASS_IN);
+        out.writeShort(dnsClass & 0xffff);
         if (edns) {
-            // RFC 6891 OPT pseudo-RR: root name (0), type OPT (41), class = UDP payload size, TTL = 0, RDLENGTH = 0
+            // RFC 6891 OPT pseudo-RR: root name (0), type OPT (41), class = UDP payload size, TTL = ext-rcode/flags (DO=0x8000), RDLENGTH = 0
+            int udpSize = Math.max(512, Math.min(65535, ednsUdpPayloadSize > 0 ? ednsUdpPayloadSize : DnsRecordExchange.EDNS_UDP_PAYLOAD_SIZE));
             out.writeByte(0);
             out.writeShort(DnsRecordType.OPT.intValue());
-            out.writeShort(Math.min(65535, ednsUdpPayloadSize));
-            out.writeInt(0);
+            out.writeShort(udpSize);
+            out.writeInt(dnssecOk ? 0x00008000 : 0);
             out.writeShort(0);
         }
     }
@@ -87,17 +93,217 @@ public final class DoHMessageCodec {
         int id = in.readUnsignedShort();
         int flags = in.readUnsignedShort();
         int qdCount = in.readUnsignedShort();
-        in.skipBytes(6);
+        int anCount = in.readUnsignedShort();
+        int nsCount = in.readUnsignedShort();
+        int arCount = in.readUnsignedShort();
         if (qdCount != 1) {
             throw new IllegalArgumentException("Only one DNS question is supported");
         }
-        DefaultDnsQuery query = new DefaultDnsQuery(id);
+        DefaultDnsQuery query = new DefaultDnsQuery(id, DnsOpCode.valueOf((byte) ((flags >>> 11) & 0x0f)));
         query.setRecursionDesired((flags & 0x0100) != 0);
+        query.setZ((flags >>> 4) & 0x07);
         String name = readName(in);
         int type = in.readUnsignedShort();
         int dnsClass = in.readUnsignedShort();
         query.addRecord(DnsSection.QUESTION, new DefaultDnsQuestion(name, DnsRecordType.valueOf(type), dnsClass));
+        if (arCount > 0 && in.readableBytes() > 0) {
+            try {
+                skipRecords(in, anCount + nsCount);
+                for (int i = 0; i < arCount && in.readableBytes() > 0; i++) {
+                    readName(in);
+                    int rrType = in.readUnsignedShort();
+                    int rrClass = in.readUnsignedShort();
+                    long rrTtl = in.readUnsignedInt();
+                    int rdLen = in.readUnsignedShort();
+                    if (in.readableBytes() < rdLen) {
+                        break;
+                    }
+                    in.skipBytes(rdLen);
+                    if (rrType == DnsRecordType.OPT.intValue()) {
+                        query.addRecord(DnsSection.ADDITIONAL,
+                                new DefaultDnsRawRecord(".", DnsRecordType.OPT, rrClass, rrTtl, io.netty.buffer.Unpooled.EMPTY_BUFFER));
+                        break;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Keep valid question even if trailing additional section is malformed.
+            }
+        }
         return query;
+    }
+
+    public static int extractEdnsUdpPayloadSize(DnsMessage message) {
+        if (message == null) {
+            return 512;
+        }
+        int count = message.count(DnsSection.ADDITIONAL);
+        for (int i = 0; i < count; i++) {
+            DnsRecord record = message.recordAt(DnsSection.ADDITIONAL, i);
+            if (record != null && record.type().intValue() == DnsRecordType.OPT.intValue()) {
+                return Math.max(512, Math.min(4096, record.dnsClass() & 0xffff));
+            }
+        }
+        return 512;
+    }
+
+    public static boolean extractEdnsDnssecOk(DnsMessage message) {
+        if (message == null) {
+            return false;
+        }
+        int count = message.count(DnsSection.ADDITIONAL);
+        for (int i = 0; i < count; i++) {
+            DnsRecord record = message.recordAt(DnsSection.ADDITIONAL, i);
+            if (record != null && record.type().intValue() == DnsRecordType.OPT.intValue()) {
+                return (record.timeToLive() & 0x00008000L) != 0L;
+            }
+        }
+        return false;
+    }
+
+    public static DefaultDnsResponse decodeWireResponse(DefaultDnsQuery query, byte[] wire, boolean isTcp) {
+        if (wire == null || wire.length < DNS_HEADER_BYTES) {
+            throw new IllegalArgumentException("DNS response too short");
+        }
+        ByteBuf in = io.netty.buffer.Unpooled.wrappedBuffer(wire);
+        DefaultDnsResponse response = DnsMessageUtil.newResponse(query, isTcp);
+        try {
+            in.readUnsignedShort(); // ignore wire ID; response uses query.id()
+            int flags = in.readUnsignedShort();
+            int qdCount = in.readUnsignedShort();
+            int anCount = in.readUnsignedShort();
+            int nsCount = in.readUnsignedShort();
+            int arCount = in.readUnsignedShort();
+            response.setOpCode(DnsOpCode.valueOf((byte) ((flags >>> 11) & 0x0f)));
+            response.setAuthoritativeAnswer((flags & 0x0400) != 0);
+            response.setTruncated((flags & 0x0200) != 0);
+            response.setRecursionDesired((flags & 0x0100) != 0);
+            response.setRecursionAvailable((flags & 0x0080) != 0);
+            response.setZ((flags >>> 4) & 0x07);
+            response.setCode(DnsResponseCode.valueOf(flags & 0x0f));
+
+            for (int i = 0; i < qdCount; i++) {
+                String qName = readName(in);
+                int qType = in.readUnsignedShort();
+                int qClass = in.readUnsignedShort();
+                response.addRecord(DnsSection.QUESTION, new DefaultDnsQuestion(qName, DnsRecordType.valueOf(qType), qClass));
+            }
+            readWireSection(in, response, DnsSection.ANSWER, anCount);
+            readWireSection(in, response, DnsSection.AUTHORITY, nsCount);
+            readWireSection(in, response, DnsSection.ADDITIONAL, arCount);
+            return response;
+        } catch (RuntimeException e) {
+            response.release();
+            throw e;
+        } finally {
+            in.release();
+        }
+    }
+
+    private static void readWireSection(ByteBuf in, DefaultDnsResponse response, DnsSection section, int count) {
+        for (int i = 0; i < count; i++) {
+            String rrName = readName(in);
+            int rrType = in.readUnsignedShort();
+            int rrClass = in.readUnsignedShort();
+            long rrTtl = in.readUnsignedInt();
+            int rdLen = in.readUnsignedShort();
+            if (in.readableBytes() < rdLen) {
+                throw new IllegalArgumentException("Truncated DNS RDATA");
+            }
+            int rdataStart = in.readerIndex();
+            int rdataEnd = rdataStart + rdLen;
+            ByteBuf content = decodeWireRdata(in, rrType, rdataStart, rdLen);
+            in.readerIndex(rdataEnd);
+            response.addRecord(section, new DefaultDnsRawRecord(rrName, DnsRecordType.valueOf(rrType), rrClass, rrTtl, content));
+        }
+    }
+
+    private static ByteBuf decodeWireRdata(ByteBuf in, int rrType, int rdataStart, int rdLen) {
+        if (rdLen == 0) {
+            return io.netty.buffer.Unpooled.EMPTY_BUFFER;
+        }
+        // RFC 3597 §4: decompress embedded domain-name pointers for legacy compressible RR types
+        // so re-encoding the response into a fresh DNS message never breaks pointer offsets.
+        switch (rrType) {
+            case 2:  // NS
+            case 3:  // MD
+            case 4:  // MF
+            case 5:  // CNAME
+            case 7:  // MB
+            case 8:  // MG
+            case 9:  // MR
+            case 12: // PTR
+            case 39: // DNAME
+                return encodeSingleDecompressedName(in);
+            case 15: // MX: 2-byte preference + domain name
+            case 18: // AFSDB: 2-byte subtype + domain name
+            case 21: // RT: 2-byte preference + domain name
+                if (rdLen < 3) {
+                    break;
+                }
+                int pref = in.readUnsignedShort();
+                String exchange = readName(in);
+                ByteBuf mxOut = io.netty.buffer.Unpooled.buffer(2 + exchange.length() + 2);
+                mxOut.writeShort(pref);
+                writeName(mxOut, exchange);
+                return mxOut;
+            case 33: // SRV: priority(2) + weight(2) + port(2) + target name
+                if (rdLen < 7) {
+                    break;
+                }
+                int priority = in.readUnsignedShort();
+                int weight = in.readUnsignedShort();
+                int port = in.readUnsignedShort();
+                String target = readName(in);
+                ByteBuf srvOut = io.netty.buffer.Unpooled.buffer(6 + target.length() + 2);
+                srvOut.writeShort(priority);
+                srvOut.writeShort(weight);
+                srvOut.writeShort(port);
+                writeName(srvOut, target);
+                return srvOut;
+            case 6: // SOA: mname + rname + 20 bytes fixed fields
+                String mname = readName(in);
+                String rname = readName(in);
+                if (in.readerIndex() + 20 > rdataStart + rdLen) {
+                    break;
+                }
+                ByteBuf soaOut = io.netty.buffer.Unpooled.buffer(mname.length() + rname.length() + 24);
+                writeName(soaOut, mname);
+                writeName(soaOut, rname);
+                soaOut.writeBytes(in, in.readerIndex(), 20);
+                return soaOut;
+            case 14: // MINFO: rmailbx + emailbx
+            case 17: // RP: mbox-dname + txt-dname
+                String first = readName(in);
+                String second = readName(in);
+                ByteBuf pairOut = io.netty.buffer.Unpooled.buffer(first.length() + second.length() + 4);
+                writeName(pairOut, first);
+                writeName(pairOut, second);
+                return pairOut;
+            case 26: // PX: preference(2) + map822 + mapx400
+                if (rdLen < 4) {
+                    break;
+                }
+                int pxPref = in.readUnsignedShort();
+                String map822 = readName(in);
+                String mapx400 = readName(in);
+                ByteBuf pxOut = io.netty.buffer.Unpooled.buffer(2 + map822.length() + mapx400.length() + 4);
+                pxOut.writeShort(pxPref);
+                writeName(pxOut, map822);
+                writeName(pxOut, mapx400);
+                return pxOut;
+            default:
+                break;
+        }
+        byte[] raw = new byte[rdLen];
+        in.getBytes(rdataStart, raw);
+        return io.netty.buffer.Unpooled.wrappedBuffer(raw);
+    }
+
+    private static ByteBuf encodeSingleDecompressedName(ByteBuf in) {
+        String name = readName(in);
+        ByteBuf out = io.netty.buffer.Unpooled.buffer(name.length() + 2);
+        writeName(out, name);
+        return out;
     }
 
     public static void encodeResponse(ByteBuf out, DnsResponse response) {
