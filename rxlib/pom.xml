@@ -19,7 +19,7 @@
         <byte-buddy.version>1.18.8</byte-buddy.version>
         <caffeine.version>2.9.3</caffeine.version>
         <h2.version>2.2.224</h2.version>
-        <sshd.version>2.16.0</sshd.version>
+        <sshd.version>2.18.0</sshd.version>
         <geoip2.version>2.17.0</geoip2.version>
         <fury.version>0.10.3</fury.version>
 
