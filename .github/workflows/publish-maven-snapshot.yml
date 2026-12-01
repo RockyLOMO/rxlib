@@ -1,4 +1,4 @@
-name: Publish SNAPSHOT to Maven Central
+name: "[PUBLISH] Maven Central Snapshot"
 
 on:
   workflow_dispatch:    # 支持手动触发

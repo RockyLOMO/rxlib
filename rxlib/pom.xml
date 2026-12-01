@@ -12,26 +12,20 @@
     <description>A set of utilities for Java</description>
 
     <properties>
-        <slf4j-api.version>2.0.4</slf4j-api.version>
-        <logback.version>1.3.12</logback.version>
-        <fastjson2.version>2.0.60</fastjson2.version>
-        <commons-lang3.version>3.18.0</commons-lang3.version>
-        <commons-collections4.version>4.4</commons-collections4.version>
-        <commons-io.version>2.18.0</commons-io.version>
-        <byte-buddy.version>1.17.8</byte-buddy.version>
-        <!-- <zip4j.version>2.11.3</zip4j.version> -->
+        <fastjson2.version>2.0.66</fastjson2.version>
+        <commons-lang3.version>3.20.0</commons-lang3.version>
+        <commons-collections4.version>4.5.0</commons-collections4.version>
+        <commons-io.version>2.22.0</commons-io.version>
+        <byte-buddy.version>1.18.8</byte-buddy.version>
         <caffeine.version>3.2.3</caffeine.version>
         <h2.version>2.4.240</h2.version>
-        <netty.version>4.2.21.Final</netty.version>
-        <!--1.78.1有问题-->
-        <bcprov.version>1.78</bcprov.version>
-        <sshd.version>2.16.0</sshd.version>
+        <sshd.version>2.18.0</sshd.version>
         <geoip2.version>5.0.2</geoip2.version>
         <fury.version>0.10.3</fury.version>
 
         <spring.boot.version>2.7.18</spring.boot.version>
         <spring.version>5.3.31</spring.version>
-        <aspectj.version>1.9.7</aspectj.version>
+        <aspectj.version>1.9.22.1</aspectj.version>
     </properties>
 
     <dependencies>
@@ -122,11 +116,6 @@
             <artifactId>commons-io</artifactId>
             <version>${commons-io.version}</version>
         </dependency>
-        <!-- <dependency>
-            <groupId>net.lingala.zip4j</groupId>
-            <artifactId>zip4j</artifactId>
-            <version>${zip4j.version}</version>
-        </dependency> -->
         <dependency>
             <groupId>io.netty</groupId>
             <artifactId>netty-all</artifactId>
@@ -163,13 +152,6 @@
             </exclusions>
         </dependency>
         <!-- Shadowsocks only supports aes-256-gcm JDK/JCE path now; keep BC disabled. -->
-        <!--
-        <dependency>
-            <groupId>org.bouncycastle</groupId>
-            <artifactId>bcprov-jdk18on</artifactId>
-            <version>${bcprov.version}</version>
-        </dependency>
-        -->
         <dependency>
             <groupId>org.apache.sshd</groupId>
             <artifactId>sshd-netty</artifactId>
@@ -234,7 +216,7 @@
         <dependency>
             <groupId>at.yawk.lz4</groupId>
             <artifactId>lz4-java</artifactId>
-            <version>1.11.0</version>
+            <version>1.11.4</version>
         </dependency>
         <!--        <dependency>-->
         <!--            <groupId>javax.validation</groupId>-->
@@ -256,7 +238,7 @@
         <dependency>
             <groupId>org.mockito</groupId>
             <artifactId>mockito-inline</artifactId>
-            <version>4.6.1</version>
+            <version>${mockito.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
@@ -279,7 +261,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
-                <version>3.3.0</version>
+                <version>3.4.2</version>
                 <configuration>
                     <archive>
                         <manifestEntries>
@@ -294,7 +276,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.2.5</version>
+                <version>${surefire.version}</version>
                 <configuration>
                     <skipTests>${skipTests}</skipTests>
                     <argLine>${jdk.module.args}</argLine>
