@@ -17,7 +17,7 @@
         <HikariCP.version>4.0.3</HikariCP.version>
         <druid.version>1.2.21</druid.version>
         <redisson.version>4.3.1</redisson.version>
-        <guava.version>32.1.1-jre</guava.version>
+        <guava.version>33.8.0-jre</guava.version>
 
         <jakartaMail.version>1.6.8</jakartaMail.version>
         <poi.version>5.4.1</poi.version>
