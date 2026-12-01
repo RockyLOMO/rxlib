@@ -1,12 +1,8 @@
 package org.rx.util.rss;
 
-import lombok.extern.slf4j.Slf4j;
-import org.rx.core.Sys;
-import org.rx.diagnostic.DiagnosticMonitor;
 import org.rx.net.OptimalSettings;
 import org.rx.net.http.HttpClient;
 
-@Slf4j
 public final class RssSupport {
     public static final OptimalSettings OUT_OPS = new OptimalSettings((int) (640 * 0.8), 150, 60, 1000, OptimalSettings.Mode.LOW_LATENCY);
     public static final OptimalSettings IN_OPS = null;
@@ -17,10 +13,5 @@ public final class RssSupport {
     static final HttpClient MAIN_HTTP_CLIENT = new HttpClient();
 
     private RssSupport() {
-    }
-
-    static void bootstrapRuntime() throws ClassNotFoundException {
-        Class.forName(Sys.class.getName());
-        DiagnosticMonitor.startDefault();
     }
 }
