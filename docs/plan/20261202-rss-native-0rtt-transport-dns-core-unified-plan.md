@@ -154,7 +154,8 @@ TransportPeer (authenticated peer + allowed route)
 
 ### C4. 端口跳跃：Server 全局专用池与冲突保护
 
-- [ ] Server 一套共享端口范围（现有默认 20000–20127，共 128 个端口，保持可配置），所有 hop Client 共用，不每个 Client 分配一段。根据现有配对映射和认证跳跃状态共享有限 UDP Socket；不要求一次性绑定 128 个真实 socket，也不擅自改成全范围指向单 socket。复用 rss-udp-hops.sh/AdaptiveUdpPort，Linux 优先 nftables 内核转发、原子规则、限制目标本机地址/协议/接口范围，正确处理回包源端口与 conntrack。平台无内核转发支持时，仅在现有明确许可方式下使用有限真实绑定方案，不新增默认用户态转发层。
+- [ ] Server 一套共享端口范围（用户确认新默认 **20000–20511，共 512 个端口**，含首尾；旧默认 20000–20127 共 128 个，仅作历史基线及显式兼容配置），所有 hop Client 共用，不每个 Client 分配一段；范围保持可配置。选择 20000 起始主要为减少与常见 Linux 临时端口范围的重叠，不代表端口号具有更好的网络可达性。根据现有配对映射和认证跳跃状态共享有限 UDP Socket；实际监听 socket 数量应独立于端口池容量有界控制，不为 512 个端口逐一创建 socket，不擅自改成全范围指向单 socket。复用 rss-udp-hops.sh/AdaptiveUdpPort，Linux 优先 nftables 内核转发、原子规则、限制目标本机地址/协议/接口范围，正确处理回包源端口与 conntrack。平台无内核转发支持时，仅在现有明确许可方式下使用有限真实绑定方案，不新增默认用户态转发层。
+- [ ] 将默认范围作为单一有效配置来源，同步 RssServer/SocksConfig、载体协商、端口预留、部署脚本、防火墙放行、运行时 nftables 映射及文档；不得保留脚本中独立硬编码的旧范围。现有显式自定义范围不被覆盖；旧 peer 使用合法协商范围。升级时先验证新增端口无冲突，不抢占已有服务；热更新按 generation 安全切换。
 - [ ] **端口预留与转发生命周期分离。** 管理员部署阶段复用 deploy/rss-hops.sh，将完整专用范围合并入 net.ipv4.ip_local_reserved_ports（包括既有保留项，必要时持久化）；启动/运行检查实际 network namespace 和 sysctl 值，不覆盖其他预留，不临时改全局 ephemeral range。Linux 自动分配端口（bind(0)/connect）避开预留，但显式 bind(port) 不受限制，预留不等于独占，依据 [Linux kernel 文档](https://docs.kernel.org/networking/ip-sysctl.html)。RSS 普通 relay/DNS/出站 UDP、固定入口、raw 入口不得显式选用 hop 专用范围；独立预留或排除自身分配器端口。部署期防火墙许可与运行期转发分开，长期端口预留可保留，RSS 退出必须删除本实例运行时转发/临时放行。
 - [ ] 激活前核查完整范围真实 TCP/UDP 绑定（按协议/地址/namespace）、现有 nft/iptables 规则、已保留端口的归属及其他服务；发现冲突拒绝安装，不强占、不把现有流量重定向。多 JVM/管理器用独占 owner lock 与原子登记；保护显式绑定需专用端口运维约束或真正绑定/隔离，单靠 sysctl/启动扫描无法防后来第三方显式 bind。运行期检测异常占用并告警、停止有冲突的受管转发或按管理员策略重新配置，不能静默吞其他服务流量；对要求严格排他的环境必须采用独占绑定/独立 network namespace 或明确拒绝启用共享重定向。处理检查与安装竞态，不能把 /proc 扫描当成独占证明。
 - [ ] 第一个合法 hop lease 启动/复用共享端口池与 nftables，后续引用共享；最后引用释放/过期后延迟停用，Server 正常退出立即停用，异常退出由 C3 owner/supervisor 清理。现有 shell stdin EOF/trap 机制需验证父进程被强杀、管道继承、shell 强杀等失败路径；删除自有规则并处理自有旧 conntrack 映射的生命周期，不全局清 conntrack。规则停止不代表云安全组/部署永久放行自动取消，明确责任边界。
@@ -164,7 +165,7 @@ TransportPeer (authenticated peer + allowed route)
 
 - [ ] 两个以上 Client 共享唯一 udp2raw Server，同 Client 多个上游 key 复用/不兼容拒绝，多个不同远端各一个 Client；并发 acquire/release、RPC 授权/配额、lease 丢失、热更新、失败启动、进程重启、正常退出/kill -9/OOM 模拟、远端崩溃、owner 重启、端口抢占、无权限和不支持平台；检查残留进程/端口/规则/临时文件及不误杀外部进程。
 - [ ] 验证双方实际 --cipher-mode none，内层 wire 按原安全策略、外部前后 UDP payload 比较 SHA-256/长度/边界；无重复压缩/FEC/复制/AEAD，raw 头部/控制实际字节计入 MTU 和线流量。认证失败、攻击性外部握手/洪泛、错误 raw 参数、inner replay、非法 RPC 命令或端口请求不影响正常业务；不记录秘密。
-- [ ] hop 全范围多 Client、普通 UDP bind(0) 大量分配、显式 bind 冲突/后启动冲突、预留合并与持久化、多实例 owner、IPv4/IPv6、NAT 回包源端口、conntrack、关闭后规则失效、非 RSS 服务不受影响；外部 raw/hop 并存、互斥非法组合、同会话切换与普通 UDP 无 ARQ。
+- [ ] hop 默认 512 端口全范围多 Client、128/256/512 端口配置对照（实际 socket/FD、CPU、内存、conntrack、映射数、可达性及冲突），验证 socket 数量不随范围线性增长；自定义范围及旧配置兼容、普通 UDP bind(0) 大量分配、显式 bind 冲突/后启动冲突、预留合并与持久化、多实例 owner、IPv4/IPv6、NAT 回包源端口、conntrack、关闭后规则失效、非 RSS 服务不受影响；外部 raw/hop 并存、互斥非法组合、同会话切换与普通 UDP 无 ARQ。
 - [ ] C/D 正式 weak/Hysteria2 仍均 hop 关、udp2raw 开，使用同版本外部程序、cipher none、相同外部 auth/raw mode、有效 MTU、资源与测量边界；weak 由 RSS 自动管理，Hysteria2 可用等效独立管理，启动成本与稳态分开。Z0 可先用既有合法固定映射冻结历史基线，Z6 必须验收自动管理路径。统计子进程 CPU/RSS、进程/socket 数量、载体启动/恢复/清理耗时、有效线字节，不能把关闭外部加密的收益误归 KCP。
 
 ## T. Transport Core 收口与 weak 性能（保留原计划详细工作项）
