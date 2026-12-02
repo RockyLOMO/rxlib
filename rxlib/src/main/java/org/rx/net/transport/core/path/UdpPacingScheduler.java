@@ -123,6 +123,13 @@ public final class UdpPacingScheduler implements AutoCloseable {
         if (bulkQueuedBytes + need > MAX_BULK_HARD_BYTES) {
             return false;
         }
+        // T09: Bound local pacing-queue dwell to <= 40ms of current pacing rate (min 24 KiB, max 256 KiB)
+        // so KCP keeps excess segments unstamped in snd_queue instead of accumulating hundreds of milliseconds
+        // of local queue dwell that would falsely inflate RTT/RTO and trigger false queue-congestion backoff!
+        long dwellCapBytes = Math.max(24L * 1024L, Math.min(256L * 1024L, (sendBudget.rateBytesPerSec() * 40L) / 1000L));
+        if (bulkQueuedBytes + need > dwellCapBytes && bulkQueue.size() >= 16) {
+            return false;
+        }
         if (memorySlice != null && memorySlice.remainingBytes() < need) {
             return false;
         }

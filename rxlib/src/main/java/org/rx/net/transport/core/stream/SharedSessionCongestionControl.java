@@ -1,0 +1,340 @@
+package org.rx.net.transport.core.stream;
+
+import org.rx.net.transport.core.internal.vendor.kcp.KcpCongestionControl;
+import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
+
+import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
+
+/**
+ * Shared peer/session-level BDP pacing congestion controller for Scheme B multiplexed streams (T08).
+ *
+ * <p>Rather than instantiating N independent BDP controllers (which would sum to N*capacity and cause
+ * severe self-congestion/retransmit amplification on {@code weak} links), all sibling streams on one
+ * {@code MultiplexTransportSession} feed ACK/RTT observations into ONE shared {@link SharedSessionCongestionControl}
+ * owning the session's single {@link SendBudget}:
+ * <ul>
+ *   <li>Aggregates delivered bytes across all sibling streams over matched RTT windows to measure the true
+ *       peer/carrier delivery rate.</li>
+ *   <li>Drives ONE shared {@link SendBudget} pacing rate so 4–32 concurrent streams stay within carrier capacity.</li>
+ *   <li>Assigns each stream a fair share of session BDP cwnd ({@code totalBdp / activeStreams}, with smooth
+ *       elasticity so a lone active stream gets 100% of session BDP!).</li>
+ * </ul>
+ * Event-loop confined to the owning session's EventLoop.</p>
+ */
+public final class SharedSessionCongestionControl {
+    private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
+    private static final int RATE_WINDOW_SLOTS = 8;
+    private static final double[] PROBE_GAINS = {1.35, 0.85, 1.0, 1.0, 1.0, 1.0};
+
+    private final SendBudget sendBudget;
+    private final double bdpGain;
+    private final int minStreamCwnd;
+    private final int maxStreamCwnd;
+    private final boolean lowLatencyMode;
+    private final LongSupplier clockMillis;
+    private final IntSupplier activeBulkStreamCountSupplier;
+
+    private final double[] rateSamples = new double[RATE_WINDOW_SLOTS];
+    private int rateSampleCursor;
+    private int rateSampleCount;
+
+    private int minRttMillis = Integer.MAX_VALUE;
+    private long minRttObservedMillis = -1L;
+    private int latestSrttMillis;
+    private int latestQueueDelayMillis;
+
+    private long roundDeliveredBytes;
+    private long roundStartMillis = -1L;
+    private boolean hasSeenFirstAck;
+    private double maxDeliveryRateBytesPerSec;
+
+    private int probeCycleIndex;
+    private long lastCycleAdvanceMillis = -1L;
+    private boolean inStartup = true;
+    private int startupStallRounds;
+    private double startupBestRate;
+
+    public SharedSessionCongestionControl(SendBudget sendBudget, double bdpGain,
+                                          int minStreamCwnd, int maxStreamCwnd, boolean lowLatencyMode,
+                                          LongSupplier clockMillis, IntSupplier activeBulkStreamCountSupplier) {
+        this.sendBudget = sendBudget;
+        this.bdpGain = Math.max(1.1, Math.min(3.0, bdpGain));
+        this.minStreamCwnd = Math.max(8, minStreamCwnd);
+        this.maxStreamCwnd = Math.max(this.minStreamCwnd, maxStreamCwnd);
+        this.lowLatencyMode = lowLatencyMode;
+        this.clockMillis = clockMillis == null ? () -> System.nanoTime() / 1_000_000L : clockMillis;
+        this.activeBulkStreamCountSupplier = activeBulkStreamCountSupplier == null ? () -> 1 : activeBulkStreamCountSupplier;
+    }
+
+    public SendBudget sendBudget() {
+        return sendBudget;
+    }
+
+    public double deliveryRateBytesPerSec() {
+        return maxDeliveryRateBytesPerSec;
+    }
+
+    public int minRttMillis() {
+        return minRttMillis == Integer.MAX_VALUE ? 0 : minRttMillis;
+    }
+
+    public int effectiveSrttMillis() {
+        if (latestSrttMillis > 0) {
+            return latestSrttMillis;
+        }
+        return minRttMillis == Integer.MAX_VALUE ? 0 : minRttMillis;
+    }
+
+    public long pacingRateBytesPerSec() {
+        return sendBudget.rateBytesPerSec();
+    }
+
+    public KcpCongestionControl newStreamAdapter(int streamMaxCwnd) {
+        return new StreamAdapter(Math.max(minStreamCwnd, Math.min(maxStreamCwnd, streamMaxCwnd)));
+    }
+
+    private int effectiveMinRtt() {
+        if (minRttMillis != Integer.MAX_VALUE && minRttMillis > 0) {
+            return minRttMillis;
+        }
+        if (latestSrttMillis > 0) {
+            return latestSrttMillis;
+        }
+        return 50;
+    }
+
+    private boolean isQueueCongested() {
+        int rtt = effectiveMinRtt();
+        int threshold = lowLatencyMode ? Math.max(12, rtt / 5) : Math.max(25, rtt / 3);
+        return latestQueueDelayMillis > threshold;
+    }
+
+    private void recordRttSample(int rtt, int srtt) {
+        if (rtt <= 0) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        latestSrttMillis = srtt > 0 ? srtt : rtt;
+        boolean expired = minRttObservedMillis < 0L || (now - minRttObservedMillis) >= MIN_RTT_WINDOW_MILLIS;
+        if (expired || rtt <= minRttMillis) {
+            minRttMillis = rtt;
+            minRttObservedMillis = now;
+        }
+        latestQueueDelayMillis = Math.max(0, latestSrttMillis - minRttMillis);
+    }
+
+    private void recordDeliveredBytes(int ackedBytes, int mss) {
+        if (ackedBytes <= 0) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        if (!hasSeenFirstAck) {
+            hasSeenFirstAck = true;
+            roundStartMillis = now;
+            lastCycleAdvanceMillis = now;
+            roundDeliveredBytes = ackedBytes;
+            updateSharedPacingRate();
+            return;
+        }
+        roundDeliveredBytes += ackedBytes;
+        int rtt = effectiveMinRtt();
+        long elapsed = now - roundStartMillis;
+        int sampleWindow = Math.max(40, Math.min(Math.max(rtt, 50), 500));
+        if (elapsed >= sampleWindow) {
+            double measuredRate = (roundDeliveredBytes * 1000.0) / Math.max(1L, elapsed);
+            recordRateSample(measuredRate);
+            if (inStartup) {
+                if (maxDeliveryRateBytesPerSec >= startupBestRate * 1.15) {
+                    startupBestRate = maxDeliveryRateBytesPerSec;
+                    startupStallRounds = 0;
+                } else if (roundDeliveredBytes >= (long) mss * 4L) {
+                    startupStallRounds++;
+                    if (startupStallRounds >= 3) {
+                        inStartup = false;
+                    }
+                }
+            }
+            roundDeliveredBytes = 0L;
+            roundStartMillis = now;
+        }
+        int cycleStep = Math.max(40, rtt);
+        if (lastCycleAdvanceMillis < 0L || (now - lastCycleAdvanceMillis) >= cycleStep) {
+            lastCycleAdvanceMillis = now;
+            if (!inStartup) {
+                probeCycleIndex = (probeCycleIndex + 1) % PROBE_GAINS.length;
+            }
+        }
+        updateSharedPacingRate();
+    }
+
+    private void recordRateSample(double rateBytesPerSec) {
+        rateSamples[rateSampleCursor] = rateBytesPerSec;
+        rateSampleCursor = (rateSampleCursor + 1) % RATE_WINDOW_SLOTS;
+        if (rateSampleCount < RATE_WINDOW_SLOTS) {
+            rateSampleCount++;
+        }
+        double max = 0.0;
+        for (int i = 0; i < rateSampleCount; i++) {
+            if (rateSamples[i] > max) {
+                max = rateSamples[i];
+            }
+        }
+        maxDeliveryRateBytesPerSec = max;
+    }
+
+    private void updateSharedPacingRate() {
+        if (maxDeliveryRateBytesPerSec <= 0.0) {
+            return;
+        }
+        double pacingGain;
+        if (isQueueCongested()) {
+            pacingGain = lowLatencyMode ? 0.72 : 0.82;
+        } else if (inStartup) {
+            pacingGain = Math.min(2.0, bdpGain);
+        } else {
+            pacingGain = PROBE_GAINS[probeCycleIndex];
+        }
+        long targetRate = Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * pacingGain);
+        if (inStartup && !isQueueCongested()) {
+            targetRate = Math.max(targetRate, sendBudget.rateBytesPerSec());
+        }
+        sendBudget.setRateBytesPerSec(targetRate);
+    }
+
+    private int computeFairStreamCwnd(KcpCore kcp, int streamMaxCap) {
+        int mss = Math.max(1, kcp.mss());
+        int active = Math.max(1, activeBulkStreamCountSupplier.getAsInt());
+        if (maxDeliveryRateBytesPerSec <= 0.0) {
+            int init = Math.max(minStreamCwnd, Math.min(streamMaxCap, kcp.cwnd() + 2));
+            return kcp.rmtWnd() > 0 ? Math.min(init, kcp.rmtWnd()) : init;
+        }
+        double cwndGain = isQueueCongested() ? 1.0 : bdpGain;
+        int rtt = effectiveMinRtt();
+        double totalBdpBytes = (maxDeliveryRateBytesPerSec * rtt) / 1000.0;
+        double totalBdpSegs = (totalBdpBytes * cwndGain) / mss;
+        // Fair share per active stream, with headroom (+8 segs) so light/bursty streams stay snappy
+        int fairTarget = (int) Math.ceil(totalBdpSegs / active) + 8;
+        if (inStartup && !isQueueCongested()) {
+            fairTarget = Math.max(fairTarget, Math.min(kcp.sndWnd(), kcp.cwnd() + 2));
+        }
+        int bounded = Math.max(minStreamCwnd, Math.min(streamMaxCap, Math.min(kcp.sndWnd(), fairTarget)));
+        if (kcp.rmtWnd() > 0) {
+            bounded = Math.min(bounded, kcp.rmtWnd());
+        }
+        return Math.max(1, bounded);
+    }
+
+    private final class StreamAdapter implements KcpCongestionControl {
+        private int streamMaxCap;
+        private boolean initialized;
+
+        StreamAdapter(int streamMaxCap) {
+            this.streamMaxCap = streamMaxCap;
+        }
+
+        @Override
+        public String name() {
+            return lowLatencyMode ? "shared-bdp-lowlat" : "shared-bdp";
+        }
+
+        @Override
+        public void setMaxCwnd(int newMaxCwnd) {
+            this.streamMaxCap = Math.max(minStreamCwnd, Math.min(maxStreamCwnd, newMaxCwnd));
+        }
+
+        @Override
+        public void resetForNewEpoch() {
+            this.initialized = false;
+        }
+
+        @Override
+        public boolean init(KcpCore kcp) {
+            int desired = Math.max(32, kcp.cwnd());
+            int initCwnd = Math.max(minStreamCwnd, Math.min(streamMaxCap, Math.min(kcp.sndWnd(), desired)));
+            kcp.setCwnd(initCwnd);
+            kcp.setIncr(initCwnd * Math.max(1, kcp.mss()));
+            this.initialized = true;
+            return true;
+        }
+
+        @Override
+        public void onRtt(KcpCore kcp, int rtt) {
+            recordRttSample(rtt, kcp.srtt());
+        }
+
+        @Override
+        public void onAppLimited(KcpCore kcp, int inflight) {
+            // Shared rate estimator uses aggregate delivered bytes across all active streams.
+        }
+
+        @Override
+        public void onPacketSent(KcpCore kcp, int sn, int ts, int len, int inflight, int xmit) {
+            // Outer wire bytes are charged exclusively by UdpPacingScheduler at UDP exit.
+        }
+
+        @Override
+        public void onAck(KcpCore kcp, int ackedSegs, int ackedBytes, int priorInFlight) {
+            if (!initialized) {
+                init(kcp);
+            }
+            recordDeliveredBytes(ackedBytes, Math.max(1, kcp.mss()));
+            int cwnd = computeFairStreamCwnd(kcp, streamMaxCap);
+            kcp.setCwnd(cwnd);
+            kcp.setIncr(cwnd * Math.max(1, kcp.mss()));
+        }
+
+        @Override
+        public void onFastRetransmit(KcpCore kcp, int fastRetrans, int inflight, int priorCwnd) {
+            if (isQueueCongested()) {
+                int trimmed = Math.max(minStreamCwnd, (priorCwnd * 7) / 8);
+                kcp.setCwnd(trimmed);
+                kcp.setIncr(trimmed * Math.max(1, kcp.mss()));
+                inStartup = false;
+                probeCycleIndex = 1;
+            } else {
+                int cwnd = computeFairStreamCwnd(kcp, streamMaxCap);
+                kcp.setCwnd(cwnd);
+                kcp.setIncr(cwnd * Math.max(1, kcp.mss()));
+            }
+        }
+
+        @Override
+        public void onTimeout(KcpCore kcp, int priorCwnd) {
+            if (isQueueCongested()) {
+                inStartup = false;
+                probeCycleIndex = 1;
+                int backedOff = Math.max(minStreamCwnd, priorCwnd / 2);
+                kcp.setCwnd(backedOff);
+                kcp.setIncr(backedOff * Math.max(1, kcp.mss()));
+                if (maxDeliveryRateBytesPerSec > 0.0) {
+                    sendBudget.setRateBytesPerSec(
+                            Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * 0.72));
+                }
+            } else {
+                int gentle = Math.max(minStreamCwnd, (priorCwnd * 3) / 4);
+                kcp.setCwnd(gentle);
+                kcp.setIncr(gentle * Math.max(1, kcp.mss()));
+            }
+        }
+
+        @Override
+        public void onTick(KcpCore kcp) {
+            if (!initialized) {
+                init(kcp);
+            }
+            sendBudget.refill(clockMillis.getAsLong());
+        }
+
+        @Override
+        public int pacingBudget(KcpCore kcp) {
+            return sendBudget.availableBulkBytes(clockMillis.getAsLong());
+        }
+
+        @Override
+        public int nextPacingDelayMillis(KcpCore kcp) {
+            long ms = sendBudget.millisUntilBytesAvailable(kcp.mss() + KcpCore.IKCP_OVERHEAD, clockMillis.getAsLong());
+            return (int) Math.min(Integer.MAX_VALUE, Math.max(1L, ms));
+        }
+    }
+}

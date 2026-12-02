@@ -631,6 +631,13 @@ public final class UdpFirstProtocol {
 
         private final byte[] nonceScratch = new byte[12];
         private final byte[] aadScratch = new byte[ENVELOPE_HEADER_BYTES];
+        // Event-loop-confined scratch buffers to avoid per-packet heap byte[] allocations (T09).
+        private byte[] txPlainScratch = new byte[2048];
+        private byte[] txCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
+        private byte[] rxCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
+        private byte[] rxPlainScratch = new byte[2048];
+        private final byte[] rxTagScratch = new byte[AUTH_TAG_BYTES];
+        private final byte[] macDigestScratch = new byte[32];
 
         private PacketAuth(long sessionId, boolean aead, byte[] txKeyBytes, int txSalt, byte[] rxKeyBytes, int rxSalt) {
             this.sessionId = sessionId;
@@ -760,8 +767,14 @@ public final class UdpFirstProtocol {
             out.writeLong(seq);
 
             out.getBytes(out.readerIndex(), aadScratch, 0, ENVELOPE_HEADER_BYTES);
-            byte[] plain = payloadLen == 0 ? EMPTY : new byte[payloadLen];
-            if (payloadLen > 0) {
+            byte[] plain;
+            if (payloadLen == 0) {
+                plain = EMPTY;
+            } else {
+                if (txPlainScratch.length < payloadLen) {
+                    txPlainScratch = new byte[Math.max(payloadLen, txPlainScratch.length * 2)];
+                }
+                plain = txPlainScratch;
                 payload.getBytes(payload.readerIndex(), plain, 0, payloadLen);
             }
 
@@ -770,23 +783,32 @@ public final class UdpFirstProtocol {
                 try {
                     txCipher.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, nonceScratch));
                     txCipher.updateAAD(aadScratch);
-                    byte[] ct = txCipher.doFinal(plain);
-                    out.writeBytes(ct);
+                    int needed = txCipher.getOutputSize(payloadLen);
+                    if (txCipherScratch.length < needed) {
+                        txCipherScratch = new byte[Math.max(needed, txCipherScratch.length * 2)];
+                    }
+                    int written = txCipher.doFinal(plain, 0, payloadLen, txCipherScratch, 0);
+                    out.writeBytes(txCipherScratch, 0, written);
                 } catch (GeneralSecurityException e) {
                     out.release();
                     throw new IllegalStateException("AEAD seal failed", e);
                 }
             } else {
                 if (payloadLen > 0) {
-                    out.writeBytes(plain);
+                    out.writeBytes(plain, 0, payloadLen);
                 }
                 txMac.reset();
                 txMac.update(aadScratch);
                 if (payloadLen > 0) {
-                    txMac.update(plain);
+                    txMac.update(plain, 0, payloadLen);
                 }
-                byte[] tag = txMac.doFinal();
-                out.writeBytes(tag, 0, AUTH_TAG_BYTES);
+                try {
+                    txMac.doFinal(macDigestScratch, 0);
+                } catch (GeneralSecurityException e) {
+                    out.release();
+                    throw new IllegalStateException("HMAC seal failed", e);
+                }
+                out.writeBytes(macDigestScratch, 0, AUTH_TAG_BYTES);
             }
             return out;
         }
@@ -840,32 +862,53 @@ public final class UdpFirstProtocol {
             int bodyAndTagLen = wire.readableBytes() - ENVELOPE_HEADER_BYTES;
             int payloadLen = bodyAndTagLen - AUTH_TAG_BYTES;
             byte[] plain;
+            int plainLen;
 
             if (aead) {
                 fillNonce(nonceScratch, epoch ^ rxSalt, seq);
-                byte[] ctAndTag = new byte[bodyAndTagLen];
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, ctAndTag);
+                if (rxCipherScratch.length < bodyAndTagLen) {
+                    rxCipherScratch = new byte[Math.max(bodyAndTagLen, rxCipherScratch.length * 2)];
+                }
+                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxCipherScratch, 0, bodyAndTagLen);
                 try {
                     rxCipher.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, nonceScratch));
                     rxCipher.updateAAD(aadScratch);
-                    plain = rxCipher.doFinal(ctAndTag);
+                    int needed = Math.max(payloadLen, rxCipher.getOutputSize(bodyAndTagLen));
+                    if (rxPlainScratch.length < needed) {
+                        rxPlainScratch = new byte[Math.max(needed, rxPlainScratch.length * 2)];
+                    }
+                    plainLen = rxCipher.doFinal(rxCipherScratch, 0, bodyAndTagLen, rxPlainScratch, 0);
+                    plain = rxPlainScratch;
                 } catch (GeneralSecurityException e) {
                     return false;
                 }
             } else {
-                plain = payloadLen == 0 ? EMPTY : new byte[payloadLen];
-                if (payloadLen > 0) {
-                    wire.getBytes(pos + ENVELOPE_HEADER_BYTES, plain);
+                if (payloadLen == 0) {
+                    plain = EMPTY;
+                } else {
+                    if (rxPlainScratch.length < payloadLen) {
+                        rxPlainScratch = new byte[Math.max(payloadLen, rxPlainScratch.length * 2)];
+                    }
+                    plain = rxPlainScratch;
+                    wire.getBytes(pos + ENVELOPE_HEADER_BYTES, plain, 0, payloadLen);
                 }
-                byte[] recvTag = new byte[AUTH_TAG_BYTES];
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, recvTag);
+                plainLen = payloadLen;
+                wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, rxTagScratch, 0, AUTH_TAG_BYTES);
                 rxMac.reset();
                 rxMac.update(aadScratch);
                 if (payloadLen > 0) {
-                    rxMac.update(plain);
+                    rxMac.update(plain, 0, payloadLen);
                 }
-                byte[] expected = Arrays.copyOf(rxMac.doFinal(), AUTH_TAG_BYTES);
-                if (!MessageDigest.isEqual(expected, recvTag)) {
+                try {
+                    rxMac.doFinal(macDigestScratch, 0);
+                } catch (GeneralSecurityException e) {
+                    return false;
+                }
+                int diff = 0;
+                for (int i = 0; i < AUTH_TAG_BYTES; i++) {
+                    diff |= (macDigestScratch[i] ^ rxTagScratch[i]);
+                }
+                if (diff != 0) {
                     return false;
                 }
             }
@@ -888,9 +931,9 @@ public final class UdpFirstProtocol {
                 win.mark(seq);
             }
 
-            ByteBuf payloadBuf = alloc.ioBuffer(plain.length);
-            if (plain.length > 0) {
-                payloadBuf.writeBytes(plain);
+            ByteBuf payloadBuf = alloc.ioBuffer(plainLen);
+            if (plainLen > 0) {
+                payloadBuf.writeBytes(plain, 0, plainLen);
             }
             out.pktType = pktType;
             out.sessionId = sid;

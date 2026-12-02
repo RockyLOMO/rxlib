@@ -1224,6 +1224,24 @@ public final class NativeProtocol {
 
         private final byte[] nonceScratch = new byte[12];
         private final byte[] aadScratch = new byte[ENVELOPE_HEADER_BYTES];
+        // T09 zero-alloc event-loop-confined crypto scratch buffers (eliminates ~4 heap byte[] allocs/packet!)
+        private byte[] txPlainScratch = new byte[2048];
+        private byte[] txCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
+        private byte[] rxCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
+        private byte[] rxPlainScratch = new byte[2048];
+        private final byte[] rxTagScratch = new byte[AUTH_TAG_BYTES];
+        private byte[] macDigestScratch = new byte[32];
+
+        private static byte[] ensureCap(byte[] buf, int needed) {
+            if (buf.length >= needed) {
+                return buf;
+            }
+            int next = buf.length;
+            while (next < needed) {
+                next = Math.max(needed, next << 1);
+            }
+            return new byte[next];
+        }
 
         private SessionPacketAuth(long sessionId, boolean aead, byte[] txKeyBytes, int txSalt,
                                   byte[] rxKeyBytes, int rxSalt) {
@@ -1347,31 +1365,39 @@ public final class NativeProtocol {
             out.writeLong(seq);
 
             out.getBytes(out.readerIndex(), aadScratch, 0, ENVELOPE_HEADER_BYTES);
-            byte[] plain = payloadLen == 0 ? EMPTY : new byte[payloadLen];
             if (payloadLen > 0) {
-                payload.getBytes(payload.readerIndex(), plain, 0, payloadLen);
+                txPlainScratch = ensureCap(txPlainScratch, payloadLen);
+                payload.getBytes(payload.readerIndex(), txPlainScratch, 0, payloadLen);
             }
 
             if (aead) {
                 fillNonce(nonceScratch, epoch ^ txSalt, seq);
+                txCipherScratch = ensureCap(txCipherScratch, payloadLen + AUTH_TAG_BYTES);
                 try {
                     txCipher.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, nonceScratch));
                     txCipher.updateAAD(aadScratch);
-                    out.writeBytes(txCipher.doFinal(plain));
+                    int written = txCipher.doFinal(txPlainScratch, 0, payloadLen, txCipherScratch, 0);
+                    out.writeBytes(txCipherScratch, 0, written);
                 } catch (GeneralSecurityException e) {
                     out.release();
                     throw new IllegalStateException("AEAD seal failed", e);
                 }
             } else {
                 if (payloadLen > 0) {
-                    out.writeBytes(plain);
+                    out.writeBytes(txPlainScratch, 0, payloadLen);
                 }
                 txMac.reset();
                 txMac.update(aadScratch);
                 if (payloadLen > 0) {
-                    txMac.update(plain);
+                    txMac.update(txPlainScratch, 0, payloadLen);
                 }
-                out.writeBytes(txMac.doFinal(), 0, AUTH_TAG_BYTES);
+                try {
+                    txMac.doFinal(macDigestScratch, 0);
+                } catch (GeneralSecurityException e) {
+                    out.release();
+                    throw new IllegalStateException("HMAC seal failed", e);
+                }
+                out.writeBytes(macDigestScratch, 0, AUTH_TAG_BYTES);
             }
             return out;
         }
@@ -1411,35 +1437,44 @@ public final class NativeProtocol {
             wire.getBytes(pos, aadScratch, 0, ENVELOPE_HEADER_BYTES);
             int bodyAndTagLen = wire.readableBytes() - ENVELOPE_HEADER_BYTES;
             int payloadLen = bodyAndTagLen - AUTH_TAG_BYTES;
-            byte[] plain;
+            int actualPlainLen;
 
             if (aead) {
                 fillNonce(nonceScratch, epoch ^ rxSalt, seq);
-                byte[] ctAndTag = new byte[bodyAndTagLen];
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, ctAndTag);
+                rxCipherScratch = ensureCap(rxCipherScratch, bodyAndTagLen);
+                rxPlainScratch = ensureCap(rxPlainScratch, Math.max(1, payloadLen));
+                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxCipherScratch, 0, bodyAndTagLen);
                 try {
                     rxCipher.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, nonceScratch));
                     rxCipher.updateAAD(aadScratch);
-                    plain = rxCipher.doFinal(ctAndTag);
+                    actualPlainLen = rxCipher.doFinal(rxCipherScratch, 0, bodyAndTagLen, rxPlainScratch, 0);
                 } catch (GeneralSecurityException e) {
                     return false;
                 }
             } else {
-                plain = payloadLen == 0 ? EMPTY : new byte[payloadLen];
                 if (payloadLen > 0) {
-                    wire.getBytes(pos + ENVELOPE_HEADER_BYTES, plain);
+                    rxPlainScratch = ensureCap(rxPlainScratch, payloadLen);
+                    wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxPlainScratch, 0, payloadLen);
                 }
-                byte[] recvTag = new byte[AUTH_TAG_BYTES];
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, recvTag);
+                wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, rxTagScratch, 0, AUTH_TAG_BYTES);
                 rxMac.reset();
                 rxMac.update(aadScratch);
                 if (payloadLen > 0) {
-                    rxMac.update(plain);
+                    rxMac.update(rxPlainScratch, 0, payloadLen);
                 }
-                byte[] expected = Arrays.copyOf(rxMac.doFinal(), AUTH_TAG_BYTES);
-                if (!MessageDigest.isEqual(expected, recvTag)) {
+                try {
+                    rxMac.doFinal(macDigestScratch, 0);
+                } catch (GeneralSecurityException e) {
                     return false;
                 }
+                int diff = 0;
+                for (int i = 0; i < AUTH_TAG_BYTES; i++) {
+                    diff |= (macDigestScratch[i] ^ rxTagScratch[i]);
+                }
+                if (diff != 0) {
+                    return false;
+                }
+                actualPlainLen = payloadLen;
             }
 
             if (epoch > trackedEpoch) {
@@ -1459,9 +1494,9 @@ public final class NativeProtocol {
                 win.mark(seq);
             }
 
-            ByteBuf payloadBuf = alloc.ioBuffer(plain.length);
-            if (plain.length > 0) {
-                payloadBuf.writeBytes(plain);
+            ByteBuf payloadBuf = alloc.ioBuffer(actualPlainLen, Math.max(1, actualPlainLen));
+            if (actualPlainLen > 0) {
+                payloadBuf.writeBytes(rxPlainScratch, 0, actualPlainLen);
             }
             out.pktType = pktType;
             out.sessionId = sid;

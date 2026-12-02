@@ -794,7 +794,12 @@ public final class KcpEngine implements AutoCloseable {
         refreshAdvertisedRecvWindow();
 
         if (kcp.ackCount() > 0) {
-            if (params.immediateAckOnFirstOrGap && (firstPacket || kcp.hasOutOfOrderGap())) {
+            // T09: Flush batched ACKs promptly every 8 packets or immediately on out-of-order gaps
+            // (for fast-retransmit & accurate delivery-rate/rmtWnd feedback on asymmetric UL/DL bursts).
+            boolean burstOrGap = kcp.ackCount() >= 8
+                    || (params.fastResend > 0 && kcp.hasOutOfOrderGap())
+                    || (params.immediateAckOnFirstOrGap && (firstPacket || kcp.hasOutOfOrderGap()));
+            if (burstOrGap) {
                 kcp.flushAcksNow();
                 kcpAckDueMillis = -1L;
             } else if (kcpAckDueMillis < 0) {

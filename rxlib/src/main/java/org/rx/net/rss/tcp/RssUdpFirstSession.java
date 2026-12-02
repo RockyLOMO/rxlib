@@ -175,6 +175,8 @@ public final class RssUdpFirstSession {
     private Consumer<ByteBuf> nativeDatagramListener;
     private Runnable onClosedCallback;
     private ScheduledFuture<?> tickTimer;
+    private long armedTickDeadlineMillis = Long.MAX_VALUE;
+    private long dynamicTickCount;
     private volatile boolean closed;
 
     // Metrics counters
@@ -614,7 +616,9 @@ public final class RssUdpFirstSession {
             return false;
         }
         if (sessionLoop.inEventLoop()) {
-            return pathManager.sendNativeDatagram(payload, ttlMillis);
+            boolean ok = pathManager.sendNativeDatagram(payload, ttlMillis);
+            rescheduleTick();
+            return ok;
         }
         ByteBuf copy = payload.retainedSlice();
         try {
@@ -622,6 +626,7 @@ public final class RssUdpFirstSession {
                 try {
                     if (!closed && pathManager != null) {
                         pathManager.sendNativeDatagram(copy, ttlMillis);
+                        rescheduleTick();
                     }
                 } finally {
                     copy.release();
@@ -643,6 +648,7 @@ public final class RssUdpFirstSession {
     void setInboundPaused(boolean paused) {
         if (pathManager != null) {
             pathManager.setInboundPaused(paused);
+            rescheduleTick();
         }
     }
 
@@ -654,18 +660,22 @@ public final class RssUdpFirstSession {
         if (closed || pathManager == null) {
             return 0;
         }
-        return pathManager.writeStream(buf);
+        int accepted = pathManager.writeStream(buf);
+        rescheduleTick();
+        return accepted;
     }
 
     void flushStreamNow() {
         if (!closed && pathManager != null) {
             pathManager.tick(clockMillis.getAsLong());
+            rescheduleTick();
         }
     }
 
     void shutdownStreamOutput() {
         if (!closed && pathManager != null) {
             pathManager.shutdownStreamOutput();
+            rescheduleTick();
         }
     }
 
@@ -751,6 +761,7 @@ public final class RssUdpFirstSession {
                 logicalChannel.updateAddresses(null, sender);
             }
             logicalChannel.checkFlushBarriersAndCloseDrain();
+            rescheduleTick();
         } finally {
             packetBytes.release();
         }
@@ -957,6 +968,7 @@ public final class RssUdpFirstSession {
             if (pathManager != null) {
                 pathManager.onTcpFrame(frame);
                 logicalChannel.checkFlushBarriersAndCloseDrain();
+                rescheduleTick();
             }
         } finally {
             frame.release();
@@ -1457,6 +1469,7 @@ public final class RssUdpFirstSession {
                     if (!closed && pathManager != null) {
                         pathManager.onBudgetAvailable();
                         logicalChannel.onSessionWritabilityChanged(pathManager.isWritable());
+                        rescheduleTick();
                     }
                 });
             }
@@ -1466,23 +1479,57 @@ public final class RssUdpFirstSession {
         }
     }
 
+    public long dynamicTickCount() {
+        return dynamicTickCount;
+    }
+
+    public boolean hasArmedTickTimer() {
+        return tickTimer != null && !tickTimer.isDone();
+    }
+
     private void startTickTimer() {
-        if (tickTimer != null || closed) {
+        rescheduleTick();
+    }
+
+    /**
+     * EventLoop dynamic one-shot deadline scheduler (T07): replaces fixed 10ms polling so idle sessions
+     * trigger ZERO timer wakeups while active KCP/FEC (1ms game / 8ms weak) &amp; pacing deadlines fire accurately.
+     */
+    private void rescheduleTick() {
+        if (closed || pathManager == null) {
+            cancelTickTimer();
             return;
         }
-        tickTimer = sessionLoop.scheduleAtFixedRate(() -> {
-            if (closed) {
-                cancelTickTimer();
-                return;
-            }
-            if (pathManager != null) {
-                pathManager.tick(clockMillis.getAsLong());
-                logicalChannel.checkFlushBarriersAndCloseDrain();
-            }
-        }, TICK_INTERVAL_MILLIS, TICK_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
+        long now = clockMillis.getAsLong();
+        long delay = pathManager.nextDelayMillis(now);
+        if (delay < 0L) {
+            cancelTickTimer();
+            return;
+        }
+        long clampedDelay = Math.max(1L, delay);
+        long desiredDeadline = now + clampedDelay;
+        if (tickTimer != null && !tickTimer.isDone() && armedTickDeadlineMillis <= desiredDeadline) {
+            return;
+        }
+        cancelTickTimer();
+        armedTickDeadlineMillis = desiredDeadline;
+        tickTimer = sessionLoop.schedule(this::onDynamicTick, clampedDelay, TimeUnit.MILLISECONDS);
+    }
+
+    private void onDynamicTick() {
+        tickTimer = null;
+        armedTickDeadlineMillis = Long.MAX_VALUE;
+        if (closed || pathManager == null) {
+            return;
+        }
+        dynamicTickCount++;
+        pathManager.tick(clockMillis.getAsLong());
+        logicalChannel.checkFlushBarriersAndCloseDrain();
+        rescheduleTick();
     }
 
     private void cancelTickTimer() {
+        armedTickDeadlineMillis = Long.MAX_VALUE;
         ScheduledFuture<?> t = tickTimer;
         if (t != null) {
             tickTimer = null;
@@ -1899,6 +1946,7 @@ public final class RssUdpFirstSession {
             if (pathManager != null) {
                 pathManager.onUdpPacket(content, packet.sender());
                 logicalChannel.checkFlushBarriersAndCloseDrain();
+                rescheduleTick();
             }
         }
 
@@ -1906,6 +1954,7 @@ public final class RssUdpFirstSession {
         public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
             if (!closed && !alias && ctx.channel() == udpPrimaryChannel && pathManager != null) {
                 pathManager.onUdpWritabilityChanged(ctx.channel().isWritable());
+                rescheduleTick();
             }
             super.channelWritabilityChanged(ctx);
         }

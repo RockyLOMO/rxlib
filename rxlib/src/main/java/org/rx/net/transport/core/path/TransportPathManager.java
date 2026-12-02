@@ -296,7 +296,9 @@ public final class TransportPathManager implements AutoCloseable {
                 this.alloc, this.kcpEngine.memorySlice(), true);
 
         if (kcpParams.usePacingCc) {
-            this.sendBudget = new SendBudget();
+            long initRate = profileId == 2 ? (2L * 1024L * 1024L) : SendBudget.DEFAULT_INITIAL_RATE_BYTES_PER_SEC;
+            this.sendBudget = new SendBudget(initRate, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 25);
             int mss = Math.max(1, kcpMtu - KcpCore.IKCP_OVERHEAD);
             int maxCwnd = Math.max(8, Math.min(kcpParams.sndWnd, kcpParams.maxInflightBytes / mss));
             boolean lowLatency = profileId == 3 || profileId == 4;
@@ -1905,6 +1907,10 @@ public final class TransportPathManager implements AutoCloseable {
             return -1L;
         }
         long min = Long.MAX_VALUE;
+        long fragDelay = datagramWireAdapter.nextDelayMillis();
+        if (fragDelay >= 0) {
+            min = Math.min(min, fragDelay);
+        }
         if (state.isUdpDataPath()) {
             long kcpDelay = kcpEngine.nextDelayMillis(nowMillis);
             if (kcpDelay >= 0) {
