@@ -115,6 +115,26 @@ public interface SocksRpcContract extends AutoCloseable, DnsResolveInterceptor, 
         return null;
     }
 
+    /**
+     * Acquires an authenticated carrier lease (e.g. shared server external {@code wangyu-/udp2raw} with
+     * {@code --cipher-mode none} or global UDP port hopping pool) over FAST RPC (C2/C5).
+     */
+    default org.rx.net.transport.core.carrier.CarrierLease acquireCarrierLease(String carrierType, String peerId, String token) {
+        return null;
+    }
+
+    default org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String token) {
+        return null;
+    }
+
+    default boolean releaseCarrierLease(String leaseId, String token) {
+        return false;
+    }
+
+    default org.rx.net.transport.core.carrier.CarrierStatusSnapshot carrierStatus(String token) {
+        return null;
+    }
+
     default boolean resetUdpRelay(int relayPort, String token) {
         return false;
     }

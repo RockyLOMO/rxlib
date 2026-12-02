@@ -322,17 +322,19 @@ public final class RssUdpFirstSession {
         this.carrierMode = UdpCarrierMode.resolve(false, config.isUdpHop(), config.isUdp2raw());
 
         boolean useAead = wantPsk || config.effectiveSecurityMode() != SecurityMode.NONE;
-        boolean wantCompress = !datagramOnly && config.getTransportFlags() != null
+        boolean wantCompress = config.getTransportFlags() != null
                 && (config.getTransportFlags().has(TransportFlags.COMPRESS_READ)
                 || config.getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
-        this.compressionLevel = wantCompress
+        boolean wantDatagramLz4 = datagramOnly
+                && (config.getDailyUdpFeatures() & org.rx.net.rss.udp.RssDatagramHandler.LZ4) != 0;
+        this.compressionLevel = (wantCompress || wantDatagramLz4)
                 ? Math.max(1, Math.min(9, config.getTcpCompressionLevel() > 0 ? config.getTcpCompressionLevel() : 3))
                 : 0;
         int secFlags = 0;
         if (useAead) {
             secFlags |= UdpFirstProtocol.FLAG_AEAD;
         }
-        if (wantCompress) {
+        if (wantCompress || wantDatagramLz4) {
             secFlags |= UdpFirstProtocol.FLAG_COMPRESS;
         }
         if (datagramOnly) {

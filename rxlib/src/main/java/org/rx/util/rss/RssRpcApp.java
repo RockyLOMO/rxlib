@@ -181,6 +181,30 @@ public final class RssRpcApp implements SocksRpcContract {
     }
 
     @Override
+    public org.rx.net.transport.core.carrier.CarrierLease acquireCarrierLease(String carrierType, String peerId, String token) {
+        requireAuthenticatedRpcSession("acquireCarrierLease");
+        return svrSide.get().acquireCarrierLease(carrierType, peerId, token);
+    }
+
+    @Override
+    public org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String token) {
+        requireAuthenticatedRpcSession("renewCarrierLease");
+        return svrSide.get().renewCarrierLease(leaseId, token);
+    }
+
+    @Override
+    public boolean releaseCarrierLease(String leaseId, String token) {
+        requireAuthenticatedRpcSession("releaseCarrierLease");
+        return svrSide.get().releaseCarrierLease(leaseId, token);
+    }
+
+    @Override
+    public org.rx.net.transport.core.carrier.CarrierStatusSnapshot carrierStatus(String token) {
+        requireAuthenticatedRpcSession("carrierStatus");
+        return svrSide.get().carrierStatus(token);
+    }
+
+    @Override
     public UdpRelayGroupOpenResult openUdpRelayGroup(UdpRelayGroupOpenRequest request, String token) {
         return svrSide.get().openUdpRelayGroup(request, token);
     }

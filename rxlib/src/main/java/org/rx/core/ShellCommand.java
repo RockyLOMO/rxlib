@@ -185,6 +185,9 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
 
     @Getter
     String shell;
+    List<String> argv;
+    String logLabel;
+    boolean parentDeathSupervised;
     File workspace;
     Process process;
     Future<Void> daemonFuture;
@@ -198,6 +201,21 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
 
     public synchronized ShellCommand withCloseFlag() {
         closeFlag = true;
+        return this;
+    }
+
+    public synchronized ShellCommand withRedactedLog(String label) {
+        this.logLabel = label;
+        return this;
+    }
+
+    /**
+     * Enables POSIX stdin-EOF parent-death supervision for argv-launched long-running child processes on Linux/Unix.
+     * If the JVM exits abruptly (even via {@code kill -9} or OOM), the kernel closes the child stdin pipe and the
+     * lightweight {@code sh} supervisor terminates the child cleanly without JNI.
+     */
+    public synchronized ShellCommand withParentDeathSupervisor() {
+        this.parentDeathSupervised = true;
         return this;
     }
 
@@ -222,6 +240,55 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
         }
     }
 
+    /**
+     * Direct argv constructor that bypasses shell command-line parsing (safe against quoting/injection).
+     */
+    public ShellCommand(@NonNull List<String> argv, String workspace, boolean killOnExited) {
+        if (argv.isEmpty()) {
+            throw new IllegalArgumentException("argv must not be empty");
+        }
+        this.argv = Collections.unmodifiableList(new ArrayList<>(argv));
+        this.shell = argv.get(0);
+        this.workspace = workspace == null ? null : new File(workspace);
+        if (killOnExited) {
+            KILL_LIST.add(this);
+        }
+    }
+
+    /**
+     * Writes sensitive configuration (e.g. carrier PSK) into a temporary file with owner-only permissions
+     * ({@code 0600} on POSIX systems). Caller is responsible for deleting the file on close.
+     */
+    public static java.nio.file.Path writeRestrictedSecretFile(java.nio.file.Path dir, String prefix, String content) throws IOException {
+        java.nio.file.Path baseDir = dir != null ? dir : java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"));
+        java.nio.file.Files.createDirectories(baseDir);
+        java.nio.file.Path file = java.nio.file.Files.createTempFile(baseDir, prefix == null ? "rx-secret-" : prefix, ".conf");
+        try {
+            if (!Sys.IS_OS_WINDOWS) {
+                java.nio.file.Files.setPosixFilePermissions(file,
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            } else {
+                File f = file.toFile();
+                f.setReadable(false, false);
+                f.setWritable(false, false);
+                f.setReadable(true, true);
+                f.setWritable(true, true);
+            }
+            java.nio.file.Files.write(file, (content == null ? "" : content).getBytes(StandardCharsets.UTF_8));
+            return file;
+        } catch (IOException | RuntimeException e) {
+            try {
+                java.nio.file.Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    private String effectiveLogName() {
+        return logLabel != null ? logLabel : shell;
+    }
+
     @Override
     protected void dispose() {
         onPrintOut.purge(true);
@@ -235,12 +302,12 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
             throw new InvalidException("Already started");
         }
 
-        log.debug("start {}", shell);
+        log.debug("start {}", effectiveLogName());
         Long currentJvmPid = currentJvmPid();
         Set<Long> existingChildPids = currentJvmPid == null ? Collections.<Long>emptySet() : new HashSet<>(listDirectChildPids(currentJvmPid));
         List<String> command = buildCommand();
         processCommand = command;
-        if (!command.isEmpty() && Files.isPath(command.get(0))) {
+        if (workspace == null && !command.isEmpty() && Files.isPath(command.get(0))) {
             workspace = new File(Files.getFullPathNoEndSeparator(command.get(0)));
         }
         Process tmp = process = new ProcessBuilder(command).directory(workspace).redirectErrorStream(true)  //combine inputStream and errorStream
@@ -262,7 +329,7 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
                 }
             } finally {
                 int exitValue = tmp.waitFor();
-                log.debug("exit={} {}", exitValue, shell);
+                log.debug("exit={} {}", exitValue, effectiveLogName());
                 publishEvent(onExited, exitValue);
             }
         });
@@ -308,7 +375,11 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
             return;
         }
 
-        log.debug("kill {}", shell);
+        log.debug("kill {}", effectiveLogName());
+        try {
+            process.getOutputStream().close();
+        } catch (Throwable ignored) {
+        }
         Long pid = processId;
         if (pid == null && processCommand != null) {
             Long currentJvmPid = currentJvmPid();
@@ -332,6 +403,22 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
     }
 
     List<String> buildCommand() {
+        if (argv != null) {
+            if (parentDeathSupervised && !Sys.IS_OS_WINDOWS) {
+                List<String> wrapped = new ArrayList<>(argv.size() + 4);
+                wrapped.add("sh");
+                wrapped.add("-c");
+                wrapped.add("child=''; cleanup(){ [ -n \"$child\" ] && kill -TERM \"$child\" 2>/dev/null || true; }; "
+                        + "trap cleanup EXIT HUP INT TERM; "
+                        + "\"$@\" </dev/null & child=$!; "
+                        + "( cat >/dev/null 2>&1; kill -TERM \"$child\" 2>/dev/null; sleep 0.2; kill -KILL \"$child\" 2>/dev/null ) & "
+                        + "watcher=$!; wait \"$child\"; rc=$?; kill \"$watcher\" 2>/dev/null || true; exit $rc");
+                wrapped.add("rx-supervisor");
+                wrapped.addAll(argv);
+                return wrapped;
+            }
+            return new ArrayList<>(argv);
+        }
         if (!closeFlag) {
             return translateCommandline(shell);
         }

@@ -218,10 +218,16 @@ public class SocksConfig extends SocketConfig {
         Arrays.sort(copy);
         return copy;
     }
+    public static final int DEFAULT_UDP_HOP_PORT_FIRST = 20000;
+    public static final int DEFAULT_UDP_HOP_PORT_LAST = 20511; // 512 ports inclusive (20000..20511)
+    public static final String DEFAULT_UDP_HOP_PORT_RANGE = DEFAULT_UDP_HOP_PORT_FIRST + "-" + DEFAULT_UDP_HOP_PORT_LAST;
+
     @Setter(AccessLevel.NONE)
     private int dailyPortFirst, dailyPortLast;
     private boolean redirectUdpHops;
     private int fixedUdpPort;
+    /** Optional admin-configured managed external wangyu-/udp2raw carrier (server or client). */
+    private org.rx.net.transport.core.carrier.ManagedUdp2rawConfig managedUdp2raw;
 
     public void setFixedUdpPort(int port) {
         if (port < 0 || port > 65535) {

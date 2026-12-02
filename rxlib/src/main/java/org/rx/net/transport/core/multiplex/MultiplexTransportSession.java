@@ -480,7 +480,8 @@ public final class MultiplexTransportSession {
             this.openRequest = openRequest;
             this.activeTtlMillis = Math.max(20, ttlMillis);
             this.handle = new DatagramFlowHandle(MultiplexTransportSession.this, flowId, this.activeTtlMillis);
-            this.wireAdapter = wireAdapter;
+            this.wireAdapter = wireAdapter != null ? wireAdapter
+                    : new org.rx.net.transport.core.datagram.CoreDatagramWireAdapter(alloc, sessionBudgetSlice, true);
             this.datagramFec = FecEngineFactory.forDatagram(profile, alloc, clockMillis, false, memoryBudget);
             this.datagramFec.updateMaxPayloadBytes(computeDatagramPayloadLimit(negotiatedMtu, this.datagramFec.maxOverheadBytes()));
             this.fecWireOut = buf -> sendFlowFecPacket(this, buf);
@@ -2887,11 +2888,16 @@ public final class MultiplexTransportSession {
                 }
             }
         }
-        // 2. Tick datagram flow FEC timers
-        if (pathState.isUdpDataPath() && !flows.isEmpty()) {
+        // 2. Tick datagram flow FEC timers & fragment reassembly expiration
+        if (!flows.isEmpty()) {
             for (DatagramFlowEntry f : flows.values()) {
                 if (!f.closed) {
-                    f.datagramFec.tick(now, f.fecWireOut, f.fecCtrlOut);
+                    if (pathState.isUdpDataPath()) {
+                        f.datagramFec.tick(now, f.fecWireOut, f.fecCtrlOut);
+                    }
+                    if (f.wireAdapter instanceof org.rx.net.transport.core.datagram.CoreDatagramWireAdapter) {
+                        ((org.rx.net.transport.core.datagram.CoreDatagramWireAdapter) f.wireAdapter).expire();
+                    }
                 }
             }
         }

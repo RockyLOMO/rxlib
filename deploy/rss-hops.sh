@@ -14,7 +14,7 @@ file=/etc/sysctl.d/99-zz-rss-hop-ports.conf
 python3 - "$file" <<'PY'
 import os, pathlib, sys, tempfile
 kernel = pathlib.Path("/proc/sys/net/ipv4/ip_local_reserved_ports")
-ports = set(range(20000, 20128))
+ports = set(range(20000, 20512))
 for chunk in kernel.read_text().strip().split(","):
     if chunk:
         bounds = list(map(int, chunk.split("-")))
@@ -39,7 +39,7 @@ if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; t
     for scope in runtime permanent; do
         args=(--zone="$zone")
         if [[ $scope == permanent ]]; then args+=(--permanent); fi
-        firewall-cmd "${args[@]}" --query-port=20000-20127/udp >/dev/null ||
-            firewall-cmd "${args[@]}" --add-port=20000-20127/udp
+        firewall-cmd "${args[@]}" --query-port=20000-20511/udp >/dev/null ||
+            firewall-cmd "${args[@]}" --add-port=20000-20511/udp
     done
 fi

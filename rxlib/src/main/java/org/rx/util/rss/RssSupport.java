@@ -39,7 +39,11 @@ public final class RssSupport {
             "openUdp2rawTunnel",
             "heartbeatUdp2rawTunnel",
             "closeUdp2rawTunnel",
-            "issueNativeGrant"
+            "issueNativeGrant",
+            "acquireCarrierLease",
+            "renewCarrierLease",
+            "releaseCarrierLease",
+            "carrierStatus"
     )));
 
     /** /hf 等复用，避免每次 new HttpClient */

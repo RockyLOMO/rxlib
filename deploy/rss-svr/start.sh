@@ -383,7 +383,7 @@ launch_foreground() {
         fixed_udp_arg="-fixedUdpPort=${FIXED_UDP_PORT}"
     fi
     export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
-    exec java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${fixed_udp_arg} "-tcpEgressCodec=${TCP_EGRESS_CODEC}" -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20127" >>"${APP_LOG_FILE}" 2>&1
+    exec java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${fixed_udp_arg} "-tcpEgressCodec=${TCP_EGRESS_CODEC}" -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20511" >>"${APP_LOG_FILE}" 2>&1
     echo "无法前台启动 java" >&2
     exit 1
 }
