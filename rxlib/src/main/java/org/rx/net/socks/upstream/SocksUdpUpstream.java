@@ -1,6 +1,13 @@
 package org.rx.net.socks.upstream;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.socket.DatagramPacket;
 import io.netty.util.AttributeKey;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
@@ -10,7 +17,11 @@ import org.rx.core.Tasks;
 import org.rx.core.cache.MemoryCache;
 import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.AuthenticEndpoint;
+import org.rx.net.EgressConfig;
 import org.rx.net.Sockets;
+import org.rx.net.TransportFlags;
+import org.rx.net.rss.tcp.RssUdpFirstChannel;
+import org.rx.net.rss.tcp.RssUdpFirstSession;
 import org.rx.net.socks.Socks5Client;
 import org.rx.net.socks.Socks5Client.Socks5UdpLease;
 import org.rx.net.socks.Socks5Client.Socks5UdpSession;
@@ -29,9 +40,13 @@ import org.rx.net.socks.UdpRedundantSupport;
 import org.rx.net.socks.UdpLeasePoolKey;
 import org.rx.net.rss.udp.RssDatagramHandler;
 import org.rx.net.rss.RssUdpMtuBudget;
+import org.rx.net.transport.core.TransportCoreCarrier;
 import org.rx.net.udp.UdpPortHoppingConfig;
 import org.rx.net.udp.UdpPortHoppingMode;
+import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import org.rx.net.support.UpstreamSupport;
 
 import java.nio.channels.ClosedChannelException;
@@ -75,7 +90,8 @@ public class SocksUdpUpstream extends Upstream {
         String user = ep == null ? null : ep.getUsername();
         String trafficUser = ep == null ? null : ep.getParameters().get(org.rx.net.socks.SocksConnectionTagRegistry.PARAM_NAME);
         this.groupKey = new GroupCacheKey(routeGen, epText, user, trafficUser, features,
-                config.isUdpHop(), effectiveMtu, config.getUdpRelayControlMode());
+                config.isAdaptiveTcp(), config.getAdaptiveProfile(), config.effectiveClientEgressConfig(),
+                config.isUdpHop(), config.isUdp2raw(), effectiveMtu, config.getUdpRelayControlMode());
     }
 
     private SessionGroup getBoundGroup(Channel channel) {
@@ -116,23 +132,32 @@ public class SocksUdpUpstream extends Upstream {
         final String username;
         final String trafficUser;
         final int features;
+        final boolean adaptiveTcp;
+        final int adaptiveProfile;
+        final EgressConfig egress;
         final boolean udpHop;
+        final boolean udp2raw;
         final int effectiveMtu;
         final UdpRelayControlMode controlMode;
         final int hash;
 
         GroupCacheKey(String routeGeneration, String endpointText, String username, String trafficUser,
-                      int features, boolean udpHop, int effectiveMtu, UdpRelayControlMode controlMode) {
+                      int features, boolean adaptiveTcp, int adaptiveProfile, EgressConfig egress,
+                      boolean udpHop, boolean udp2raw, int effectiveMtu, UdpRelayControlMode controlMode) {
             this.routeGeneration = routeGeneration;
             this.endpointText = endpointText;
             this.username = username;
             this.trafficUser = trafficUser;
             this.features = features;
+            this.adaptiveTcp = adaptiveTcp;
+            this.adaptiveProfile = adaptiveProfile;
+            this.egress = egress;
             this.udpHop = udpHop;
+            this.udp2raw = udp2raw;
             this.effectiveMtu = effectiveMtu;
             this.controlMode = controlMode;
             this.hash = java.util.Objects.hash(routeGeneration, endpointText, username, trafficUser,
-                    features, udpHop, effectiveMtu, controlMode);
+                    features, adaptiveTcp, adaptiveProfile, egress, udpHop, udp2raw, effectiveMtu, controlMode);
         }
 
         @Override
@@ -146,9 +171,13 @@ public class SocksUdpUpstream extends Upstream {
             if (!(o instanceof GroupCacheKey)) return false;
             GroupCacheKey that = (GroupCacheKey) o;
             return features == that.features
+                    && adaptiveTcp == that.adaptiveTcp
+                    && adaptiveProfile == that.adaptiveProfile
                     && udpHop == that.udpHop
+                    && udp2raw == that.udp2raw
                     && effectiveMtu == that.effectiveMtu
                     && controlMode == that.controlMode
+                    && java.util.Objects.equals(egress, that.egress)
                     && java.util.Objects.equals(routeGeneration, that.routeGeneration)
                     && java.util.Objects.equals(endpointText, that.endpointText)
                     && java.util.Objects.equals(username, that.username)
@@ -185,6 +214,42 @@ public class SocksUdpUpstream extends Upstream {
     public InetSocketAddress getUdpRelayAddress(Channel channel) {
         SessionGroup group = activeGroup(channel);
         return group != null ? group.primaryRelayAddress() : null;
+    }
+
+    /** Returns the bound UDP-first datagram session for enhanced normal UDP, or {@code null} for plain/legacy paths. */
+    public RssUdpFirstSession activeUdpFirstSession(Channel channel) {
+        SessionGroup group = activeGroup(channel);
+        if (group == null) {
+            return null;
+        }
+        for (SessionHolder holder : group.holders) {
+            if (holder != null && holder.udpFirstSession != null && !holder.udpFirstSession.isClosed()) {
+                return holder.udpFirstSession;
+            }
+        }
+        return null;
+    }
+
+    public boolean isUdpFirstDatagram() {
+        return config instanceof SocksConfig && isUdpFirstDatagram((SocksConfig) config);
+    }
+
+    private boolean isUdpFirstDatagram(SocksConfig socksConfig) {
+        if (socksConfig == null || !socksConfig.isAdaptiveTcp() || socksConfig.getAdaptiveProfile() < 1
+                || next.isStandardSocks5()) {
+            return false;
+        }
+        AuthenticEndpoint ep = next.getEndpoint();
+        if (ep == null) {
+            return false;
+        }
+        boolean wantPsk = socksConfig.getTransportFlags() != null
+                && socksConfig.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
+        if (wantPsk) {
+            return socksConfig.getRssTcpPsk() != null || TransportCoreCarrier.configuredRssTcpPsk() != null;
+        }
+        String pwd = ep.getPassword() != null ? ep.getPassword() : socksConfig.getRssCoreAuthSecret();
+        return pwd != null && !pwd.isEmpty();
     }
 
     public InetSocketAddress selectUdpRelayAddress(Channel channel) {
@@ -268,11 +333,64 @@ public class SocksUdpUpstream extends Upstream {
             return existing.thenApply(v -> null);
         }
 
+        if (config instanceof SocksConfig && isUdpFirstDatagram((SocksConfig) config)) {
+            initUdpFirstDatagramAsync(channel, (SocksConfig) config, created);
+            return created.thenApply(v -> null);
+        }
+
         if (!Sockets.scheduler().tryExecute(() -> initializeSessionOffLoop(channel, created))) {
             inits.remove(groupKey, created);
             created.completeExceptionally(new RejectedExecutionException("UDP upstream init rejected by worker pool"));
         }
         return created.thenApply(v -> null);
+    }
+
+    private void initUdpFirstDatagramAsync(Channel channel, SocksConfig socksConfig,
+                                           CompletableFuture<SessionGroup> future) {
+        ChannelFuture connectFuture = RssUdpFirstSession.connectClient(
+                channel.eventLoop(),
+                socksConfig,
+                next.getEndpoint(),
+                next,
+                null,
+                true,
+                null,
+                null);
+        connectFuture.addListener((ChannelFutureListener) f -> {
+            if (!f.isSuccess()) {
+                completeSessionInit(channel, future, null,
+                        f.cause() != null ? f.cause() : new IOException("UDP-first datagram connect failed"));
+                return;
+            }
+            RssUdpFirstSession session = ((RssUdpFirstChannel) f.channel()).session();
+            InetSocketAddress logicalRelayAddr = resolveLogicalRelayAddress(session);
+            int ttlMillis = RssUdpFirstSession.defaultDatagramTtlMillis(session.profile());
+            UdpFirstDatagramBridge bridge = new UdpFirstDatagramBridge(session, logicalRelayAddr, ttlMillis);
+            SessionGroup group = new SessionGroup(
+                    new SessionHolder[]{SessionHolder.udpFirst(session, logicalRelayAddr)},
+                    UdpPortHoppingMode.ROUND_ROBIN,
+                    1,
+                    null);
+            group.udpFirstBridge = bridge;
+            completeSessionInit(channel, future, group, null);
+        });
+    }
+
+    private InetSocketAddress resolveLogicalRelayAddress(RssUdpFirstSession session) {
+        InetSocketAddress peer = session.primaryUdpPeer();
+        if (peer != null && !peer.isUnresolved()) {
+            return peer;
+        }
+        AuthenticEndpoint ep = next.getEndpoint();
+        if (ep != null) {
+            InetSocketAddress inet = ep.getInetEndpoint();
+            if (inet != null && !inet.isUnresolved()) {
+                return inet;
+            }
+            int port = ep.requireEndpoint().getPort();
+            return new InetSocketAddress(InetAddress.getLoopbackAddress(), Math.max(1, port));
+        }
+        return new InetSocketAddress(InetAddress.getLoopbackAddress(), 1);
     }
 
     private boolean claimRelay(Channel channel, Socks5UdpLease lease, SocksRpcContract facade,
@@ -458,8 +576,12 @@ public class SocksUdpUpstream extends Upstream {
             UdpRelayGroupOpenRequest request = new UdpRelayGroupOpenRequest();
             request.setClientRequestId(java.util.UUID.randomUUID().toString());
             if (daily) {
+                socksConfig.resolveUdpCarrierMode();
                 if (!capabilities.has(SocksRpcCapabilities.SUPPORT_DAILY_UDP)) {
                     throw new IllegalStateException("Upstream does not support UDP extensions");
+                }
+                if (socksConfig.isUdp2raw() && next.getUdpClient() == null) {
+                    throw new IllegalStateException("udp2raw carrier requires an explicit external UDP mapping");
                 }
                 if (next.getUdpClient() != null) {
                     if (socksConfig.isUdpHop() || !capabilities.has(SocksRpcCapabilities.FIXED_DATAGRAM_ENTRY)) {
@@ -468,18 +590,23 @@ public class SocksUdpUpstream extends Upstream {
                     request.setFixedEntry(true);
                 }
                 request.setDailyFeatures(features);
-                if ((features & (RssDatagramHandler.GAME | RssDatagramHandler.WEAK)) != 0) {
+                if ((features & RssDatagramHandler.GAME_FEC) != 0) {
+                    if (!capabilities.has(SocksRpcCapabilities.PROFILE_UDP_V2)) {
+                        throw new IllegalStateException("RSS UDP profile v2 is required for game-fec");
+                    }
+                    request.setProfileVersion(2);
+                } else if ((features & (RssDatagramHandler.GAME | RssDatagramHandler.WEAK)) != 0) {
                     if (!capabilities.has(SocksRpcCapabilities.PROFILE_UDP_V1)) {
                         throw new IllegalStateException("RSS UDP profile v1 is required");
                     }
-                    request.setProfileVersion(1);
+                    request.setProfileVersion(capabilities.has(SocksRpcCapabilities.PROFILE_UDP_V2) ? 2 : 1);
                 }
                 if ((features & RssDatagramHandler.AES) != 0) {
                     if (!RssDatagramHandler.hasCipherKey()) {
                         throw new IllegalStateException("RSS_UDP_AES_KEY is required");
                     }
                 }
-                if (request.getProfileVersion() == 1 || (features & RssDatagramHandler.AES) != 0) {
+                if (request.getProfileVersion() >= 1 || (features & RssDatagramHandler.AES) != 0) {
                     request.setClientSalt(java.util.UUID.randomUUID());
                 }
                 request.setUdpFragSupported(features != RssDatagramHandler.AES && capabilities.has(SocksRpcCapabilities.SUPPORT_UDP_FRAG));
@@ -803,6 +930,10 @@ public class SocksUdpUpstream extends Upstream {
         if (holder == null) {
             return;
         }
+        if (holder.udpFirstSession != null) {
+            holder.udpFirstSession.close();
+            return;
+        }
         if (holder.rpcControl != null) {
             holder.rpcControl.removeRelay(holder.relayAddr != null ? holder.relayAddr.getPort() : 0);
             return;
@@ -842,7 +973,13 @@ public class SocksUdpUpstream extends Upstream {
         setBoundGroup(channel, group);
         group.retain(next);
         InetSocketAddress[] relayAddresses = group.snapshotRelayAddresses();
-        if (group.rpcControl != null && group.rpcControl.dailyWire != null) {
+        if (group.udpFirstBridge != null) {
+            if (channel.pipeline().context(Sockets.UDP_FINAL_EGRESS_GUARD) == null) {
+                channel.pipeline().addFirst(group.udpFirstBridge);
+            } else {
+                channel.pipeline().addAfter(Sockets.UDP_FINAL_EGRESS_GUARD, null, group.udpFirstBridge);
+            }
+        } else if (group.rpcControl != null && group.rpcControl.dailyWire != null) {
             RssDatagramHandler.install(channel.pipeline(), group.rpcControl.dailyWire);
         } else {
             for (InetSocketAddress relayAddr : relayAddresses) {
@@ -1089,6 +1226,9 @@ public class SocksUdpUpstream extends Upstream {
             }
             InetSocketAddress[] relayAddresses = active.snapshotAllRelayAddresses();
             setBoundGroup(relay, null);
+            if (active.udpFirstBridge != null && relay.pipeline().context(active.udpFirstBridge) != null) {
+                relay.pipeline().remove(active.udpFirstBridge);
+            }
             if (active.rpcControl != null && active.rpcControl.dailyWire != null
                     && relay.pipeline().context(active.rpcControl.dailyWire) != null) {
                 relay.pipeline().remove(active.rpcControl.dailyWire);
@@ -1121,6 +1261,10 @@ public class SocksUdpUpstream extends Upstream {
 
     private void closeAfterRelayClose(SessionHolder active) {
         if (active == null) {
+            return;
+        }
+        if (active.udpFirstSession != null) {
+            active.udpFirstSession.close();
             return;
         }
         if (active.rpcControl != null) {
@@ -1280,6 +1424,7 @@ public class SocksUdpUpstream extends Upstream {
         final long scaleUpCooldownMillis;
         final long createdAtMillis;
         final RpcRelayGroupControl rpcControl;
+        UdpFirstDatagramBridge udpFirstBridge;
         org.rx.net.socks.RssSocksCarrier carrier;
         final AtomicBoolean activeRetained = new AtomicBoolean();
         final AtomicBoolean expanding = new AtomicBoolean();
@@ -1586,6 +1731,62 @@ public class SocksUdpUpstream extends Upstream {
         }
     }
 
+    private static final class UdpFirstDatagramBridge extends ChannelDuplexHandler {
+        private final RssUdpFirstSession session;
+        private final InetSocketAddress logicalRelayAddr;
+        private final int ttlMillis;
+        private ChannelHandlerContext bridgeCtx;
+
+        UdpFirstDatagramBridge(RssUdpFirstSession session, InetSocketAddress logicalRelayAddr, int ttlMillis) {
+            this.session = session;
+            this.logicalRelayAddr = logicalRelayAddr;
+            this.ttlMillis = ttlMillis;
+        }
+
+        @Override
+        public void handlerAdded(ChannelHandlerContext ctx) {
+            this.bridgeCtx = ctx;
+            session.setNativeDatagramListener(this::onSessionDatagram);
+        }
+
+        @Override
+        public void handlerRemoved(ChannelHandlerContext ctx) {
+            session.setNativeDatagramListener(null);
+            this.bridgeCtx = null;
+        }
+
+        private void onSessionDatagram(ByteBuf respBuf) {
+            ChannelHandlerContext ctx = this.bridgeCtx;
+            if (ctx == null || !ctx.channel().isActive()) {
+                respBuf.release();
+                return;
+            }
+            SocketAddress local = ctx.channel().localAddress();
+            InetSocketAddress recipient = local instanceof InetSocketAddress ? (InetSocketAddress) local : null;
+            ctx.fireChannelRead(new DatagramPacket(respBuf, recipient, logicalRelayAddr));
+        }
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+            if (!(msg instanceof DatagramPacket)
+                    || !sameAddress(logicalRelayAddr, ((DatagramPacket) msg).recipient())) {
+                ctx.write(msg, promise);
+                return;
+            }
+            DatagramPacket packet = (DatagramPacket) msg;
+            try {
+                boolean accepted = session.sendNativeDatagram(packet.content(), ttlMillis);
+                if (accepted) {
+                    promise.trySuccess();
+                } else {
+                    promise.tryFailure(new IOException("UDP-first datagram dropped"));
+                }
+            } finally {
+                packet.release();
+            }
+        }
+    }
+
     static final class SessionHolder {
         final Socks5Client client;
         final Socks5UdpSession session;
@@ -1595,6 +1796,7 @@ public class SocksUdpUpstream extends Upstream {
         final InetSocketAddress relayAddr;
         final RpcRelayGroupControl rpcControl;
         final String relayId;
+        final RssUdpFirstSession udpFirstSession;
         final boolean pooled;
 
         static SessionHolder session(Socks5Client client, Socks5UdpSession session) {
@@ -1608,19 +1810,23 @@ public class SocksUdpUpstream extends Upstream {
         }
 
         static SessionHolder rpc(RpcRelayGroupControl control, String relayId, InetSocketAddress relayAddr) {
-            return new SessionHolder(null, null, null, null, null, relayAddr, false, control, relayId);
+            return new SessionHolder(null, null, null, null, null, relayAddr, false, control, relayId, null);
+        }
+
+        static SessionHolder udpFirst(RssUdpFirstSession udpFirstSession, InetSocketAddress relayAddr) {
+            return new SessionHolder(null, null, null, null, null, relayAddr, false, null, null, udpFirstSession);
         }
 
         SessionHolder(Socks5Client client, Socks5UdpSession session, Socks5UdpLease lease,
                       ObjectPool.Lease<Socks5UdpLease> borrowedLease,
                       Socks5UpstreamPoolManager.UdpLeasePool pool, InetSocketAddress relayAddr, boolean pooled) {
-            this(client, session, lease, borrowedLease, pool, relayAddr, pooled, null, null);
+            this(client, session, lease, borrowedLease, pool, relayAddr, pooled, null, null, null);
         }
 
         SessionHolder(Socks5Client client, Socks5UdpSession session, Socks5UdpLease lease,
                       ObjectPool.Lease<Socks5UdpLease> borrowedLease,
                       Socks5UpstreamPoolManager.UdpLeasePool pool, InetSocketAddress relayAddr, boolean pooled,
-                      RpcRelayGroupControl rpcControl, String relayId) {
+                      RpcRelayGroupControl rpcControl, String relayId, RssUdpFirstSession udpFirstSession) {
             this.client = client;
             this.session = session;
             this.lease = lease;
@@ -1630,9 +1836,13 @@ public class SocksUdpUpstream extends Upstream {
             this.pooled = pooled;
             this.rpcControl = rpcControl;
             this.relayId = relayId;
+            this.udpFirstSession = udpFirstSession;
         }
 
         boolean isValid() {
+            if (udpFirstSession != null) {
+                return relayAddr != null && !udpFirstSession.isClosed();
+            }
             if (rpcControl != null) {
                 return relayAddr != null && !rpcControl.closed.get();
             }
@@ -1643,6 +1853,9 @@ public class SocksUdpUpstream extends Upstream {
         }
 
         Channel controlChannel() {
+            if (udpFirstSession != null) {
+                return udpFirstSession.channel();
+            }
             if (!pooled) {
                 return session != null ? session.getTcpControl() : null;
             }

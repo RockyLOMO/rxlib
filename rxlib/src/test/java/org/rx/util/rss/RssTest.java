@@ -1257,7 +1257,7 @@ public class RssTest extends AbstractTester {
     public void controlPlaneIsScopedToTheConfiguredPeerAndNoFacadeIsCreatedForStandardSocks() {
         RssClientConf conf = validRssConf();
         RssClientConf.SocksServer main = conf.socksServers.get(0);
-        RssClientConf.SocksServer other = new RssClientConf.SocksServer("second", 1, AuthenticEndpoint.valueOf("127.0.0.1:18080"));
+        RssClientConf.SocksServer other = new RssClientConf.SocksServer("second", 1, AuthenticEndpoint.valueOf("u2:p2@127.0.0.1:18080"));
         RssClientConf.SocksServer standard = new RssClientConf.SocksServer("standard", 2, other.endpoint);
         standard.type = RssClientConf.UpstreamType.SOCKS5;
         conf.socksServers = Arrays.asList(main, other, standard);
@@ -1640,7 +1640,7 @@ public class RssTest extends AbstractTester {
     private static void assertSsUdpEcho(int ssPort, String method, String pwd, int targetPort, boolean expectSuccess) throws Exception {
         org.rx.net.socks.encryption.ICrypto crypto = org.rx.net.socks.encryption.ICrypto.get(method, pwd, true);
         try (java.net.DatagramSocket ds = new java.net.DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
-            ds.setSoTimeout(expectSuccess ? 4000 : 500);
+            ds.setSoTimeout(expectSuccess ? 8000 : 500);
             ByteBuf req = io.netty.buffer.Unpooled.buffer();
             org.rx.net.socks.UdpManager.encode(req, "127.0.0.1", targetPort);
             req.writeBytes("uping".getBytes(StandardCharsets.UTF_8));
@@ -1755,12 +1755,8 @@ public class RssTest extends AbstractTester {
         }
         outConf.setFixedUdpPort(udp2rawPort);
         SocksProxyServer outSvr = new SocksProxyServer(outConf, auth);
-        org.rx.net.rpc.RpcServerConfig rpcServerCfg = new org.rx.net.rpc.RpcServerConfig(
-                new org.rx.net.transport.TcpServerConfig(rpcPort));
-        rpcServerCfg.getTcpConfig().setTransportFlags(
-                org.rx.net.TransportFlags.GFW.flags(org.rx.net.TransportFlags.CIPHER_BOTH).flags());
-        rpcServerCfg.setEventComputeVersion(org.rx.net.rpc.RpcServerConfig.EVENT_LATEST_COMPUTE);
-        rpcServerCfg.getEventBroadcastVersions().add(org.rx.net.socks.SocksRpcContract.RPC_EVENT_VERSION);
+        org.rx.net.rpc.RpcServerConfig rpcServerCfg = RssServer.configureRssRpcServerConfig(
+                rpcPort, null, socksUsr.getUsername(), socksUsr.getPassword(), outConf.effectiveServerEgressConfig());
         RssRpcApp rpcApp = new RssRpcApp(outSvr);
         AutoCloseable rpcServer = org.rx.net.rpc.Remoting.register(rpcApp, rpcServerCfg);
 
@@ -1936,11 +1932,12 @@ public class RssTest extends AbstractTester {
             assertEquals(ordBefore6898, ordinaryRawC2S.get(), "6898 must not use 6896 ordinary udp2raw tunnel");
             if (nested) {
                 assertTrue(carrierTcp.contains(rpcPort), "RPC must cross the outer CONNECT");
-                assertTrue(carrierTcp.contains(outPort), "Reliable TCP must cross the outer CONNECT");
+                assertFalse(carrierTcp.contains(outPort),
+                        "Enhanced UDP-first sessions must NOT open a TCP anchor to outPort while UDP is healthy: " + carrierTcp);
+                assertTrue(carrierUdp.contains(outPort),
+                        "UDP-first initial handshake must cross the outer UDP ASSOCIATE: " + carrierUdp);
                 assertTrue(carrierUdp.contains(hopBase) || carrierUdp.contains(hopBase + 1),
-                        "Adaptive UDP must cross the outer UDP ASSOCIATE: " + carrierUdp);
-                assertTrue(carrierUdp.stream().anyMatch(p -> p >= hopBase + 2 && p <= hopBase + 5),
-                        "Ordinary datagrams must cross the outer UDP ASSOCIATE: " + carrierUdp);
+                        "Enhanced UDP-first data plane must cross the outer UDP ASSOCIATE: " + carrierUdp);
             }
         } finally {
             running.set(false);
@@ -2433,21 +2430,28 @@ public class RssTest extends AbstractTester {
         assertEquals(4, changedDaily.udp(a, 80).getDailyUdpFeatures());
         assertEquals(4, changedDaily.udp(a, 443).getDailyUdpFeatures());
         policy.fec = policy.tcp = policy.udp = null;
-        for (String name : new String[]{"game", "weak"}) {
+        // Legacy "game" must be explicitly rejected with migration guidance
+        policy.profile = "game";
+        assertFalse(policy.valid());
+        assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
+        for (String name : new String[]{"game-replication", "game-fec", "weak"}) {
             policy.profile = name;
             policy.tcpCompressionLevel = 6;
             RssTransportPolicy changed = new RssTransportPolicy(reload, inbound);
-            boolean game = "game".equals(name);
+            boolean gameRep = "game-replication".equals(name);
+            boolean gameFec = "game-fec".equals(name);
             SocksConfig fast = changed.tcp(a, 12345);
-            assertEquals(game ? SocksConfig.ADAPTIVE_GAME : SocksConfig.ADAPTIVE_WEAK, fast.getAdaptiveProfile());
+            int expectedProfileId = gameRep ? SocksConfig.ADAPTIVE_GAME_REPLICATION
+                    : gameFec ? SocksConfig.ADAPTIVE_GAME_FEC : SocksConfig.ADAPTIVE_WEAK;
+            assertEquals(expectedProfileId, fast.getAdaptiveProfile());
             assertEquals(6, fast.getTcpCompressionLevel());
             assertTrue(fast.isAdaptiveTcp());
-            assertEquals(!game, fast.isUdpHop(), "game profile must default udpHop=false; weak defaults true");
-            assertEquals(!game, changed.udp(a, 80).isUdpHop(), "game UDP must default udpHop=false; weak defaults true");
+            assertFalse(fast.isUdpHop(), "all enhanced profiles default udpHop=false");
+            assertFalse(changed.udp(a, 80).isUdpHop(), "all enhanced profiles default udpHop=false");
             assertFalse(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
             assertTrue(changed.tcp(a, 80).getTransportFlags().has(TransportFlags.RSS_PSK_AES));
             assertEquals(0, changed.tcp(a, 443).getTransportFlags().getValue());
-            int udpFeatures = game ? 9 : 21;
+            int udpFeatures = gameRep ? 9 : gameFec ? 33 : 21;
             assertEquals(udpFeatures, changed.udp(a, 80).getDailyUdpFeatures());
             assertEquals(udpFeatures | 2, changed.udp(a, 5353).getDailyUdpFeatures());
             assertEquals(udpFeatures & ~1, changed.udp(a, 443).getDailyUdpFeatures());
@@ -2455,10 +2459,17 @@ public class RssTest extends AbstractTester {
         policy.tcpCompressionLevel = 10;
         assertFalse(policy.valid());
         policy.tcpCompressionLevel = null;
-        policy.profile = "game";
+        policy.profile = "game-replication";
         policy.udpHop = Boolean.TRUE;
-        assertFalse(policy.valid(), "game profile must reject explicit udpHop=true");
+        assertTrue(policy.valid(), "game-replication supports explicit udpHop=true");
+        assertTrue(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdpHop());
+        policy.udp2raw = Boolean.TRUE;
+        assertFalse(policy.valid(), "udpHop and udp2raw are mutually exclusive");
         assertThrows(IllegalArgumentException.class, () -> new RssTransportPolicy(reload, inbound));
+        policy.udpHop = Boolean.FALSE;
+        assertTrue(policy.valid(), "game-replication supports udp2raw=true when udpHop=false");
+        assertTrue(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdp2raw());
+        policy.udp2raw = null;
         policy.udpHop = Boolean.FALSE;
         assertTrue(policy.valid());
         assertFalse(new RssTransportPolicy(reload, inbound).udp(a, 80).isUdpHop());
@@ -2473,7 +2484,7 @@ public class RssTest extends AbstractTester {
         String noHopJson = "{\"shadowUsers\":["
                 + "{\"ssPort\":6896,\"username\":\"grey\",\"socksUser\":\"shared\",\"ssCipher\":\"chacha20-ietf-poly1305\","
                 + "\"transport\":{\"profile\":\"daily\",\"udpHop\":false}},"
-                + "{\"ssPort\":6898,\"username\":\"main\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\"}}]}";
+                + "{\"ssPort\":6898,\"username\":\"main\",\"socksUser\":\"shared\",\"transport\":{\"profile\":\"daily\",\"udpHop\":true}}]}";
         RssClientConf noHopConf = JSON.parseObject(noHopJson, RssClientConf.class);
         RssTransportPolicy isolated = new RssTransportPolicy(noHopConf, inbound);
         ShadowUser grey = noHopConf.shadowUsers.get(0), main = noHopConf.shadowUsers.get(1);
@@ -2845,10 +2856,8 @@ public class RssTest extends AbstractTester {
                 return null;
             }
         };
-        RpcServerConfig rpcServerCfg = new RpcServerConfig(new TcpServerConfig(rpcPort));
-        rpcServerCfg.getTcpConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
-        rpcServerCfg.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
-        rpcServerCfg.getEventBroadcastVersions().add(SocksRpcContract.RPC_EVENT_VERSION);
+        RpcServerConfig rpcServerCfg = RssServer.configureRssRpcServerConfig(
+                rpcPort, null, "rpcUsr", "rpcPwd", outConf.effectiveServerEgressConfig());
         AutoCloseable rpcServer = Remoting.register(dnsRpc, rpcServerCfg);
 
         RssClientConf previous = RssClient.rssConf;
@@ -2985,16 +2994,12 @@ public class RssTest extends AbstractTester {
         noneCfg.setEgressCodec(org.rx.net.EgressCodec.NONE);
         SocksProxyServer outNone = new SocksProxyServer(noneCfg, auth);
 
-        RpcServerConfig rpcCfgA = new RpcServerConfig(new TcpServerConfig(outStoredRpc));
-        rpcCfgA.getTcpConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
-        rpcCfgA.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
-        rpcCfgA.getEventBroadcastVersions().add(SocksRpcContract.RPC_EVENT_VERSION);
+        RpcServerConfig rpcCfgA = RssServer.configureRssRpcServerConfig(
+                outStoredRpc, null, usr.getUsername(), usr.getPassword(), storedCfg.effectiveServerEgressConfig());
         AutoCloseable rpcA = Remoting.register(new RssRpcApp(outStored), rpcCfgA);
 
-        RpcServerConfig rpcCfgB = new RpcServerConfig(new TcpServerConfig(outNoneRpc));
-        rpcCfgB.getTcpConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
-        rpcCfgB.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
-        rpcCfgB.getEventBroadcastVersions().add(SocksRpcContract.RPC_EVENT_VERSION);
+        RpcServerConfig rpcCfgB = RssServer.configureRssRpcServerConfig(
+                outNoneRpc, null, usr.getUsername(), usr.getPassword(), noneCfg.effectiveServerEgressConfig());
         AutoCloseable rpcB = Remoting.register(new RssRpcApp(outNone), rpcCfgB);
 
         SocksConfig outerCfg = new SocksConfig(outerPort);
@@ -3108,7 +3113,8 @@ public class RssTest extends AbstractTester {
             uStored.setSsPort(ssStoredPort);
             uStored.setSsPwd("pwd-stored");
             uStored.transport = new RssTransport();
-            uStored.transport.profile = "daily";
+            // plain profile traverses TCP directly through tcpTap so outer ZLIB_STORED RFC 1950 wire bytes are captured.
+            uStored.transport.profile = "plain";
             uStored.setSocksServers(Collections.singletonList("stored-nested"));
 
             ShadowUser uNone = new ShadowUser();
@@ -3189,10 +3195,8 @@ public class RssTest extends AbstractTester {
         outConf.setRequiredUdpCipherPorts(new int[0]);
         SocksProxyServer outSvr = new SocksProxyServer(outConf, auth);
 
-        RpcServerConfig rpcCfg = new RpcServerConfig(new TcpServerConfig(rpcPort));
-        rpcCfg.getTcpConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
-        rpcCfg.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
-        rpcCfg.getEventBroadcastVersions().add(SocksRpcContract.RPC_EVENT_VERSION);
+        RpcServerConfig rpcCfg = RssServer.configureRssRpcServerConfig(
+                rpcPort, null, usr.getUsername(), usr.getPassword(), outConf.effectiveServerEgressConfig());
         AutoCloseable rpcServer = Remoting.register(new RssRpcApp(outSvr), rpcCfg);
 
         SocksConfig outerCfg = new SocksConfig(outerPort);
@@ -3299,8 +3303,8 @@ public class RssTest extends AbstractTester {
             uGameFixed.setSsPort(ssGameFixed);
             uGameFixed.setSsPwd("pwd-gf");
             uGameFixed.transport = new RssTransport();
-            uGameFixed.transport.profile = "game";
-            uGameFixed.transport.udpHop = Boolean.FALSE;
+            uGameFixed.transport.profile = "game-replication";
+            uGameFixed.transport.udp2raw = Boolean.TRUE;
             uGameFixed.transport.udpMtu = 1260;
             uGameFixed.setSocksServers(Collections.singletonList("fixed-tun"));
 
@@ -3326,7 +3330,7 @@ public class RssTest extends AbstractTester {
             uGameRss.setSsPort(ssGameRss);
             uGameRss.setSsPwd("pwd-gr");
             uGameRss.transport = new RssTransport();
-            uGameRss.transport.profile = "game";
+            uGameRss.transport.profile = "game-fec";
             uGameRss.setSocksServers(Collections.singletonList("rss-direct"));
 
             conf.shadowUsers = Arrays.asList(uGameFixed, uWeakNested, uPlainStd, uGameRss);

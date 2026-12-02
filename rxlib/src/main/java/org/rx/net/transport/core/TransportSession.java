@@ -37,6 +37,11 @@ public interface TransportSession extends AutoCloseable {
     /** True if the session negotiated adaptive UDP support during handshake. */
     boolean isAdaptiveUdpNegotiated();
 
+    /** True if the session completed HMAC-SHA256 handshake authentication. */
+    default boolean isAuthenticated() {
+        return isEncrypted();
+    }
+
     /** True if per-session AES-128-GCM AEAD encryption is active on this session. */
     default boolean isEncrypted() {
         return false;

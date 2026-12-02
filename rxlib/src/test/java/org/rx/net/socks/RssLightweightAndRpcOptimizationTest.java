@@ -303,6 +303,19 @@ class RssLightweightAndRpcOptimizationTest {
         return out;
     }
 
+    @org.junit.jupiter.api.AfterEach
+    void verifyGlobalRecoveryBudgetCleanAfterEach() throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 2000L;
+        while (org.rx.net.transport.core.stream.RecoveryMemoryBudget.GLOBAL.usedBytes() != 0L
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        long used = org.rx.net.transport.core.stream.RecoveryMemoryBudget.GLOBAL.usedBytes();
+        assertEquals(0L, used, "Global recovery budget leaked (data="
+                + org.rx.net.transport.core.stream.RecoveryMemoryBudget.GLOBAL.dataUsedBytes()
+                + ", ctrl=" + org.rx.net.transport.core.stream.RecoveryMemoryBudget.GLOBAL.controlUsedBytes() + ")");
+    }
+
     @Test
     void plainNonAeadLightweightUsesPureSocks5ZeroCoreState() throws Exception {
         int[] ports = freeTcpPorts(2);
@@ -356,7 +369,7 @@ class RssLightweightAndRpcOptimizationTest {
         serverCfg.setHandshakeMode(HandshakeMode.LIGHTWEIGHT);
         serverCfg.setAdaptiveTcp(true);
         serverCfg.setDailyPortRange("26200-26203");
-        serverCfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        serverCfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         serverCfg.setEgressConfig(EgressConfig.serverAutoAll());
 
         try (TcpEchoServer echo = new TcpEchoServer();
@@ -426,7 +439,7 @@ class RssLightweightAndRpcOptimizationTest {
             assertTrue(lightweightTurns < coreTurns,
                     "LIGHTWEIGHT 0x8c must save at least 1 round-trip vs CORE (lw=" + lightweightTurns + ", core=" + coreTurns + ")");
 
-            // 2. Verify enhanced daily profile (adaptiveTcp=true, non-AEAD) over LIGHTWEIGHT 0x8c + AUTO
+            // 2. Verify enhanced daily profile (adaptiveTcp=true) uses independent UDP-first with zero TCP traffic
             SocksConfig dailyCfg = new SocksConfig();
             dailyCfg.setRssPrivateTransport(true);
             dailyCfg.setHandshakeMode(HandshakeMode.LIGHTWEIGHT);
@@ -435,13 +448,17 @@ class RssLightweightAndRpcOptimizationTest {
             dailyCfg.setUdpHop(true);
             dailyCfg.setDailyUdpMtu(1200);
             dailyCfg.setEgressConfig(EgressConfig.client(EgressCodec.HTTP));
+            UpstreamSupport upDaily = new UpstreamSupport(
+                    new AuthenticEndpoint(new InetSocketAddress("127.0.0.1", sniffer.port), USER, PASS), null);
+            upDaily.setUdpPort(remote.getAdaptivePort().port());
             SocksConfig f3Cfg = new SocksConfig(freeTcpPort());
             try (SocksProxyServer front = new SocksProxyServer(f3Cfg)) {
-                front.onTcpRoute.replace((s, e) -> e.setUpstream(new SocksTcpUpstream(e.getFirstDestination(), dailyCfg, upSniff)));
+                front.onTcpRoute.replace((s, e) -> e.setUpstream(new SocksTcpUpstream(e.getFirstDestination(), dailyCfg, upDaily)));
                 sniffer.resetCounters();
-                byte[] msg = "daily-lightweight-http".getBytes(StandardCharsets.UTF_8);
+                byte[] msg = "daily-udp-first-zero-tcp".getBytes(StandardCharsets.UTF_8);
                 assertArrayEquals(msg, socks5TcpEchoViaClient(f3Cfg.getListenPort(), echo.port(), msg));
-                assertFalse(sniffer.rxtcSeen.get(), "Non-AEAD daily LIGHTWEIGHT must piggyback on 0x8c");
+                assertFalse(sniffer.rxtcSeen.get(), "Enhanced daily UDP-first must never send RXTC");
+                assertEquals(0, sniffer.s2cTurns.get(), "Enhanced daily UDP-first must use 0 TCP turns while UDP healthy");
             }
 
             // 3. Verify §8.2.5: UpstreamSupport UDP health feedback on Socks5WarmupHandler & closed-generation guard
@@ -954,8 +971,12 @@ class RssLightweightAndRpcOptimizationTest {
         }
     }
 
-    public interface PingService {
+    public interface PingService extends AutoCloseable {
         String echo(String v);
+
+        @Override
+        default void close() {
+        }
     }
 
     @Test

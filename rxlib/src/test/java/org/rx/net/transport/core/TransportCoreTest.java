@@ -93,11 +93,11 @@ class TransportCoreTest {
         int port = freePort();
         TransportConfig serverConf = TransportConfig.dailyServer(port);
         serverConf.setAuthSecret("core-test-shared-secret");
-        serverConf.getTcpServerConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
+        serverConf.setEnableEncryption(true);
 
         TransportConfig clientConf = TransportConfig.dailyClient(new InetSocketAddress("127.0.0.1", port));
         clientConf.setAuthSecret("core-test-shared-secret");
-        clientConf.getTcpClientConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
+        clientConf.setEnableEncryption(true);
 
         BlockingQueue<byte[]> clientReceived = new LinkedBlockingQueue<byte[]>();
 
@@ -485,6 +485,36 @@ class TransportCoreTest {
             byte[] payload = randomBytes(32768);
             client.send(Unpooled.wrappedBuffer(payload));
             assertArrayEquals(payload, rx.poll(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void verifyHelloAndAckAuthFailClosedOnNullOrEmptySecret() {
+        byte[] clientNonce = TransportProtocol.randomBytes(TransportProtocol.CLIENT_NONCE_BYTES);
+        byte[] serverNonce = TransportProtocol.randomBytes(TransportProtocol.SERVER_NONCE_BYTES);
+        long sessionId = TransportProtocol.randomSessionId();
+        ByteBuf helloBuf = TransportProtocol.encodeHello(Unpooled.buffer().alloc(),
+                TransportProtocol.FLAG_AEAD, org.rx.net.EgressCodec.NONE, 0, 1200, sessionId, clientNonce, "cli", "valid-secret");
+        ByteBuf ackBuf = TransportProtocol.encodeHelloAck(Unpooled.buffer().alloc(),
+                TransportProtocol.FLAG_AEAD, org.rx.net.EgressCodec.NONE, 0, 1200, 0, sessionId, clientNonce, serverNonce, "svr", "valid-secret");
+        try {
+            TransportProtocol.Hello hello = TransportProtocol.tryDecodeHello(helloBuf);
+            TransportProtocol.HelloAck ack = TransportProtocol.tryDecodeHelloAck(ackBuf);
+            assertNotNull(hello);
+            assertNotNull(ack);
+
+            assertTrue(TransportProtocol.verifyHelloAuth("valid-secret", hello));
+            assertFalse(TransportProtocol.verifyHelloAuth((String) null, hello), "null secret must fail closed");
+            assertFalse(TransportProtocol.verifyHelloAuth("", hello), "empty secret must fail closed");
+            assertFalse(TransportProtocol.verifyHelloAuth("wrong-secret", hello), "wrong secret must fail closed");
+
+            assertTrue(TransportProtocol.verifyHelloAckAuth("valid-secret", clientNonce, ack));
+            assertFalse(TransportProtocol.verifyHelloAckAuth((String) null, clientNonce, ack), "null secret must fail closed");
+            assertFalse(TransportProtocol.verifyHelloAckAuth("", clientNonce, ack), "empty secret must fail closed");
+            assertFalse(TransportProtocol.verifyHelloAckAuth("wrong-secret", clientNonce, ack), "wrong secret must fail closed");
+        } finally {
+            helloBuf.release();
+            ackBuf.release();
         }
     }
 

@@ -29,6 +29,7 @@ class DailyRelayGroupTest {
         InetSocketAddress loopback = new InetSocketAddress("127.0.0.1", 0);
         SocksConfig config = new SocksConfig(new LocalAddress(UUID.randomUUID().toString()));
         config.setDailyUdpFeatures(7);
+        config.setUdpHop(true);
         try (DatagramSocket target = new DatagramSocket(loopback);
              DatagramSocket ordinary = new DatagramSocket(loopback);
              SocksProxyServer server = new SocksProxyServer(config)) {
@@ -114,6 +115,7 @@ class DailyRelayGroupTest {
     void negotiationIsPerGroupAndClosingEitherPortClosesItsPartner() throws Exception {
         SocksConfig config = new SocksConfig(new LocalAddress(UUID.randomUUID().toString()));
         config.setDailyUdpFeatures(7);
+        config.setUdpHop(true);
         assertThrows(IllegalArgumentException.class, () -> config.setDailyPortRange("66000-66001"));
         assertThrows(IllegalArgumentException.class, () -> config.setDailyPortRange("15680-15680"));
         config.setDailyPortRange("15678-15681");

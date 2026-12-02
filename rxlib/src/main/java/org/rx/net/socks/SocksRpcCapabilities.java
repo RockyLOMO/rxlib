@@ -24,6 +24,8 @@ public final class SocksRpcCapabilities implements Serializable {
     public static final int SUPPORT_NO_HOP_UDP = 1 << 8;
     public static final int SUPPORT_UDP_FRAG = 1 << 9;
     public static final int FIXED_DATAGRAM_ENTRY = 1 << 10;
+    /** Five-profile UDP negotiation including independent game-fec (RS 2:4) and game-replication. */
+    public static final int PROFILE_UDP_V2 = 1 << 11;
     public static final String DAILY_HOP_ID = "daily-hop";
 
     public static final SocksRpcCapabilities EMPTY = new SocksRpcCapabilities();

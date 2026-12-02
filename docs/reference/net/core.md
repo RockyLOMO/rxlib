@@ -16,7 +16,7 @@
   - 服务于 `RpcTransportClientPoolImpl`、`Socks5UpstreamPoolManager.UdpLeasePool` 及 `TcpWarmPool` 的异步建连助手。
 
 - **`TransportFlags`**:
-  传输特征位：压缩、对称加密、HTTP 伪装、TLS、RSS 认证 TLS、RSS PSK AES、GFW。可靠字节流混合传输由 `org.rx.net.transport.core` 统一实现。
+  传输特征位：压缩（`COMPRESS_*`）、对称加密（`CIPHER_*`）、HTTP 伪装、TLS、RSS 认证 TLS、RSS PSK AES。旧 `GFW`（`1 << 14`）已彻底移除并保留为禁用退役位（解析 `"GFW"` 或 `0x4000` 显式抛 `IllegalArgumentException`）；外层 TCP 出口包装统一收口至 `EgressCodec` / `EgressConfig`，私有安全通道默认使用 `SecurityMode.FAST`（`AES-128-GCM + HMAC-SHA256`，fail-closed），可靠 UDP-first 传输由 `org.rx.net.transport.core` 统一实现。
 
 - **`TcpBackpressureHandler`**:
    TCP relay 管道中的背压控制器，通过监听 outbound 通道的 `channelWritabilityChanged` 事件，在写水位（Write Buffer Watermark）过高时自动挂起 inbound 读取操作，防止 OOM。这是高性能模式下内存泄漏防护的关键。

@@ -31,6 +31,7 @@ public final class TransportConfig implements Serializable {
     private TcpServerConfig tcpServerConfig;
     /** Physical TCP egress framing (client explicit NONE/ZLIB_STORED/HTTP; server may use AUTO + allowedCodecs). */
     private EgressConfig egressConfig = EgressConfig.none();
+    private boolean egressConfigExplicit;
     /** Unified security mode: FAST (default, AES-128-GCM + HMAC-SHA256) or NONE. */
     private org.rx.net.SecurityMode securityMode = org.rx.net.SecurityMode.FAST;
     /** Handshake mode (Transport Core streams always use CORE). */
@@ -51,6 +52,7 @@ public final class TransportConfig implements Serializable {
     /** Optional post-handshake AES-128-GCM AEAD stream encryption (requires non-empty authSecret and FAST securityMode). */
     private boolean enableEncryption;
     /** Shared secret for handshake HMAC, per-session AEAD key derivation, and AdaptiveUdpPort HMAC-SHA256. */
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
     private String authSecret;
     private String peerId;
 
@@ -106,12 +108,78 @@ public final class TransportConfig implements Serializable {
         return config;
     }
 
+    public void setEgressConfig(EgressConfig egressConfig) {
+        this.egressConfig = egressConfig == null ? EgressConfig.none() : egressConfig.copy();
+        this.egressConfigExplicit = egressConfig != null;
+    }
+
+    public EgressCodec getEgressCodec() {
+        return effectiveEgressConfig().getTcpCodec();
+    }
+
     public void setEgressCodec(EgressCodec codec) {
-        this.egressConfig = codec == EgressCodec.AUTO ? EgressConfig.serverAutoAll() : EgressConfig.server(codec);
+        EgressCodec effective = codec == null ? EgressCodec.NONE : codec;
+        EgressConfig cur = this.egressConfig;
+        if (cur == null) {
+            this.egressConfig = effective == EgressCodec.AUTO
+                    ? EgressConfig.serverAutoAll()
+                    : EgressConfig.client(effective);
+        } else {
+            EgressConfig next = cur.copy();
+            next.setTcpCodec(effective);
+            if (effective == EgressCodec.AUTO) {
+                if (next.getAllowedCodecs() == null || next.getAllowedCodecs().isEmpty()) {
+                    next.setAllowedCodecs(EgressConfig.serverAutoAll().getAllowedCodecs());
+                }
+            } else {
+                next.setAllowedCodecs(null);
+            }
+            this.egressConfig = next;
+        }
+        this.egressConfigExplicit = true;
     }
 
     public EgressConfig effectiveEgressConfig() {
         return egressConfig == null ? EgressConfig.none() : egressConfig;
+    }
+
+    public EgressConfig resolveEffectiveEgress(org.rx.net.SocketConfig socketConfig) {
+        if (egressConfigExplicit) {
+            return effectiveEgressConfig();
+        }
+        EgressConfig top = effectiveEgressConfig();
+        if (top.getTcpCodec() != EgressCodec.NONE) {
+            return top;
+        }
+        if (socketConfig != null && socketConfig.getEgressConfig() != null) {
+            return socketConfig.getEgressConfig();
+        }
+        return top;
+    }
+
+    public void validateSecurity(boolean server, boolean localCarrier) {
+        if (enableEncryption) {
+            if (effectiveSecurityMode() == org.rx.net.SecurityMode.NONE) {
+                throw new IllegalArgumentException((server ? "TransportServer" : "TransportClient")
+                        + " encryption requires SecurityMode.FAST");
+            }
+            if (!TransportProtocol.hasAuthSecret(authSecret)) {
+                throw new IllegalArgumentException((server ? "TransportServer" : "TransportClient")
+                        + " encryption requires non-empty authSecret");
+            }
+        }
+        org.rx.net.SocketConfig sc = server ? tcpServerConfig : tcpClientConfig;
+        if (sc != null && sc.getTransportFlags() != null) {
+            org.rx.net.TransportFlags.validateNumericFlags(sc.getTransportFlags().getValue());
+        }
+        if (!localCarrier) {
+            EgressConfig egress = resolveEffectiveEgress(sc);
+            if (server) {
+                egress.validateServer();
+            } else {
+                egress.validateClient();
+            }
+        }
     }
 
     public void setCompressionLevel(int level) {

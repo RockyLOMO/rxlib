@@ -1,19 +1,22 @@
 package org.rx.util.rss;
 
-import org.rx.net.socks.SocksConfig;
 import org.rx.net.rss.profile.RssProfile;
 import org.rx.net.rss.udp.RssDatagramHandler;
+import org.rx.net.transport.core.path.UdpCarrierMode;
 
 import java.io.Serializable;
 
 /** Per-user policy for the native RSS hop. Fields omitted in YAML inherit the selected profile. */
 public final class RssTransport implements Serializable {
-    private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 2L;
     static final RssTransport DEFAULT = new RssTransport();
     public String profile = "plain";
     public Integer fec, tcp, udp;
     public Integer tcpCompressionLevel;
+    /** Optional UDP port hopping (mutually exclusive with {@link #udp2raw}; defaults to {@code false}). */
     public Boolean udpHop;
+    /** Optional external udp2raw carrier mapping (mutually exclusive with {@link #udpHop}; defaults to {@code false}). */
+    public Boolean udp2raw;
     public Integer udpMtu;
     public String handshakeMode;
     public String securityMode;
@@ -21,7 +24,21 @@ public final class RssTransport implements Serializable {
 
     boolean udpHop() {
         RssProfile selected = RssProfile.named(profile);
-        return selected != null && selected.allowUdpHop && !Boolean.FALSE.equals(udpHop);
+        return selected != null && selected.allowUdpHop && Boolean.TRUE.equals(udpHop);
+    }
+
+    boolean udp2raw() {
+        RssProfile selected = RssProfile.named(profile);
+        return selected != null && selected.allowUdp2raw && Boolean.TRUE.equals(udp2raw);
+    }
+
+    UdpCarrierMode carrierMode() {
+        RssProfile selected = RssProfile.named(profile);
+        if (selected == null) {
+            throw new IllegalArgumentException(validationError(null));
+        }
+        return UdpCarrierMode.resolve(selected == RssProfile.PLAIN,
+                Boolean.TRUE.equals(udpHop), Boolean.TRUE.equals(udp2raw));
     }
 
     static boolean validUdpMtu(Integer mtu) {
@@ -33,37 +50,65 @@ public final class RssTransport implements Serializable {
     }
 
     boolean valid(org.rx.net.EgressConfig globalEgress) {
+        return validationError(globalEgress) == null;
+    }
+
+    String validationError(org.rx.net.EgressConfig globalEgress) {
+        if (RssProfile.isLegacyGameName(profile)) {
+            return "Legacy profile 'game' has been replaced by 'game-replication' (adaptive copies) "
+                    + "and 'game-fec' (RS 2:4); please migrate configuration explicitly";
+        }
         RssProfile selected = RssProfile.named(profile);
-        if (selected == null || fec != null && fec != selected.fecMask) {
-            return false;
+        if (selected == null) {
+            return "Unknown RSS profile '" + profile
+                    + "'; allowed values are plain, daily, weak, game-fec, game-replication";
+        }
+        if (fec != null && fec != selected.fecMask) {
+            return "fec mask must match profile " + selected.configName;
+        }
+        boolean wantHop = Boolean.TRUE.equals(udpHop);
+        boolean wantUdp2raw = Boolean.TRUE.equals(udp2raw);
+        if (wantHop && wantUdp2raw) {
+            return "udpHop and udp2raw are mutually exclusive and cannot both be enabled";
+        }
+        if (selected == RssProfile.PLAIN && (wantHop || wantUdp2raw)) {
+            return "plain profile does not support udpHop or udp2raw";
         }
         if (handshakeMode != null) {
             try {
                 org.rx.net.HandshakeMode.parse(handshakeMode);
             } catch (IllegalArgumentException e) {
-                return false;
+                return "Invalid handshakeMode: " + e.getMessage();
             }
         }
         if (securityMode != null) {
             try {
                 org.rx.net.SecurityMode.parse(securityMode);
             } catch (IllegalArgumentException e) {
-                return false;
+                return "Invalid securityMode: " + e.getMessage();
             }
         }
         if (egress != null) {
             try {
                 egress.toClientEgressConfig(globalEgress);
             } catch (IllegalArgumentException e) {
-                return false;
+                return "Invalid egress: " + e.getMessage();
             }
         }
         boolean plain = selected == RssProfile.PLAIN;
-        return (selected.allowUdpHop || !Boolean.TRUE.equals(udpHop))
-                && (plain ? inRange(tcp, 3) : tcp == null || tcp == selected.tcpMask)
-                && (tcpCompressionLevel == null || tcpCompressionLevel >= 1 && tcpCompressionLevel <= 9)
-                && validUdpMtu(udpMtu)
-                && inRange(udp, plain ? 0 : RssDatagramHandler.LZ4);
+        if (!(plain ? inRange(tcp, 3) : tcp == null || tcp == selected.tcpMask)) {
+            return "tcp mask is incompatible with profile " + selected.configName;
+        }
+        if (tcpCompressionLevel != null && (tcpCompressionLevel < 1 || tcpCompressionLevel > 9)) {
+            return "tcpCompressionLevel must be 1..9";
+        }
+        if (!validUdpMtu(udpMtu)) {
+            return "udpMtu must be 0 or 256..65507";
+        }
+        if (!inRange(udp, plain ? 0 : RssDatagramHandler.LZ4)) {
+            return "udp must be 0 for plain or 0..1 (LZ4) for enhanced profiles";
+        }
+        return null;
     }
 
     org.rx.net.HandshakeMode resolveHandshakeMode(org.rx.net.HandshakeMode fallback) {
@@ -117,9 +162,15 @@ public final class RssTransport implements Serializable {
         }
         int compression = udp == null ? RssDatagramHandler.LZ4 : udp;
         switch (policy) {
-            case GAME: return compression | RssDatagramHandler.GAME;
-            case WEAK: return compression | RssDatagramHandler.FEC | RssDatagramHandler.WEAK;
-            default: return compression | RssDatagramHandler.FEC;
+            case GAME_REPLICATION:
+                return compression | RssDatagramHandler.GAME;
+            case GAME_FEC:
+                return compression | RssDatagramHandler.GAME_FEC;
+            case WEAK:
+                return compression | RssDatagramHandler.FEC | RssDatagramHandler.WEAK;
+            case DAILY:
+            default:
+                return compression | RssDatagramHandler.FEC;
         }
     }
 

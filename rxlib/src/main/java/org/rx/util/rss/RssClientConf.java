@@ -32,8 +32,8 @@ public class RssClientConf {
                     for (String field : obj.keySet()) {
                         switch (field) {
                             case "id": case "weight": case "type": case "endpoint": case "rssEndpoint":
-                            case "rpcEndpoint": case "tcpClient": case "udpClient": case "adaptiveUdpClient":
-                            case "egress":
+                            case "rpcEndpoint": case "rpcAuthSecret": case "tcpClient": case "udpClient":
+                            case "adaptiveUdpClient": case "udpPort": case "egress":
                                 break;
                             default:
                                 throw new IllegalArgumentException("Unknown RSS upstream field: " + field);
@@ -46,6 +46,7 @@ public class RssClientConf {
                     }
                     server.rssEndpoint = readSocksServerEndpoint(obj.get("rssEndpoint"));
                     server.rpcEndpoint = readSocketAddress(obj.get("rpcEndpoint"));
+                    server.rpcAuthSecret = obj.getString("rpcAuthSecret");
                     server.setId(obj.getString("id"));
                     server.setWeight(obj.getInteger("weight"));
                     Object endpoint = obj.get("endpoint");
@@ -53,6 +54,7 @@ public class RssClientConf {
                     server.setTcpClient(readSocksServerEndpoint(obj.get("tcpClient")));
                     server.setUdpClient(readSocketAddress(obj.get("udpClient")));
                     server.setAdaptiveUdpClient(readSocketAddress(obj.get("adaptiveUdpClient")));
+                    server.setUdpPort(obj.getInteger("udpPort"));
                     server.setEgress(readEgress(obj.get("egress")));
                     return server;
                 });
@@ -176,6 +178,10 @@ public class RssClientConf {
     public int rpcMaxSize = 6;
     // RSS Server RPC 固定端口；0 表示按同 host 首个 socksServer 端口 +1 推导。
     public int rpcPort;
+    /** Optional explicit FAST transport authSecret for RSS private RPC (distinct from business rpcToken). */
+    @JSONField(serialize = false)
+    @ToString.Exclude
+    public String rpcAuthSecret;
     public int rpcRequestTimeoutMillis = 3000;
     public int upstreamHealthCheckSeconds = RssClient.DEFAULT_UPSTREAM_HEALTH_CHECK_SECONDS;
     public int upstreamHealthFailureThreshold = RssClient.DEFAULT_UPSTREAM_HEALTH_FAILURE_THRESHOLD;
@@ -325,6 +331,8 @@ public class RssClientConf {
         public UpstreamType type = UpstreamType.RSS;
         public AuthenticEndpoint rssEndpoint;
         public InetSocketAddress rpcEndpoint;
+        @JSONField(serialize = false)
+        public String rpcAuthSecret;
         public Integer weight;
         public AuthenticEndpoint endpoint;
         public AuthenticEndpoint tcpClient;
@@ -332,6 +340,8 @@ public class RssClientConf {
         public InetSocketAddress udpClient;
         // 固定外部 UDP client 的 TCP adaptive UDP (udpHop=false) 数据面映射目标。
         public InetSocketAddress adaptiveUdpClient;
+        // 可选服务端 UDP-first 入口端口；未配置时默认与 endpoint 端口一致（或使用 adaptiveUdpClient）。
+        public Integer udpPort;
         // 可选单路由物理 TCP 出口包装策略（默认继承顶层 egress，标准第三方 SOCKS5 仅允许 none）。
         public Egress egress;
 

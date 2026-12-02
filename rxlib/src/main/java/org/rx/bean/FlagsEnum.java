@@ -17,6 +17,9 @@ public final class FlagsEnum<T extends Enum<T> & NEnum<T>> implements NEnum<T> {
 
     @SuppressWarnings(NON_UNCHECKED)
     public static <T extends Enum<T> & NEnum<T>> FlagsEnum<T> valueOf(@NonNull Class<T> type, int flags) {
+        if (org.rx.net.TransportFlags.class.equals(type)) {
+            org.rx.net.TransportFlags.validateNumericFlags(flags);
+        }
         FlagsEnum<T> flagsEnum = null;
         for (T constant : type.getEnumConstants()) {
             if ((flags & constant.getValue()) != constant.getValue()) {
@@ -40,6 +43,14 @@ public final class FlagsEnum<T extends Enum<T> & NEnum<T>> implements NEnum<T> {
     }
 
     public static <T extends Enum<T> & NEnum<T>> FlagsEnum<T> valueOf(@NonNull Class<T> type, @NonNull String names) {
+        if (org.rx.net.TransportFlags.class.equals(type)) {
+            for (String token : names.split(",", -1)) {
+                if ("GFW".equalsIgnoreCase(token.trim())) {
+                    throw new IllegalArgumentException(
+                            "TransportFlags.GFW has been removed; configure EgressConfig/EgressCodec instead");
+                }
+            }
+        }
         return valueOf(type, EnumSet.copyOf(Linq.from(Strings.split(names, ", "))
                 .join(Arrays.toList(type.getEnumConstants()), (p1, p2) -> p1.equals(p2.name()), (p1, p2) -> p2)
                 .toList()));

@@ -96,6 +96,7 @@ public enum EgressCodec {
     private static final byte[] HTTP_POST_PREFIX = "POST ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] HTTP_GET_PREFIX = "GET ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] RXTC_MAGIC = new byte[]{'R', 'X', 'T', 'C'};
+    private static final byte[] RXU3_MAGIC = new byte[]{'R', 'X', 'U', '3'};
 
     // Built-in HTTP pseudo-header parameter sets preserved from legacy HttpPseudoHeaderEncoder.
     // Used strictly as private HTTP header text on already-authorized connections; never drives DNS/routing/TLS.
@@ -580,17 +581,27 @@ public enum EgressCodec {
 
             // 3. Explicit NONE inner protocol boundary:
             //    - "RXTC" (0x52) for Transport Core v2 & FAST AEAD protected RSS links
+            //    - "RXU3" (0x52) for UDP-first on-demand TCP fallback (PKT_HELLO / PKT_TCP_BIND)
             //    - SOCKS5 greeting (0x05 + nmethods 1..32) when innerProtocol == RSS_SOCKS (lightweight handshake)
             //    All valid starts ('P'=0x50, 'G'=0x47, RFC1950 low-nibble=8, 'R'=0x52, SOCKS5=0x05) are disjoint on byte 0.
             if (b0 == RXTC_MAGIC[0]) {
                 if (in.readableBytes() < RXTC_MAGIC.length) {
                     return;
                 }
+                boolean matchRxtc = true;
+                boolean matchRxu3 = true;
                 for (int i = 0; i < RXTC_MAGIC.length; i++) {
-                    if (in.getByte(pos + i) != RXTC_MAGIC[i]) {
-                        reject(ctx, in);
-                        return;
+                    byte bi = in.getByte(pos + i);
+                    if (bi != RXTC_MAGIC[i]) {
+                        matchRxtc = false;
                     }
+                    if (bi != RXU3_MAGIC[i]) {
+                        matchRxu3 = false;
+                    }
+                }
+                if (!matchRxtc && !matchRxu3) {
+                    reject(ctx, in);
+                    return;
                 }
                 if (!allowed.contains(NONE)) {
                     reject(ctx, in);

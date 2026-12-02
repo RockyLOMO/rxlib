@@ -6,6 +6,19 @@
 
 ---
 
+## RSS UDP-first（KCP + UDPspeeder RS）重构与第二轮 Review 加固进展（2026-12-01 ~ 2026-12-02）
+
+- **第一轮重构 + 第二轮 Review 16 项加固已全量落地（`master` `06898b92`..`b4939c8c5`）**：详见 [plan/20261201-rss-udp-first-kcp-udpspeeder-plan.md](plan/20261201-rss-udp-first-kcp-udpspeeder-plan.md)、[plan/20261202-rss-udp-first-review-hardening.md](plan/20261202-rss-udp-first-review-hardening.md) 与 [rss-transport.md](rss-transport.md)。核心变更：源码内置 MIT KCP、Backblaze GF(2^8) RS 与 UDPspeeder Mode-1 FEC 分组管理（零新增运行依赖）；R1–R5 补齐原子 `RecoveryMemoryBudget` + KCP 接收背压与 probe RTT 采样修复、真正零预建 TCP 锚点的独立 UDP-first 会话（`RssUdpFirstSession`/`RssUdpFirstHub`/`RssUdpFirstChannel`）、4 阶段切换屏障、双向探测与瞬态 UDP 重建、half-close/FIN/RESET/fatal 生命周期、增强普通 UDP 接入共享路径与 UDP-over-TCP 兜底、统一 `FecEngineFactory`、`UdpPacingScheduler` + 动态 BDP 窗口（`512 -> 2048`）、删除 `TransportFlags.GFW`（`0x4000` 退役拒绝）、统一 `EgressConfig` 及 `FAST` fail-closed RPC 安全（关闭下文 Round 4 P1-01）。
+- **双 JDK `PARANOID` 与真实公网 VPS 对比验收已通过（见 [test-benchmarks.md](test-benchmarks.md) §9–§10）**：
+  - 双 JDK（Temurin JDK 8 / OpenJDK 21）全量 R1–R5 与既有核心回归 **`PARANOID LEAK=0`**；`rss-21` 合入并通过 OpenJDK 21 打包。
+  - `rssClient ↔ vps247 (182.255.85.247)` 真实高丢包公网对比（~181 ms RTT、6.7% ICMP / 10.5% 原始 UDP 丢包）：新版 `weak` 10 MiB 单流达 **`1301.9–1445.0 KiB/s`**（旧版 Dec 1 RSS `weak` 仅 `29.4 KiB/s`、同窗 Hysteria2 `902.4 KiB/s`），活跃下载全程 `vps247:19900` TCP 连接数恒为 **`0`**；正常 UDP 100 PPS `weak`/`game-fec` 送达 **`99.5%`**（原始直连 `89.5%`、旧 `weak` `88.0%`，`0` 重复）；`nft` 冷 UDP 黑洞自动回退 TCP（1 MiB TCP 流 `SHA-256` 完整、普通 UDP-over-TCP `50/50 = 100%`）并在解除黑洞后恢复零 TCP 纯 UDP（`420.0 KiB/s`）；`1 vCPU / 960 MiB` VPS 峰值 `VmRSS 322 MiB`、`34` 线程。
+- **尚未执行的长期/外置载体项（未完成）**：
+  - [ ] 外部独立部署 `udp2raw` 与 `udpHop` 实机抓包对照（独立计量 `udp2raw` 外层字节与进程 CPU）。
+  - [ ] 公网 3–5 个固定随机种子 **100 MiB 长流**多轮交错压测与双向 `nftables` 精确字节/CPU s/GiB 归档。
+  - [ ] 真实 `1 vCPU / 768 MiB` 整机 **24h 长稳压测**（验证 32 MiB `RecoveryMemoryBudget`、堆外 Direct 内存与 FD 回收）。
+
+---
+
 ## Pool / 并发当前工作入口（2026-11-30）
 
 - [R7 Review 与精简加固计划](plan/20261130-pool-r7-review.md)：共享预算空转、采样与 cgroup 有效性、SERIAL 无主链、非阻塞边界等；尚待修复/复现。V5 已落地的容量、采样和终结器契约在参考手册里，不再单列一份设计计划。
@@ -16,17 +29,12 @@
 
 审查基线 [`55aff29f`](https://github.com/RockyLOMO/rxlib/commit/55aff29f563802463b38085de1e379c926c18a3d)。原文在 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/rss-launcher-round4-review-20261128.md)。下面是仍未勾完的要求和验收。没有证据证明某次生产会话已被窃听。顺序：P1-01，然后 P1-03 再 P1-02，然后 P1-04，P2-05，最后 P2-06。全部 P1 完成、无已知安全降级、双 JDK 回归和资源验收之前，不视为可发布。
 
-### P1-01 FAST 枚举不等于已经加密
+### P1-01 FAST 枚举不等于已经加密（已于 2026-12-02 R5 `cf2dc538b` + `b4939c8c5` 关闭）
 
-`SecurityMode.FAST` 与 `enableEncryption`、`authSecret` 是分开的。基线里 `enableEncryption` 默认 false；RSS RPC 创建入口没有逐项证明 Core AEAD 已打开。`verifyHelloAuth` 的 String secret 为空时返回 true，ByteArray 版本拒绝空 secret。GFW、`CIPHER_BOTH`、`sensitiveMethods` 和 RPC token 不能当成 Core AEAD 已启用。旧 cipher handler 仍在，所以也不能把缺口写成「RPC 一定完全明文」。
-
-- [ ] 盘点 RSS pooled/stateful client、server、外层 SOCKS carrier、Nameserver 复制、RRP、Rendezvous。记下每条入口的 `enableEncryption`、secret 来源、旧 cipher、是否必须保护、真实协商套件。
-- [ ] 必须保护的私有控制面显式打开 FAST + `authSecret` + `enableEncryption=true`。缺密钥、错误套件、鉴权失败、降级或未知版本时 fail closed。服务端在 bind 前校验；客户端在创建 facade 前校验，包括 `minPoolSize=0`。热更新失败保留上一份有效配置。
-- [ ] 密钥要有强度、轮换和节点身份。不用空值、公开默认值，不记明文。RPC 传输密钥、业务 token、UDP data-plane secret 分开。共享 PSK 只证明共享组身份。
-- [ ] 协议保持 AES-128-GCM + HMAC-SHA256。不自动降级到未认证旧协议，也不把所有 `TransportConfig` 一刀切成必须加密。合法 plain、lightweight、端口加密和第三方 SOCKS5 保留。
-- [ ] 敏感 RPC 的请求和响应都要保护，尤其 `openUdpRelayGroup` 返回的密钥。日志和异常不得泄露 token、PSK 或 secret。认证前的帧长、握手超时和反序列化仍然有界。
-
-验收：双 JDK 真实建连，覆盖 pooled（min=0 和 min>0）、event/stateful、直连、嵌套 carrier、server。看协商出的 AEAD flag 和实际 handler，不只看枚举。覆盖缺密钥、错误密钥、未认证、NONE、降级、重连、热更回滚。失败时不得执行敏感方法或分配 Group。
+- [x] 盘点并迁完 RSS pooled/stateful client、server、嵌套 SOCKS carrier、Nameserver 复制、RRP、Rendezvous：移除 `RssServer` / `RssUpstreamManager` 旧 `GFW + CIPHER_BOTH`，统一走纯 TCP `RXTC` + `SecurityMode.FAST`（`AES-128-GCM + HMAC-SHA256`）+ `enableEncryption=true` + `EgressConfig`。
+- [x] `TransportProtocol.verifyHelloAuth`/`verifyHelloAckAuth` 拒绝 null/空 secret；`TransportConfig.validateSecurity` 在 `Remoting.createFacade`（含 `minPoolSize=0`）、`Remoting.register`、`RpcTransportClientPoolImpl`、`TransportClient`/`TransportServer` 前置 fail-closed 校验；`RssRpcApp.resolveHost` 校验已认证加密 RPC 会话；`RssClient.hasConfigChanged` 检测 `@JSONField(serialize=false)` 密钥变更触发热更新。
+- [x] 新增 `RssSupport.resolveRpcAuthSecret`/`deriveRpcAuthSecret`（域分离 HMAC-SHA256，禁止公开默认值）；`RssClientConf.rpcAuthSecret` / `nodeService.authToken` / `TransportConfig.authSecret` 均已 `@JSONField(serialize=false)` 脱敏，真实公网运行日志 `grep authSecret == 0`。
+- [x] 端到端回归（`R5GfwCleanupEgressAndFastRpcTest`、双 JDK `PARANOID LEAK=0`）：覆盖 `NONE`/`ZLIB_STORED`/`HTTP` 对 Server `AUTO`、wire 抓包加密验证、错密钥/空密钥/重放/密文篡改拒绝、`minPoolSize=0` 活跃健康探测、`openUdpRelayGroup` 敏感操作与热更新检测。
 
 ### P1-02 UDP Group 并发幂等
 
@@ -253,8 +261,8 @@ UDP over TCP 会改变传输时延和丢包行为，TCP 丢包可造成队头阻
 
 ## P3 · 长期备选 / 暂缓项（按真实瓶颈触发）
 
-- **抗突发丢包编解码**：仅当单 XOR FEC 在 25% 名义冗余预算内无法满足突发丢包目标时，再评估 RS 8:2 或交织 XOR（Interleaved XOR）。
-- **TCP 补传有界 UDP 快速重传**：此前独立 Repair Wire 候选已测试淘汰；若未来重启需引入独立能力协商字段。
+- **抗突发丢包编解码**：`weak`（RS 20:10 / 10:5）与 `game-fec`（RS 2:4）已于 2026-12-01 通过内置 Backblaze GF(2^8) RS + UDPspeeder Mode-1 落地；`daily` 保持轻载 XOR，后续按公网 VPS A/B 实测决定是否继续微调参数。
+- **独立 TCP 补传通道**：已于 2026-12-01 UDP-first 重构中彻底移除（增强模式由 KCP+FEC 独立恢复，仅在持续 UDP 黑洞超时或本机 UDP 不可用时互斥切入 TCP 兜底）。
 - **出站伪装与配置扩展**：`egress.udpCodec` 除 `none` 外的编码格式、`EgressCodec` 后续扩展协议（如真 TLS / HTTP2 外壳）、以及 `socksServers` 配置项更名为 `upstreams`。
 - **Shadowsocks 服务端先发 FIN 半关闭**：当前完整支持客户端先发 FIN 的单向半关闭；若需支持后端先 `shutdownOutput` 且客户端持续读取的双向半关闭，需单独设计。
 - **高频路径微优化与结构整理**（当前无瓶颈证据，暂缓）：大包聚合/零拷贝批量写、`SaltHistory` 多域 O(1) 淘汰、以及 P3 级包名重构（`net.handler`/`net.flow`/`net.rss.security`/`net.socks.udp2raw` 等）。

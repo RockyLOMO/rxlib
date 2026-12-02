@@ -296,6 +296,7 @@ public final class Remoting {
 
     @SneakyThrows
     public static <T> T createFacade(@NonNull Class<T> contract, @NonNull RpcClientConfig<T> config) {
+        config.getTransportConfig().validateSecurity(false, config.getLocalAddress() != null);
         RemotingCodec codec = resolveClientCodec(config);
         DiagnosticMetrics.setNetComponent(config.getTcpConfig(), DiagnosticMetrics.NET_RPC_CLIENT);
         ClientRef ref = new ClientRef(config, codec);
@@ -985,6 +986,7 @@ public final class Remoting {
     }
 
     private static ServerBean doRegister(@NonNull Object contractInstance, @NonNull RpcServerConfig config) {
+        config.getTransportConfig().validateSecurity(true, config.getLocalAddress() != null);
         RemotingCodec codec = resolveServerCodec(config);
         DiagnosticMetrics.setNetComponent(config.getTcpConfig(), DiagnosticMetrics.NET_RPC_SERVER);
         ServerBean bean = new ServerBean(config, codec, new TransportServer(config.getTransportConfig()));

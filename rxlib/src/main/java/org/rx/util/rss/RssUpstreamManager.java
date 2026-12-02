@@ -117,7 +117,7 @@ final class RssUpstreamManager {
                 if (!standard) {
                     InetSocketAddress rpc = spec.rpcEndpoint != null ? spec.rpcEndpoint
                             : Sockets.newEndpoint(peer.requireEndpoint(), resolveRpcPort(conf, peer.requireEndpoint()));
-                    facade = getOrCreateRpcFacade(conf, rpc, outer, spec.id, facadeByRpcEndpoint, createdFacades);
+                    facade = getOrCreateRpcFacade(conf, spec, peer, rpc, outer, routeEgress, facadeByRpcEndpoint, createdFacades);
                 }
                 AuthenticEndpoint dial = spec.tcpClient == null ? peer : rewriteEndpoint(peer, spec.tcpClient);
                 // A generation owns its facade, credentials, endpoint mapping and all pooled sessions.
@@ -132,6 +132,9 @@ final class RssUpstreamManager {
                 support.setConfiguredWeight(weight);
                 support.setUdpClient(spec.udpClient);
                 support.setAdaptiveUdpClient(spec.adaptiveUdpClient);
+                if (spec.udpPort != null && spec.udpPort > 0) {
+                    support.setUdpPort(spec.udpPort);
+                }
                 socksServers.add(support, weight);
                 supportByServerId.put(spec.id, support);
                 addDnsInterceptorWeight(dnsInterceptors, facade, weight);
@@ -539,14 +542,26 @@ final class RssUpstreamManager {
         if (facade instanceof ForwardingSocksRpcContract) {
             facade = ((ForwardingSocksRpcContract) facade).delegate;
         }
-        return Remoting.isHealthy(facade);
+        if (Remoting.isHealthy(facade)) {
+            return true;
+        }
+        RssClientConf conf = RssClient.rssConf;
+        int timeoutMillis = conf == null ? 3000 : resolveRpcRequestTimeoutMillis(conf);
+        return Remoting.ping(facade, timeoutMillis);
     }
 
     static boolean isCompatibleUpstream(SocksConfig profile, UpstreamSupport support, boolean tcp) {
         if (profile == null || support == null) {
             return false;
         }
+        if (profile.isUdpHop() && profile.isUdp2raw()) {
+            return false;
+        }
         if (!support.isStandardSocks5()) {
+            if (profile.isUdp2raw()) {
+                return support.getUdpClient() != null
+                        && ((tcp && profile.isAdaptiveTcp()) || (!tcp && profile.isDailyUdp()));
+            }
             if (support.getUdpClient() != null
                     && ((!profile.isAdaptiveTcp() && tcp) || (!profile.isDailyUdp() && !tcp) || profile.isUdpHop())) {
                 return false;
@@ -555,6 +570,8 @@ final class RssUpstreamManager {
         }
         return !profile.isAdaptiveTcp()
                 && !profile.isDailyUdp()
+                && !profile.isUdpHop()
+                && !profile.isUdp2raw()
                 && !profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
     }
 
@@ -563,17 +580,26 @@ final class RssUpstreamManager {
                 || profile.isDailyUdp()
                 || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
         boolean allowsFixedUdp = (tcp ? profile.isAdaptiveTcp() : profile.isDailyUdp()) && !profile.isUdpHop();
-        return (tcp ? 1 : 0) | (requiresRss ? 2 : 0) | (allowsFixedUdp ? 4 : 0);
+        return (tcp ? 1 : 0) | (requiresRss ? 2 : 0) | (allowsFixedUdp ? 4 : 0) | (profile.isUdp2raw() ? 8 : 0);
     }
 
     static SocksConfig outboundForRoute(SocksConfig profile, SocksConfig standard, UpstreamSupport next, boolean tcp) {
+        if (profile.isUdpHop() && profile.isUdp2raw()) {
+            throw new InvalidException("udpHop and udp2raw are mutually exclusive");
+        }
         if (!next.isStandardSocks5()) {
+            if (profile.isUdp2raw()) {
+                if (next.getUdpClient() == null || (!profile.isAdaptiveTcp() && tcp) || (!profile.isDailyUdp() && !tcp)) {
+                    throw new InvalidException("udp2raw carrier requires an explicit external UDP mapping and an enhanced profile");
+                }
+            }
             if (next.getUdpClient() != null && (!profile.isAdaptiveTcp() && tcp || !profile.isDailyUdp() && !tcp || profile.isUdpHop())) {
                 throw new InvalidException("Fixed UDP mapping requires an enhanced no-hop profile");
             }
             return next instanceof BoundRoute ? ((BoundRoute) next).bind(profile, tcp) : profile;
         }
-        if (profile.isAdaptiveTcp() || profile.isDailyUdp() || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES)) {
+        if (profile.isAdaptiveTcp() || profile.isDailyUdp() || profile.isUdpHop() || profile.isUdp2raw()
+                || profile.getTransportFlags().has(TransportFlags.RSS_PSK_AES)) {
             throw new InvalidException("Standard SOCKS5 cannot carry protected or enhanced RSS traffic");
         }
         return standard;
@@ -925,11 +951,17 @@ final class RssUpstreamManager {
                 endpoint.getPassword(), endpoint.getParameters());
     }
 
-    private static SocksRpcContract getOrCreateRpcFacade(RssClientConf conf, InetSocketAddress rpcEndpoint,
-                                                         AuthenticEndpoint outer, String routeId,
+    private static SocksRpcContract getOrCreateRpcFacade(RssClientConf conf, RssClientConf.SocksServer spec,
+                                                         AuthenticEndpoint peer, InetSocketAddress rpcEndpoint,
+                                                         AuthenticEndpoint outer, EgressConfig routeEgress,
                                                          Map<String, SocksRpcContract> facadeByRpcEndpoint,
                                                          List<SocksRpcContract> createdFacades) {
-        String rpcKey = outer == null ? endpointKey(rpcEndpoint) : "socks5:" + routeId;
+        String explicitSecret = spec.rpcAuthSecret != null ? spec.rpcAuthSecret : conf.rpcAuthSecret;
+        String rpcAuthSecret = RssSupport.resolveRpcAuthSecret(explicitSecret, peer.getUsername(), peer.getPassword());
+        EgressConfig effectiveEgress = routeEgress != null ? routeEgress.copy() : EgressConfig.none();
+        long authHash = org.rx.codec.CodecUtil.hash64(rpcAuthSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String rpcKey = (outer == null ? endpointKey(rpcEndpoint) : "socks5:" + spec.id)
+                + "|" + effectiveEgress.hashCode() + "|" + authHash;
         SocksRpcContract facade = facadeByRpcEndpoint.get(rpcKey);
         if (facade != null) {
             return facade;
@@ -938,16 +970,14 @@ final class RssUpstreamManager {
         RpcClientConfig<SocksRpcContract> rpcConf = RpcClientConfig.poolMode(
                 rpcEndpoint, conf.rpcMinSize, conf.rpcMaxSize);
         rpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
-        rpcConf.setSensitiveMethods(Collections.singleton("openUdpRelayGroup"));
-        TcpClientConfig tcpConfig = rpcConf.getTcpConfig();
-        configureRpcCarrier(rpcConf, outer);
-        tcpConfig.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
+        rpcConf.setSensitiveMethods(RssSupport.RSS_RPC_SENSITIVE_METHODS);
+        configureRssRpcClientTransport(rpcConf, outer, rpcAuthSecret, effectiveEgress);
         SocksRpcContract delegate = Remoting.createFacade(SocksRpcContract.class, rpcConf);
 
         RpcClientConfig<SocksRpcContract> eventRpcConf = RpcClientConfig.statefulMode(rpcEndpoint, SocksRpcContract.RPC_EVENT_VERSION);
         eventRpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
-        configureRpcCarrier(eventRpcConf, outer);
-        eventRpcConf.getTcpConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
+        eventRpcConf.setSensitiveMethods(RssSupport.RSS_RPC_SENSITIVE_METHODS);
+        configureRssRpcClientTransport(eventRpcConf, outer, rpcAuthSecret, effectiveEgress);
         WowEndpointPublisher wowPublisher = outer == null ? WowEndpointPublisher.configure(conf, eventRpcConf) : null;
         SocksRpcContract eventDelegate = Remoting.createFacade(SocksRpcContract.class, eventRpcConf);
         facade = new ForwardingSocksRpcContract(delegate, eventDelegate);
@@ -957,12 +987,19 @@ final class RssUpstreamManager {
         return facade;
     }
 
-    private static void configureRpcCarrier(RpcClientConfig<?> config, AuthenticEndpoint outer) {
-        if (outer == null) {
-            return;
+    private static void configureRssRpcClientTransport(RpcClientConfig<?> config, AuthenticEndpoint outer,
+                                                       String rpcAuthSecret, EgressConfig routeEgress) {
+        org.rx.net.transport.core.TransportConfig tc = config.getTransportConfig();
+        tc.setEnableAdaptiveUdp(false);
+        tc.setEnableCompression(false);
+        tc.setSecurityMode(org.rx.net.SecurityMode.FAST);
+        tc.setEnableEncryption(true);
+        tc.setAuthSecret(rpcAuthSecret);
+        tc.setEgressConfig(routeEgress != null ? routeEgress : EgressConfig.none());
+        if (outer != null) {
+            config.getTcpConfig().setSocksCarrierProxy(outer);
         }
-        config.getTcpConfig().setSocksCarrierProxy(outer);
-        config.getTransportConfig().setEnableAdaptiveUdp(false);
+        tc.validateSecurity(false, false);
     }
 
     private static String endpointKey(InetSocketAddress endpoint) {

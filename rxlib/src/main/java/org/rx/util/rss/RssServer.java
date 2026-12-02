@@ -123,21 +123,36 @@ public final class RssServer {
         SocksProxyServer outSvr = new SocksProxyServer(outConf, defAuth);
         enforceServerDnsPolicy(outSvr);
         int actualRpcPort = rpcPort == null ? port + 1 : rpcPort;
-        RpcServerConfig rpcConf = new RpcServerConfig(new TcpServerConfig(actualRpcPort));
-        rpcConf.getTcpConfig().setTransportFlags(TransportFlags.GFW.flags(TransportFlags.CIPHER_BOTH).flags());
-        rpcConf.getTcpConfig().setConnectTimeoutMillis(SocksRpcContract.FAKE_RECOVER_RPC_TIMEOUT_MILLIS);
-        rpcConf.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
-        rpcConf.getEventBroadcastVersions().add(SocksRpcContract.RPC_EVENT_VERSION);
+        RpcServerConfig rpcConf = configureRssRpcServerConfig(
+                actualRpcPort, options.get("rpcAuthSecret"), ssUser.getUsername(), ssUser.getPassword(),
+                outConf.effectiveServerEgressConfig());
         WowEndpointRegistry wowEndpoints = WowEndpointRegistry.fromEnvironment();
         RssRpcApp app = new RssRpcApp(outSvr, wowEndpoints);
-        java.util.Set<String> sensitiveMethods = new java.util.HashSet<>(WowEndpointRegistry.SENSITIVE_METHODS);
-        sensitiveMethods.add("openUdpRelayGroup");
-        rpcConf.setSensitiveMethods(sensitiveMethods);
         outSvr.setFakeEndpointResolver(app::recoverFakeEndpoint);
         Remoting.register(app, rpcConf);
         serverInit();
         httpServer.requestAsync("/api/wow/endpoint", wowEndpoints);
         app.await();
+    }
+
+    public static RpcServerConfig configureRssRpcServerConfig(
+            int rpcPort, String explicitRpcAuthSecret, String shadowUsername, String shadowPassword,
+            org.rx.net.EgressConfig egressConfig) {
+        org.rx.net.transport.core.TransportConfig tc = org.rx.net.transport.core.TransportConfig.pureTcpServer(rpcPort);
+        tc.setEnableAdaptiveUdp(false);
+        tc.setEnableCompression(false);
+        tc.setSecurityMode(org.rx.net.SecurityMode.FAST);
+        tc.setEnableEncryption(true);
+        tc.setAuthSecret(RssSupport.resolveRpcAuthSecret(explicitRpcAuthSecret, shadowUsername, shadowPassword));
+        tc.setEgressConfig(egressConfig != null ? egressConfig : org.rx.net.EgressConfig.none());
+        tc.getTcpServerConfig().setConnectTimeoutMillis(SocksRpcContract.FAKE_RECOVER_RPC_TIMEOUT_MILLIS);
+        tc.validateSecurity(true, false);
+
+        RpcServerConfig rpcConf = new RpcServerConfig(tc);
+        rpcConf.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
+        rpcConf.getEventBroadcastVersions().add(SocksRpcContract.RPC_EVENT_VERSION);
+        rpcConf.setSensitiveMethods(RssSupport.RSS_RPC_SENSITIVE_METHODS);
+        return rpcConf;
     }
 
     private static void configureHopRedirect(SocksConfig config) {
@@ -239,13 +254,13 @@ public final class RssServer {
         config.setTcpIdleTimeoutSeconds(SocksConfig.DEF_READ_TIMEOUT_SECONDS);
         config.setWhiteListEnabled(true);
         config.setTcpAsyncDnsMode(SocksConfig.TcpAsyncDnsMode.REMOTE);
-        config.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        config.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         config.setTcpCompressionLevel(RssSupport.TCP_COMPRESSION_LEVEL);
         config.setOptimalSettings(RssSupport.OUT_OPS);
 
         config.setUdpMtu(0);
         config.setDailyUdpMtu(SocksConfig.DEFAULT_DAILY_UDP_MTU);
-        config.setDailyUdpFeatures(31);
+        config.setDailyUdpFeatures(63);
     }
 
     static void serverInit() {
