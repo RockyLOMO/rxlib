@@ -52,6 +52,7 @@ public final class TransportConfig implements Serializable {
     /** Optional post-handshake AES-128-GCM AEAD stream encryption (requires non-empty authSecret and FAST securityMode). */
     private boolean enableEncryption;
     /** Shared secret for handshake HMAC, per-session AEAD key derivation, and AdaptiveUdpPort HMAC-SHA256. */
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
     private String authSecret;
     private String peerId;
 
