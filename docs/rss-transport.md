@@ -32,11 +32,12 @@ shadowUsers:
   - 同时启用 `udpHop: true` 与 `udp2raw: true` 直接拒绝启动/热更新；启用 `udp2raw: true` 时必须配置显式 `udpMtu` 且所选启用上游全部为 `type: udpclient`，绝不静默绕过 `udp2raw`。
   - **破坏性默认值变更迁移**：旧版 `daily`/`weak` 省略 `udpHop` 时默认为 `true`，新版所有档位默认 `udpHop: false`；若需保留双端口跳跃，请在配置中显式设置 `udpHop: true`（Server 侧保留 `-udpHop` 能力开关以同时兼容单端口、`udpHop` 与 `udp2raw` 客户端）。
 - **显式不兼容 v3 线协议**：所有增强档使用 `RXTC` v3（4-bit profile ID `1..4`、`FLAG_UDP_HOP`、`FLAG_UDP2RAW`、`FLAG_UDP_FIRST`）或轻量 `0x8c` v3（3-bit profile ID `1..4` + 载体标志）与 RPC `PROFILE_UDP_V2`（`GAME_FEC = 32`）协商，绝不静默降级至旧 v2 TCP 修复路径；`plain` 线协议与握手保持完全不变。
-- **UDP-first 互斥路径状态机（已彻底移除旧 TCP repair / bulk 回退 / 尾包 TCP probe）**：
-  - 状态机：`UDP_CONNECTING -> UDP_ACTIVE <-> UDP_SUSPECT -> TCP_PREPARE -> TCP_ACTIVE -> UDP_PREPARE -> UDP_ACTIVE`。
-  - 只要 UDP 存在经认证的非重放有效回包，增强业务数据**100% 走 UDP**（原生 TCP 业务字节与修复次数严格为 `0`）；高丢包、高 RTT、KCP 超时、窗口打满、大流或 FEC 失败均**绝不触发** TCP 回落，而是通过 `StreamResumeBuffer` + Netty `ChannelOutboundBuffer` 背压限速。
-  - 仅在持续有效无回包超过 `udpDeadTimeoutMillis`（系统属性 `-Dapp.rss.udp.deadTimeoutMillis`，范围 `10000..30000` ms，默认 `20000` ms）且主动探测失败，或本地确定性 UDP 不可用时，通过 4 步认证 epoch 切换（`PREPARE / READY / COMMIT / COMMIT_ACK`）原子切至原生 TCP 兜底，并按单调字节偏移无损续传；切回 UDP 需要连续 **2 次独立认证挑战-应答探测**成功。
-  - 半关闭与关闭顺序：空 `ByteBuf` 写屏障（如 TCP 半关闭与 `closeOnFlushed`）等待对端确认当前流偏移（`DELIVERY_ACK`）后再触发底层 TCP `shutdownOutput`/`close`，绝不将未确认 UDP 载荷倾倒至 TCP。
+- **独立 UDP-first 会话与互斥路径状态机（R1–R4 加固，零预建业务 TCP 锚点）**：
+  - 四个增强档（`daily`/`weak`/`game-fec`/`game-replication`）的 TCP 业务流经 `RssUdpFirstSession` / `RssUdpFirstHub` / `RssUdpFirstChannel` 直接通过 1-RTT 认证 UDP 握手（`PKT_HELLO`/`PKT_HELLO_ACK`）建立会话，**健康路径下零预建原生 TCP socket**（也不进入 TCP warm pool），状态机：`UDP_CONNECTING -> UDP_ACTIVE <-> UDP_SUSPECT -> TCP_PREPARE -> TCP_ACTIVE -> UDP_PREPARE -> UDP_ACTIVE`。
+  - 四个增强档的**普通 UDP** 经 `RssUdpFirstDatagramRelay` / `SocksUdpUpstream.UdpFirstDatagramBridge` 接入同一路径状态机与统一 `FecEngineFactory`（`daily` XOR、`weak` 按方向自适应 RS、`game-fec` RS 2:4/1ms、`game-replication` 自适应 1～3× 副本，单算法实现、独立会话状态）；不经 KCP/ARQ，UDP 持续不可达时仅在 RSS 私有跳内封装为带长度与有界 TTL 的认证 UDP-over-TCP 帧，RSS Server 至最终目的地仍是原生 UDP；`plain` 普通 UDP 保持原行为不变。
+  - 只要 UDP 存在经认证的非重放有效回包，增强业务数据 **100% 走 UDP**；高丢包、高 RTT、KCP 超时、窗口打满、大流或 FEC 失败均**绝不触发** TCP 回落，而是通过原子预留 `RecoveryMemoryBudget`（32 MiB 全局硬顶）、KCP 接收背压与统一出口 `UdpPacingScheduler` / `SendBudget` 实际线字节速率控制 + 动态 BDP 窗口（`sndWnd`/`rcvWnd` `512 -> 2048` 惰性扩容）稳态承载。
+  - 仅在持续有效无回包超过 `udpDeadTimeoutMillis`（系统属性 `-Dapp.rss.udp.deadTimeoutMillis`，范围 `10000..30000` ms，默认 `20000` ms）且双向主动探测失败，或本地确定性 UDP 不可用时，按需异步 dial 原生 TCP 并通过四阶段切换屏障（`PREPARE / READY / COMMIT / COMMIT_ACK`，严格等待 `COMMIT_ACK` 后才开放新路径业务）无损续传；本地 `ShadowsocksServer -> inServer` 跳超时自动覆盖 `udpDeadTimeoutMillis + connectTimeout + 5s`，保障冷 UDP 黑洞可顺利完成 TCP 回退；切回 UDP 须连续 **2 次独立认证挑战-应答探测**成功并关闭旧备用 TCP（瞬态 UDP bind/DNS 失败自动指数退避重建）。
+  - 半关闭与生命周期：`onStreamRemoteFin` / `onStreamReset` / `onFatalError` 完整传播至逻辑 Channel，空 `ByteBuf` 写屏障（如 TCP 半关闭与 `closeOnFlushed`）等待对端确认当前流偏移（`DELIVERY_ACK`）后再触发关闭。
 - **五维正交配置**：
   - `securityMode`（顶层或 `shadowUsers[].transport.securityMode`，Server `-securityMode=fast|none`）：默认 **`fast`**（固定 `AES-128-GCM + HMAC-SHA256`）；`none` 仅允许显式无额外加密链路，不得与 `tcpCipherPorts` / `enableEncryption=true` 混用。
   - `handshakeMode`（顶层或 `shadowUsers[].transport.handshakeMode`，Server `-handshakeMode=lightweight|core`）：RSS 默认 **`lightweight`**（零新增 RTT：纯 `plain` 非 AEAD 无压缩直走标准 SOCKS5；非 AEAD `plain+zlib` 与 4 个增强档经 `0x8c` v3 捎带于 RFC 1929 认证往返；受保护端口 `RSS_PSK_AES` 或 `core` 走 `RXTC` v3/v2 双向认证 AEAD 握手）。
@@ -101,7 +102,9 @@ egress:
   detectTimeoutMillis: 5000   # 仅服务端 AUTO 首包探测超时
 ```
 
-- 增强模式的 UDP 数据面**不经过** `EgressCodec`；仅物理 TCP 握手与 UDP 持续不可达时的原生 TCP fallback 流经外层 `EgressCodec`。
+- 增强模式的健康 UDP 数据面**不经过** `EgressCodec`；仅物理 TCP 握手、RSS 控制面 RPC 与 UDP 持续不可达时的原生 TCP fallback 流经外层 `EgressCodec`。
+- **`TransportFlags.GFW`（`1 << 14` / `0x4000`）已彻底移除**：该位保留为退役禁止位，配置/解析出现 `"GFW"` 或 `0x4000` 时显式抛 `IllegalArgumentException`，统一以 `EgressConfig` 作为 TCP 外层出口编码的唯一入口。
+- **RSS 控制面 RPC 强制 `FAST` Fail-Closed**：`RssServer`（`configureRssRpcServerConfig`）与 `RssUpstreamManager` 统一走纯 TCP `RXTC` + `SecurityMode.FAST`（`AES-128-GCM + HMAC-SHA256`，`enableEncryption=true`）+ `EgressConfig`（已移除旧 `GFW + CIPHER_BOTH`）。RPC 密钥取显式 `rpcAuthSecret` 或由认证凭据经域分离 `HMAC-SHA256` 派生（`RssSupport.resolveRpcAuthSecret`），绝不退回公开默认值、绝不序列化至 JSON/日志（`TransportConfig.authSecret` / `RssClientConf.rpcAuthSecret` 均已 `@JSONField(serialize = false)` 脱敏），在 `Remoting.createFacade` / `Remoting.register` 前置 fail-closed 校验（含 `rpcMinSize=0` 与热更新变更检测）。
 - `none` 路径零额外 handler、零额外包装开销；标准第三方 `socks5` 路由禁止配置非 `none` 的 `egress.tcpCodec`。
 
 ## 5. 统一 UDP MTU 预算、认证分片与跳跃端口
@@ -119,8 +122,8 @@ egress:
 | 指标 | 含义 |
 | --- | --- |
 | `rss.transport.path.transition`、`udpBusinessBytes`、`tcpBusinessBytes`、`fallbacks`、`recoveries`、`overlapViolations`、`staleEpochDrops`、`authFailures` | UDP-first 路径状态切换、各路径业务字节、回落/恢复次数、重叠发送违规计数（必须为 `0`）、旧 epoch 丢弃与认证失败计数（按 `profile`/`carrier`/`role` 有界标签）。 |
-| `rss.transport.kcp.retransmits`、`fastRetransmits` | KCP 重传与快速重传段数；配合 `KcpEngine` / `BdpPacingCongestionControl` / `SendBudget` 观测窗口、RTT、queue delay、pacing rate 与背压。 |
-| `rss.transport.fec.parityBytes`、`recovered` | RS / XOR / 复制层的校验冗余字节与恢复包数（`RecoveryMemoryBudget.GLOBAL` 实时限制堆外/恢复总内存上限 24 MiB）。 |
+| `rss.transport.kcp.retransmits`、`fastRetransmits` | KCP 重传与快速重传段数；配合 `KcpEngine` / `BdpPacingCongestionControl` / `SendBudget` / `UdpPacingScheduler` 观测动态 `sndWnd`/`rmtWnd`/`cwnd`/`inflight`、SRTT/RTO、pacing 队列驻留与背压。 |
+| `rss.transport.fec.parityBytes`、`recovered` | 统一 `FecEngineFactory`（RS / XOR / 复制）层的原始/校验/恢复字节与包数（`RecoveryMemoryBudget.GLOBAL` 分配前原子预留硬顶 32 MiB，拒绝计数独立观测）。 |
 | `rss.tcp.adaptive.tx.frames`、`tx.frameBytes`、`rx.frames`、`rx.frameBytes`、`finalMtuDrop`、`udpUnavailable` | `AdaptiveTcpHandler` 底层 TCP/UDP 帧与字节汇总、MTU 守卫丢弃及本地 UDP 不可用计数。 |
 | `rss.tcp.egress.rx.bytes`、`rss.tcp.egress.tx.bytes` | 真实 RSS TCP 物理出口包装（`zlib-stored` / `http`）的实际收发字节统计。 |
 | `rss.udp.daily.mtuDrop`、`finalMtuDrop`、`frag.tx.*`、`frag.rx.*`、`rss.udp.fec.*`、`rss.udp.game.*` | 原生 UDP MTU 超限/分片/XOR/RS/复制指标。 |
