@@ -21,6 +21,13 @@ public interface UdpPath extends AutoCloseable {
     boolean sendUdp(ByteBuf packet);
 
     /**
+     * Returns whether the underlying UDP carrier socket is currently writable.
+     */
+    default boolean isWritable() {
+        return true;
+    }
+
+    /**
      * Updates verified peer address after authenticated NAT rebinding challenge completes.
      */
     default void updateVerifiedPeer(InetSocketAddress newPeer) {

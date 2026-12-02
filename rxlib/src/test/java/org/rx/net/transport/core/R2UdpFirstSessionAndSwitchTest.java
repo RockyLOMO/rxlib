@@ -165,8 +165,12 @@ public class R2UdpFirstSessionAndSwitchTest {
         EmbeddedChannel ch = new EmbeddedChannel();
         try {
             EgressCodec.installServer(ch.pipeline(), serverAuto, EgressCodec.InnerProtocol.RSS_SOCKS);
-            UdpFirstProtocol.TcpBind bind = new UdpFirstProtocol.TcpBind(42L, 2, CLIENT_NONCE, "alice");
-            ByteBuf encoded = UdpFirstProtocol.encodeTcpBind(ch.alloc(), bind, TEST_SECRET);
+            byte[] bindChallenge = new byte[UdpFirstProtocol.BIND_CHALLENGE_BYTES];
+            byte[] serverNonce = new byte[UdpFirstProtocol.SERVER_NONCE_BYTES];
+            java.util.Arrays.fill(bindChallenge, (byte) 0x5A);
+            java.util.Arrays.fill(serverNonce, (byte) 0x3C);
+            UdpFirstProtocol.TcpBind bind = new UdpFirstProtocol.TcpBind(42L, 2, CLIENT_NONCE, bindChallenge, "alice");
+            ByteBuf encoded = UdpFirstProtocol.encodeTcpBind(ch.alloc(), bind, serverNonce, TEST_SECRET);
             int expectedLen = encoded.readableBytes();
             ch.writeInbound(encoded);
 
@@ -176,11 +180,12 @@ public class R2UdpFirstSessionAndSwitchTest {
             assertNotNull(out);
             try {
                 assertEquals(expectedLen, out.readableBytes());
-                UdpFirstProtocol.TcpBind decoded = UdpFirstProtocol.decodeAndVerifyTcpBind(out, id -> TEST_SECRET);
+                UdpFirstProtocol.TcpBind decoded = UdpFirstProtocol.decodeAndVerifyTcpBind(out, serverNonce, id -> TEST_SECRET);
                 assertNotNull(decoded);
                 assertEquals(42L, decoded.sessionId);
                 assertEquals(2, decoded.epoch);
                 assertEquals("alice", decoded.peerId);
+                assertArrayEquals(bindChallenge, decoded.bindChallenge);
             } finally {
                 out.release();
             }

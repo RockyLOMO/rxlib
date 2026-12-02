@@ -310,7 +310,10 @@ public final class TransportPathManager implements AutoCloseable {
                     30);
             this.pacingCc = null;
         }
-        this.pacingScheduler = new UdpPacingScheduler(this.udpPath, this.sendBudget);
+        this.pacingScheduler = new UdpPacingScheduler(this.udpPath, this.sendBudget, this.kcpEngine.memorySlice());
+        final int outerOverhead = UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES + this.streamFec.maxOverheadBytes();
+        this.kcpEngine.setSendGate(kcpBytes ->
+                this.pacingScheduler.canAcceptReliable(kcpBytes + outerOverhead, this.clockMillis.getAsLong()));
 
         long now = this.clockMillis.getAsLong();
         this.health.initAt(now);
@@ -503,7 +506,9 @@ public final class TransportPathManager implements AutoCloseable {
         if (closed) {
             return;
         }
-        kcpEngine.onBudgetAvailable(clockMillis.getAsLong());
+        long now = clockMillis.getAsLong();
+        pacingScheduler.drain(now);
+        kcpEngine.onBudgetAvailable(now);
         listener.onWritabilityChanged(isWritable());
     }
 
@@ -538,6 +543,10 @@ public final class TransportPathManager implements AutoCloseable {
         if (!closed) {
             streamFec.setWritable(writable);
             datagramFec.setWritable(writable);
+            if (writable) {
+                pacingScheduler.drain(clockMillis.getAsLong());
+            }
+            listener.onWritabilityChanged(isWritable());
         }
     }
 
@@ -1045,8 +1054,11 @@ public final class TransportPathManager implements AutoCloseable {
         }
         ByteBuf sealed = auth.seal(alloc, pktType, epoch, payload);
         udpControlBytes += sealed.readableBytes();
+        boolean critical = isSwitchControlType(pktType)
+                || pktType == UdpFirstProtocol.PKT_NAT_REBIND_CHALLENGE
+                || pktType == UdpFirstProtocol.PKT_NAT_REBIND_ACK;
         pacingScheduler.submit(UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL,
-                sealed, 0, clockMillis.getAsLong());
+                sealed, 0, clockMillis.getAsLong(), critical);
     }
 
     private void sendTcpBusinessFrame(int pktType, ByteBuf payload) {

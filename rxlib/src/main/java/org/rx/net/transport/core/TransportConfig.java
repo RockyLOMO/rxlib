@@ -158,19 +158,36 @@ public final class TransportConfig implements Serializable {
     }
 
     public void validateSecurity(boolean server, boolean localCarrier) {
+        String role = server ? "TransportServer" : "TransportClient";
         if (enableEncryption) {
             if (effectiveSecurityMode() == org.rx.net.SecurityMode.NONE) {
-                throw new IllegalArgumentException((server ? "TransportServer" : "TransportClient")
-                        + " encryption requires SecurityMode.FAST");
+                throw new IllegalArgumentException(role + " encryption requires SecurityMode.FAST");
             }
             if (!TransportProtocol.hasAuthSecret(authSecret)) {
-                throw new IllegalArgumentException((server ? "TransportServer" : "TransportClient")
-                        + " encryption requires non-empty authSecret");
+                throw new IllegalArgumentException(role + " encryption requires non-empty authSecret");
             }
         }
         org.rx.net.SocketConfig sc = server ? tcpServerConfig : tcpClientConfig;
         if (sc != null && sc.getTransportFlags() != null) {
-            org.rx.net.TransportFlags.validateNumericFlags(sc.getTransportFlags().getValue());
+            org.rx.bean.FlagsEnum<org.rx.net.TransportFlags> flags = sc.getTransportFlags();
+            org.rx.net.TransportFlags.validateNumericFlags(flags.getValue());
+            // T04: explicitly reject legacy + Transport Core double-compression or double-encryption conflicts.
+            if (enableCompression && (flags.has(org.rx.net.TransportFlags.COMPRESS_READ)
+                    || flags.has(org.rx.net.TransportFlags.COMPRESS_WRITE))) {
+                throw new IllegalArgumentException(role
+                        + " cannot combine TransportConfig.enableCompression with legacy TransportFlags.COMPRESS_*");
+            }
+            if (enableEncryption && (flags.has(org.rx.net.TransportFlags.CIPHER_READ)
+                    || flags.has(org.rx.net.TransportFlags.CIPHER_WRITE))) {
+                throw new IllegalArgumentException(role
+                        + " cannot combine TransportConfig.enableEncryption with legacy TransportFlags.CIPHER_*");
+            }
+        }
+        if (!localCarrier && sc != null && egressConfigExplicit && sc.getEgressConfig() != null
+                && sc.getEgressConfig().getTcpCodec() != EgressCodec.NONE
+                && effectiveEgressConfig().getTcpCodec() != sc.getEgressConfig().getTcpCodec()) {
+            throw new IllegalArgumentException(role + " conflicting egressConfig: TransportConfig="
+                    + effectiveEgressConfig().getTcpCodec() + ", SocketConfig=" + sc.getEgressConfig().getTcpCodec());
         }
         if (!localCarrier) {
             EgressConfig egress = resolveEffectiveEgress(sc);

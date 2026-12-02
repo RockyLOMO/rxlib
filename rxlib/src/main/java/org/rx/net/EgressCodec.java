@@ -97,6 +97,7 @@ public enum EgressCodec {
     private static final byte[] HTTP_GET_PREFIX = "GET ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] RXTC_MAGIC = new byte[]{'R', 'X', 'T', 'C'};
     private static final byte[] RXU3_MAGIC = new byte[]{'R', 'X', 'U', '3'};
+    private static final byte[] RXU4_MAGIC = new byte[]{'R', 'X', 'U', '4'};
 
     // Built-in HTTP pseudo-header parameter sets preserved from legacy HttpPseudoHeaderEncoder.
     // Used strictly as private HTTP header text on already-authorized connections; never drives DNS/routing/TLS.
@@ -582,6 +583,7 @@ public enum EgressCodec {
             // 3. Explicit NONE inner protocol boundary:
             //    - "RXTC" (0x52) for Transport Core v2 & FAST AEAD protected RSS links
             //    - "RXU3" (0x52) for UDP-first on-demand TCP fallback (PKT_HELLO / PKT_TCP_BIND)
+            //    - "RXU4" (0x52) for Native v4 0-RTT / multiplex TCP fallback (PKT_SESSION_OPEN / PKT_TCP_BIND)
             //    - SOCKS5 greeting (0x05 + nmethods 1..32) when innerProtocol == RSS_SOCKS (lightweight handshake)
             //    All valid starts ('P'=0x50, 'G'=0x47, RFC1950 low-nibble=8, 'R'=0x52, SOCKS5=0x05) are disjoint on byte 0.
             if (b0 == RXTC_MAGIC[0]) {
@@ -590,6 +592,7 @@ public enum EgressCodec {
                 }
                 boolean matchRxtc = true;
                 boolean matchRxu3 = true;
+                boolean matchRxu4 = true;
                 for (int i = 0; i < RXTC_MAGIC.length; i++) {
                     byte bi = in.getByte(pos + i);
                     if (bi != RXTC_MAGIC[i]) {
@@ -598,8 +601,11 @@ public enum EgressCodec {
                     if (bi != RXU3_MAGIC[i]) {
                         matchRxu3 = false;
                     }
+                    if (bi != RXU4_MAGIC[i]) {
+                        matchRxu4 = false;
+                    }
                 }
-                if (!matchRxtc && !matchRxu3) {
+                if (!matchRxtc && !matchRxu3 && !matchRxu4) {
                     reject(ctx, in);
                     return;
                 }

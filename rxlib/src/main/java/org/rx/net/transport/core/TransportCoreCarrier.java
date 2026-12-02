@@ -336,18 +336,7 @@ public final class TransportCoreCarrier {
     }
 
     private static ChannelHandler newBoundedZlibDecoder(int maxInflateBytes) {
-        return new JdkZlibDecoder(ZlibWrapper.ZLIB, Math.max(4096, maxInflateBytes)) {
-            @Override
-            protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
-                try {
-                    super.decode(ctx, in, out);
-                } catch (Exception malformed) {
-                    in.skipBytes(in.readableBytes());
-                    ctx.close();
-                    throw malformed;
-                }
-            }
-        };
+        return TransportPipeline.newBoundedZlibDecoder(maxInflateBytes);
     }
 
     /** Bounded anti-replay cache for 20-byte client handshake nonces (O(1) insert/evict, zero background threads). */

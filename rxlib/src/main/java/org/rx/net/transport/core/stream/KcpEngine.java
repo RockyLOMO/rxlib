@@ -58,6 +58,7 @@ public final class KcpEngine implements AutoCloseable {
     private int mtu;
     private int wireHeadroom;
     private KcpCongestionControl customCc;
+    private KcpCore.SendGate sendGate;
     private boolean needExplicitOffset = true;
     private boolean writable = true;
     private boolean inboundPaused;
@@ -186,6 +187,9 @@ public final class KcpEngine implements AutoCloseable {
             customCc.setMaxCwnd(core.sndWnd());
             core.setCongestionControl(customCc);
         }
+        if (sendGate != null) {
+            core.setSendGate(sendGate);
+        }
         core.update((int) nowMillis);
         this.kcp = core;
         this.needExplicitOffset = true;
@@ -228,6 +232,13 @@ public final class KcpEngine implements AutoCloseable {
         this.customCc = cc;
         if (kcp != null) {
             kcp.setCongestionControl(cc);
+        }
+    }
+
+    public void setSendGate(KcpCore.SendGate sendGate) {
+        this.sendGate = sendGate;
+        if (kcp != null) {
+            kcp.setSendGate(sendGate);
         }
     }
 

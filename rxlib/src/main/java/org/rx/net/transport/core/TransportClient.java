@@ -251,8 +251,24 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         ChannelPipeline pipeline = ch.pipeline();
         EgressConfig egress = localCarrier ? EgressConfig.none() : resolveEffectiveEgress(tcpConf);
         if (!localCarrier) {
-            EgressCodec.installClient(pipeline, egress);
-            Sockets.addTcpClientHandler(ch, tcpConf, tcpConf.getServerEndpoint());
+            TransportPipeline.installPhysicalClientEgress(pipeline, egress);
+            // Only apply explicit non-conflicting legacy SocketConfig flags (TLS / outer SOCKS carrier / NetIo diag)
+            // without letting Sockets install duplicate zlib or legacy cipher when Core owns them (T04).
+            org.rx.bean.FlagsEnum<org.rx.net.TransportFlags> flags = tcpConf.getTransportFlags();
+            if (flags != null && (flags.has(org.rx.net.TransportFlags.TLS)
+                    || flags.has(org.rx.net.TransportFlags.CIPHER_READ)
+                    || flags.has(org.rx.net.TransportFlags.CIPHER_WRITE)
+                    || flags.has(org.rx.net.TransportFlags.COMPRESS_READ)
+                    || flags.has(org.rx.net.TransportFlags.COMPRESS_WRITE))) {
+                Sockets.addTcpClientHandler(ch, tcpConf, tcpConf.getServerEndpoint());
+            } else {
+                org.rx.diagnostic.DiagnosticMetrics.installNetIoHandler(pipeline,
+                        org.rx.diagnostic.DiagnosticMetrics.netComponent(tcpConf, org.rx.diagnostic.DiagnosticMetrics.NET_TRANSPORT_CLIENT));
+                if (tcpConf.getSocksCarrierProxy() != null) {
+                    org.rx.net.socks.RssSocksCarrier.installTcp(ch, tcpConf.getSocksCarrierProxy(),
+                            tcpConf.getServerEndpoint(), tcpConf.getConnectTimeoutMillis(), 0);
+                }
+            }
         } else {
             ch.attr(EgressCodec.ATTR_SELECTED).set(EgressCodec.NONE);
         }
@@ -532,15 +548,16 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                 byte[] aeadMaterial = TransportProtocol.deriveAeadKeyMaterial(config.getAuthSecret(),
                         ack.sessionId, clientNonce, ack.serverNonce);
                 try {
-                    p.addLast("coreAead", new TransportAeadCodec(true, aeadMaterial));
+                    TransportPipeline.installStreamAead(p, null, TransportPipeline.CORE_AEAD, true, aeadMaterial);
                 } finally {
                     Arrays.fill(aeadMaterial, (byte) 0);
                 }
             }
             if (useCompress) {
                 int maxInflate = Math.max(config.getMaxFrameBytes() + 64 * 1024, config.getMaxBusinessInflateBytes());
-                p.addLast("coreZipDecoder", new JdkZlibDecoder(ZlibWrapper.ZLIB, maxInflate));
-                p.addLast("coreZipEncoder", ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, negotiatedCompLevel));
+                TransportPipeline.installStreamCompression(p, null,
+                        TransportPipeline.CORE_ZIP_DECODER, TransportPipeline.CORE_ZIP_ENCODER,
+                        true, true, negotiatedCompLevel, maxInflate, false);
             }
 
             boolean wasReconnect = currentAttemptReconnect || hasEstablishedSession;
