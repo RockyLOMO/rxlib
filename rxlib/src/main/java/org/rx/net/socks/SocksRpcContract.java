@@ -108,6 +108,13 @@ public interface SocksRpcContract extends AutoCloseable, DnsResolveInterceptor, 
         return SocksRpcCapabilities.EMPTY;
     }
 
+    /**
+     * Issues a short-lived, server-instance-bound Native v4 0-RTT grant strictly over authenticated FAST RPC.
+     */
+    default org.rx.net.transport.core.wire.NativeProtocol.NativeGrant issueNativeGrant(String peerId, String token) {
+        return null;
+    }
+
     default boolean resetUdpRelay(int relayPort, String token) {
         return false;
     }

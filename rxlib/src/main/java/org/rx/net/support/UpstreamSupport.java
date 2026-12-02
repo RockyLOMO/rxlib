@@ -65,9 +65,38 @@ public class UpstreamSupport {
     private volatile boolean healthy = true;
     private volatile boolean closed;
     private volatile int healthFailureCount;
+    private volatile org.rx.net.socks.SocksRpcCapabilities cachedCapabilities;
+    private volatile org.rx.net.transport.core.wire.NativeProtocol.NativeGrant cachedNativeGrant;
+    private volatile long configGeneration;
 
     public void markClosed() {
         closed = true;
+        org.rx.net.transport.core.wire.NativeProtocol.NativeGrant g = cachedNativeGrant;
+        cachedNativeGrant = null;
+        if (g != null) {
+            g.wipeSecret();
+        }
+    }
+
+    public org.rx.net.transport.core.wire.NativeProtocol.NativeGrant peekValidNativeGrant() {
+        org.rx.net.transport.core.wire.NativeProtocol.NativeGrant g = cachedNativeGrant;
+        if (g == null) {
+            return null;
+        }
+        if (g.isExpired(System.currentTimeMillis() / 1000L)) {
+            cachedNativeGrant = null;
+            g.wipeSecret();
+            return null;
+        }
+        return g;
+    }
+
+    public void updateNativeGrant(org.rx.net.transport.core.wire.NativeProtocol.NativeGrant grant) {
+        org.rx.net.transport.core.wire.NativeProtocol.NativeGrant prev = this.cachedNativeGrant;
+        this.cachedNativeGrant = grant;
+        if (prev != null && prev != grant) {
+            prev.wipeSecret();
+        }
     }
     private UpstreamSupport connectionTracker;
     private final AtomicInteger activeConnections = new AtomicInteger();

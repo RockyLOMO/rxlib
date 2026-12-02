@@ -174,6 +174,10 @@ final class RssUdpFirstHub implements AutoCloseable {
     }
 
     private boolean dispatchUdpDatagram(Channel ingressChannel, DatagramPacket packet) {
+        RssNativeHub nativeHub = server.getNativeHub();
+        if (nativeHub != null && nativeHub.dispatchUdpDatagram(ingressChannel, packet)) {
+            return true;
+        }
         ByteBuf data = packet.content();
         int readable = data.readableBytes();
         if (readable < 6) {

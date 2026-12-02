@@ -165,6 +165,14 @@ public class SocksConfig extends SocketConfig {
     private int adaptiveProfile;
     private boolean udpHop;
     private boolean udp2raw;
+    /** Native v4 protocol preference for enhanced profiles: "auto" (default), "native", or "socks5". */
+    private String nativeProtocolMode = "auto";
+    /** Enables warm 0-RTT Native v4 grant usage on enhanced profiles (default true). */
+    private boolean nativeZeroRtt = true;
+    /** Maximum concurrent reliable streams per Scheme B multiplexed Native session. */
+    private int nativeMaxStreamsPerSession = org.rx.net.transport.core.wire.NativeProtocol.DEFAULT_MAX_STREAMS_PER_SESSION;
+    /** Maximum concurrent native UDP flows per Scheme B multiplexed Native session. */
+    private int nativeMaxFlowsPerSession = org.rx.net.transport.core.wire.NativeProtocol.DEFAULT_MAX_FLOWS_PER_SESSION;
     private int[] requiredTcpCipherPorts;
     private int[] requiredUdpCipherPorts;
 

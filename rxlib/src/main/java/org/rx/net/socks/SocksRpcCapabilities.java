@@ -26,16 +26,33 @@ public final class SocksRpcCapabilities implements Serializable {
     public static final int FIXED_DATAGRAM_ENTRY = 1 << 10;
     /** Five-profile UDP negotiation including independent game-fec (RS 2:4) and game-replication. */
     public static final int PROFILE_UDP_V2 = 1 << 11;
+    /** Native v4 ("RXU4") zero-SOCKS5 transport wire protocol. */
+    public static final int NATIVE_V4 = 1 << 12;
+    /** Warm 0-RTT ticket/grant early OPEN support. */
+    public static final int NATIVE_ZERO_RTT = 1 << 13;
+    /** Scheme B shared-session / per-stream KCP multiplexing support. */
+    public static final int NATIVE_MULTIPLEX = 1 << 14;
+    /** Authenticated RPC short-lived grant issuance. */
+    public static final int NATIVE_GRANT = 1 << 15;
+    /** Managed external raw carrier (wangyu-/udp2raw --cipher-mode none + shared hop pool). */
+    public static final int EXTERNAL_RAW_CARRIER = 1 << 16;
     public static final String DAILY_HOP_ID = "daily-hop";
 
     public static final SocksRpcCapabilities EMPTY = new SocksRpcCapabilities();
 
     private int flags;
-    private int version = 1;
+    private int version = 2;
     private int maxRelaysPerGroup;
     private int maxGroups;
     private int maxUdp2rawSessions;
     private boolean udp2rawFixedEntry;
+    private int nativeWireMinVersion;
+    private int nativeWireMaxVersion;
+    private long serverInstanceId;
+    private int serverGeneration;
+    private int maxStreamsPerSession;
+    private int maxFlowsPerSession;
+    private int maxEarlyDataBytes;
 
     public SocksRpcCapabilities() {
     }

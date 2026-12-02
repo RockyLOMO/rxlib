@@ -241,6 +241,48 @@ final class RssUpstreamManager {
             }
             boolean healthy = pingUpstream(support);
             updateHealth(socksServers, support, healthy, true);
+            if (healthy && !support.isClosed()) {
+                prefetchNativeCapabilitiesAndGrant(support);
+            }
+        }
+    }
+
+    /**
+     * Background control-plane prefetch of server capabilities and short-lived Native v4 0-RTT grant (N2/N3).
+     * Runs strictly off Netty EventLoops so hot business stream OPEN paths perform ZERO RPCs!
+     */
+    static void prefetchNativeCapabilitiesAndGrant(UpstreamSupport support) {
+        if (support == null || support.isClosed() || support.getFacade() == null || support.isStandardSocks5()) {
+            return;
+        }
+        SocksRpcContract facade = support.getFacade();
+        String token = SocksRpcContract.rpcToken();
+        try {
+            org.rx.net.socks.SocksRpcCapabilitiesCache cache = org.rx.net.socks.SocksRpcCapabilitiesCache.forFacade(facade);
+            org.rx.net.socks.SocksRpcCapabilities caps = cache != null
+                    ? cache.get(token, () -> facade.capabilities(token))
+                    : facade.capabilities(token);
+            if (caps != null) {
+                support.setCachedCapabilities(caps);
+            }
+            if (caps != null && caps.has(org.rx.net.socks.SocksRpcCapabilities.NATIVE_GRANT)) {
+                long nowSec = System.currentTimeMillis() / 1000L;
+                org.rx.net.transport.core.wire.NativeProtocol.NativeGrant cur = support.peekValidNativeGrant();
+                boolean needRenew = cur == null
+                        || cur.needsRenewal(nowSec, 60L)
+                        || cur.serverInstanceId != caps.getServerInstanceId()
+                        || cur.serverGeneration != caps.getServerGeneration();
+                if (needRenew) {
+                    String peerId = support.getEndpoint() != null && support.getEndpoint().getUsername() != null
+                            ? support.getEndpoint().getUsername() : "";
+                    org.rx.net.transport.core.wire.NativeProtocol.NativeGrant fresh = facade.issueNativeGrant(peerId, token);
+                    if (fresh != null) {
+                        support.updateNativeGrant(fresh);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Transient RPC errors never downgrade protocol or disturb active sessions (N2).
         }
     }
 

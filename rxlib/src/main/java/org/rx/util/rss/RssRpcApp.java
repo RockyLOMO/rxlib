@@ -175,6 +175,12 @@ public final class RssRpcApp implements SocksRpcContract {
     }
 
     @Override
+    public org.rx.net.transport.core.wire.NativeProtocol.NativeGrant issueNativeGrant(String peerId, String token) {
+        requireAuthenticatedRpcSession("issueNativeGrant");
+        return svrSide.get().issueNativeGrant(peerId, token);
+    }
+
+    @Override
     public UdpRelayGroupOpenResult openUdpRelayGroup(UdpRelayGroupOpenRequest request, String token) {
         return svrSide.get().openUdpRelayGroup(request, token);
     }

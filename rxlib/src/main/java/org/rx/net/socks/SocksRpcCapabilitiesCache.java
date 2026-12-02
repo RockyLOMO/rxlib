@@ -44,6 +44,8 @@ public final class SocksRpcCapabilitiesCache {
     private final long positiveTtlNanos;
     private final long negativeTtlNanos;
     private final Map<String, Entry> entries = new LinkedHashMap<String, Entry>(8, 0.75f, true);
+    private final Map<String, org.rx.net.transport.core.wire.NativeProtocol.NativeGrant> grants =
+            new LinkedHashMap<String, org.rx.net.transport.core.wire.NativeProtocol.NativeGrant>(8, 0.75f, true);
     private final ConcurrentHashMap<String, CompletableFuture<SocksRpcCapabilities>> inFlight = new ConcurrentHashMap<>();
 
     public SocksRpcCapabilitiesCache() {
@@ -134,10 +136,75 @@ public final class SocksRpcCapabilitiesCache {
         }
     }
 
+    /**
+     * Non-blocking cache lookup safe to call on Netty IO EventLoops (never issues an RPC).
+     */
+    public SocksRpcCapabilities peek(String token) {
+        return lookup(tokenHashKey(token), System.nanoTime());
+    }
+
+    /**
+     * Non-blocking memory-only NativeGrant lookup safe on hot paths (zero disk/log persistence).
+     */
+    public org.rx.net.transport.core.wire.NativeProtocol.NativeGrant peekGrant(String peerId, String token) {
+        String key = tokenHashKey((peerId == null ? "" : peerId) + "|" + token);
+        long nowSec = System.currentTimeMillis() / 1000L;
+        synchronized (grants) {
+            org.rx.net.transport.core.wire.NativeProtocol.NativeGrant g = grants.get(key);
+            if (g == null) {
+                return null;
+            }
+            if (g.isExpired(nowSec)) {
+                grants.remove(key);
+                g.wipeSecret();
+                return null;
+            }
+            return g;
+        }
+    }
+
+    public void putGrant(String peerId, String token, org.rx.net.transport.core.wire.NativeProtocol.NativeGrant grant) {
+        String key = tokenHashKey((peerId == null ? "" : peerId) + "|" + token);
+        synchronized (grants) {
+            if (grant == null) {
+                org.rx.net.transport.core.wire.NativeProtocol.NativeGrant old = grants.remove(key);
+                if (old != null) {
+                    old.wipeSecret();
+                }
+                return;
+            }
+            while (grants.size() >= MAX_ENTRIES_PER_FACADE) {
+                java.util.Iterator<Map.Entry<String, org.rx.net.transport.core.wire.NativeProtocol.NativeGrant>> it =
+                        grants.entrySet().iterator();
+                if (it.hasNext()) {
+                    org.rx.net.transport.core.wire.NativeProtocol.NativeGrant evicted = it.next().getValue();
+                    it.remove();
+                    if (evicted != null) {
+                        evicted.wipeSecret();
+                    }
+                } else {
+                    break;
+                }
+            }
+            org.rx.net.transport.core.wire.NativeProtocol.NativeGrant prev = grants.put(key, grant);
+            if (prev != null && prev != grant) {
+                prev.wipeSecret();
+            }
+        }
+    }
+
     public void invalidate(String token) {
         String key = tokenHashKey(token);
         synchronized (entries) {
             entries.remove(key);
+        }
+        synchronized (grants) {
+            for (org.rx.net.transport.core.wire.NativeProtocol.NativeGrant g : grants.values()) {
+                if (g != null) {
+                    g.wipeSecret();
+                }
+            }
+            grants.clear();
         }
         if (DiagnosticMetrics.isEnabled()) {
             DiagnosticMetrics.record("socks.udp.rpc.capabilities.cache.count", 1D, "result=invalidate");
@@ -147,6 +214,14 @@ public final class SocksRpcCapabilitiesCache {
     public void invalidateAll() {
         synchronized (entries) {
             entries.clear();
+        }
+        synchronized (grants) {
+            for (org.rx.net.transport.core.wire.NativeProtocol.NativeGrant g : grants.values()) {
+                if (g != null) {
+                    g.wipeSecret();
+                }
+            }
+            grants.clear();
         }
         if (DiagnosticMetrics.isEnabled()) {
             DiagnosticMetrics.record("socks.udp.rpc.capabilities.cache.count", 1D, "result=invalidate-all");
