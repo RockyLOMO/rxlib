@@ -7,12 +7,13 @@ table="rxrss_hop_${first}_${last}"
 v4=$(ip -o -4 addr show | awk '{split($4,a,"/"); print a[1]}' | paste -sd, -)
 v6=$(ip -o -6 addr show | awk '{split($4,a,"/"); print a[1]}' | paste -sd, -)
 [ -n "$v4$v6" ] || exit 1
-for proc in /proc/net/udp /proc/net/udp6; do
+# Pre-activation conflict check across BOTH UDP and TCP sockets before installing nft rules (C3).
+for proc in /proc/net/udp /proc/net/udp6 /proc/net/tcp /proc/net/tcp6; do
     [ -r "$proc" ] || continue
     for hex in $(awk 'NR>1 {split($2,a,":"); print a[2]}' "$proc"); do
         port=$((0x$hex))
         if [ "$port" -ge "$first" ] && [ "$port" -le "$last" ]; then
-            echo "RSS UDP range overlaps active port $port" >&2
+            echo "RSS UDP hop range overlaps active socket on port $port ($proc)" >&2
             exit 1
         fi
     done

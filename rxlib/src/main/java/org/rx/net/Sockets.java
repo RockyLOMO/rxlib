@@ -1053,44 +1053,48 @@ public final class Sockets {
 
         if (channel.attr(EgressCodec.ATTR_SELECTED).get() == null && pipeline.get(EgressCodec.AUTO_DETECTOR_NAME) == null) {
             if (rssPrivate) {
-                EgressCodec.installServer(pipeline, sc.effectiveServerEgressConfig(),
+                org.rx.net.transport.core.TransportPipeline.installPhysicalServerEgress(pipeline, sc.effectiveServerEgressConfig(),
                         strictCore ? EgressCodec.InnerProtocol.TRANSPORT_CORE : EgressCodec.InnerProtocol.RSS_SOCKS);
             } else if (isSocks) {
                 EgressConfig egress = sc.effectiveServerEgressConfig();
                 if (egress.getTcpCodec() != EgressCodec.NONE) {
-                    EgressCodec.installServer(pipeline, egress, EgressCodec.InnerProtocol.RSS_SOCKS);
+                    org.rx.net.transport.core.TransportPipeline.installPhysicalServerEgress(pipeline, egress, EgressCodec.InnerProtocol.RSS_SOCKS);
                 }
             } else if (hasNonSocksEgress) {
-                EgressCodec.installServer(pipeline, config.getEgressConfig(), EgressCodec.InnerProtocol.TRANSPORT_CORE);
+                org.rx.net.transport.core.TransportPipeline.installPhysicalServerEgress(pipeline, config.getEgressConfig(), EgressCodec.InnerProtocol.TRANSPORT_CORE);
             }
         }
 
         // 先压缩再加密（outbound tail->head: ZIP_ENCODER -> CipherEncoder；inbound head->tail: CipherDecoder -> ZIP_DECODER）
         boolean hasCipherR = flags.has(TransportFlags.CIPHER_READ),
                 hasCipherW = flags.has(TransportFlags.CIPHER_WRITE);
-        if (hasCipherR || hasCipherW) {
+        if (useCoreCarrier && (hasCipherR || hasCipherW)) {
+            throw new InvalidException("Cannot combine TransportCoreCarrier with legacy TransportFlags.CIPHER_*");
+        }
+        if (!useCoreCarrier && (hasCipherR || hasCipherW)) {
             if (config.getCipherKey() == null) {
                 throw new InvalidException("Cipher key is empty");
             }
             channel.attr(SocketConfig.ATTR_CONF).set(config);
-        }
-        if (hasCipherR) {
-            pipeline.addLast(new CipherDecoder().channelHandlers());
-        }
-        if (hasCipherW) {
-            pipeline.addLast(CipherEncoder.DEFAULT.channelHandlers());
+            if (hasCipherR) {
+                pipeline.addLast(new CipherDecoder().channelHandlers());
+            }
+            if (hasCipherW) {
+                pipeline.addLast(CipherEncoder.DEFAULT.channelHandlers());
+            }
         }
 
         if (useCoreCarrier) {
             pipeline.addLast(org.rx.net.transport.core.TransportCoreCarrier.HANDLER_NAME,
                     org.rx.net.transport.core.TransportCoreCarrier.serverHandler(sc, strictCore));
         } else {
-            if (flags.has(TransportFlags.COMPRESS_READ)) {
-                pipeline.addLast(ZIP_DECODER, ZlibCodecFactory.newZlibDecoder(zlib));
-            }
-            if (flags.has(TransportFlags.COMPRESS_WRITE)) {
-                pipeline.addLast(ZIP_ENCODER, newTcpCompressionEncoder(config, zlib));
-            }
+            org.rx.net.transport.core.TransportPipeline.installStreamCompression(
+                    pipeline, null, ZIP_DECODER, ZIP_ENCODER,
+                    flags.has(TransportFlags.COMPRESS_READ),
+                    flags.has(TransportFlags.COMPRESS_WRITE),
+                    config.getTcpCompressionLevel(),
+                    org.rx.net.transport.core.TransportConfig.DEFAULT_MAX_BUSINESS_INFLATE_BYTES,
+                    false);
         }
         DiagnosticMetrics.installNetIoHandler(pipeline, DiagnosticMetrics.netComponent(config,
                 isSocks ? DiagnosticMetrics.NET_SOCKS_SERVER : DiagnosticMetrics.NET_TRANSPORT_SERVER));
@@ -1134,9 +1138,9 @@ public final class Sockets {
         ChannelPipeline pipeline = channel.pipeline();
         if (channel.attr(EgressCodec.ATTR_SELECTED).get() == null) {
             if (isSocks && (useCoreCarrier || rssPrivate || hasSocksEgress)) {
-                EgressCodec.installClient(pipeline, sc.effectiveClientEgressConfig());
+                org.rx.net.transport.core.TransportPipeline.installPhysicalClientEgress(pipeline, sc.effectiveClientEgressConfig());
             } else if (hasNonSocksEgress) {
-                EgressCodec.installClient(pipeline, config.getEgressConfig());
+                org.rx.net.transport.core.TransportPipeline.installPhysicalClientEgress(pipeline, config.getEgressConfig());
             }
         }
         if (useCoreCarrier) {
@@ -1154,26 +1158,30 @@ public final class Sockets {
         boolean deferBusinessZlib = useCoreCarrier || rssPrivate || (isSocks && sc.isAdaptiveTcp());
         boolean hasCipherR = flags.has(TransportFlags.CIPHER_READ),
                 hasCipherW = flags.has(TransportFlags.CIPHER_WRITE);
-        if (hasCipherR || hasCipherW) {
+        if (useCoreCarrier && (hasCipherR || hasCipherW)) {
+            throw new InvalidException("Cannot combine TransportCoreCarrier with legacy TransportFlags.CIPHER_*");
+        }
+        if (!useCoreCarrier && (hasCipherR || hasCipherW)) {
             if (config.getCipherKey() == null) {
                 throw new InvalidException("Cipher key is empty");
             }
             channel.attr(SocketConfig.ATTR_CONF).set(config);
-        }
-        if (hasCipherR) {
-            pipeline.addLast(new CipherDecoder().channelHandlers());
-        }
-        if (hasCipherW) {
-            pipeline.addLast(CipherEncoder.DEFAULT.channelHandlers());
+            if (hasCipherR) {
+                pipeline.addLast(new CipherDecoder().channelHandlers());
+            }
+            if (hasCipherW) {
+                pipeline.addLast(CipherEncoder.DEFAULT.channelHandlers());
+            }
         }
 
         if (!deferBusinessZlib) {
-            if (flags.has(TransportFlags.COMPRESS_READ)) {
-                pipeline.addLast(ZIP_DECODER, ZlibCodecFactory.newZlibDecoder(zlib));
-            }
-            if (flags.has(TransportFlags.COMPRESS_WRITE)) {
-                pipeline.addLast(ZIP_ENCODER, newTcpClientCompressionEncoder(channel, config, zlib));
-            }
+            org.rx.net.transport.core.TransportPipeline.installStreamCompression(
+                    pipeline, null, ZIP_DECODER, ZIP_ENCODER,
+                    flags.has(TransportFlags.COMPRESS_READ),
+                    flags.has(TransportFlags.COMPRESS_WRITE),
+                    config.getTcpCompressionLevel(),
+                    org.rx.net.transport.core.TransportConfig.DEFAULT_MAX_BUSINESS_INFLATE_BYTES,
+                    true);
         }
         DiagnosticMetrics.installNetIoHandler(pipeline, DiagnosticMetrics.netComponent(config,
                 isSocks ? DiagnosticMetrics.NET_SOCKS_CLIENT : DiagnosticMetrics.NET_TRANSPORT_CLIENT));

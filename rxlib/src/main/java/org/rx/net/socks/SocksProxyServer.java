@@ -53,6 +53,10 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
     @Getter
     volatile org.rx.net.rss.tcp.AdaptiveUdpPort adaptivePort;
     volatile RssUdpFirstHub udpFirstHub;
+    volatile RssNativeHub nativeHub;
+    volatile org.rx.net.transport.core.carrier.TransportCarrierManager carrierManager;
+    final org.rx.net.transport.core.multiplex.MultiplexSessionPool nativeSessionPool =
+            new org.rx.net.transport.core.multiplex.MultiplexSessionPool();
     final java.util.Set<org.rx.net.rss.tcp.RssUdpFirstSession> clientUdpFirstSessions = ConcurrentHashMap.newKeySet();
     final AtomicInteger activeChannels = new AtomicInteger();
 
@@ -99,6 +103,18 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
 
     RssUdpFirstHub getUdpFirstHub() {
         return udpFirstHub;
+    }
+
+    public RssNativeHub getNativeHub() {
+        return nativeHub;
+    }
+
+    public org.rx.net.transport.core.carrier.TransportCarrierManager getCarrierManager() {
+        return carrierManager;
+    }
+
+    public org.rx.net.transport.core.multiplex.MultiplexSessionPool getNativeSessionPool() {
+        return nativeSessionPool;
     }
 
     public boolean isBind() {
@@ -209,7 +225,14 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
             } catch (Exception e) {
                 log.warn("Adaptive UDP listener unavailable, continuing over TCP", e);
             }
+            nativeHub = new RssNativeHub(this);
             udpFirstHub = new RssUdpFirstHub(this);
+            int targetUdpPort = config.getFixedUdpPort() > 0 ? config.getFixedUdpPort()
+                    : (adaptivePort != null && adaptivePort.port() > 0 ? adaptivePort.port()
+                    : ((InetSocketAddress) tcpChannels.get(0).localAddress()).getPort());
+            carrierManager = org.rx.net.transport.core.carrier.TransportCarrierManager.createServer(
+                    config.getManagedUdp2raw(), targetUdpPort,
+                    config.getDailyPortFirst(), config.getDailyPortLast(), nativeHub.serverInstanceId());
         }
         if (udp2rawEntryManager != null) {
             udp2rawEntryManager.start();
@@ -255,6 +278,10 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
         if (hub != null) {
             hub.installTcpFallbackAttachHandler(channel);
         }
+        RssNativeHub nh = nativeHub;
+        if (nh != null) {
+            nh.installTcpFallbackAttachHandler(channel);
+        }
         pipeline.addLast(Socks5ServerEncoder.DEFAULT)
                 .addLast(Socks5InitialRequestDecoder.class.getSimpleName(), new Socks5InitialRequestDecoder())
                 .addLast(Socks5InitialRequestHandler.class.getSimpleName(), Socks5InitialRequestHandler.DEFAULT);
@@ -282,6 +309,13 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
             session.closeAndWait(1_000L);
         }
         clientUdpFirstSessions.clear();
+        nativeSessionPool.close();
+        if (carrierManager != null) {
+            carrierManager.close();
+        }
+        if (nativeHub != null) {
+            nativeHub.close();
+        }
         if (udpFirstHub != null) {
             udpFirstHub.close();
         }
@@ -386,12 +420,60 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
             capabilities.setUdp2rawFixedEntry(true);
             capabilities.setMaxUdp2rawSessions(config.getUdp2rawMaxSessions());
         }
+        RssNativeHub nh = nativeHub;
+        if (nh != null) {
+            capabilities.addFlag(SocksRpcCapabilities.NATIVE_V4
+                    | SocksRpcCapabilities.NATIVE_ZERO_RTT
+                    | SocksRpcCapabilities.NATIVE_MULTIPLEX
+                    | SocksRpcCapabilities.NATIVE_GRANT);
+            capabilities.setNativeWireMinVersion(org.rx.net.transport.core.wire.NativeProtocol.VERSION);
+            capabilities.setNativeWireMaxVersion(org.rx.net.transport.core.wire.NativeProtocol.VERSION);
+            capabilities.setServerInstanceId(nh.serverInstanceId());
+            capabilities.setServerGeneration(nh.serverGeneration());
+            capabilities.setMaxStreamsPerSession(config.getNativeMaxStreamsPerSession());
+            capabilities.setMaxFlowsPerSession(config.getNativeMaxFlowsPerSession());
+            capabilities.setMaxEarlyDataBytes(4096);
+        }
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = carrierManager;
+        if (cm != null && cm.isExternalUdp2rawEnabled()) {
+            capabilities.addFlag(SocksRpcCapabilities.EXTERNAL_RAW_CARRIER);
+        }
         return capabilities;
     }
 
     public SocksRpcCapabilities socksRpcCapabilities(String token) {
         validateRpcToken(token, "capabilities");
         return socksRpcCapabilities();
+    }
+
+    public org.rx.net.transport.core.wire.NativeProtocol.NativeGrant issueNativeGrant(String peerId, String token) {
+        validateRpcToken(token, "issue-native-grant");
+        RssNativeHub nh = nativeHub;
+        return nh == null ? null : nh.issueNativeGrant(peerId);
+    }
+
+    public org.rx.net.transport.core.carrier.CarrierLease acquireCarrierLease(String carrierType, String peerId, String token) {
+        validateRpcToken(token, "acquire-carrier-lease");
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = carrierManager;
+        return cm == null ? null : cm.acquireLease(carrierType, peerId);
+    }
+
+    public org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String token) {
+        validateRpcToken(token, "renew-carrier-lease");
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = carrierManager;
+        return cm == null ? null : cm.renewLease(leaseId);
+    }
+
+    public boolean releaseCarrierLease(String leaseId, String token) {
+        validateRpcToken(token, "release-carrier-lease");
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = carrierManager;
+        return cm != null && cm.releaseLease(leaseId);
+    }
+
+    public org.rx.net.transport.core.carrier.CarrierStatusSnapshot carrierStatus(String token) {
+        validateRpcToken(token, "carrier-status");
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = carrierManager;
+        return cm == null ? null : cm.statusSnapshot();
     }
 
     public UdpRelayGroupOpenResult openUdpRelayGroup(UdpRelayGroupOpenRequest request) {

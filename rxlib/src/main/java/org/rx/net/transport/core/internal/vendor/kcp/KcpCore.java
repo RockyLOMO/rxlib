@@ -118,8 +118,19 @@ public final class KcpCore {
     private boolean pacedOut;
     private int wireHeadroom;
 
+    public interface SendGate {
+        /**
+         * Returns {@code true} if the outer transport scheduler/memory budget can accept
+         * a KCP segment of {@code kcpBytes} wire bytes right now. Checked strictly BEFORE
+         * advancing {@code segment.xmit / ts / resendts} so blocked sends never inflate RTO
+         * or drop reliable segments (T06).
+         */
+        boolean canEmit(int kcpBytes);
+    }
+
     private KcpCongestionControl cc;
     private MemoryBudgetHook memoryHook;
+    private SendGate sendGate;
     private int advertisedWndCap = -1;
     private boolean released;
 
@@ -428,6 +439,10 @@ public final class KcpCore {
 
     public void setMemoryBudgetHook(MemoryBudgetHook hook) {
         this.memoryHook = hook;
+    }
+
+    public void setSendGate(SendGate gate) {
+        this.sendGate = gate;
     }
 
     public int advertisedWnd() {
@@ -1317,7 +1332,9 @@ public final class KcpCore {
                 }
 
                 if (sendKind != 0) {
-                    if (pacingBudget >= 0 && pacingBudget < segLen) {
+                    int need = IKCP_OVERHEAD + segLen;
+                    if ((pacingBudget >= 0 && pacingBudget < segLen)
+                            || (sendGate != null && !sendGate.canEmit(need))) {
                         pacedOut = true;
                         break;
                     }
@@ -1357,7 +1374,6 @@ public final class KcpCore {
                         cc.onPacketSent(this, segment.sn, now, segLen, nsndBuf, segment.xmit);
                     }
 
-                    int need = IKCP_OVERHEAD + segLen;
                     if (out != null && out.readableBytes() + need > mtu) {
                         out = flushPacket(out);
                     }

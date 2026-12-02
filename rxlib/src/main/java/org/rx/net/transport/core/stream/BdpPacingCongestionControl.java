@@ -24,7 +24,7 @@ import java.util.function.LongSupplier;
 public final class BdpPacingCongestionControl implements KcpCongestionControl {
     private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
     private static final int RATE_WINDOW_SLOTS = 8;
-    private static final double[] PROBE_GAINS = {1.25, 0.75, 1.0, 1.0, 1.0, 1.0};
+    private static final double[] PROBE_GAINS = {1.35, 0.85, 1.0, 1.0, 1.0, 1.0};
 
     private final SendBudget sendBudget;
     private final double bdpGain;

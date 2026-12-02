@@ -1146,6 +1146,26 @@ public class H2StoreCache<TK, TV> implements Cache<TK, TV>, EventPublisher<H2Sto
         return item == null || item.isTombstone() ? null : item.getValue();
     }
 
+    /**
+     * Lightweight read-only scan over currently resident L1 memory entries ONLY (zero H2 database IO,
+     * skips tombstones and expired entries, never bumps sliding TTL).
+     */
+    @SuppressWarnings(NON_UNCHECKED)
+    public void forEachInMemory(java.util.function.BiConsumer<TK, TV> action) {
+        if (action == null || closed) {
+            return;
+        }
+        l1Cache.forEachInMemory((physKey, item) -> {
+            if (item == null || item.isTombstone() || item.isExpired()) {
+                return;
+            }
+            TV val = (TV) item.getValue();
+            if (val != null) {
+                action.accept((TK) physKey, val);
+            }
+        });
+    }
+
     TV visibleValue(Object key) {
         H2CacheItem<TK, TV> item = resolveVisibleItem(key, false);
         return item == null || item.isTombstone() ? null : item.getValue();

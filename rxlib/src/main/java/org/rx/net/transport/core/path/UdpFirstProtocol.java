@@ -33,6 +33,10 @@ public final class UdpFirstProtocol {
     public static final int FLAG_AEAD = 1;
     public static final int FLAG_COMPRESS = 1 << 1;
     public static final int FLAG_DATAGRAM_ONLY = 1 << 2;
+    public static final int VALID_SECURITY_FLAGS_MASK = FLAG_AEAD | FLAG_COMPRESS | FLAG_DATAGRAM_ONLY;
+
+    public static final int MIN_UDP_MTU = 256;
+    public static final int MAX_UDP_MTU = 65507;
 
     public static final int PKT_HELLO = 1;
     public static final int PKT_HELLO_ACK = 2;
@@ -52,6 +56,7 @@ public final class UdpFirstProtocol {
     public static final int PKT_NAT_REBIND_ACK = 16;
     public static final int PKT_HEALTH_ADVISORY = 17;
     public static final int PKT_TCP_BIND = 18;
+    public static final int PKT_TCP_BIND_ACK = 19;
 
     public static final int HEALTH_ADVISORY_PEER_RX_DEAD = 1;
 
@@ -68,11 +73,13 @@ public final class UdpFirstProtocol {
 
     public static final int CLIENT_NONCE_BYTES = 20;
     public static final int SERVER_NONCE_BYTES = 16;
+    public static final int BIND_CHALLENGE_BYTES = 16;
     public static final int MAX_PEER_ID_BYTES = 64;
 
     private static final byte[] HELLO_DOMAIN = "rxlib-udp-first-hello-v3".getBytes(StandardCharsets.UTF_8);
     private static final byte[] HELLO_ACK_DOMAIN = "rxlib-udp-first-hello-ack-v3".getBytes(StandardCharsets.UTF_8);
     private static final byte[] TCP_BIND_DOMAIN = "rxlib-udp-first-tcp-bind-v3".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] TCP_BIND_ACK_DOMAIN = "rxlib-udp-first-tcp-bind-ack-v3".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SESSION_KEY_DOMAIN = "rxlib-udp-first-session-v3".getBytes(StandardCharsets.UTF_8);
 
     private UdpFirstProtocol() {
@@ -115,6 +122,21 @@ public final class UdpFirstProtocol {
             if (carrierMode == null) {
                 throw new NullPointerException("carrierMode");
             }
+            if ((securityFlags & ~VALID_SECURITY_FLAGS_MASK) != 0) {
+                throw new IllegalArgumentException("Unknown securityFlags bits: 0x" + Integer.toHexString(securityFlags));
+            }
+            if (compressionLevel < 0 || compressionLevel > 9) {
+                throw new IllegalArgumentException("compressionLevel must be 0..9, got: " + compressionLevel);
+            }
+            if ((securityFlags & FLAG_COMPRESS) != 0 && compressionLevel < 1) {
+                throw new IllegalArgumentException("compressionLevel must be 1..9 when FLAG_COMPRESS is set");
+            }
+            if (udpMtu != 0 && (udpMtu < MIN_UDP_MTU || udpMtu > MAX_UDP_MTU)) {
+                throw new IllegalArgumentException("udpMtu out of range: " + udpMtu);
+            }
+            if (epoch < 1) {
+                throw new IllegalArgumentException("epoch must be >= 1, got: " + epoch);
+            }
             if (clientNonce == null || clientNonce.length != CLIENT_NONCE_BYTES) {
                 throw new IllegalArgumentException("clientNonce must be 20 bytes");
             }
@@ -150,6 +172,18 @@ public final class UdpFirstProtocol {
             }
             if (carrierMode == null) {
                 throw new NullPointerException("carrierMode");
+            }
+            if ((securityFlags & ~VALID_SECURITY_FLAGS_MASK) != 0) {
+                throw new IllegalArgumentException("Unknown securityFlags bits: 0x" + Integer.toHexString(securityFlags));
+            }
+            if (compressionLevel < 0 || compressionLevel > 9) {
+                throw new IllegalArgumentException("Invalid compressionLevel: " + compressionLevel);
+            }
+            if (negotiatedMtu < MIN_UDP_MTU || negotiatedMtu > MAX_UDP_MTU) {
+                throw new IllegalArgumentException("Invalid negotiatedMtu: " + negotiatedMtu);
+            }
+            if (epoch < 1) {
+                throw new IllegalArgumentException("Invalid epoch: " + epoch);
             }
             if (serverNonce == null || serverNonce.length != SERVER_NONCE_BYTES) {
                 throw new IllegalArgumentException("serverNonce must be 16 bytes");
@@ -228,6 +262,12 @@ public final class UdpFirstProtocol {
         int securityFlags = packet.getUnsignedByte(pos + 8);
         int compLevel = packet.getUnsignedByte(pos + 9);
         int udpMtu = packet.getUnsignedShort(pos + 10);
+        if ((securityFlags & ~VALID_SECURITY_FLAGS_MASK) != 0
+                || compLevel > 9
+                || ((securityFlags & FLAG_COMPRESS) != 0 && compLevel < 1)
+                || (udpMtu != 0 && (udpMtu < MIN_UDP_MTU || udpMtu > MAX_UDP_MTU))) {
+            return null;
+        }
         long sessionId = packet.getLong(pos + 12);
         int epoch = packet.getInt(pos + 20);
         if (epoch < 1) {
@@ -328,6 +368,12 @@ public final class UdpFirstProtocol {
         int serverUdpAliasPort = packet.getUnsignedShort(pos + 14);
         long sessionId = packet.getLong(pos + 16);
         int epoch = packet.getInt(pos + 24);
+        if ((securityFlags & ~VALID_SECURITY_FLAGS_MASK) != 0
+                || compLevel > 9
+                || negotiatedMtu < MIN_UDP_MTU || negotiatedMtu > MAX_UDP_MTU
+                || epoch < 1) {
+            return null;
+        }
         byte[] serverNonce = new byte[SERVER_NONCE_BYTES];
         packet.getBytes(pos + 28, serverNonce);
         return new HelloAck(profileId, carrier, securityFlags, compLevel,
@@ -336,34 +382,65 @@ public final class UdpFirstProtocol {
 
     /**
      * Authenticated on-demand TCP fallback attachment preface for binding an independently dialed
-     * native TCP socket onto an existing UDP-first session/epoch without pre-built TCP anchors.
+     * native TCP socket onto an existing UDP-first session/epoch (T01: challenge + serverNonce bound).
      */
     public static final class TcpBind {
         public final long sessionId;
         public final int epoch;
         public final byte[] clientNonce;
+        public final byte[] bindChallenge;
         public final String peerId;
 
-        public TcpBind(long sessionId, int epoch, byte[] clientNonce, String peerId) {
+        public TcpBind(long sessionId, int epoch, byte[] clientNonce, byte[] bindChallenge, String peerId) {
             if (epoch < 1) {
                 throw new IllegalArgumentException("epoch must be >= 1");
             }
             if (clientNonce == null || clientNonce.length != CLIENT_NONCE_BYTES) {
                 throw new IllegalArgumentException("clientNonce must be 20 bytes");
             }
+            if (bindChallenge == null || bindChallenge.length != BIND_CHALLENGE_BYTES) {
+                throw new IllegalArgumentException("bindChallenge must be 16 bytes");
+            }
             this.sessionId = sessionId;
             this.epoch = epoch;
             this.clientNonce = Arrays.copyOf(clientNonce, CLIENT_NONCE_BYTES);
+            this.bindChallenge = Arrays.copyOf(bindChallenge, BIND_CHALLENGE_BYTES);
             this.peerId = peerId == null ? "" : peerId;
         }
     }
 
-    public static ByteBuf encodeTcpBind(ByteBufAllocator alloc, TcpBind bind, byte[] authSecret) {
+    /**
+     * Server-side authenticated acknowledgement confirming atomic TCP fallback attachment (T01).
+     */
+    public static final class TcpBindAck {
+        public final long sessionId;
+        public final int epoch;
+        public final byte[] bindChallenge;
+
+        public TcpBindAck(long sessionId, int epoch, byte[] bindChallenge) {
+            if (epoch < 1) {
+                throw new IllegalArgumentException("epoch must be >= 1");
+            }
+            if (bindChallenge == null || bindChallenge.length != BIND_CHALLENGE_BYTES) {
+                throw new IllegalArgumentException("bindChallenge must be 16 bytes");
+            }
+            this.sessionId = sessionId;
+            this.epoch = epoch;
+            this.bindChallenge = Arrays.copyOf(bindChallenge, BIND_CHALLENGE_BYTES);
+        }
+    }
+
+    public static final int TCP_BIND_FIXED_BEFORE_PEER = 4 + 1 + 1 + 8 + 4 + CLIENT_NONCE_BYTES + BIND_CHALLENGE_BYTES;
+
+    public static ByteBuf encodeTcpBind(ByteBufAllocator alloc, TcpBind bind, byte[] serverNonce, byte[] authSecret) {
+        if (serverNonce == null || serverNonce.length != SERVER_NONCE_BYTES) {
+            throw new IllegalArgumentException("serverNonce must be 16 bytes");
+        }
         byte[] peerBytes = bind.peerId.getBytes(StandardCharsets.UTF_8);
         if (peerBytes.length > MAX_PEER_ID_BYTES) {
             throw new IllegalArgumentException("peerId exceeds 64 bytes");
         }
-        int bodyLen = 4 + 1 + 1 + 8 + 4 + CLIENT_NONCE_BYTES + 1 + peerBytes.length;
+        int bodyLen = TCP_BIND_FIXED_BEFORE_PEER + 1 + peerBytes.length;
         ByteBuf out = alloc.ioBuffer(bodyLen + AUTH_TAG_BYTES);
         out.writeInt(MAGIC);
         out.writeByte(VERSION);
@@ -371,22 +448,27 @@ public final class UdpFirstProtocol {
         out.writeLong(bind.sessionId);
         out.writeInt(bind.epoch);
         out.writeBytes(bind.clientNonce);
+        out.writeBytes(bind.bindChallenge);
         out.writeByte(peerBytes.length);
         out.writeBytes(peerBytes);
 
         byte[] raw = new byte[bodyLen];
         out.getBytes(out.readerIndex(), raw);
-        byte[] tag = deriveHandshakeTag(authSecret, TCP_BIND_DOMAIN, raw, 0, raw.length, null);
+        byte[] tag = deriveHandshakeTag(authSecret, TCP_BIND_DOMAIN, raw, 0, raw.length, serverNonce);
         out.writeBytes(tag);
         return out;
     }
 
-    public static TcpBind decodeAndVerifyTcpBind(ByteBuf packet, SecretLookup secretLookup) {
-        if (packet == null || secretLookup == null) {
+    /**
+     * Parses unauthenticated {@link TcpBind} structural header so the hub can look up the target
+     * session by {@code sessionId} and verify the session-bound MAC with {@link #verifyTcpBind}.
+     */
+    public static TcpBind decodeTcpBindUnverified(ByteBuf packet) {
+        if (packet == null) {
             return null;
         }
         int readable = packet.readableBytes();
-        int minLen = 4 + 1 + 1 + 8 + 4 + CLIENT_NONCE_BYTES + 1 + AUTH_TAG_BYTES;
+        int minLen = TCP_BIND_FIXED_BEFORE_PEER + 1 + AUTH_TAG_BYTES;
         if (readable < minLen) {
             return null;
         }
@@ -401,35 +483,125 @@ public final class UdpFirstProtocol {
         if (epoch < 1) {
             return null;
         }
-        int peerLenOffset = pos + 18 + CLIENT_NONCE_BYTES;
+        int peerLenOffset = pos + TCP_BIND_FIXED_BEFORE_PEER;
         int peerLen = packet.getUnsignedByte(peerLenOffset);
         if (peerLen > MAX_PEER_ID_BYTES) {
             return null;
         }
-        int bodyLen = (peerLenOffset - pos) + 1 + peerLen;
+        int bodyLen = TCP_BIND_FIXED_BEFORE_PEER + 1 + peerLen;
         if (readable != bodyLen + AUTH_TAG_BYTES) {
             return null;
         }
+        byte[] clientNonce = new byte[CLIENT_NONCE_BYTES];
+        packet.getBytes(pos + 18, clientNonce);
+        byte[] bindChallenge = new byte[BIND_CHALLENGE_BYTES];
+        packet.getBytes(pos + 18 + CLIENT_NONCE_BYTES, bindChallenge);
         byte[] peerBytes = new byte[peerLen];
         if (peerLen > 0) {
             packet.getBytes(peerLenOffset + 1, peerBytes);
         }
-        String peerId = new String(peerBytes, StandardCharsets.UTF_8);
-        byte[] secret = secretLookup.lookupSecret(peerId);
-        if (secret == null || secret.length == 0) {
+        return new TcpBind(sessionId, epoch, clientNonce, bindChallenge, new String(peerBytes, StandardCharsets.UTF_8));
+    }
+
+    public static boolean verifyTcpBind(ByteBuf packet, byte[] serverNonce, byte[] authSecret) {
+        if (packet == null || serverNonce == null || serverNonce.length != SERVER_NONCE_BYTES
+                || authSecret == null || authSecret.length == 0) {
+            return false;
+        }
+        int readable = packet.readableBytes();
+        if (readable < TCP_BIND_FIXED_BEFORE_PEER + 1 + AUTH_TAG_BYTES) {
+            return false;
+        }
+        int pos = packet.readerIndex();
+        int peerLen = packet.getUnsignedByte(pos + TCP_BIND_FIXED_BEFORE_PEER);
+        int bodyLen = TCP_BIND_FIXED_BEFORE_PEER + 1 + peerLen;
+        if (readable != bodyLen + AUTH_TAG_BYTES) {
+            return false;
+        }
+        byte[] raw = new byte[bodyLen];
+        packet.getBytes(pos, raw);
+        byte[] receivedTag = new byte[AUTH_TAG_BYTES];
+        packet.getBytes(pos + bodyLen, receivedTag);
+        byte[] expectedTag = deriveHandshakeTag(authSecret, TCP_BIND_DOMAIN, raw, 0, raw.length, serverNonce);
+        return MessageDigest.isEqual(expectedTag, receivedTag);
+    }
+
+    public static TcpBind decodeAndVerifyTcpBind(ByteBuf packet, byte[] serverNonce, SecretLookup secretLookup) {
+        if (secretLookup == null) {
+            return null;
+        }
+        TcpBind parsed = decodeTcpBindUnverified(packet);
+        if (parsed == null) {
+            return null;
+        }
+        byte[] secret = secretLookup.lookupSecret(parsed.peerId);
+        return verifyTcpBind(packet, serverNonce, secret) ? parsed : null;
+    }
+
+    public static ByteBuf encodeTcpBindAck(ByteBufAllocator alloc, TcpBindAck ack,
+                                           byte[] clientNonce, byte[] serverNonce, byte[] authSecret) {
+        if (clientNonce == null || clientNonce.length != CLIENT_NONCE_BYTES
+                || serverNonce == null || serverNonce.length != SERVER_NONCE_BYTES) {
+            throw new IllegalArgumentException("clientNonce and serverNonce are required");
+        }
+        int bodyLen = 4 + 1 + 1 + 8 + 4 + BIND_CHALLENGE_BYTES;
+        ByteBuf out = alloc.ioBuffer(bodyLen + AUTH_TAG_BYTES);
+        out.writeInt(MAGIC);
+        out.writeByte(VERSION);
+        out.writeByte(PKT_TCP_BIND_ACK);
+        out.writeLong(ack.sessionId);
+        out.writeInt(ack.epoch);
+        out.writeBytes(ack.bindChallenge);
+
+        byte[] raw = new byte[bodyLen];
+        out.getBytes(out.readerIndex(), raw);
+        byte[] extra = concatNonces(clientNonce, serverNonce);
+        byte[] tag = deriveHandshakeTag(authSecret, TCP_BIND_ACK_DOMAIN, raw, 0, raw.length, extra);
+        out.writeBytes(tag);
+        return out;
+    }
+
+    public static TcpBindAck decodeAndVerifyTcpBindAck(ByteBuf packet, byte[] clientNonce,
+                                                       byte[] serverNonce, byte[] authSecret) {
+        if (packet == null || clientNonce == null || clientNonce.length != CLIENT_NONCE_BYTES
+                || serverNonce == null || serverNonce.length != SERVER_NONCE_BYTES
+                || authSecret == null || authSecret.length == 0) {
+            return null;
+        }
+        int bodyLen = 4 + 1 + 1 + 8 + 4 + BIND_CHALLENGE_BYTES;
+        if (packet.readableBytes() != bodyLen + AUTH_TAG_BYTES) {
+            return null;
+        }
+        int pos = packet.readerIndex();
+        if (packet.getInt(pos) != MAGIC
+                || packet.getUnsignedByte(pos + 4) != VERSION
+                || packet.getUnsignedByte(pos + 5) != PKT_TCP_BIND_ACK) {
             return null;
         }
         byte[] raw = new byte[bodyLen];
         packet.getBytes(pos, raw);
         byte[] receivedTag = new byte[AUTH_TAG_BYTES];
         packet.getBytes(pos + bodyLen, receivedTag);
-        byte[] expectedTag = deriveHandshakeTag(secret, TCP_BIND_DOMAIN, raw, 0, raw.length, null);
+        byte[] extra = concatNonces(clientNonce, serverNonce);
+        byte[] expectedTag = deriveHandshakeTag(authSecret, TCP_BIND_ACK_DOMAIN, raw, 0, raw.length, extra);
         if (!MessageDigest.isEqual(expectedTag, receivedTag)) {
             return null;
         }
-        byte[] clientNonce = new byte[CLIENT_NONCE_BYTES];
-        packet.getBytes(pos + 18, clientNonce);
-        return new TcpBind(sessionId, epoch, clientNonce, peerId);
+        long sessionId = packet.getLong(pos + 6);
+        int epoch = packet.getInt(pos + 14);
+        if (epoch < 1) {
+            return null;
+        }
+        byte[] challenge = new byte[BIND_CHALLENGE_BYTES];
+        packet.getBytes(pos + 18, challenge);
+        return new TcpBindAck(sessionId, epoch, challenge);
+    }
+
+    private static byte[] concatNonces(byte[] a, byte[] b) {
+        byte[] combined = new byte[a.length + b.length];
+        System.arraycopy(a, 0, combined, 0, a.length);
+        System.arraycopy(b, 0, combined, a.length, b.length);
+        return combined;
     }
 
     /**
@@ -459,6 +631,13 @@ public final class UdpFirstProtocol {
 
         private final byte[] nonceScratch = new byte[12];
         private final byte[] aadScratch = new byte[ENVELOPE_HEADER_BYTES];
+        // Event-loop-confined scratch buffers to avoid per-packet heap byte[] allocations (T09).
+        private byte[] txPlainScratch = new byte[2048];
+        private byte[] txCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
+        private byte[] rxCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
+        private byte[] rxPlainScratch = new byte[2048];
+        private final byte[] rxTagScratch = new byte[AUTH_TAG_BYTES];
+        private final byte[] macDigestScratch = new byte[32];
 
         private PacketAuth(long sessionId, boolean aead, byte[] txKeyBytes, int txSalt, byte[] rxKeyBytes, int rxSalt) {
             this.sessionId = sessionId;
@@ -526,12 +705,22 @@ public final class UdpFirstProtocol {
             return mac.doFinal();
         }
 
+        public static final long MAX_SAFE_TX_SEQ = Long.MAX_VALUE - 1024L;
+
         public boolean isAead() {
             return aead;
         }
 
         public long sessionId() {
             return sessionId;
+        }
+
+        public long txSeq() {
+            return txSeq;
+        }
+
+        public void setTxSeqForTest(long seq) {
+            this.txSeq = seq;
         }
 
         public void advanceTxEpoch(int newEpoch) {
@@ -563,6 +752,9 @@ public final class UdpFirstProtocol {
                 txEpoch = epoch;
                 txSeq = 0;
             }
+            if (txSeq >= MAX_SAFE_TX_SEQ) {
+                throw new IllegalStateException("PacketAuth sequence exhausted for epoch=" + txEpoch + " (fail-closed)");
+            }
             long seq = ++txSeq;
             int payloadLen = payload == null ? 0 : payload.readableBytes();
             int verFlags = ((VERSION & 0x0F) << 4) | (aead ? FLAG_AEAD : 0);
@@ -575,8 +767,14 @@ public final class UdpFirstProtocol {
             out.writeLong(seq);
 
             out.getBytes(out.readerIndex(), aadScratch, 0, ENVELOPE_HEADER_BYTES);
-            byte[] plain = payloadLen == 0 ? EMPTY : new byte[payloadLen];
-            if (payloadLen > 0) {
+            byte[] plain;
+            if (payloadLen == 0) {
+                plain = EMPTY;
+            } else {
+                if (txPlainScratch.length < payloadLen) {
+                    txPlainScratch = new byte[Math.max(payloadLen, txPlainScratch.length * 2)];
+                }
+                plain = txPlainScratch;
                 payload.getBytes(payload.readerIndex(), plain, 0, payloadLen);
             }
 
@@ -585,23 +783,32 @@ public final class UdpFirstProtocol {
                 try {
                     txCipher.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, nonceScratch));
                     txCipher.updateAAD(aadScratch);
-                    byte[] ct = txCipher.doFinal(plain);
-                    out.writeBytes(ct);
+                    int needed = txCipher.getOutputSize(payloadLen);
+                    if (txCipherScratch.length < needed) {
+                        txCipherScratch = new byte[Math.max(needed, txCipherScratch.length * 2)];
+                    }
+                    int written = txCipher.doFinal(plain, 0, payloadLen, txCipherScratch, 0);
+                    out.writeBytes(txCipherScratch, 0, written);
                 } catch (GeneralSecurityException e) {
                     out.release();
                     throw new IllegalStateException("AEAD seal failed", e);
                 }
             } else {
                 if (payloadLen > 0) {
-                    out.writeBytes(plain);
+                    out.writeBytes(plain, 0, payloadLen);
                 }
                 txMac.reset();
                 txMac.update(aadScratch);
                 if (payloadLen > 0) {
-                    txMac.update(plain);
+                    txMac.update(plain, 0, payloadLen);
                 }
-                byte[] tag = txMac.doFinal();
-                out.writeBytes(tag, 0, AUTH_TAG_BYTES);
+                try {
+                    txMac.doFinal(macDigestScratch, 0);
+                } catch (GeneralSecurityException e) {
+                    out.release();
+                    throw new IllegalStateException("HMAC seal failed", e);
+                }
+                out.writeBytes(macDigestScratch, 0, AUTH_TAG_BYTES);
             }
             return out;
         }
@@ -655,32 +862,53 @@ public final class UdpFirstProtocol {
             int bodyAndTagLen = wire.readableBytes() - ENVELOPE_HEADER_BYTES;
             int payloadLen = bodyAndTagLen - AUTH_TAG_BYTES;
             byte[] plain;
+            int plainLen;
 
             if (aead) {
                 fillNonce(nonceScratch, epoch ^ rxSalt, seq);
-                byte[] ctAndTag = new byte[bodyAndTagLen];
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, ctAndTag);
+                if (rxCipherScratch.length < bodyAndTagLen) {
+                    rxCipherScratch = new byte[Math.max(bodyAndTagLen, rxCipherScratch.length * 2)];
+                }
+                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxCipherScratch, 0, bodyAndTagLen);
                 try {
                     rxCipher.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, nonceScratch));
                     rxCipher.updateAAD(aadScratch);
-                    plain = rxCipher.doFinal(ctAndTag);
+                    int needed = Math.max(payloadLen, rxCipher.getOutputSize(bodyAndTagLen));
+                    if (rxPlainScratch.length < needed) {
+                        rxPlainScratch = new byte[Math.max(needed, rxPlainScratch.length * 2)];
+                    }
+                    plainLen = rxCipher.doFinal(rxCipherScratch, 0, bodyAndTagLen, rxPlainScratch, 0);
+                    plain = rxPlainScratch;
                 } catch (GeneralSecurityException e) {
                     return false;
                 }
             } else {
-                plain = payloadLen == 0 ? EMPTY : new byte[payloadLen];
-                if (payloadLen > 0) {
-                    wire.getBytes(pos + ENVELOPE_HEADER_BYTES, plain);
+                if (payloadLen == 0) {
+                    plain = EMPTY;
+                } else {
+                    if (rxPlainScratch.length < payloadLen) {
+                        rxPlainScratch = new byte[Math.max(payloadLen, rxPlainScratch.length * 2)];
+                    }
+                    plain = rxPlainScratch;
+                    wire.getBytes(pos + ENVELOPE_HEADER_BYTES, plain, 0, payloadLen);
                 }
-                byte[] recvTag = new byte[AUTH_TAG_BYTES];
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, recvTag);
+                plainLen = payloadLen;
+                wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, rxTagScratch, 0, AUTH_TAG_BYTES);
                 rxMac.reset();
                 rxMac.update(aadScratch);
                 if (payloadLen > 0) {
-                    rxMac.update(plain);
+                    rxMac.update(plain, 0, payloadLen);
                 }
-                byte[] expected = Arrays.copyOf(rxMac.doFinal(), AUTH_TAG_BYTES);
-                if (!MessageDigest.isEqual(expected, recvTag)) {
+                try {
+                    rxMac.doFinal(macDigestScratch, 0);
+                } catch (GeneralSecurityException e) {
+                    return false;
+                }
+                int diff = 0;
+                for (int i = 0; i < AUTH_TAG_BYTES; i++) {
+                    diff |= (macDigestScratch[i] ^ rxTagScratch[i]);
+                }
+                if (diff != 0) {
                     return false;
                 }
             }
@@ -703,9 +931,9 @@ public final class UdpFirstProtocol {
                 win.mark(seq);
             }
 
-            ByteBuf payloadBuf = alloc.ioBuffer(plain.length);
-            if (plain.length > 0) {
-                payloadBuf.writeBytes(plain);
+            ByteBuf payloadBuf = alloc.ioBuffer(plainLen);
+            if (plainLen > 0) {
+                payloadBuf.writeBytes(plain, 0, plainLen);
             }
             out.pktType = pktType;
             out.sessionId = sid;

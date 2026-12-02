@@ -7,8 +7,6 @@ import io.netty.handler.codec.dns.DnsRecordType;
 import io.netty.handler.codec.dns.DnsResponseCode;
 import io.netty.handler.codec.dns.DnsSection;
 import lombok.extern.slf4j.Slf4j;
-import org.rx.core.CachePolicy;
-import org.rx.core.cache.MemoryCache;
 import org.rx.net.Sockets;
 import org.rx.net.dns.DnsClient;
 import org.rx.net.dns.DnsMessageUtil;
@@ -21,11 +19,9 @@ import org.rx.net.socks.SocksRpcContract;
 import org.rx.net.socks.TrafficUser;
 import org.rx.net.support.UpstreamSupport;
 
-import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -33,31 +29,44 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Resolves the active runtime generation per query so hot reloads take effect immediately without pinning old snapshots.
- * Handles both explicit TCP/UDP port 53 interception and RSS built-in {@link DnsServer} queries across RSS RPC,
- * nested SOCKS5+RSS, UDPClient, and standard SOCKS5 upstreams with strict fail-closed PROXY semantics.
+ * Unified onto {@link DnsServer}'s single DNS Core response cache, foreground single-flight coalescing,
+ * stale-while-revalidate, negative-TTL cap, and 1000ms hot-L1 background refresh (Z4 / D1–D7).
  */
 @Slf4j
 final class RssDnsInterceptor extends DnsQueryUpstream {
     private static final int MAX_PROXY_UPSTREAM_ATTEMPTS = 3;
-    private static final int MAX_CACHEABLE_WIRE_BYTES = 8192;
     private static final int MIN_TCP_RETRY_BUDGET_MILLIS = 100;
     private static final int MIN_LEGACY_EDNS_RETRY_BUDGET_MILLIS = 50;
+    private static final int LEGACY_RESOLVE_HOST_FALLBACK_TTL_CAP_SECONDS = 300;
 
-    static final class CachedWireReply {
-        final byte[] wire;
-        final long storedAtNanos;
-        final int ttlSeconds;
+    /**
+     * Context stored transiently on cached entries so the 1000ms hot-L1 background refresher can validate
+     * runtime generation, user ACL, and route scope before querying and before writing back.
+     */
+    private static final class RefreshContext {
+        final RssRuntime.RuntimeGeneration generation;
+        final RouteAction action;
+        final String user;
+        final boolean shadowAuthenticated;
+        final InetSocketAddress source;
+        final InetSocketAddress destination;
+        final boolean builtIn;
+        final int reqFlags;
+        final boolean dnssecOk;
 
-        CachedWireReply(byte[] wire, long storedAtNanos, int ttlSeconds) {
-            this.wire = wire;
-            this.storedAtNanos = storedAtNanos;
-            this.ttlSeconds = ttlSeconds;
+        RefreshContext(RssRuntime.RuntimeGeneration generation, RouteAction action, String user,
+                       boolean shadowAuthenticated, InetSocketAddress source, InetSocketAddress destination,
+                       boolean builtIn, int reqFlags, boolean dnssecOk) {
+            this.generation = generation;
+            this.action = action;
+            this.user = user;
+            this.shadowAuthenticated = shadowAuthenticated;
+            this.source = source;
+            this.destination = destination;
+            this.builtIn = builtIn;
+            this.reqFlags = reqFlags;
+            this.dnssecOk = dnssecOk;
         }
-    }
-
-    static final class Answers {
-        final MemoryCache<String, List<InetAddress>> entries = new MemoryCache<>(b -> b.maximumSize(4096));
-        final MemoryCache<String, CachedWireReply> wireEntries = new MemoryCache<>(b -> b.maximumSize(4096));
     }
 
     private final RssRuntime runtime;
@@ -87,6 +96,79 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
         return resolve(runtime, null, src, "", false, true, query, tcp);
     }
 
+    /**
+     * Creates the unified {@link DnsServer.BackgroundWireRefresher} for an {@link RssRuntime} instance so the
+     * single 1000ms periodic hot-L1 refresher validates generation + ACL + route BEFORE fetching and BEFORE caching.
+     */
+    static DnsServer.BackgroundWireRefresher newBackgroundRefresher(RssRuntime runtime) {
+        return new DnsServer.BackgroundWireRefresher() {
+            @Override
+            public boolean isValid(Object refreshContext) {
+                if (!(refreshContext instanceof RefreshContext) || runtime == null) {
+                    return false;
+                }
+                RefreshContext ctx = (RefreshContext) refreshContext;
+                RssRuntime.RuntimeGeneration cur = runtime.currentGeneration();
+                if (cur == null || cur != ctx.generation || cur.upstreamManager == null) {
+                    return false;
+                }
+                if (ctx.shadowAuthenticated && runtime.authenticator.getShadowStore().get(ctx.user) == null) {
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public byte[] refresh(String domain, int qType, int qClass, Object refreshContext) throws Exception {
+                if (!isValid(refreshContext)) {
+                    return null;
+                }
+                RefreshContext ctx = (RefreshContext) refreshContext;
+                RssRuntime.RuntimeGeneration gen = ctx.generation;
+                RssUpstreamManager manager = gen.upstreamManager;
+                TrafficUser effectiveUser = null;
+                UserRuleMatcher matcher;
+                if (ctx.shadowAuthenticated) {
+                    ShadowUser current = runtime.authenticator.getShadowStore().get(ctx.user);
+                    if (current == null) {
+                        return null;
+                    }
+                    effectiveUser = current;
+                    matcher = current.getRouteMatcher() != null ? current.getRouteMatcher() : gen.conf.defaultRouteMatcher;
+                } else {
+                    matcher = gen.conf.defaultRouteMatcher;
+                }
+                RouteAction currentAction = matcher == null ? RouteAction.PROXY : matcher.match(domain, 53, ctx.source);
+                if (ctx.builtIn && domain.endsWith(".lan") && currentAction != RouteAction.BLOCK) {
+                    currentAction = RouteAction.DIRECT;
+                }
+                if (currentAction == RouteAction.BLOCK || currentAction != ctx.action) {
+                    return null;
+                }
+                if (!manager.tryRetainDnsQuery()) {
+                    return null;
+                }
+                DefaultDnsQuery synthetic = new DefaultDnsQuery(0);
+                try {
+                    synthetic.setRecursionDesired((ctx.reqFlags & 0x0100) != 0);
+                    synthetic.setZ((ctx.reqFlags >>> 4) & 0x07);
+                    DefaultDnsQuestion question = new DefaultDnsQuestion(domain, DnsRecordType.valueOf(qType), qClass);
+                    synthetic.addRecord(DnsSection.QUESTION, question);
+                    int ttl = 60 * gen.conf.dnsTtlMinutes;
+                    boolean address = question.type().equals(DnsRecordType.A) || question.type().equals(DnsRecordType.AAAA);
+                    if (ctx.action == RouteAction.DIRECT) {
+                        return fetchDirectFresh(gen, gen.dnsServer, question, domain, qType, address, ttl, synthetic, false);
+                    }
+                    return fetchProxyFresh(gen, manager, ctx.destination, question, domain, qType, address, ttl,
+                            effectiveUser, ctx.source, ctx.builtIn, synthetic, false, ctx.reqFlags, ctx.dnssecOk);
+                } finally {
+                    synthetic.release();
+                    manager.releaseDnsQuery();
+                }
+            }
+        };
+    }
+
     private static byte[] resolve(RssRuntime runtime, InetSocketAddress destination, InetSocketAddress source,
                                   String user, boolean shadowAuthenticated, boolean builtIn,
                                   DefaultDnsQuery query, boolean tcp) throws Exception {
@@ -114,7 +196,7 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
             matcher = gen.conf.defaultRouteMatcher;
         }
 
-        // Authorization / ACL ALWAYS runs before hosts or local special cases.
+        // Authorization / ACL ALWAYS runs before hosts, cache, or local special cases.
         RouteAction action = matcher == null ? RouteAction.PROXY : matcher.match(domain, 53, source);
         if (action == RouteAction.BLOCK) {
             return error(query, DnsResponseCode.REFUSED);
@@ -148,43 +230,59 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
             if (builtIn && domain.endsWith(".lan")) {
                 action = RouteAction.DIRECT;
             }
-            if (action == RouteAction.DIRECT) {
-                return resolveDirect(gen, manager, dns, question, domain, qType, address, ttl, user, source, query, tcp);
-            }
-            return resolveProxy(gen, manager, destination, question, domain, qType, address, ttl,
-                    effectiveUser, user, source, builtIn, query, tcp);
+            int reqFlags = (query.isRecursionDesired() ? 0x0100 : 0) | ((query.z() & 0x07) << 4);
+            boolean dnssecOk = DoHMessageCodec.extractEdnsDnssecOk(query);
+            int flagsKey = reqFlags | (dnssecOk ? 0x10000 : 0);
+            String dstScope = (!builtIn && destination != null && !isSelfOrWildcardEndpoint(destination, gen.conf))
+                    ? destination.getHostString() + ":" + destination.getPort() : "";
+            String cacheKey = unifiedCacheKey(action, user, source, dstScope, domain, qType, question.dnsClass(), flagsKey);
+            RefreshContext refreshCtx = new RefreshContext(gen, action, user, shadowAuthenticated, source,
+                    destination, builtIn, reqFlags, dnssecOk);
+
+            final RouteAction finalAction = action;
+            final TrafficUser finalUser = effectiveUser;
+            DnsServer.WireFetcher fetcher = () -> {
+                if (finalAction == RouteAction.DIRECT) {
+                    return fetchDirectFresh(gen, dns, question, domain, qType, address, ttl, query, tcp);
+                }
+                return fetchProxyFresh(gen, manager, destination, question, domain, qType, address, ttl,
+                        finalUser, source, builtIn, query, tcp, reqFlags, dnssecOk);
+            };
+
+            byte[] reply = dns != null
+                    ? dns.resolveCachedWire(cacheKey, query, tcp, refreshCtx, fetcher)
+                    : fetcher.fetch();
+            return (reply == null || reply.length < 12) ? error(query, DnsResponseCode.SERVFAIL) : reply;
         } finally {
             manager.releaseDnsQuery();
         }
     }
 
-    private static byte[] resolveDirect(RssRuntime.RuntimeGeneration gen, RssUpstreamManager manager, DnsServer dns,
-                                        DefaultDnsQuestion question, String domain, int qType, boolean address,
-                                        int ttl, String user, InetSocketAddress source,
-                                        DefaultDnsQuery query, boolean tcp) throws Exception {
-        if (!address) {
-            List<InetSocketAddress> directServers = directResolversExcludingSelf(gen.conf);
-            if (directServers.isEmpty()) {
-                return error(query, DnsResponseCode.SERVFAIL);
+    private static byte[] fetchDirectFresh(RssRuntime.RuntimeGeneration gen, DnsServer dns,
+                                           DefaultDnsQuestion question, String domain, int qType, boolean address,
+                                           int ttl, DefaultDnsQuery query, boolean tcp) throws Exception {
+        List<InetSocketAddress> directServers = directResolversExcludingSelf(gen.conf);
+        if (!directServers.isEmpty()) {
+            try {
+                byte[] reply = DnsRecordExchange.query(directServers, domain, qType, tcp);
+                if (reply != null && reply.length >= 12 && reply.length <= 65535) {
+                    return stampId(reply, query.id());
+                }
+            } catch (Exception ignored) {
+                if (!address) {
+                    return error(query, DnsResponseCode.SERVFAIL);
+                }
             }
-            byte[] reply = DnsRecordExchange.query(directServers, domain, qType, tcp);
-            if (reply == null || reply.length < 12 || reply.length > 65535) {
-                return error(query, DnsResponseCode.SERVFAIL);
-            }
-            return stampId(reply, query.id());
         }
-        String key = addressCacheKey(RouteAction.DIRECT, user, source, "", domain);
-        Answers cache = manager.dnsAnswers;
-        List<InetAddress> result = cache.entries.get(key);
+        if (!address) {
+            return error(query, DnsResponseCode.SERVFAIL);
+        }
+        if (dns == null) {
+            return error(query, DnsResponseCode.SERVFAIL);
+        }
+        List<InetAddress> result = dns.resolveDirectAddresses(domain);
         if (result == null) {
-            if (dns == null) {
-                return error(query, DnsResponseCode.SERVFAIL);
-            }
-            result = dns.resolveDirectAddresses(domain);
-            if (result == null) {
-                return error(query, DnsResponseCode.SERVFAIL);
-            }
-            cache.entries.put(key, result, CachePolicy.absolute(result.isEmpty() ? DnsServer.DEFAULT_NEGATIVE_TTL : ttl));
+            return error(query, DnsResponseCode.SERVFAIL);
         }
         if (result.isEmpty()) {
             return error(query, DnsResponseCode.NXDOMAIN);
@@ -192,11 +290,11 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
         return encode(DnsMessageUtil.newAddressResponse(query, true, question, ttl, result));
     }
 
-    private static byte[] resolveProxy(RssRuntime.RuntimeGeneration gen, RssUpstreamManager manager,
-                                       InetSocketAddress destination, DefaultDnsQuestion question, String domain,
-                                       int qType, boolean address, int ttl, TrafficUser effectiveUser, String user,
-                                       InetSocketAddress source, boolean builtIn,
-                                       DefaultDnsQuery query, boolean tcp) {
+    private static byte[] fetchProxyFresh(RssRuntime.RuntimeGeneration gen, RssUpstreamManager manager,
+                                          InetSocketAddress destination, DefaultDnsQuestion question, String domain,
+                                          int qType, boolean address, int ttl, TrafficUser effectiveUser,
+                                          InetSocketAddress source, boolean builtIn, DefaultDnsQuery query, boolean tcp,
+                                          int reqFlags, boolean dnssecOk) {
         List<UpstreamSupport> candidates = manager.selectDnsCandidates(effectiveUser, tcp, MAX_PROXY_UPSTREAM_ATTEMPTS);
         if (candidates.isEmpty()) {
             return error(query, DnsResponseCode.SERVFAIL);
@@ -210,13 +308,13 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
                 break;
             }
             if (peer.getFacade() != null) {
-                byte[] reply = resolveViaRpc(manager, peer, question, domain, qType, address, ttl, user, source, query, tcp);
+                byte[] reply = fetchViaRpc(peer, question, domain, qType, address, ttl, source, query, tcp);
                 if (reply != null) {
                     return reply;
                 }
             } else if (peer.isStandardSocks5()) {
-                byte[] reply = resolveViaStandardSocks5(gen, manager, peer, standardConf, destination,
-                        question, domain, qType, user, source, builtIn, query, tcp, deadlineNanos);
+                byte[] reply = fetchViaStandardSocks5(gen, manager, peer, standardConf, destination,
+                        question, domain, qType, builtIn, query, tcp, reqFlags, dnssecOk, deadlineNanos);
                 if (reply != null) {
                     int rcode = reply[3] & 0x0f;
                     if (rcode == DnsResponseCode.SERVFAIL.intValue()) {
@@ -230,81 +328,81 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
         return lastServfail != null ? lastServfail : error(query, DnsResponseCode.SERVFAIL);
     }
 
-    private static byte[] resolveViaRpc(RssUpstreamManager manager, UpstreamSupport peer, DefaultDnsQuestion question,
-                                        String domain, int qType, boolean address, int ttl, String user,
-                                        InetSocketAddress source, DefaultDnsQuery query, boolean tcp) {
+    private static byte[] fetchViaRpc(UpstreamSupport peer, DefaultDnsQuestion question,
+                                      String domain, int qType, boolean address, int ttl,
+                                      InetSocketAddress source, DefaultDnsQuery query, boolean tcp) {
         SocksRpcContract rpc = peer.getFacade();
         if (rpc == null) {
             return null;
         }
-        if (!address) {
-            try {
-                byte[] reply = rpc.queryDnsRecord(domain, qType, tcp, SocksRpcContract.rpcToken());
-                if (reply == null || reply.length < 12 || reply.length > 65535) {
-                    peer.recordFailure(UpstreamSupport.Capability.RPC);
-                    return null;
-                }
+        // D7: Prefer queryDnsRecord RPC for ALL record types (including A/AAAA) to get real wire TTL, CNAME, SOA, RCODE;
+        // gracefully fall back to resolveHost with conservative TTL when peer/mock does not support queryDnsRecord.
+        try {
+            byte[] reply = rpc.queryDnsRecord(domain, qType, tcp, SocksRpcContract.rpcToken());
+            if (reply != null && reply.length >= 12 && reply.length <= 65535) {
                 peer.recordSuccess(UpstreamSupport.Capability.RPC);
                 return stampId(reply, query.id());
-            } catch (Exception e) {
+            }
+            if (!address) {
+                peer.recordFailure(UpstreamSupport.Capability.RPC);
+                return null;
+            }
+        } catch (UnsupportedOperationException legacyMock) {
+            if (!address) {
+                peer.recordFailure(UpstreamSupport.Capability.RPC);
+                return null;
+            }
+        } catch (Exception e) {
+            if (!address) {
                 peer.recordFailure(UpstreamSupport.Capability.RPC);
                 log.debug("RSS RPC DNS record query failed route={} domain={} type={}",
                         peer.getRouteId(), domain, qType, e);
                 return null;
             }
         }
-        String routeId = peer.getRouteId() == null ? "" : peer.getRouteId();
-        String key = addressCacheKey(RouteAction.PROXY, user, source, routeId, domain);
-        Answers cache = manager.dnsAnswers;
-        List<InetAddress> result = cache.entries.get(key);
-        if (result == null) {
-            SocksRpcContract delegate = rpc instanceof RssUpstreamManager.ForwardingSocksRpcContract
-                    ? ((RssUpstreamManager.ForwardingSocksRpcContract) rpc).delegate : rpc;
-            try {
-                result = delegate.resolveHost(source == null ? null : source.getAddress(), domain);
-            } catch (Exception e) {
-                peer.recordFailure(UpstreamSupport.Capability.RPC);
-                log.debug("RSS RPC DNS resolveHost failed route={} domain={}", peer.getRouteId(), domain, e);
-                return null;
-            }
-            if (result == null) {
-                peer.recordFailure(UpstreamSupport.Capability.RPC);
-                return null;
-            }
-            peer.recordSuccess(UpstreamSupport.Capability.RPC);
-            cache.entries.put(key, result, CachePolicy.absolute(result.isEmpty() ? DnsServer.DEFAULT_NEGATIVE_TTL : ttl));
+
+        // Legacy fallback for A/AAAA when peer/mock only implements resolveHost
+        SocksRpcContract delegate = rpc instanceof RssUpstreamManager.ForwardingSocksRpcContract
+                ? ((RssUpstreamManager.ForwardingSocksRpcContract) rpc).delegate : rpc;
+        List<InetAddress> result;
+        try {
+            result = delegate.resolveHost(source == null ? null : source.getAddress(), domain);
+        } catch (Exception e) {
+            peer.recordFailure(UpstreamSupport.Capability.RPC);
+            log.debug("RSS RPC DNS resolveHost failed route={} domain={}", peer.getRouteId(), domain, e);
+            return null;
         }
+        if (result == null) {
+            peer.recordFailure(UpstreamSupport.Capability.RPC);
+            return null;
+        }
+        peer.recordSuccess(UpstreamSupport.Capability.RPC);
         if (result.isEmpty()) {
             return error(query, DnsResponseCode.NXDOMAIN);
         }
-        return encode(DnsMessageUtil.newAddressResponse(query, true, question, ttl, result));
+        int conservativeTtl = Math.max(1, Math.min(ttl, LEGACY_RESOLVE_HOST_FALLBACK_TTL_CAP_SECONDS));
+        try {
+            return encode(DnsMessageUtil.newAddressResponse(query, true, question, conservativeTtl, result));
+        } catch (Exception e) {
+            return null;
+        }
     }
 
-    private static byte[] resolveViaStandardSocks5(RssRuntime.RuntimeGeneration gen, RssUpstreamManager manager,
-                                                   UpstreamSupport peer, SocksConfig standardConf,
-                                                   InetSocketAddress explicitDestination, DefaultDnsQuestion question,
-                                                   String domain, int qType, String user, InetSocketAddress source,
-                                                   boolean builtIn, DefaultDnsQuery query, boolean tcp,
-                                                   long deadlineNanos) {
+    private static byte[] fetchViaStandardSocks5(RssRuntime.RuntimeGeneration gen, RssUpstreamManager manager,
+                                                 UpstreamSupport peer, SocksConfig standardConf,
+                                                 InetSocketAddress explicitDestination, DefaultDnsQuestion question,
+                                                 String domain, int qType, boolean builtIn, DefaultDnsQuery query,
+                                                 boolean tcp, int reqFlags, boolean dnssecOk, long deadlineNanos) {
         List<InetSocketAddress> resolvers = selectStandardSocks5Resolvers(gen.conf, explicitDestination, builtIn);
         if (resolvers.isEmpty()) {
             return null;
         }
         int qClass = question.dnsClass();
-        int reqFlags = (query.isRecursionDesired() ? 0x0100 : 0) | ((query.z() & 0x07) << 4);
-        boolean dnssecOk = DoHMessageCodec.extractEdnsDnssecOk(query);
-        int flagsKey = reqFlags | (dnssecOk ? 0x10000 : 0);
-        String routeId = peer.getRouteId() == null ? String.valueOf(peer.getEndpoint()) : peer.getRouteId();
         byte[] lastServfail = null;
 
         for (InetSocketAddress resolver : resolvers) {
             if (deadlineNanos - System.nanoTime() <= 0L) {
                 break;
-            }
-            String wireKey = wireCacheKey(RouteAction.PROXY, user, source, routeId, resolver, domain, qType, qClass, flagsKey);
-            byte[] cached = getCachedWire(manager.dnsAnswers, wireKey, query.id());
-            if (cached != null) {
-                return cached;
             }
             byte[] reply = exchangeStandardSocks5SingleResolver(manager, peer, standardConf, resolver,
                     domain, qType, qClass, reqFlags, dnssecOk, tcp, deadlineNanos);
@@ -315,10 +413,6 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
             if (rcode == DnsResponseCode.SERVFAIL.intValue()) {
                 lastServfail = stampId(reply, query.id());
                 continue;
-            }
-            int cacheTtl = DnsRecordExchange.parseCacheTtlSeconds(reply);
-            if (cacheTtl > 0 && reply.length <= MAX_CACHEABLE_WIRE_BYTES) {
-                putCachedWire(manager.dnsAnswers, wireKey, reply, cacheTtl);
             }
             return stampId(reply, query.id());
         }
@@ -360,7 +454,6 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
             peer.recordSuccess(UpstreamSupport.Capability.DNS_UDP);
 
             int rcode = resp[3] & 0x0f;
-            // Legacy resolvers that reject EDNS0 OPT with FORMERR or NOTIMP: retry once without EDNS0.
             if (rcode == DnsResponseCode.FORMERR.intValue() || rcode == DnsResponseCode.NOTIMP.intValue()) {
                 long remain = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
                 if (remain > MIN_LEGACY_EDNS_RETRY_BUDGET_MILLIS) {
@@ -371,7 +464,6 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
                     }
                 }
             }
-            // Truncated UDP response (TC=1): upgrade to TCP over the SAME SOCKS5 peer within remaining deadline.
             if ((resp[2] & 0x02) != 0) {
                 long remain = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
                 if (remain > MIN_TCP_RETRY_BUDGET_MILLIS) {
@@ -488,48 +580,16 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
         return 3500;
     }
 
-    private static byte[] getCachedWire(Answers cache, String key, int clientId) {
-        CachedWireReply entry = cache.wireEntries.get(key);
-        if (entry == null) {
-            return null;
-        }
-        long elapsedSeconds = Math.max(0L, TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - entry.storedAtNanos));
-        if (elapsedSeconds >= entry.ttlSeconds) {
-            cache.wireEntries.remove(key);
-            return null;
-        }
-        byte[] copy = Arrays.copyOf(entry.wire, entry.wire.length);
-        if (elapsedSeconds > 0L) {
-            DnsRecordExchange.decayRecordTtlsInPlace(copy, elapsedSeconds);
-        }
-        return stampId(copy, clientId);
-    }
-
-    private static void putCachedWire(Answers cache, String key, byte[] reply, int ttlSeconds) {
-        byte[] copy = Arrays.copyOf(reply, reply.length);
-        cache.wireEntries.put(key, new CachedWireReply(copy, System.nanoTime(), ttlSeconds),
-                CachePolicy.absolute(ttlSeconds));
-    }
-
     private static byte[] stampId(byte[] reply, int id) {
         reply[0] = (byte) ((id >>> 8) & 0xff);
         reply[1] = (byte) (id & 0xff);
         return reply;
     }
 
-    private static String addressCacheKey(RouteAction action, String user, InetSocketAddress source,
-                                          String routeId, String domain) {
-        return action.ordinal() + "/" + user.length() + ":" + user + "/"
+    private static String unifiedCacheKey(RouteAction action, String user, InetSocketAddress source,
+                                          String dstScope, String domain, int qType, int qClass, int flagsKey) {
+        return "rss:" + action.ordinal() + "/" + user.length() + ":" + user + "/"
                 + (source == null ? "" : source.getAddress())
-                + "/" + routeId + "/" + domain;
-    }
-
-    private static String wireCacheKey(RouteAction action, String user, InetSocketAddress source,
-                                       String routeId, InetSocketAddress resolver, String domain,
-                                       int qType, int qClass, int flagsKey) {
-        return action.ordinal() + "/" + user.length() + ":" + user + "/"
-                + (source == null ? "" : source.getAddress())
-                + "/" + routeId + "/" + resolver.getHostString() + ":" + resolver.getPort()
-                + "/" + domain + "/" + qType + "/" + qClass + "/" + flagsKey;
+                + "/" + dstScope + "/" + domain + "/" + qType + "/" + qClass + "/" + flagsKey;
     }
 }

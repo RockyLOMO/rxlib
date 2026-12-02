@@ -106,6 +106,7 @@ public final class TransportPathManager implements AutoCloseable {
     private final FecEngine datagramFec;
     private final KcpEngine kcpEngine;
     private final StreamFrameCodec.Decoder tcpStreamDecoder;
+    private final org.rx.net.transport.core.datagram.CoreDatagramWireAdapter datagramWireAdapter;
     private final SendBudget sendBudget;
     private final BdpPacingCongestionControl pacingCc;
     private final UdpPacingScheduler pacingScheduler;
@@ -291,9 +292,13 @@ public final class TransportPathManager implements AutoCloseable {
                 this.clockMillis
         );
         this.tcpStreamDecoder = new StreamFrameCodec.Decoder(this.alloc, this.kcpEngine.memorySlice());
+        this.datagramWireAdapter = new org.rx.net.transport.core.datagram.CoreDatagramWireAdapter(
+                this.alloc, this.kcpEngine.memorySlice(), true);
 
         if (kcpParams.usePacingCc) {
-            this.sendBudget = new SendBudget();
+            long initRate = profileId == 2 ? (2L * 1024L * 1024L) : SendBudget.DEFAULT_INITIAL_RATE_BYTES_PER_SEC;
+            this.sendBudget = new SendBudget(initRate, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 25);
             int mss = Math.max(1, kcpMtu - KcpCore.IKCP_OVERHEAD);
             int maxCwnd = Math.max(8, Math.min(kcpParams.sndWnd, kcpParams.maxInflightBytes / mss));
             boolean lowLatency = profileId == 3 || profileId == 4;
@@ -310,7 +315,10 @@ public final class TransportPathManager implements AutoCloseable {
                     30);
             this.pacingCc = null;
         }
-        this.pacingScheduler = new UdpPacingScheduler(this.udpPath, this.sendBudget);
+        this.pacingScheduler = new UdpPacingScheduler(this.udpPath, this.sendBudget, this.kcpEngine.memorySlice());
+        final int outerOverhead = UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES + this.streamFec.maxOverheadBytes();
+        this.kcpEngine.setSendGate(kcpBytes ->
+                this.pacingScheduler.canAcceptReliable(kcpBytes + outerOverhead, this.clockMillis.getAsLong()));
 
         long now = this.clockMillis.getAsLong();
         this.health.initAt(now);
@@ -503,7 +511,9 @@ public final class TransportPathManager implements AutoCloseable {
         if (closed) {
             return;
         }
-        kcpEngine.onBudgetAvailable(clockMillis.getAsLong());
+        long now = clockMillis.getAsLong();
+        pacingScheduler.drain(now);
+        kcpEngine.onBudgetAvailable(now);
         listener.onWritabilityChanged(isWritable());
     }
 
@@ -538,6 +548,10 @@ public final class TransportPathManager implements AutoCloseable {
         if (!closed) {
             streamFec.setWritable(writable);
             datagramFec.setWritable(writable);
+            if (writable) {
+                pacingScheduler.drain(clockMillis.getAsLong());
+            }
+            listener.onWritabilityChanged(isWritable());
         }
     }
 
@@ -817,7 +831,14 @@ public final class TransportPathManager implements AutoCloseable {
             int prevTtl = this.activeDatagramTtlMillis;
             this.activeDatagramTtlMillis = Math.max(20, ttlMillis);
             try {
-                datagramFec.encode(datagram, false, datagramFecWireOut);
+                int maxUnit = computeDatagramPayloadLimit(udpPath.wireMtu(), datagramFec.maxOverheadBytes());
+                datagramWireAdapter.encodeForUdp(datagram, maxUnit, unit -> {
+                    try {
+                        datagramFec.encode(unit, false, datagramFecWireOut);
+                    } finally {
+                        unit.release();
+                    }
+                });
             } finally {
                 this.activeDatagramTtlMillis = prevTtl;
             }
@@ -856,18 +877,25 @@ public final class TransportPathManager implements AutoCloseable {
         if (tcpPath == null || !tcpPath.isConnected() || !tcpPath.isWritable()) {
             return false;
         }
-        int len = datagram.readableBytes();
-        ByteBuf framed = alloc.ioBuffer(4 + len);
-        try {
-            framed.writeShort(Math.min(65535, ttlMillis));
-            framed.writeShort(len);
-            framed.writeBytes(datagram, datagram.readerIndex(), len);
-            nativeUdpTxCount++;
-            sendTcpBusinessFrame(UdpFirstProtocol.PKT_TCP_DATAGRAM, framed);
-            return true;
-        } finally {
-            framed.release();
-        }
+        nativeUdpTxCount++;
+        final int effectiveTtl = Math.min(65535, Math.max(20, ttlMillis));
+        datagramWireAdapter.encodeForTcp(datagram, 16000, unit -> {
+            try {
+                int len = unit.readableBytes();
+                ByteBuf framed = alloc.ioBuffer(4 + len);
+                try {
+                    framed.writeShort(effectiveTtl);
+                    framed.writeShort(len);
+                    framed.writeBytes(unit, unit.readerIndex(), len);
+                    sendTcpBusinessFrame(UdpFirstProtocol.PKT_TCP_DATAGRAM, framed);
+                } finally {
+                    framed.release();
+                }
+            } finally {
+                unit.release();
+            }
+        });
+        return true;
     }
 
     private void flushPendingDatagrams(long now) {
@@ -886,7 +914,14 @@ public final class TransportPathManager implements AutoCloseable {
                     int prevTtl = this.activeDatagramTtlMillis;
                     this.activeDatagramTtlMillis = (int) Math.max(20L, q.ttlMillis - (now - q.enqueuedMillis));
                     try {
-                        datagramFec.encode(q.payload, false, datagramFecWireOut);
+                        int maxUnit = computeDatagramPayloadLimit(udpPath.wireMtu(), datagramFec.maxOverheadBytes());
+                        datagramWireAdapter.encodeForUdp(q.payload, maxUnit, unit -> {
+                            try {
+                                datagramFec.encode(unit, false, datagramFecWireOut);
+                            } finally {
+                                unit.release();
+                            }
+                        });
                     } finally {
                         this.activeDatagramTtlMillis = prevTtl;
                     }
@@ -1045,8 +1080,11 @@ public final class TransportPathManager implements AutoCloseable {
         }
         ByteBuf sealed = auth.seal(alloc, pktType, epoch, payload);
         udpControlBytes += sealed.readableBytes();
+        boolean critical = isSwitchControlType(pktType)
+                || pktType == UdpFirstProtocol.PKT_NAT_REBIND_CHALLENGE
+                || pktType == UdpFirstProtocol.PKT_NAT_REBIND_ACK;
         pacingScheduler.submit(UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL,
-                sealed, 0, clockMillis.getAsLong());
+                sealed, 0, clockMillis.getAsLong(), critical);
     }
 
     private void sendTcpBusinessFrame(int pktType, ByteBuf payload) {
@@ -1231,10 +1269,11 @@ public final class TransportPathManager implements AutoCloseable {
                     int ridx = payload.readerIndex();
                     int len = payload.getUnsignedShort(ridx + 2);
                     if (len > 0 && payload.readableBytes() >= 4 + len) {
-                        ByteBuf copy = alloc.ioBuffer(len);
-                        copy.writeBytes(payload, ridx + 4, len);
-                        nativeUdpRxCount++;
-                        listener.onNativeDatagram(copy);
+                        ByteBuf unit = payload.slice(ridx + 4, len);
+                        datagramWireAdapter.decodeFromTcp(unit, appDatagram -> {
+                            nativeUdpRxCount++;
+                            listener.onNativeDatagram(appDatagram);
+                        });
                     }
                 }
             }
@@ -1255,13 +1294,18 @@ public final class TransportPathManager implements AutoCloseable {
         }
     }
 
-    private void deliverNativeDatagram(ByteBuf appDatagram) {
-        if (closed) {
-            appDatagram.release();
-            return;
+    private void deliverNativeDatagram(ByteBuf wireUnit) {
+        try {
+            if (closed) {
+                return;
+            }
+            datagramWireAdapter.decodeFromUdp(wireUnit, appDatagram -> {
+                nativeUdpRxCount++;
+                listener.onNativeDatagram(appDatagram);
+            });
+        } finally {
+            wireUnit.release();
         }
-        nativeUdpRxCount++;
-        listener.onNativeDatagram(appDatagram);
     }
 
     private void handleProbe(ByteBuf payload, int pktEpoch, InetSocketAddress sender) {
@@ -1732,6 +1776,7 @@ public final class TransportPathManager implements AutoCloseable {
             return;
         }
         pruneExpiredDatagrams(nowMillis);
+        datagramWireAdapter.expire();
 
         if (state.isUdpDataPath()) {
             pacingScheduler.drain(nowMillis);
@@ -1862,6 +1907,10 @@ public final class TransportPathManager implements AutoCloseable {
             return -1L;
         }
         long min = Long.MAX_VALUE;
+        long fragDelay = datagramWireAdapter.nextDelayMillis();
+        if (fragDelay >= 0) {
+            min = Math.min(min, fragDelay);
+        }
         if (state.isUdpDataPath()) {
             long kcpDelay = kcpEngine.nextDelayMillis(nowMillis);
             if (kcpDelay >= 0) {
@@ -1975,6 +2024,7 @@ public final class TransportPathManager implements AutoCloseable {
         }
         pendingDatagramsBytes = 0L;
         pacingScheduler.close();
+        datagramWireAdapter.close();
         kcpEngine.close();
         streamFec.close();
         datagramFec.close();

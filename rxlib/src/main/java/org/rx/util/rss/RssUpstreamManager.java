@@ -68,7 +68,6 @@ final class RssUpstreamManager {
     static final int DEFAULT_HEALTH_CHECK_SECONDS = 5;
     static final int DEFAULT_HEALTH_FAILURE_THRESHOLD = 3;
 
-    final RssDnsInterceptor.Answers dnsAnswers = new RssDnsInterceptor.Answers();
     final RssSocks5DnsTransport socks5Dns = new RssSocks5DnsTransport();
     final RandomList<UpstreamSupport> socksServers;
     final RandomList<DnsResolveInterceptor> dnsInterceptors;
@@ -241,6 +240,48 @@ final class RssUpstreamManager {
             }
             boolean healthy = pingUpstream(support);
             updateHealth(socksServers, support, healthy, true);
+            if (healthy && !support.isClosed()) {
+                prefetchNativeCapabilitiesAndGrant(support);
+            }
+        }
+    }
+
+    /**
+     * Background control-plane prefetch of server capabilities and short-lived Native v4 0-RTT grant (N2/N3).
+     * Runs strictly off Netty EventLoops so hot business stream OPEN paths perform ZERO RPCs!
+     */
+    static void prefetchNativeCapabilitiesAndGrant(UpstreamSupport support) {
+        if (support == null || support.isClosed() || support.getFacade() == null || support.isStandardSocks5()) {
+            return;
+        }
+        SocksRpcContract facade = support.getFacade();
+        String token = SocksRpcContract.rpcToken();
+        try {
+            org.rx.net.socks.SocksRpcCapabilitiesCache cache = org.rx.net.socks.SocksRpcCapabilitiesCache.forFacade(facade);
+            org.rx.net.socks.SocksRpcCapabilities caps = cache != null
+                    ? cache.get(token, () -> facade.capabilities(token))
+                    : facade.capabilities(token);
+            if (caps != null) {
+                support.setCachedCapabilities(caps);
+            }
+            if (caps != null && caps.has(org.rx.net.socks.SocksRpcCapabilities.NATIVE_GRANT)) {
+                long nowSec = System.currentTimeMillis() / 1000L;
+                org.rx.net.transport.core.wire.NativeProtocol.NativeGrant cur = support.peekValidNativeGrant();
+                boolean needRenew = cur == null
+                        || cur.needsRenewal(nowSec, 60L)
+                        || cur.serverInstanceId != caps.getServerInstanceId()
+                        || cur.serverGeneration != caps.getServerGeneration();
+                if (needRenew) {
+                    String peerId = support.getEndpoint() != null && support.getEndpoint().getUsername() != null
+                            ? support.getEndpoint().getUsername() : "";
+                    org.rx.net.transport.core.wire.NativeProtocol.NativeGrant fresh = facade.issueNativeGrant(peerId, token);
+                    if (fresh != null) {
+                        support.updateNativeGrant(fresh);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Transient RPC errors never downgrade protocol or disturb active sessions (N2).
         }
     }
 
@@ -559,7 +600,10 @@ final class RssUpstreamManager {
         }
         if (!support.isStandardSocks5()) {
             if (profile.isUdp2raw()) {
-                return support.getUdpClient() != null
+                boolean hasExplicitMapping = support.getUdpClient() != null;
+                SocksRpcCapabilities caps = support.getCachedCapabilities();
+                boolean hasManagedCarrier = caps != null && caps.has(SocksRpcCapabilities.EXTERNAL_RAW_CARRIER);
+                return (hasExplicitMapping || hasManagedCarrier)
                         && ((tcp && profile.isAdaptiveTcp()) || (!tcp && profile.isDailyUdp()));
             }
             if (support.getUdpClient() != null
@@ -589,8 +633,11 @@ final class RssUpstreamManager {
         }
         if (!next.isStandardSocks5()) {
             if (profile.isUdp2raw()) {
-                if (next.getUdpClient() == null || (!profile.isAdaptiveTcp() && tcp) || (!profile.isDailyUdp() && !tcp)) {
-                    throw new InvalidException("udp2raw carrier requires an explicit external UDP mapping and an enhanced profile");
+                SocksRpcCapabilities caps = next.getCachedCapabilities();
+                boolean hasManagedCarrier = caps != null && caps.has(SocksRpcCapabilities.EXTERNAL_RAW_CARRIER);
+                if ((next.getUdpClient() == null && !hasManagedCarrier)
+                        || (!profile.isAdaptiveTcp() && tcp) || (!profile.isDailyUdp() && !tcp)) {
+                    throw new InvalidException("udp2raw carrier requires an explicit external UDP mapping or server EXTERNAL_RAW_CARRIER capability and an enhanced profile");
                 }
             }
             if (next.getUdpClient() != null && (!profile.isAdaptiveTcp() && tcp || !profile.isDailyUdp() && !tcp || profile.isUdpHop())) {
@@ -1193,6 +1240,45 @@ final class RssUpstreamManager {
         void invalidateCapabilities() {
             capabilitiesCache.invalidateAll();
             SocksRpcCapabilitiesCache.invalidateFacade(this);
+        }
+
+        @Override
+        public org.rx.net.transport.core.wire.NativeProtocol.NativeGrant issueNativeGrant(String peerId, String token) {
+            try {
+                org.rx.net.transport.core.wire.NativeProtocol.NativeGrant grant = delegate.issueNativeGrant(peerId, token);
+                markRpcAvailable();
+                return grant;
+            } catch (Throwable e) {
+                markRpcUnavailable();
+                throw e;
+            }
+        }
+
+        @Override
+        public org.rx.net.transport.core.carrier.CarrierLease acquireCarrierLease(String carrierType, String peerId, String token) {
+            try {
+                org.rx.net.transport.core.carrier.CarrierLease lease = delegate.acquireCarrierLease(carrierType, peerId, token);
+                markRpcAvailable();
+                return lease;
+            } catch (Throwable e) {
+                markRpcUnavailable();
+                throw e;
+            }
+        }
+
+        @Override
+        public org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String token) {
+            return delegate.renewCarrierLease(leaseId, token);
+        }
+
+        @Override
+        public boolean releaseCarrierLease(String leaseId, String token) {
+            return delegate.releaseCarrierLease(leaseId, token);
+        }
+
+        @Override
+        public org.rx.net.transport.core.carrier.CarrierStatusSnapshot carrierStatus(String token) {
+            return delegate.carrierStatus(token);
         }
 
         @Override

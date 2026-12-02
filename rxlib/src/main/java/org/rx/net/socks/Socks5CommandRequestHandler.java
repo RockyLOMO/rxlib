@@ -422,25 +422,54 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Def
                 ? Sockets.reactor(Sockets.ReactorNames.SHARED_TCP, true).next()
                 : inbound.eventLoop();
 
-        ChannelFuture outboundFuture = org.rx.net.rss.tcp.RssUdpFirstSession.connectClient(
-                sessionLoop,
-                sc,
-                svrEp,
-                tcpUpstream.getUpstreamSupport(),
-                tcpUpstream.getDestination(),
-                false,
-                outbound -> {
-                    outbound.attr(SocksContext.SOCKS_SVR).set(server);
-                    server.trackClientUdpFirstSession(outbound.session());
-                    tcpUpstream.bindActiveConnection(outbound);
-                    ensureFrontendHandlers(inbound, outbound);
-                },
-                outbound -> {
-                    if (server.cipherRoute(e.getFirstDestination())) {
-                        onBackendConnected(inbound, outbound, e);
+        // Z2: Protocol selection (N2): auto (default, prefers Native v4), native (forced fail-closed), socks5 (legacy v3).
+        String protoMode = sc.getNativeProtocolMode();
+        boolean forceLegacySocks5 = "socks5".equalsIgnoreCase(protoMode);
+        boolean forceNative = "native".equalsIgnoreCase(protoMode);
+        org.rx.net.support.UpstreamSupport upSupport = tcpUpstream.getUpstreamSupport();
+        SocksRpcCapabilities caps = upSupport != null ? upSupport.getCachedCapabilities() : null;
+        if (caps == null && upSupport != null && upSupport.getFacade() != null) {
+            SocksRpcCapabilitiesCache cache = SocksRpcCapabilitiesCache.forFacade(upSupport.getFacade());
+            if (cache != null) {
+                caps = cache.peek(SocksRpcContract.rpcToken());
+            }
+        }
+        if (forceNative && caps != null && caps.getFlags() != 0 && !caps.has(SocksRpcCapabilities.NATIVE_V4)) {
+            log.warn("socks5[{}] forced protocol=native rejected by peer capabilities {}",
+                    config.getListenPort(), svrEp.getEndpoint());
+            inbound.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.FAILURE, dstAddrType))
+                    .addListener(ChannelFutureListener.CLOSE);
+            return true;
+        }
+        boolean peerExplicitlyNoNative = caps != null && caps.getFlags() != 0
+                && !caps.has(SocksRpcCapabilities.NATIVE_V4);
+        boolean useNativeV4 = !forceLegacySocks5 && !peerExplicitlyNoNative && sc.getSocksCarrierProxy() == null;
+
+        ChannelFuture outboundFuture;
+        if (useNativeV4) {
+            outboundFuture = connectNativeMultiplex(inbound, server, sc, svrEp, upSupport,
+                    tcpUpstream, sessionLoop, e, wantPsk);
+        } else {
+            outboundFuture = org.rx.net.rss.tcp.RssUdpFirstSession.connectClient(
+                    sessionLoop,
+                    sc,
+                    svrEp,
+                    upSupport,
+                    tcpUpstream.getDestination(),
+                    false,
+                    outbound -> {
+                        outbound.attr(SocksContext.SOCKS_SVR).set(server);
+                        server.trackClientUdpFirstSession(outbound.session());
+                        tcpUpstream.bindActiveConnection(outbound);
+                        ensureFrontendHandlers(inbound, outbound);
+                    },
+                    outbound -> {
+                        if (server.cipherRoute(e.getFirstDestination())) {
+                            onBackendConnected(inbound, outbound, e);
+                        }
                     }
-                }
-        );
+            );
+        }
         SocksContext.markCtx(inbound, outboundFuture, e);
         inbound.closeFuture().addListener(cf -> {
             if (!outboundFuture.isDone()) {
@@ -480,6 +509,89 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Def
             relay(inbound, outbound, dstAddrType, e);
         });
         return true;
+    }
+
+    private ChannelFuture connectNativeMultiplex(Channel inbound,
+                                                 SocksProxyServer server,
+                                                 SocksConfig sc,
+                                                 AuthenticEndpoint svrEp,
+                                                 org.rx.net.support.UpstreamSupport upSupport,
+                                                 SocksTcpUpstream tcpUpstream,
+                                                 EventLoop sessionLoop,
+                                                 SocksContext e,
+                                                 boolean wantPsk) {
+        String rawUser = svrEp.getUsername() == null ? "" : svrEp.getUsername();
+        String rawPwd = svrEp.getPassword() != null ? svrEp.getPassword() : sc.getRssCoreAuthSecret();
+        byte[] secret = wantPsk
+                ? (sc.getRssTcpPsk() != null ? sc.getRssTcpPsk() : TransportCoreCarrier.configuredRssTcpPsk())
+                : (rawPwd == null || rawPwd.isEmpty() ? null : rawPwd.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        org.rx.net.rss.profile.RssProfile profile = org.rx.net.rss.profile.RssProfile.negotiated(
+                sc.getAdaptiveProfile() == 0 ? org.rx.net.rss.profile.RssProfile.DAILY_ID : sc.getAdaptiveProfile());
+        org.rx.net.transport.core.path.UdpCarrierMode carrier =
+                org.rx.net.transport.core.path.UdpCarrierMode.resolve(false, sc.isUdpHop(), sc.isUdp2raw());
+        boolean useAead = wantPsk || sc.effectiveSecurityMode() != org.rx.net.SecurityMode.NONE;
+        boolean wantCompress = sc.getTransportFlags() != null
+                && (sc.getTransportFlags().has(TransportFlags.COMPRESS_READ)
+                || sc.getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
+        int compLevel = wantCompress
+                ? Math.max(1, Math.min(9, sc.getTcpCompressionLevel() > 0 ? sc.getTcpCompressionLevel() : 3)) : 0;
+        int rawMtu = sc.resolveDailyUdpMtu() > 0 ? sc.resolveDailyUdpMtu() : SocksConfig.DEFAULT_DAILY_UDP_MTU;
+        InetSocketAddress explicitUdp = upSupport == null ? null
+                : (upSupport.getAdaptiveUdpClient() != null ? upSupport.getAdaptiveUdpClient() : upSupport.getUdpClient());
+        boolean fixedUdp = (carrier == org.rx.net.transport.core.path.UdpCarrierMode.UDP2RAW
+                || (!sc.isUdpHop() && explicitUdp != null)) && explicitUdp != null;
+        InetSocketAddress udpTarget;
+        if (fixedUdp) {
+            udpTarget = explicitUdp;
+        } else if (upSupport != null && upSupport.getUdpPort() > 0) {
+            InetSocketAddress base = svrEp.requireEndpoint();
+            udpTarget = base.isUnresolved()
+                    ? InetSocketAddress.createUnresolved(base.getHostString(), upSupport.getUdpPort())
+                    : new InetSocketAddress(base.getAddress(), upSupport.getUdpPort());
+        } else {
+            udpTarget = svrEp.requireEndpoint();
+        }
+        int maxInflate = sc.getMaxBusinessInflateBytes() > 0
+                ? sc.getMaxBusinessInflateBytes() : SocksConfig.DEFAULT_MAX_BUSINESS_INFLATE_BYTES;
+        org.rx.net.transport.core.multiplex.MultiplexSessionConfig mCfg =
+                new org.rx.net.transport.core.multiplex.MultiplexSessionConfig(
+                        svrEp.requireEndpoint(),
+                        udpTarget,
+                        fixedUdp,
+                        rawUser,
+                        secret,
+                        upSupport != null ? upSupport.getRouteId() : "",
+                        upSupport != null ? upSupport.getConfigGeneration() : 0L,
+                        profile.adaptiveId,
+                        profile.configName,
+                        carrier,
+                        rawMtu,
+                        sc.effectiveSecurityMode(),
+                        useAead,
+                        compLevel,
+                        maxInflate,
+                        sc.effectiveClientEgressConfig(),
+                        sc.getNativeMaxStreamsPerSession(),
+                        sc.getNativeMaxFlowsPerSession(),
+                        org.rx.net.transport.core.multiplex.MultiplexSessionPool.DEFAULT_IDLE_TIMEOUT_MILLIS,
+                        sc.getConnectTimeoutMillis(),
+                        sc.isNativeZeroRtt());
+        byte[] meta = RssNativeHub.encodeTargetMetadata(tcpUpstream.getDestination());
+        return server.getNativeSessionPool().openStream(
+                sessionLoop,
+                mCfg,
+                sc,
+                upSupport == null ? null : upSupport::peekValidNativeGrant,
+                upSupport == null ? null : () -> upSupport.updateNativeGrant(null),
+                meta,
+                null,
+                false,
+                outbound -> {
+                    outbound.attr(SocksContext.SOCKS_SVR).set(server);
+                    tcpUpstream.bindActiveConnection(outbound);
+                    ensureFrontendHandlers(inbound, outbound);
+                }
+        );
     }
 
     private boolean tryWarmConnect(Channel inbound, Socks5AddressType dstAddrType, SocksContext e) {

@@ -19,9 +19,6 @@ import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
 import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
-import io.netty.handler.codec.compression.JdkZlibDecoder;
-import io.netty.handler.codec.compression.ZlibCodecFactory;
-import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.handler.codec.socksx.v5.DefaultSocks5CommandRequest;
 import io.netty.handler.codec.socksx.v5.Socks5AddressType;
 import io.netty.handler.codec.socksx.v5.Socks5ClientEncoder;
@@ -44,6 +41,7 @@ import org.rx.net.socks.RssSocksCarrier;
 import org.rx.net.socks.SocksConfig;
 import org.rx.net.support.UpstreamSupport;
 import org.rx.net.transport.core.TransportCoreCarrier;
+import org.rx.net.transport.core.TransportPipeline;
 import org.rx.net.transport.core.fec.FecEngine;
 import org.rx.net.transport.core.fec.NoopFecEngine;
 import org.rx.net.transport.core.path.PathHealthMonitor;
@@ -119,10 +117,10 @@ public final class RssUdpFirstSession {
     private final String peerId;
     private final byte[] authSecret;
     private final byte[] clientNonce;
-    private final byte[] serverNonce;
+    private byte[] serverNonce;
     private final RssProfile profile;
     private final UdpCarrierMode carrierMode;
-    private final int negotiatedMtu;
+    private int negotiatedMtu;
     private final int securityFlags;
     private final int compressionLevel;
 
@@ -133,10 +131,14 @@ public final class RssUdpFirstSession {
     private ChannelPromise connectPromise;
     private Consumer<RssUdpFirstChannel> onHandshakeConnected;
     private boolean handshakeCompleted;
+    private volatile boolean clientConfirmed;
+    private long unconfirmedRxBytes;
+    private long unconfirmedTxBytes;
     private long connectStartMillis;
     private int helloAttempts;
     private long lastHelloSentMillis = -1L;
     private boolean initialTcpDialing;
+    private Channel pendingInitialTcpChannel;
     private boolean udpSocketBound;
     private boolean udpUnavailableDeterministic;
     private ScheduledFuture<?> helloTimer;
@@ -156,15 +158,25 @@ public final class RssUdpFirstSession {
     private final int serverAliasUdpPort;
     private long hopEpochStartNanos = System.nanoTime();
 
-    // On-demand fallback TCP socket (null while UDP-only!)
+    // On-demand fallback TCP socket (null while UDP-only!) & T01 candidate staging
     private Channel fallbackTcpChannel;
     private boolean tcpDialInFlight;
+    private Channel pendingFallbackTcpChannel;
+    private byte[] pendingTcpBindChallenge;
+    private int pendingTcpBindEpoch;
+    private TcpPath.ConnectCallback pendingTcpBindCallback;
+    private ScheduledFuture<?> pendingTcpBindTimeout;
+    private int lastAcceptedTcpBindEpoch;
+    private final java.util.Deque<byte[]> seenTcpBindChallenges = new java.util.ArrayDeque<>();
+    private static final int MAX_SEEN_TCP_BIND_CHALLENGES = 16;
 
     // Core path manager & native datagram listener
     private TransportPathManager pathManager;
     private Consumer<ByteBuf> nativeDatagramListener;
     private Runnable onClosedCallback;
     private ScheduledFuture<?> tickTimer;
+    private long armedTickDeadlineMillis = Long.MAX_VALUE;
+    private long dynamicTickCount;
     private volatile boolean closed;
 
     // Metrics counters
@@ -312,17 +324,19 @@ public final class RssUdpFirstSession {
         this.carrierMode = UdpCarrierMode.resolve(false, config.isUdpHop(), config.isUdp2raw());
 
         boolean useAead = wantPsk || config.effectiveSecurityMode() != SecurityMode.NONE;
-        boolean wantCompress = !datagramOnly && config.getTransportFlags() != null
+        boolean wantCompress = config.getTransportFlags() != null
                 && (config.getTransportFlags().has(TransportFlags.COMPRESS_READ)
                 || config.getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
-        this.compressionLevel = wantCompress
+        boolean wantDatagramLz4 = datagramOnly
+                && (config.getDailyUdpFeatures() & org.rx.net.rss.udp.RssDatagramHandler.LZ4) != 0;
+        this.compressionLevel = (wantCompress || wantDatagramLz4)
                 ? Math.max(1, Math.min(9, config.getTcpCompressionLevel() > 0 ? config.getTcpCompressionLevel() : 3))
                 : 0;
         int secFlags = 0;
         if (useAead) {
             secFlags |= UdpFirstProtocol.FLAG_AEAD;
         }
-        if (wantCompress) {
+        if (wantCompress || wantDatagramLz4) {
             secFlags |= UdpFirstProtocol.FLAG_COMPRESS;
         }
         if (datagramOnly) {
@@ -437,6 +451,10 @@ public final class RssUdpFirstSession {
         this.logicalChannel = new RssUdpFirstChannel(localAddr, remoteAddr);
         this.logicalChannel.attachSession(this);
         this.handshakeCompleted = true;
+        this.clientConfirmed = initialFallbackTcp != null;
+        if (initialFallbackTcp != null) {
+            this.lastAcceptedTcpBindEpoch = 1;
+        }
 
         // Register logical channel synchronously on sessionLoop BEFORE activating path manager or pipeline.
         sessionLoop.register(logicalChannel);
@@ -448,11 +466,7 @@ public final class RssUdpFirstSession {
         if (!datagramOnly && compressionLevel > 0) {
             int maxInflate = config.getMaxBusinessInflateBytes() > 0
                     ? config.getMaxBusinessInflateBytes() : SocksConfig.DEFAULT_MAX_BUSINESS_INFLATE_BYTES;
-            ChannelPipeline p = logicalChannel.pipeline();
-            if (p.get(Sockets.ZIP_DECODER) == null) {
-                p.addFirst(Sockets.ZIP_ENCODER, ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, compressionLevel));
-                p.addFirst(Sockets.ZIP_DECODER, newBoundedZlibDecoder(maxInflate));
-            }
+            TransportPipeline.installLogicalHeadCompression(logicalChannel.pipeline(), compressionLevel, maxInflate);
         }
 
         boolean aead = (securityFlags & UdpFirstProtocol.FLAG_AEAD) != 0;
@@ -514,6 +528,42 @@ public final class RssUdpFirstSession {
         return candidate != null && MessageDigest.isEqual(this.clientNonce, candidate);
     }
 
+    public boolean isClientConfirmed() {
+        return clientConfirmed;
+    }
+
+    public boolean matchesPendingHello(UdpFirstProtocol.Hello h) {
+        return h != null
+                && h.sessionId == sessionId
+                && peerId.equals(h.peerId)
+                && matchesClientNonce(h.clientNonce)
+                && h.profileId == profile.adaptiveId
+                && h.carrierMode == carrierMode
+                && h.securityFlags == securityFlags
+                && h.compressionLevel == compressionLevel;
+    }
+
+    public boolean verifyTcpBindMac(ByteBuf preface) {
+        return serverNonce != null && UdpFirstProtocol.verifyTcpBind(preface, serverNonce, authSecret);
+    }
+
+    /**
+     * Enforces 3x anti-amplification budget for unconfirmed server UDP HELLO_ACK replies (T03).
+     */
+    public synchronized boolean tryConsumeUnconfirmedHelloAckBudget(int rxHelloBytes, int txAckBytes) {
+        if (closed || clientConfirmed) {
+            return false;
+        }
+        if (rxHelloBytes > 0) {
+            unconfirmedRxBytes += rxHelloBytes;
+        }
+        if (unconfirmedTxBytes + txAckBytes > unconfirmedRxBytes * 3L) {
+            return false;
+        }
+        unconfirmedTxBytes += txAckBytes;
+        return true;
+    }
+
     public int currentEpoch() {
         return pathManager != null ? pathManager.activeEpoch() : 1;
     }
@@ -566,7 +616,9 @@ public final class RssUdpFirstSession {
             return false;
         }
         if (sessionLoop.inEventLoop()) {
-            return pathManager.sendNativeDatagram(payload, ttlMillis);
+            boolean ok = pathManager.sendNativeDatagram(payload, ttlMillis);
+            rescheduleTick();
+            return ok;
         }
         ByteBuf copy = payload.retainedSlice();
         try {
@@ -574,6 +626,7 @@ public final class RssUdpFirstSession {
                 try {
                     if (!closed && pathManager != null) {
                         pathManager.sendNativeDatagram(copy, ttlMillis);
+                        rescheduleTick();
                     }
                 } finally {
                     copy.release();
@@ -595,6 +648,7 @@ public final class RssUdpFirstSession {
     void setInboundPaused(boolean paused) {
         if (pathManager != null) {
             pathManager.setInboundPaused(paused);
+            rescheduleTick();
         }
     }
 
@@ -606,18 +660,22 @@ public final class RssUdpFirstSession {
         if (closed || pathManager == null) {
             return 0;
         }
-        return pathManager.writeStream(buf);
+        int accepted = pathManager.writeStream(buf);
+        rescheduleTick();
+        return accepted;
     }
 
     void flushStreamNow() {
         if (!closed && pathManager != null) {
             pathManager.tick(clockMillis.getAsLong());
+            rescheduleTick();
         }
     }
 
     void shutdownStreamOutput() {
         if (!closed && pathManager != null) {
             pathManager.shutdownStreamOutput();
+            rescheduleTick();
         }
     }
 
@@ -698,21 +756,26 @@ public final class RssUdpFirstSession {
                 }
                 return;
             }
+            this.clientConfirmed = true;
             if (tentativePeer) {
                 logicalChannel.updateAddresses(null, sender);
             }
             logicalChannel.checkFlushBarriersAndCloseDrain();
+            rescheduleTick();
         } finally {
             packetBytes.release();
         }
     }
 
     /**
-     * Attaches an authenticated on-demand fallback TCP channel to this server session (on {@code PKT_TCP_BIND}).
+     * Atomically verifies and stages a server-side fallback TCP channel on {@code sessionLoop} (T01):
+     * rejects stale epochs, duplicate challenges, and same-epoch replays without touching the active TCP channel;
+     * sends authenticated {@code PKT_TCP_BIND_ACK} before retiring any superseded TCP channel.
      */
-    public void attachServerFallbackTcp(Channel tcpChannel, int bindEpoch) {
+    public void stageAndVerifyServerFallbackTcp(Channel tcpChannel, int bindEpoch, byte[] bindChallenge) {
         Runnable task = () -> {
-            if (closed || !tcpChannel.isActive()) {
+            if (closed || !tcpChannel.isActive()
+                    || bindChallenge == null || bindChallenge.length != UdpFirstProtocol.BIND_CHALLENGE_BYTES) {
                 Sockets.closeOnFlushed(tcpChannel);
                 return;
             }
@@ -722,12 +785,39 @@ public final class RssUdpFirstSession {
                 Sockets.closeOnFlushed(tcpChannel);
                 return;
             }
+            if (hasSeenTcpBindChallenge(bindChallenge)) {
+                log.debug("rss-udp-first[{}] rejecting replayed TCP_BIND challenge", sessionId);
+                Sockets.closeOnFlushed(tcpChannel);
+                return;
+            }
+            if (fallbackTcpChannel != null && fallbackTcpChannel.isActive() && bindEpoch <= lastAcceptedTcpBindEpoch) {
+                log.debug("rss-udp-first[{}] rejecting same/older epoch TCP_BIND epoch={} lastAccepted={}",
+                        sessionId, bindEpoch, lastAcceptedTcpBindEpoch);
+                Sockets.closeOnFlushed(tcpChannel);
+                return;
+            }
+            recordTcpBindChallenge(bindChallenge);
+            lastAcceptedTcpBindEpoch = Math.max(lastAcceptedTcpBindEpoch, bindEpoch);
+            clientConfirmed = true;
+
             Channel old = this.fallbackTcpChannel;
             this.fallbackTcpChannel = tcpChannel;
+            installFallbackTcpHandlers(tcpChannel, this);
+
+            ByteBuf ack = UdpFirstProtocol.encodeTcpBindAck(tcpChannel.alloc(),
+                    new UdpFirstProtocol.TcpBindAck(sessionId, bindEpoch, bindChallenge),
+                    clientNonce, serverNonce, authSecret);
+            int ackLen = ack.readableBytes();
+            ByteBuf framed = tcpChannel.alloc().ioBuffer(2 + ackLen, 2 + ackLen);
+            framed.writeShort(ackLen);
+            framed.writeBytes(ack);
+            ack.release();
+            tcpChannel.writeAndFlush(framed);
+            tcpChannel.config().setAutoRead(true);
+
             if (old != null && old != tcpChannel && old.isOpen()) {
                 old.close();
             }
-            installFallbackTcpHandlers(tcpChannel, this);
             if (pathManager != null) {
                 pathManager.onTcpWritabilityChanged();
             }
@@ -737,6 +827,59 @@ public final class RssUdpFirstSession {
         } else {
             sessionLoop.execute(task);
         }
+    }
+
+    /**
+     * Recovers a half-open UDP-created server session (where client never received UDP {@code HELLO_ACK})
+     * onto an authenticated initial TCP fallback channel without creating a duplicate logical session (T02).
+     */
+    public void promoteHalfOpenToInitialTcp(Channel tcpChannel) {
+        Runnable task = () -> {
+            if (closed || !tcpChannel.isActive() || clientConfirmed
+                    || (fallbackTcpChannel != null && fallbackTcpChannel.isActive())) {
+                Sockets.closeOnFlushed(tcpChannel);
+                return;
+            }
+            this.clientConfirmed = true;
+            this.lastAcceptedTcpBindEpoch = 1;
+            this.fallbackTcpChannel = tcpChannel;
+            installFallbackTcpHandlers(tcpChannel, this);
+            if (pathManager != null) {
+                pathManager.startInTcpFallbackMode(serverUdpReturnChannel != null);
+            }
+            ByteBuf ack = encodeServerHelloAck(tcpChannel.alloc());
+            int len = ack.readableBytes();
+            ByteBuf framed = tcpChannel.alloc().ioBuffer(2 + len, 2 + len);
+            framed.writeShort(len);
+            framed.writeBytes(ack);
+            ack.release();
+            tcpChannel.writeAndFlush(framed);
+            tcpChannel.config().setAutoRead(true);
+            if (pathManager != null) {
+                pathManager.onTcpWritabilityChanged();
+            }
+        };
+        if (sessionLoop.inEventLoop()) {
+            task.run();
+        } else {
+            sessionLoop.execute(task);
+        }
+    }
+
+    private boolean hasSeenTcpBindChallenge(byte[] challenge) {
+        for (byte[] seen : seenTcpBindChallenges) {
+            if (MessageDigest.isEqual(seen, challenge)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void recordTcpBindChallenge(byte[] challenge) {
+        while (seenTcpBindChallenges.size() >= MAX_SEEN_TCP_BIND_CHALLENGES) {
+            seenTcpBindChallenges.pollFirst();
+        }
+        seenTcpBindChallenges.addLast(Arrays.copyOf(challenge, challenge.length));
     }
 
     /**
@@ -774,22 +917,87 @@ public final class RssUdpFirstSession {
 
     private void handleFallbackTcpFrameOnLoop(Channel sourceTcp, ByteBuf frame) {
         try {
-            if (closed || sourceTcp != fallbackTcpChannel) {
+            if (closed) {
                 return;
             }
-            if (!serverRole && !handshakeCompleted) {
+            // T02: initial TCP fallback HELLO_ACK on staged candidate channel
+            if (!serverRole && !handshakeCompleted && sourceTcp == pendingInitialTcpChannel) {
                 UdpFirstProtocol.HelloAck ack = UdpFirstProtocol.decodeAndVerifyHelloAck(frame, clientNonce, authSecret);
-                if (ack != null && ack.sessionId == sessionId && ack.epoch == 1) {
+                if (ack != null && isValidClientHelloAck(ack)) {
+                    this.fallbackTcpChannel = sourceTcp;
+                    this.pendingInitialTcpChannel = null;
                     completeClientHandshake(ack, true);
+                } else {
+                    sourceTcp.close();
+                    this.pendingInitialTcpChannel = null;
+                    failConnect(new IOException("Invalid or policy-rejected HELLO_ACK on initial fallback TCP"));
                 }
+                return;
+            }
+            // T01: staged fallback TCP_BIND_ACK verification before atomic channel swap
+            if (!serverRole && handshakeCompleted && sourceTcp == pendingFallbackTcpChannel) {
+                UdpFirstProtocol.TcpBindAck bindAck = UdpFirstProtocol.decodeAndVerifyTcpBindAck(
+                        frame, clientNonce, serverNonce, authSecret);
+                if (bindAck != null && bindAck.sessionId == sessionId
+                        && bindAck.epoch == pendingTcpBindEpoch
+                        && pendingTcpBindChallenge != null
+                        && MessageDigest.isEqual(bindAck.bindChallenge, pendingTcpBindChallenge)) {
+                    cancelPendingTcpBindTimeout();
+                    Channel old = this.fallbackTcpChannel;
+                    TcpPath.ConnectCallback cb = this.pendingTcpBindCallback;
+                    this.fallbackTcpChannel = sourceTcp;
+                    this.pendingFallbackTcpChannel = null;
+                    this.pendingTcpBindChallenge = null;
+                    this.pendingTcpBindEpoch = 0;
+                    this.pendingTcpBindCallback = null;
+                    this.tcpDialInFlight = false;
+                    if (old != null && old != sourceTcp && old.isOpen()) {
+                        old.close();
+                    }
+                    if (cb != null) {
+                        cb.onConnected();
+                    }
+                } else {
+                    failPendingTcpBind(sourceTcp, new IOException("Invalid TCP_BIND_ACK"));
+                }
+                return;
+            }
+            if (sourceTcp != fallbackTcpChannel) {
                 return;
             }
             if (pathManager != null) {
                 pathManager.onTcpFrame(frame);
                 logicalChannel.checkFlushBarriersAndCloseDrain();
+                rescheduleTick();
             }
         } finally {
             frame.release();
+        }
+    }
+
+    private void cancelPendingTcpBindTimeout() {
+        ScheduledFuture<?> t = pendingTcpBindTimeout;
+        if (t != null) {
+            pendingTcpBindTimeout = null;
+            t.cancel(false);
+        }
+    }
+
+    private void failPendingTcpBind(Channel candidate, Throwable cause) {
+        if (candidate != null && candidate == pendingFallbackTcpChannel) {
+            cancelPendingTcpBindTimeout();
+            TcpPath.ConnectCallback cb = this.pendingTcpBindCallback;
+            this.pendingFallbackTcpChannel = null;
+            this.pendingTcpBindChallenge = null;
+            this.pendingTcpBindEpoch = 0;
+            this.pendingTcpBindCallback = null;
+            this.tcpDialInFlight = false;
+            if (candidate.isOpen()) {
+                candidate.close();
+            }
+            if (cb != null) {
+                cb.onFailed(cause != null ? cause : new IOException("TCP_BIND failed"));
+            }
         }
     }
 
@@ -1029,21 +1237,73 @@ public final class RssUdpFirstSession {
                 ch.close();
                 return;
             }
-            this.fallbackTcpChannel = ch;
+            // T02: keep staged in pendingInitialTcpChannel until HELLO_ACK arrives so UDP/TCP race resolves atomically.
+            this.pendingInitialTcpChannel = ch;
             ch.pipeline().addLast(TCP_LEN_DEC, new LengthFieldBasedFrameDecoder(AdaptiveTcpStream.MAX_TCP_FRAME + 2, 0, 2, 0, 2));
             ch.pipeline().addLast(TCP_IN_HANDLER, new TcpFallbackInboundHandler(this, ch));
             // Send raw self-describing PKT_HELLO (starts with "RXU3" — passes EgressCodec NONE/ZLIB_STORED/HTTP/AUTO).
             ByteBuf helloBuf = UdpFirstProtocol.encodeHello(ch.alloc(), buildClientHello(), authSecret);
             ch.writeAndFlush(helloBuf).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
-        }, this::failConnect);
+        }, err -> {
+            initialTcpDialing = false;
+            if (!handshakeCompleted) {
+                failConnect(err);
+            }
+        });
+    }
+
+    private boolean isValidClientHelloAck(UdpFirstProtocol.HelloAck ack) {
+        if (ack == null) {
+            return false;
+        }
+        if (ack.sessionId != sessionId || ack.epoch != 1) {
+            return false;
+        }
+        if (ack.profileId != profile.adaptiveId || ack.carrierMode != carrierMode) {
+            return false;
+        }
+        // T03: forbid silent AEAD downgrade or mode mismatch
+        if (((ack.securityFlags & UdpFirstProtocol.FLAG_AEAD) != 0)
+                != ((securityFlags & UdpFirstProtocol.FLAG_AEAD) != 0)) {
+            return false;
+        }
+        if (((ack.securityFlags & UdpFirstProtocol.FLAG_DATAGRAM_ONLY) != 0)
+                != ((securityFlags & UdpFirstProtocol.FLAG_DATAGRAM_ONLY) != 0)) {
+            return false;
+        }
+        // Server may lower/disable compression, never force higher or enable when client didn't ask.
+        if (ack.compressionLevel > compressionLevel) {
+            return false;
+        }
+        // Server may lower MTU, never exceed client's requested MTU or drop below MIN_UDP_MTU.
+        if (ack.negotiatedMtu < UdpFirstProtocol.MIN_UDP_MTU || ack.negotiatedMtu > negotiatedMtu) {
+            return false;
+        }
+        return true;
     }
 
     private void completeClientHandshake(UdpFirstProtocol.HelloAck ack, boolean viaInitialTcpFallback) {
         if (closed || handshakeCompleted) {
             return;
         }
+        if (!isValidClientHelloAck(ack)) {
+            return;
+        }
         handshakeCompleted = true;
+        clientConfirmed = true;
         cancelHelloTimer();
+
+        // T02: if UDP won the race while an initial TCP fallback dial/channel was staged, close the losing TCP candidate!
+        if (!viaInitialTcpFallback) {
+            Channel losingTcp = this.pendingInitialTcpChannel;
+            this.pendingInitialTcpChannel = null;
+            if (losingTcp != null && losingTcp.isOpen()) {
+                losingTcp.close();
+            }
+        }
+        // T03: adopt negotiated MTU & store serverNonce for session-bound TCP_BIND MACs.
+        this.negotiatedMtu = ack.negotiatedMtu;
+        this.serverNonce = Arrays.copyOf(ack.serverNonce, ack.serverNonce.length);
 
         if (!fixedUdpTarget && udpPeerPrimary != null && !udpPeerPrimary.isUnresolved()) {
             InetAddress ip = udpPeerPrimary.getAddress();
@@ -1085,13 +1345,13 @@ public final class RssUdpFirstSession {
             return;
         }
 
-        // Install optional business zlib inside the authenticated logical channel.
+        // Install optional business zlib inside the authenticated logical channel via TransportPipeline (T04).
         if (ack.compressionLevel > 0) {
             int maxInflate = config.getMaxBusinessInflateBytes() > 0
                     ? config.getMaxBusinessInflateBytes() : SocksConfig.DEFAULT_MAX_BUSINESS_INFLATE_BYTES;
-            logicalChannel.pipeline().addLast(Sockets.ZIP_DECODER, newBoundedZlibDecoder(maxInflate));
-            logicalChannel.pipeline().addLast(Sockets.ZIP_ENCODER,
-                    ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, ack.compressionLevel));
+            TransportPipeline.installStreamCompression(logicalChannel.pipeline(), null,
+                    Sockets.ZIP_DECODER, Sockets.ZIP_ENCODER,
+                    true, true, ack.compressionLevel, maxInflate, false);
         }
 
         // Perform 1-step SOCKS5 CONNECT inside the authenticated UDP-first channel (0 greeting/auth RTT!).
@@ -1209,6 +1469,7 @@ public final class RssUdpFirstSession {
                     if (!closed && pathManager != null) {
                         pathManager.onBudgetAvailable();
                         logicalChannel.onSessionWritabilityChanged(pathManager.isWritable());
+                        rescheduleTick();
                     }
                 });
             }
@@ -1218,23 +1479,57 @@ public final class RssUdpFirstSession {
         }
     }
 
+    public long dynamicTickCount() {
+        return dynamicTickCount;
+    }
+
+    public boolean hasArmedTickTimer() {
+        return tickTimer != null && !tickTimer.isDone();
+    }
+
     private void startTickTimer() {
-        if (tickTimer != null || closed) {
+        rescheduleTick();
+    }
+
+    /**
+     * EventLoop dynamic one-shot deadline scheduler (T07): replaces fixed 10ms polling so idle sessions
+     * trigger ZERO timer wakeups while active KCP/FEC (1ms game / 8ms weak) &amp; pacing deadlines fire accurately.
+     */
+    private void rescheduleTick() {
+        if (closed || pathManager == null) {
+            cancelTickTimer();
             return;
         }
-        tickTimer = sessionLoop.scheduleAtFixedRate(() -> {
-            if (closed) {
-                cancelTickTimer();
-                return;
-            }
-            if (pathManager != null) {
-                pathManager.tick(clockMillis.getAsLong());
-                logicalChannel.checkFlushBarriersAndCloseDrain();
-            }
-        }, TICK_INTERVAL_MILLIS, TICK_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
+        long now = clockMillis.getAsLong();
+        long delay = pathManager.nextDelayMillis(now);
+        if (delay < 0L) {
+            cancelTickTimer();
+            return;
+        }
+        long clampedDelay = Math.max(1L, delay);
+        long desiredDeadline = now + clampedDelay;
+        if (tickTimer != null && !tickTimer.isDone() && armedTickDeadlineMillis <= desiredDeadline) {
+            return;
+        }
+        cancelTickTimer();
+        armedTickDeadlineMillis = desiredDeadline;
+        tickTimer = sessionLoop.schedule(this::onDynamicTick, clampedDelay, TimeUnit.MILLISECONDS);
+    }
+
+    private void onDynamicTick() {
+        tickTimer = null;
+        armedTickDeadlineMillis = Long.MAX_VALUE;
+        if (closed || pathManager == null) {
+            return;
+        }
+        dynamicTickCount++;
+        pathManager.tick(clockMillis.getAsLong());
+        logicalChannel.checkFlushBarriersAndCloseDrain();
+        rescheduleTick();
     }
 
     private void cancelTickTimer() {
+        armedTickDeadlineMillis = Long.MAX_VALUE;
         ScheduledFuture<?> t = tickTimer;
         if (t != null) {
             tickTimer = null;
@@ -1357,9 +1652,26 @@ public final class RssUdpFirstSession {
         cancelHelloTimer();
         cancelTickTimer();
         cancelUdpRebuildTimer();
+        cancelPendingTcpBindTimeout();
 
         if (connectPromise != null && !connectPromise.isDone()) {
             connectPromise.tryFailure(new ClosedChannelException());
+        }
+        Channel pendingInit = pendingInitialTcpChannel;
+        pendingInitialTcpChannel = null;
+        if (pendingInit != null && pendingInit.isOpen()) {
+            pendingInit.close();
+        }
+        Channel pendingBind = pendingFallbackTcpChannel;
+        TcpPath.ConnectCallback pendingCb = pendingTcpBindCallback;
+        pendingFallbackTcpChannel = null;
+        pendingTcpBindChallenge = null;
+        pendingTcpBindCallback = null;
+        if (pendingBind != null && pendingBind.isOpen()) {
+            pendingBind.close();
+        }
+        if (pendingCb != null) {
+            pendingCb.onFailed(new ClosedChannelException());
         }
         if (pathManager != null) {
             try {
@@ -1397,6 +1709,15 @@ public final class RssUdpFirstSession {
         @Override
         public int wireMtu() {
             return negotiatedMtu;
+        }
+
+        @Override
+        public boolean isWritable() {
+            if (closed) {
+                return false;
+            }
+            Channel out = serverRole ? serverUdpReturnChannel : udpPrimaryChannel;
+            return out != null && out.isActive() && out.isWritable();
         }
 
         @Override
@@ -1485,28 +1806,41 @@ public final class RssUdpFirstSession {
                 callback.onFailed(new IllegalStateException("Fallback TCP dial already in progress"));
                 return;
             }
+            if (serverNonce == null) {
+                callback.onFailed(new IllegalStateException("Cannot bind fallback TCP before serverNonce is established"));
+                return;
+            }
             tcpDialInFlight = true;
             tcpFallbackDialCount++;
             dialRawTcpChannel(ch -> {
-                tcpDialInFlight = false;
                 if (closed) {
+                    tcpDialInFlight = false;
                     ch.close();
                     callback.onFailed(new ClosedChannelException());
                     return;
                 }
-                fallbackTcpChannel = ch;
+                // T01: stage candidate channel & await authenticated PKT_TCP_BIND_ACK before swapping fallbackTcpChannel.
+                int bindEpoch = Math.max(1, pathManager != null ? pathManager.activeEpoch() + 1 : 2);
+                byte[] challenge = new byte[UdpFirstProtocol.BIND_CHALLENGE_BYTES];
+                SECURE_RANDOM.nextBytes(challenge);
+                pendingFallbackTcpChannel = ch;
+                pendingTcpBindChallenge = challenge;
+                pendingTcpBindEpoch = bindEpoch;
+                pendingTcpBindCallback = callback;
+                long ackTimeout = Math.max(1_500L, config.getConnectTimeoutMillis());
+                pendingTcpBindTimeout = sessionLoop.schedule(
+                        () -> failPendingTcpBind(ch, new IOException("Timed out waiting for TCP_BIND_ACK")),
+                        ackTimeout, TimeUnit.MILLISECONDS);
+
                 ch.pipeline().addLast(TCP_LEN_DEC, new LengthFieldBasedFrameDecoder(AdaptiveTcpStream.MAX_TCP_FRAME + 2, 0, 2, 0, 2));
                 ch.pipeline().addLast(TCP_IN_HANDLER, new TcpFallbackInboundHandler(RssUdpFirstSession.this, ch));
-                int bindEpoch = Math.max(1, pathManager != null ? pathManager.activeEpoch() + 1 : 2);
-                UdpFirstProtocol.TcpBind bind = new UdpFirstProtocol.TcpBind(sessionId, bindEpoch, clientNonce, peerId);
-                ByteBuf preface = UdpFirstProtocol.encodeTcpBind(ch.alloc(), bind, authSecret);
+                UdpFirstProtocol.TcpBind bind = new UdpFirstProtocol.TcpBind(
+                        sessionId, bindEpoch, clientNonce, challenge, peerId);
+                ByteBuf preface = UdpFirstProtocol.encodeTcpBind(ch.alloc(), bind, serverNonce, authSecret);
                 ch.writeAndFlush(preface).addListener((ChannelFutureListener) wf -> {
                     if (!wf.isSuccess()) {
-                        ch.close();
-                        callback.onFailed(wf.cause());
-                        return;
+                        failPendingTcpBind(ch, wf.cause());
                     }
-                    callback.onConnected();
                 });
             }, err -> {
                 tcpDialInFlight = false;
@@ -1604,7 +1938,7 @@ public final class RssUdpFirstSession {
             ByteBuf content = packet.content();
             if (!handshakeCompleted) {
                 UdpFirstProtocol.HelloAck ack = UdpFirstProtocol.decodeAndVerifyHelloAck(content, clientNonce, authSecret);
-                if (ack != null && ack.sessionId == sessionId && ack.epoch == 1) {
+                if (ack != null && isValidClientHelloAck(ack)) {
                     completeClientHandshake(ack, false);
                 }
                 return;
@@ -1612,6 +1946,7 @@ public final class RssUdpFirstSession {
             if (pathManager != null) {
                 pathManager.onUdpPacket(content, packet.sender());
                 logicalChannel.checkFlushBarriersAndCloseDrain();
+                rescheduleTick();
             }
         }
 
@@ -1619,6 +1954,7 @@ public final class RssUdpFirstSession {
         public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
             if (!closed && !alias && ctx.channel() == udpPrimaryChannel && pathManager != null) {
                 pathManager.onUdpWritabilityChanged(ctx.channel().isWritable());
+                rescheduleTick();
             }
             super.channelWritabilityChanged(ctx);
         }
@@ -1679,15 +2015,22 @@ public final class RssUdpFirstSession {
                 if (session.closed) {
                     return;
                 }
+                if (tcpChannel == session.pendingFallbackTcpChannel) {
+                    session.failPendingTcpBind(tcpChannel, new IOException("Candidate fallback TCP closed before TCP_BIND_ACK"));
+                    return;
+                }
+                if (tcpChannel == session.pendingInitialTcpChannel) {
+                    session.pendingInitialTcpChannel = null;
+                    if (!session.handshakeCompleted) {
+                        session.failConnect(new IOException("Initial fallback TCP closed before HELLO_ACK"));
+                    }
+                    return;
+                }
                 if (tcpChannel != session.fallbackTcpChannel) {
                     // Stale/intentionally disconnected fallback TCP: MUST NOT disturb active UDP session!
                     return;
                 }
                 session.fallbackTcpChannel = null;
-                if (!session.serverRole && !session.handshakeCompleted) {
-                    session.failConnect(new IOException("Initial fallback TCP closed before HELLO_ACK"));
-                    return;
-                }
                 if (session.pathManager != null) {
                     session.pathManager.onTcpDisconnected(new IOException("Fallback TCP closed"));
                 }
@@ -1757,20 +2100,5 @@ public final class RssUdpFirstSession {
                 ctx.fireExceptionCaught(cause);
             }
         }
-    }
-
-    private static ChannelHandler newBoundedZlibDecoder(int maxInflateBytes) {
-        return new JdkZlibDecoder(ZlibWrapper.ZLIB, Math.max(4096, maxInflateBytes)) {
-            @Override
-            protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
-                try {
-                    super.decode(ctx, in, out);
-                } catch (Exception malformed) {
-                    in.skipBytes(in.readableBytes());
-                    ctx.close();
-                    throw malformed;
-                }
-            }
-        };
     }
 }

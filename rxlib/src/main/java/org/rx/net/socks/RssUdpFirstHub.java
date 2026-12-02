@@ -174,6 +174,10 @@ final class RssUdpFirstHub implements AutoCloseable {
     }
 
     private boolean dispatchUdpDatagram(Channel ingressChannel, DatagramPacket packet) {
+        RssNativeHub nativeHub = server.getNativeHub();
+        if (nativeHub != null && nativeHub.dispatchUdpDatagram(ingressChannel, packet)) {
+            return true;
+        }
         ByteBuf data = packet.content();
         int readable = data.readableBytes();
         if (readable < 6) {
@@ -203,17 +207,22 @@ final class RssUdpFirstHub implements AutoCloseable {
         if (closed || sender == null) {
             return;
         }
+        int incomingBytes = packet.readableBytes();
         final AuthLookupResult[] resolved = new AuthLookupResult[1];
         UdpFirstProtocol.Hello hello = decodeHelloWithAuth(packet, resolved);
-        if (hello == null || resolved[0] == null) {
+        if (hello == null || resolved[0] == null || !validateServerPolicy(hello)) {
             return;
         }
         RssUdpFirstSession existing = sessions.get(hello.sessionId);
         if (existing != null) {
-            if (!existing.isClosed() && existing.peerId().equals(hello.peerId)
-                    && existing.matchesClientNonce(hello.clientNonce)) {
+            if (!existing.isClosed() && !existing.isClientConfirmed()
+                    && existing.matchesPendingHello(hello)) {
                 ByteBuf ack = existing.encodeServerHelloAck(ingressChannel.alloc());
-                ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
+                if (existing.tryConsumeUnconfirmedHelloAckBudget(incomingBytes, ack.readableBytes())) {
+                    ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
+                } else {
+                    ack.release();
+                }
             }
             return;
         }
@@ -235,10 +244,14 @@ final class RssUdpFirstHub implements AutoCloseable {
             }
             RssUdpFirstSession raceExisting = sessions.get(hello.sessionId);
             if (raceExisting != null) {
-                if (!raceExisting.isClosed() && raceExisting.peerId().equals(hello.peerId)
-                        && raceExisting.matchesClientNonce(hello.clientNonce)) {
+                if (!raceExisting.isClosed() && !raceExisting.isClientConfirmed()
+                        && raceExisting.matchesPendingHello(hello)) {
                     ByteBuf ack = raceExisting.encodeServerHelloAck(ingressChannel.alloc());
-                    ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
+                    if (raceExisting.tryConsumeUnconfirmedHelloAckBudget(incomingBytes, ack.readableBytes())) {
+                        ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
+                    } else {
+                        ack.release();
+                    }
                 }
                 return;
             }
@@ -248,13 +261,38 @@ final class RssUdpFirstHub implements AutoCloseable {
                 return;
             }
             ByteBuf ack = session.encodeServerHelloAck(ingressChannel.alloc());
-            ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
+            if (session.tryConsumeUnconfirmedHelloAckBudget(incomingBytes, ack.readableBytes())) {
+                ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
+            } else {
+                ack.release();
+            }
         };
         if (loop.inEventLoop()) {
             createTask.run();
         } else {
             loop.execute(createTask);
         }
+    }
+
+    /**
+     * T03 server-side policy gate executed strictly BEFORE allocating session/KCP/FEC buffers.
+     */
+    private boolean validateServerPolicy(UdpFirstProtocol.Hello hello) {
+        if (hello == null) {
+            return false;
+        }
+        boolean aead = (hello.securityFlags & UdpFirstProtocol.FLAG_AEAD) != 0;
+        boolean protectedPsk = config.getTransportFlags() != null
+                && config.getTransportFlags().has(org.rx.net.TransportFlags.RSS_PSK_AES);
+        if ((protectedPsk || config.effectiveSecurityMode() == org.rx.net.SecurityMode.FAST) && !aead) {
+            log.debug("rss-udp-first rejecting non-AEAD HELLO under FAST/protected server policy peer={}", hello.peerId);
+            return false;
+        }
+        if ((hello.securityFlags & UdpFirstProtocol.FLAG_DATAGRAM_ONLY) != 0
+                && (hello.securityFlags & UdpFirstProtocol.FLAG_COMPRESS) != 0) {
+            return false;
+        }
+        return true;
     }
 
     private RssUdpFirstSession createServerSession(EventLoop loop,
@@ -410,21 +448,6 @@ final class RssUdpFirstHub implements AutoCloseable {
         return null;
     }
 
-    private UdpFirstProtocol.TcpBind decodeTcpBindWithAuth(ByteBuf packet) {
-        UdpFirstProtocol.TcpBind bind = UdpFirstProtocol.decodeAndVerifyTcpBind(packet, peerId -> {
-            AuthLookupResult res = lookupUserAuth(peerId);
-            return res == null ? null : res.secret;
-        });
-        if (bind != null) {
-            return bind;
-        }
-        byte[] psk = config.getRssTcpPsk() != null ? config.getRssTcpPsk() : TransportCoreCarrier.configuredRssTcpPsk();
-        if (psk != null && psk.length > 0) {
-            return UdpFirstProtocol.decodeAndVerifyTcpBind(packet, peerId -> psk);
-        }
-        return null;
-    }
-
     private AuthLookupResult lookupUserAuth(String peerId) {
         Authenticator auth = server.getAuthenticator();
         String secret = auth != null ? auth.lookupSecret(peerId) : null;
@@ -453,6 +476,9 @@ final class RssUdpFirstHub implements AutoCloseable {
         if (auth == null || auth == Authenticator.NON_AUTH) {
             return new AuthResult(SocksUser.ANONYMOUS, null);
         }
+        if (peerId == null || peerId.isEmpty()) {
+            return null;
+        }
         String pwd = auth.lookupSecret(peerId);
         if (pwd != null && !pwd.isEmpty()) {
             AuthResult res = auth.loginResult(peerId, pwd);
@@ -460,9 +486,7 @@ final class RssUdpFirstHub implements AutoCloseable {
                 return res;
             }
         }
-        if (peerId != null && !peerId.isEmpty()) {
-            return new AuthResult(new SocksUser(peerId), null);
-        }
+        // T03: fail-closed when an explicit Authenticator is active — never fabricate an unknown SocksUser!
         return null;
     }
 
@@ -498,7 +522,7 @@ final class RssUdpFirstHub implements AutoCloseable {
      */
     private final class TcpFallbackAttachHandler extends ByteToMessageDecoder {
         private static final int HELLO_FIXED_BEFORE_PEER = 44; // 4+1+1+1+1+1+1+2+8+4+20
-        private static final int BIND_FIXED_BEFORE_PEER = 38;  // 4+1+1+8+4+20
+        private static final int BIND_FIXED_BEFORE_PEER = UdpFirstProtocol.TCP_BIND_FIXED_BEFORE_PEER; // 4+1+1+8+4+20+16
 
         @Override
         protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
@@ -550,7 +574,7 @@ final class RssUdpFirstHub implements AutoCloseable {
         }
 
         private void handleTcpBind(ChannelHandlerContext ctx, ByteBuf preface) {
-            UdpFirstProtocol.TcpBind bind = decodeTcpBindWithAuth(preface);
+            UdpFirstProtocol.TcpBind bind = UdpFirstProtocol.decodeTcpBindUnverified(preface);
             if (bind == null) {
                 ctx.close();
                 return;
@@ -559,26 +583,43 @@ final class RssUdpFirstHub implements AutoCloseable {
             if (session == null || session.isClosed()
                     || !session.peerId().equals(bind.peerId)
                     || !session.matchesClientNonce(bind.clientNonce)
+                    || !session.verifyTcpBindMac(preface)
                     || bind.epoch < session.currentEpoch()) {
                 ctx.close();
                 return;
             }
             Channel tcp = ctx.channel();
+            // T01: pause autoRead until sessionLoop verifies replay/epoch staging, installs handlers, and sends TCP_BIND_ACK.
+            tcp.config().setAutoRead(false);
             stripNonEgressHandlers(tcp.pipeline(), this);
-            // Enqueue attach on session's EventLoop BEFORE installing TCP frame reader so FIFO ordering holds!
-            session.attachServerFallbackTcp(tcp, bind.epoch);
-            RssUdpFirstSession.installFallbackTcpHandlers(tcp, session);
             tcp.pipeline().remove(this);
+            session.stageAndVerifyServerFallbackTcp(tcp, bind.epoch, bind.bindChallenge);
         }
 
         private void handleInitialTcpHello(ChannelHandlerContext ctx, ByteBuf preface) {
             final AuthLookupResult[] resolved = new AuthLookupResult[1];
             UdpFirstProtocol.Hello hello = decodeHelloWithAuth(preface, resolved);
-            if (hello == null || resolved[0] == null) {
+            if (hello == null || resolved[0] == null || !validateServerPolicy(hello)) {
                 ctx.close();
                 return;
             }
-            if (sessions.containsKey(hello.sessionId) || sessions.size() >= MAX_SESSIONS) {
+            // T02: if UDP HELLO already created a half-open server session whose UDP HELLO_ACK never reached client,
+            // recover that SAME session onto TCP instead of rejecting or creating a duplicate logical session!
+            RssUdpFirstSession existing = sessions.get(hello.sessionId);
+            if (existing != null) {
+                if (!existing.isClosed() && !existing.isClientConfirmed() && existing.matchesPendingHello(hello)) {
+                    Channel tcp = ctx.channel();
+                    tcp.config().setAutoRead(false);
+                    stripNonEgressHandlers(tcp.pipeline(), this);
+                    tcp.pipeline().remove(this);
+                    existing.promoteHalfOpenToInitialTcp(tcp);
+                    return;
+                }
+                // Already confirmed active session -> reject replayed HELLO!
+                ctx.close();
+                return;
+            }
+            if (sessions.size() >= MAX_SESSIONS) {
                 ctx.close();
                 return;
             }
@@ -592,7 +633,6 @@ final class RssUdpFirstHub implements AutoCloseable {
             Channel defaultUdp = defaultServerUdpChannel();
             int primaryPort = resolvePrimaryServerUdpPort(hello.carrierMode, defaultUdp);
             int aliasPort = resolveAliasServerUdpPort(hello.carrierMode, primaryPort);
-            // Run the session on tcp.eventLoop() (or defaultUdp.eventLoop() when UDP channel exists, so UDP recovery has zero hop).
             EventLoop sessionLoop = tcp.eventLoop();
             RssUdpFirstSession session = createServerSession(
                     sessionLoop, hello, resolved[0], defaultUdp, null, primaryPort, aliasPort, tcp);

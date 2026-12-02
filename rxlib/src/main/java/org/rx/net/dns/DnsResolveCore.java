@@ -432,8 +432,7 @@ public final class DnsResolveCore {
                                       Promise<DefaultDnsResponse> promise) {
         DefaultDnsQuestion question = query.recordAt(DnsSection.QUESTION);
         String domain = normalizeDomain(question.name());
-        RxConfig.DnsCacheConfig config = RxConfig.INSTANCE.getNet().getDns().getCache();
-        config.normalize();
+        RxConfig.DnsCacheConfig config = server.effectiveCacheConfig();
         if (server.responseCache == null) {
             queryUpstream0(server, upstream, query, isTcp, promise, copyQuestion(question), null, domain,
                     null, config);
@@ -474,10 +473,11 @@ public final class DnsResolveCore {
                                             String cacheKey, RxConfig.DnsCacheConfig config, DnsResponseCacheEntry cached) {
         long now = System.currentTimeMillis();
         if (cached != null && cached.isFresh(now)) {
+            cached.recordForegroundAccess(now);
             server.responseCacheFreshHits.incrementAndGet();
-            promise.trySuccess(cached.newResponse(query, isTcp, false, config.getServeExpiredReplyTtlSeconds(), now));
+            promise.trySuccess(cached.newResponse(query, isTcp, false, cached.staleReplyTtl(config, now), now));
             if (cached.shouldPrefetch(config, now)) {
-                refreshUpstream(server, upstream, copyQuestion(question), cacheKey, domain, "prefetch");
+                refreshUpstream(server, upstream, copyQuestion(question), cacheKey, domain, "prefetch", cached);
             }
             query.release();
             logQuery(null, domain, Integer.valueOf(cached.answers.size()), "CACHE");
@@ -485,10 +485,13 @@ public final class DnsResolveCore {
         }
 
         boolean staleUsable = cached != null && cached.isServeExpiredAllowed(config, now);
+        if (staleUsable) {
+            cached.recordForegroundAccess(now);
+        }
         if (staleUsable && config.getServeExpiredClientTimeoutMillis() == 0) {
             server.responseCacheStaleHits.incrementAndGet();
-            promise.trySuccess(cached.newResponse(query, isTcp, true, config.getServeExpiredReplyTtlSeconds(), now));
-            refreshUpstream(server, upstream, copyQuestion(question), cacheKey, domain, "stale-refresh");
+            promise.trySuccess(cached.newResponse(query, isTcp, true, cached.staleReplyTtl(config, now), now));
+            refreshUpstream(server, upstream, copyQuestion(question), cacheKey, domain, "stale-refresh", cached);
             query.release();
             logQuery(null, domain, Integer.valueOf(cached.answers.size()), "STALE");
             return;
@@ -528,7 +531,7 @@ public final class DnsResolveCore {
                 long now = System.currentTimeMillis();
                 server.responseCacheStaleHits.incrementAndGet();
                 server.responseCacheUpstreamFailServedExpired.incrementAndGet();
-                promise.trySuccess(stale.newResponse(query, isTcp, true, config.getServeExpiredReplyTtlSeconds(), now));
+                promise.trySuccess(stale.newResponse(query, isTcp, true, stale.staleReplyTtl(config, now), now));
                 logQuery(null, domain, Integer.valueOf(stale.answers.size()), "STALE_TIMEOUT");
             }, config.getServeExpiredClientTimeoutMillis(), TimeUnit.MILLISECONDS);
         }
@@ -543,8 +546,9 @@ public final class DnsResolveCore {
                     if (stale != null && completed.compareAndSet(false, true)) {
                         server.responseCacheStaleHits.incrementAndGet();
                         server.responseCacheUpstreamFailServedExpired.incrementAndGet();
+                        long now = System.currentTimeMillis();
                         promise.trySuccess(stale.newResponse(query, isTcp, true,
-                                config.getServeExpiredReplyTtlSeconds(), System.currentTimeMillis()));
+                                stale.staleReplyTtl(config, now), now));
                         logQuery(null, domain, Integer.valueOf(stale.answers.size()), "STALE_FAIL");
                     } else if (completed.compareAndSet(false, true)) {
                         promise.trySuccess(DnsMessageUtil.newErrorResponse(query, DnsResponseCode.SERVFAIL));
@@ -556,7 +560,8 @@ public final class DnsResolveCore {
                 }
                 try {
                     DnsResponse response = envelope.content();
-                    DnsResponseCacheEntry entry = cacheUpstreamResponse(server, cacheKey, response, config);
+                    DnsResponseCacheEntry entry = cacheUpstreamResponse(server, cacheKey, response, config,
+                            domain, question.type().intValue(), question.dnsClass(), null, stale, false);
                     if (completed.compareAndSet(false, true)) {
                         promise.trySuccess(DnsMessageUtil.newResponse(query, response, isTcp));
                         logQuery(null, domain, Integer.valueOf(response.count(DnsSection.ANSWER)), "ANSWER");
@@ -571,8 +576,9 @@ public final class DnsResolveCore {
                 if (stale != null && completed.compareAndSet(false, true)) {
                     server.responseCacheStaleHits.incrementAndGet();
                     server.responseCacheUpstreamFailServedExpired.incrementAndGet();
+                    long now = System.currentTimeMillis();
                     promise.trySuccess(stale.newResponse(query, isTcp, true,
-                            config.getServeExpiredReplyTtlSeconds(), System.currentTimeMillis()));
+                            stale.staleReplyTtl(config, now), now));
                     logQuery(null, domain, Integer.valueOf(stale.answers.size()), "STALE_ERROR");
                 } else if (completed.compareAndSet(false, true)) {
                     promise.trySuccess(DnsMessageUtil.newErrorResponse(query, DnsResponseCode.SERVFAIL));
@@ -590,8 +596,8 @@ public final class DnsResolveCore {
         return new DefaultDnsQuestion(question.name(), question.type(), question.dnsClass());
     }
 
-    private static void refreshUpstream(DnsServer server, DnsClient upstream, DefaultDnsQuestion question,
-                                        String cacheKey, String domain, String reason) {
+    static void refreshUpstream(DnsServer server, DnsClient upstream, DefaultDnsQuestion question,
+                                String cacheKey, String domain, String reason, DnsResponseCacheEntry previous) {
         Promise<DnsResponseCacheEntry> refreshPromise = new DefaultPromise<DnsResponseCacheEntry>(upstream.executor);
         Promise<DnsResponseCacheEntry> old = server.responseRefreshPromises.putIfAbsent(cacheKey, refreshPromise);
         if (old != null) {
@@ -603,8 +609,12 @@ public final class DnsResolveCore {
             try {
                 AddressedEnvelope<DnsResponse, InetSocketAddress> envelope =
                         (AddressedEnvelope<DnsResponse, InetSocketAddress>) f.getNow();
+                RxConfig.DnsCacheConfig cfg = server.effectiveCacheConfig();
                 if (!f.isSuccess()) {
                     server.responseCachePrefetchFailure.incrementAndGet();
+                    if (previous != null) {
+                        previous.markRefreshFailed(System.currentTimeMillis(), cfg.getBackgroundFailureCooldownMillis());
+                    }
                     refreshPromise.tryFailure(f.cause());
                     log.warn("dns response cache {} refresh fail {}: {}", reason, domain, f.cause().toString());
                     if (envelope != null) {
@@ -613,13 +623,16 @@ public final class DnsResolveCore {
                     return;
                 }
                 try {
-                    DnsResponseCacheEntry entry = cacheUpstreamResponse(server, cacheKey, envelope.content(),
-                            RxConfig.INSTANCE.getNet().getDns().getCache());
+                    DnsResponseCacheEntry entry = cacheUpstreamResponse(server, cacheKey, envelope.content(), cfg,
+                            domain, question.type().intValue(), question.dnsClass(), null, previous, true);
                     if (entry != null) {
                         server.responseCachePrefetchSuccess.incrementAndGet();
                         refreshPromise.trySuccess(entry);
                     } else {
                         server.responseCachePrefetchFailure.incrementAndGet();
+                        if (previous != null) {
+                            previous.markRefreshFailed(System.currentTimeMillis(), cfg.getBackgroundFailureCooldownMillis());
+                        }
                         refreshPromise.trySuccess(null);
                     }
                 } finally {
@@ -627,6 +640,9 @@ public final class DnsResolveCore {
                 }
             } catch (Throwable e) {
                 server.responseCachePrefetchFailure.incrementAndGet();
+                if (previous != null) {
+                    previous.markRefreshFailed(System.currentTimeMillis(), server.effectiveCacheConfig().getBackgroundFailureCooldownMillis());
+                }
                 refreshPromise.tryFailure(e);
                 log.warn("dns response cache {} refresh error {}: {}", reason, domain, e.toString());
             } finally {
@@ -637,17 +653,35 @@ public final class DnsResolveCore {
 
     static DnsResponseCacheEntry cacheUpstreamResponse(DnsServer server, String cacheKey, DnsResponse response,
                                                        RxConfig.DnsCacheConfig config) {
+        return cacheUpstreamResponse(server, cacheKey, response, config, null, 0, DnsRecord.CLASS_IN, null, null, false);
+    }
+
+    static DnsResponseCacheEntry cacheUpstreamResponse(DnsServer server, String cacheKey, DnsResponse response,
+                                                       RxConfig.DnsCacheConfig config, String domain, int qType,
+                                                       int qClass, Object refreshContext, DnsResponseCacheEntry previous,
+                                                       boolean backgroundWrite) {
         if (server.responseCache == null || cacheKey == null) {
             return null;
         }
         config.normalize();
-        DnsResponseCacheEntry entry = DnsResponseCacheEntry.tryCreate(response, server.negativeTtl);
+        DnsResponseCacheEntry entry = DnsResponseCacheEntry.tryCreate(response, server.negativeTtl,
+                config.getNegativeTtlCapSeconds());
         if (entry == null) {
             return null;
         }
+        if (domain != null && qType > 0) {
+            entry.attachQuestionMeta(domain, qType, qClass, refreshContext);
+        }
+        if (previous != null) {
+            entry.inheritHotMetadata(previous);
+            if (!backgroundWrite) {
+                entry.recordForegroundAccess(System.currentTimeMillis());
+            }
+        }
 
         CachePolicy policy;
-        if (config.isServeExpired()) {
+        // D3: Negative entries (NXDOMAIN / NODATA) NEVER retain for 24h stale serve!
+        if (config.isServeExpired() && entry.isPositive()) {
             int staleSeconds = config.getServeExpiredTtlSeconds();
             if (staleSeconds == 0) {
                 policy = new CachePolicy(System.currentTimeMillis() + TimeUnit.DAYS.toMillis(3650), 0);

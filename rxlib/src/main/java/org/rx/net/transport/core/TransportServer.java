@@ -200,8 +200,18 @@ public final class TransportServer extends Disposable implements EventPublisher<
         ChannelPipeline pipeline = ch.pipeline();
         if (!localCarrier && !(ch instanceof LocalChannel)) {
             EgressConfig egress = resolveEffectiveEgress(tcpConf);
-            EgressCodec.installServer(pipeline, egress, EgressCodec.InnerProtocol.TRANSPORT_CORE);
-            Sockets.addTcpServerHandler(ch, tcpConf);
+            TransportPipeline.installPhysicalServerEgress(pipeline, egress, EgressCodec.InnerProtocol.TRANSPORT_CORE);
+            org.rx.bean.FlagsEnum<org.rx.net.TransportFlags> flags = tcpConf.getTransportFlags();
+            if (flags != null && (flags.has(org.rx.net.TransportFlags.TLS)
+                    || flags.has(org.rx.net.TransportFlags.CIPHER_READ)
+                    || flags.has(org.rx.net.TransportFlags.CIPHER_WRITE)
+                    || flags.has(org.rx.net.TransportFlags.COMPRESS_READ)
+                    || flags.has(org.rx.net.TransportFlags.COMPRESS_WRITE))) {
+                Sockets.addTcpServerHandler(ch, tcpConf);
+            } else {
+                org.rx.diagnostic.DiagnosticMetrics.installNetIoHandler(pipeline,
+                        org.rx.diagnostic.DiagnosticMetrics.netComponent(tcpConf, org.rx.diagnostic.DiagnosticMetrics.NET_TRANSPORT_SERVER));
+            }
         } else {
             ch.attr(EgressCodec.ATTR_SELECTED).set(EgressCodec.NONE);
         }
@@ -467,15 +477,16 @@ public final class TransportServer extends Disposable implements EventPublisher<
                 byte[] aeadMaterial = TransportProtocol.deriveAeadKeyMaterial(config.getAuthSecret(),
                         sessionId, hello.clientNonce, serverNonce);
                 try {
-                    p.addLast("coreAead", new TransportAeadCodec(false, aeadMaterial));
+                    TransportPipeline.installStreamAead(p, null, TransportPipeline.CORE_AEAD, false, aeadMaterial);
                 } finally {
                     Arrays.fill(aeadMaterial, (byte) 0);
                 }
             }
             if (useCompress) {
                 int maxInflate = Math.max(config.getMaxFrameBytes() + 64 * 1024, config.getMaxBusinessInflateBytes());
-                p.addLast("coreZipDecoder", new JdkZlibDecoder(ZlibWrapper.ZLIB, maxInflate));
-                p.addLast("coreZipEncoder", ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, negotiatedCompLevel));
+                TransportPipeline.installStreamCompression(p, null,
+                        TransportPipeline.CORE_ZIP_DECODER, TransportPipeline.CORE_ZIP_ENCODER,
+                        true, true, negotiatedCompLevel, maxInflate, false);
             }
 
             DefaultTransportSession session = new DefaultTransportSession(sessionId, localPeerId,

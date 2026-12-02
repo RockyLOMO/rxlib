@@ -99,6 +99,7 @@ final class RssRuntime implements AutoCloseable {
             nodeRegistryRef = NodeRegistry.openIfEnabled(conf.nodeRegistry);
             dnsSvr = createDnsServer(conf, dnsInterceptors);
             dnsSvr.setQueryHandler((srcIp, query, tcp) -> RssDnsInterceptor.answerBuiltIn(this, srcIp, query, tcp));
+            dnsSvr.setBackgroundWireRefresher(RssDnsInterceptor.newBackgroundRefresher(this));
             nameserverRef = new NameserverImpl(resolveNameserverConfig(conf), dnsSvr, nodeRegistryRef);
             InetSocketAddress shadowDnsEp = Sockets.newLoopbackEndpoint(conf.shadowDnsPort);
             Sockets.injectNameService(java.util.Collections.singletonList(shadowDnsEp));
@@ -213,6 +214,7 @@ final class RssRuntime implements AutoCloseable {
                 nextDnsInterceptors.setDelegate(nextUpstream.dnsInterceptors);
                 nextDnsServer = createDnsServer(newConf, nextDnsInterceptors);
                 nextDnsServer.setQueryHandler((srcIp, query, tcp) -> RssDnsInterceptor.answerBuiltIn(this, srcIp, query, tcp));
+                nextDnsServer.setBackgroundWireRefresher(RssDnsInterceptor.newBackgroundRefresher(this));
             }
             DnsServer targetDnsServer = restartDns ? nextDnsServer : dnsSvr;
             if (restartNameserver) {

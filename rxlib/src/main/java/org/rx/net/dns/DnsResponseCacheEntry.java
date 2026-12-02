@@ -11,11 +11,13 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Slf4j
 final class DnsResponseCacheEntry implements Serializable {
     private static final long serialVersionUID = -6384440696278742988L;
     static final int NEGATIVE_TTL_SOA_PARSE_FAILED = -1;
+    static final int OPT_TYPE = DnsRecordType.OPT.intValue(); // 41 (EDNS0 pseudo-RR; ttl field carries flags/ext-rcode, NOT TTL!)
 
     static final class RecordEntry implements Serializable {
         private static final long serialVersionUID = -1476093579681822406L;
@@ -52,6 +54,15 @@ final class DnsResponseCacheEntry implements Serializable {
     final List<RecordEntry> authorities;
     final List<RecordEntry> additionals;
 
+    // Transient hot-L1 & background-refresh metadata (D3/D4: never affects wire format or H2 serialization!)
+    transient volatile long lastAccessMillis;
+    transient AtomicInteger accessCount;
+    transient volatile long nextRefreshAttemptMillis;
+    transient volatile String queryDomain;
+    transient volatile int queryType;
+    transient volatile int queryClass;
+    transient volatile Object refreshContext;
+
     DnsResponseCacheEntry(long createdMillis, int freshTtlSeconds, DnsResponse response,
                           List<RecordEntry> answers, List<RecordEntry> authorities,
                           List<RecordEntry> additionals) {
@@ -67,9 +78,15 @@ final class DnsResponseCacheEntry implements Serializable {
         this.answers = answers;
         this.authorities = authorities;
         this.additionals = additionals;
+        this.lastAccessMillis = createdMillis;
+        this.accessCount = new AtomicInteger(1);
     }
 
     static DnsResponseCacheEntry tryCreate(DnsResponse response, int fallbackTtlSeconds) {
+        return tryCreate(response, fallbackTtlSeconds, 0);
+    }
+
+    static DnsResponseCacheEntry tryCreate(DnsResponse response, int fallbackTtlSeconds, int negativeTtlCapSeconds) {
         if (response == null) {
             skipCache("null response");
             return null;
@@ -121,6 +138,9 @@ final class DnsResponseCacheEntry implements Serializable {
                 skipCache("negative ttl <= 0");
                 return null;
             }
+            if (negativeTtlCapSeconds > 0 && ttlSeconds > negativeTtlCapSeconds) {
+                ttlSeconds = negativeTtlCapSeconds;
+            }
         }
         return new DnsResponseCacheEntry(System.currentTimeMillis(), ttlSeconds, response,
                 answers, authorities, additionals);
@@ -135,6 +155,23 @@ final class DnsResponseCacheEntry implements Serializable {
         List<RecordEntry> records = new ArrayList<RecordEntry>(count);
         for (int i = 0; i < count; i++) {
             DnsRecord record = response.recordAt(section, i);
+            // Never cache EDNS Client Subnet (ECS) records globally (RFC 7871 / non-raw DnsOptEcsRecord).
+            if (record instanceof DnsOptEcsRecord) {
+                skipCache("edns ecs opt record");
+                return null;
+            }
+            // D3: Skip standard EDNS0 OPT pseudo-RR (type 41) whose TTL field encodes flags/ext-rcode (often 0), NOT TTL!
+            if (record.type() == DnsRecordType.OPT || record.type().intValue() == OPT_TYPE) {
+                if (!(record instanceof DnsRawRecord)) {
+                    skipCache("non-raw opt record");
+                    return null;
+                }
+                if (hasEdnsEcsOption(((DnsRawRecord) record).content())) {
+                    skipCache("raw edns ecs opt record");
+                    return null;
+                }
+                continue;
+            }
             if (!(record instanceof DnsRawRecord)) {
                 if (log.isDebugEnabled()) {
                     log.debug("dns response cache skip: non raw record section={} type={}", section, record.type());
@@ -149,7 +186,29 @@ final class DnsResponseCacheEntry implements Serializable {
             records.add(new RecordEntry(rawRecord.name(), rawRecord.type().intValue(), rawRecord.dnsClass(),
                     rawRecord.timeToLive(), bytes));
         }
-        return records;
+        return records.isEmpty() ? Collections.<RecordEntry>emptyList() : records;
+    }
+
+    /** Detects EDNS0 Client Subnet (option code 8) inside raw OPT rdata so subnet-scoped answers are never globally cached. */
+    private static boolean hasEdnsEcsOption(ByteBuf rdata) {
+        if (rdata == null) {
+            return false;
+        }
+        int pos = rdata.readerIndex();
+        int end = rdata.writerIndex();
+        while (pos + 4 <= end) {
+            int optCode = rdata.getUnsignedShort(pos);
+            int optLen = rdata.getUnsignedShort(pos + 2);
+            pos += 4;
+            if (pos + optLen > end) {
+                return false;
+            }
+            if (optCode == 8) {
+                return true;
+            }
+            pos += optLen;
+        }
+        return false;
     }
 
     static int minPositiveTtl(List<RecordEntry> answers, List<RecordEntry> authorities,
@@ -166,7 +225,11 @@ final class DnsResponseCacheEntry implements Serializable {
 
     static long minPositiveTtl(long min, List<RecordEntry> records) {
         for (int i = 0; i < records.size(); i++) {
-            long ttl = records.get(i).ttl;
+            RecordEntry r = records.get(i);
+            if (r.type == OPT_TYPE) {
+                continue;
+            }
+            long ttl = r.ttl;
             if (ttl > 0 && ttl < min) {
                 min = ttl;
             }
@@ -176,7 +239,11 @@ final class DnsResponseCacheEntry implements Serializable {
 
     static boolean hasNonPositiveTtl(List<RecordEntry> records) {
         for (int i = 0; i < records.size(); i++) {
-            if (records.get(i).ttl <= 0) {
+            RecordEntry r = records.get(i);
+            if (r.type == OPT_TYPE) {
+                continue;
+            }
+            if (r.ttl <= 0) {
                 return true;
             }
         }
@@ -257,6 +324,70 @@ final class DnsResponseCacheEntry implements Serializable {
         }
     }
 
+    /** Positive cache entry (NOERROR with at least one answer record). Negative entries never serve stale or auto-refresh. */
+    boolean isPositive() {
+        return responseCode == DnsResponseCode.NOERROR.intValue() && answers != null && !answers.isEmpty();
+    }
+
+    void attachQuestionMeta(String domain, int qType, int qClass, Object refreshCtx) {
+        this.queryDomain = domain;
+        this.queryType = qType;
+        this.queryClass = qClass;
+        this.refreshContext = refreshCtx;
+    }
+
+    /** Records a genuine foreground client hit (saturated counter). Background refresh writes NEVER call this. */
+    void recordForegroundAccess(long nowMillis) {
+        this.lastAccessMillis = nowMillis;
+        AtomicInteger counter = ensureAccessCounter();
+        int cur;
+        do {
+            cur = counter.get();
+            if (cur == Integer.MAX_VALUE) {
+                return;
+            }
+        } while (!counter.compareAndSet(cur, cur + 1));
+    }
+
+    /** Preserves hot-access counters across background refreshes without promoting cold entries. */
+    void inheritHotMetadata(DnsResponseCacheEntry previous) {
+        if (previous == null) {
+            return;
+        }
+        this.lastAccessMillis = previous.lastAccessMillis > 0L ? previous.lastAccessMillis : previous.createdMillis;
+        this.accessCount = new AtomicInteger(previous.accessCount());
+        if (this.queryDomain == null) {
+            this.queryDomain = previous.queryDomain;
+            this.queryType = previous.queryType;
+            this.queryClass = previous.queryClass;
+        }
+        if (this.refreshContext == null) {
+            this.refreshContext = previous.refreshContext;
+        }
+    }
+
+    int accessCount() {
+        return ensureAccessCounter().get();
+    }
+
+    long lastAccessMillis() {
+        long t = lastAccessMillis;
+        return t > 0L ? t : createdMillis;
+    }
+
+    void markRefreshFailed(long nowMillis, long cooldownMillis) {
+        this.nextRefreshAttemptMillis = nowMillis + Math.max(100L, cooldownMillis);
+    }
+
+    private AtomicInteger ensureAccessCounter() {
+        AtomicInteger c = this.accessCount;
+        if (c == null) {
+            c = new AtomicInteger(1);
+            this.accessCount = c;
+        }
+        return c;
+    }
+
     boolean isFresh(long nowMillis) {
         return nowMillis < freshExpireMillis();
     }
@@ -265,8 +396,20 @@ final class DnsResponseCacheEntry implements Serializable {
         return createdMillis + ((long) freshTtlSeconds * 1000L);
     }
 
+    long retainExpireMillis(RxConfig.DnsCacheConfig config) {
+        if (!isPositive() || !config.isServeExpired()) {
+            return freshExpireMillis();
+        }
+        int staleSeconds = config.getServeExpiredTtlSeconds();
+        if (staleSeconds == 0) {
+            return Long.MAX_VALUE;
+        }
+        long exp = freshExpireMillis() + ((long) staleSeconds * 1000L);
+        return exp < 0L ? Long.MAX_VALUE : exp;
+    }
+
     boolean isServeExpiredAllowed(RxConfig.DnsCacheConfig config, long nowMillis) {
-        if (!config.isServeExpired() || isFresh(nowMillis)) {
+        if (!isPositive() || !config.isServeExpired() || isFresh(nowMillis)) {
             return false;
         }
         int staleSeconds = config.getServeExpiredTtlSeconds();
@@ -274,7 +417,7 @@ final class DnsResponseCacheEntry implements Serializable {
     }
 
     boolean shouldPrefetch(RxConfig.DnsCacheConfig config, long nowMillis) {
-        if (!config.isPrefetch() || !isFresh(nowMillis)) {
+        if (!isPositive() || !config.isPrefetch() || !isFresh(nowMillis)) {
             return false;
         }
         long freshMillis = (long) freshTtlSeconds * 1000L;
@@ -283,12 +426,48 @@ final class DnsResponseCacheEntry implements Serializable {
         return remainingMillis <= thresholdMillis;
     }
 
+    /**
+     * Eligibility for the single 1000ms periodic hot-L1 background refresher (D5):
+     * positive entry, hit in foreground within {@code hotWindowSeconds} with {@code accessCount >= hotMinHits},
+     * outside failure cooldown, and due for prefetch or within stale retain window.
+     */
+    boolean isHotEligibleForBackgroundRefresh(RxConfig.DnsCacheConfig config, long nowMillis) {
+        if (!isPositive() || queryDomain == null || queryType <= 0) {
+            return false;
+        }
+        if (nowMillis < nextRefreshAttemptMillis) {
+            return false;
+        }
+        if (accessCount() < config.getHotMinHits()) {
+            return false;
+        }
+        long hotWindowMillis = (long) config.getHotWindowSeconds() * 1000L;
+        if ((nowMillis - lastAccessMillis()) > hotWindowMillis) {
+            return false;
+        }
+        return shouldPrefetch(config, nowMillis) || isServeExpiredAllowed(config, nowMillis);
+    }
+
     int freshReplyTtl(long nowMillis) {
         long remainingSeconds = (freshExpireMillis() - nowMillis + 999L) / 1000L;
         if (remainingSeconds <= 0) {
             return 1;
         }
         return remainingSeconds > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) remainingSeconds;
+    }
+
+    /** Caps stale reply TTL to {@code min(serveExpiredReplyTtlSeconds, remainingRetainSeconds)} (>= 1). */
+    int staleReplyTtl(RxConfig.DnsCacheConfig config, long nowMillis) {
+        int configured = Math.max(1, config.getServeExpiredReplyTtlSeconds());
+        long retainUntil = retainExpireMillis(config);
+        if (retainUntil == Long.MAX_VALUE) {
+            return configured;
+        }
+        long remainSec = (retainUntil - nowMillis + 999L) / 1000L;
+        if (remainSec <= 1L) {
+            return 1;
+        }
+        return (int) Math.min(configured, remainSec);
     }
 
     DefaultDnsResponse newResponse(DefaultDnsQuery query, boolean isTcp, boolean stale, int staleReplyTtlSeconds,
@@ -307,7 +486,7 @@ final class DnsResponseCacheEntry implements Serializable {
         }
         response.addRecord(DnsSection.QUESTION, question);
 
-        int ttl = stale ? staleReplyTtlSeconds : freshReplyTtl(nowMillis);
+        int ttl = stale ? Math.max(1, staleReplyTtlSeconds) : freshReplyTtl(nowMillis);
         addRecords(response, DnsSection.ANSWER, answers, ttl, stale, nowMillis);
         addRecords(response, DnsSection.AUTHORITY, authorities, ttl, stale, nowMillis);
         addRecords(response, DnsSection.ADDITIONAL, additionals, ttl, stale, nowMillis);
@@ -318,6 +497,9 @@ final class DnsResponseCacheEntry implements Serializable {
                     boolean stale, long nowMillis) {
         for (int i = 0; i < records.size(); i++) {
             RecordEntry record = records.get(i);
+            if (record.type == OPT_TYPE) {
+                continue;
+            }
             int recordTtl = ttl;
             if (!stale) {
                 long elapsedSeconds = Math.max(0L, (nowMillis - createdMillis) / 1000L);

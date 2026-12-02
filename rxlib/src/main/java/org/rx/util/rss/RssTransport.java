@@ -20,6 +20,10 @@ public final class RssTransport implements Serializable {
     public Integer udpMtu;
     public String handshakeMode;
     public String securityMode;
+    /** Business protocol for internal RSS enhanced hop: auto (default), native, or socks5. */
+    public String protocol;
+    /** Enable 0-RTT warm grant OPEN on enhanced Native protocol (default true; forbidden on plain). */
+    public Boolean zeroRtt;
     public RssClientConf.Egress egress;
 
     boolean udpHop() {
@@ -53,7 +57,7 @@ public final class RssTransport implements Serializable {
         return validationError(globalEgress) == null;
     }
 
-    String validationError(org.rx.net.EgressConfig globalEgress) {
+    public String validationError(org.rx.net.EgressConfig globalEgress) {
         if (RssProfile.isLegacyGameName(profile)) {
             return "Legacy profile 'game' has been replaced by 'game-replication' (adaptive copies) "
                     + "and 'game-fec' (RS 2:4); please migrate configuration explicitly";
@@ -73,6 +77,18 @@ public final class RssTransport implements Serializable {
         }
         if (selected == RssProfile.PLAIN && (wantHop || wantUdp2raw)) {
             return "plain profile does not support udpHop or udp2raw";
+        }
+        String protoNorm = normalizedProtocol();
+        if (protoNorm == null) {
+            return "Invalid protocol '" + protocol + "'; allowed values are auto, native, socks5";
+        }
+        if (selected == RssProfile.PLAIN) {
+            if ("native".equals(protoNorm)) {
+                return "plain profile does not support protocol=native";
+            }
+            if (Boolean.TRUE.equals(zeroRtt)) {
+                return "plain profile does not support zeroRtt=true";
+            }
         }
         if (handshakeMode != null) {
             try {
@@ -109,6 +125,25 @@ public final class RssTransport implements Serializable {
             return "udp must be 0 for plain or 0..1 (LZ4) for enhanced profiles";
         }
         return null;
+    }
+
+    String normalizedProtocol() {
+        if (protocol == null || protocol.trim().isEmpty()) {
+            return "auto";
+        }
+        String p = protocol.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("auto".equals(p) || "native".equals(p) || "socks5".equals(p)) {
+            return p;
+        }
+        return null;
+    }
+
+    boolean resolvedZeroRtt() {
+        RssProfile selected = RssProfile.named(profile);
+        if (selected == null || selected == RssProfile.PLAIN) {
+            return false;
+        }
+        return zeroRtt == null || zeroRtt.booleanValue();
     }
 
     org.rx.net.HandshakeMode resolveHandshakeMode(org.rx.net.HandshakeMode fallback) {

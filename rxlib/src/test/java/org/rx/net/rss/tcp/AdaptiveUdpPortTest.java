@@ -102,7 +102,7 @@ class AdaptiveUdpPortTest {
         java.util.concurrent.atomic.AtomicInteger s2c = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
 
-        // Server stays globally hopping (like rssServer 20000-20127), while this single stream is no-hop via udp2raw.
+        // Server stays globally hopping (like rssServer 20000-20511), while this single stream is no-hop via udp2raw.
         try (AdaptiveUdpPort server = AdaptiveUdpPort.listen(loopback, 0, false, true);
              DatagramSocket rawClientSide = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0));
              DatagramSocket rawServerSide = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {

@@ -32,7 +32,8 @@ final class RssTransportPolicy {
         Map<TcpProfileKey, SocksConfig> tcpCache = new LinkedHashMap<>();
         Map<TcpProfileKey, SocksConfig> udpCache = new LinkedHashMap<>();
         udpCache.put(new TcpProfileKey(udpCacheBits(0, false, 0, false, false,
-                base.getUdpMtu(), base.getDailyUdpMtu(), base.effectiveSecurityMode()), base.effectiveClientEgressConfig()), base);
+                base.getUdpMtu(), base.getDailyUdpMtu(), base.effectiveSecurityMode(), "auto", false),
+                base.effectiveClientEgressConfig()), base);
         defaults = new Routes(RssTransport.DEFAULT, conf.udpMtu, base, tcpCache, udpCache);
         if (conf.shadowUsers != null) {
             for (ShadowUser u : conf.shadowUsers) {
@@ -71,8 +72,19 @@ final class RssTransportPolicy {
         }
     }
 
+    private static int protocolCode(String mode) {
+        if ("native".equalsIgnoreCase(mode)) {
+            return 1;
+        }
+        if ("socks5".equalsIgnoreCase(mode)) {
+            return 2;
+        }
+        return 0;
+    }
+
     private static long udpCacheBits(int features, boolean adaptive, int profile, boolean hop, boolean udp2raw,
-                                     int udpMtu, int dailyUdpMtu, SecurityMode sec) {
+                                     int udpMtu, int dailyUdpMtu, SecurityMode sec,
+                                     String protocolMode, boolean zeroRtt) {
         return (features & 63L)
                 | (hop ? (1L << 6) : 0L)
                 | (udp2raw ? (1L << 7) : 0L)
@@ -80,7 +92,9 @@ final class RssTransportPolicy {
                 | ((dailyUdpMtu & 0xFFFFL) << 24)
                 | (adaptive ? (1L << 40) : 0L)
                 | ((profile & 0xFL) << 41)
-                | (((long) (sec == null ? 0 : sec.ordinal()) & 0x7L) << 45);
+                | (((long) (sec == null ? 0 : sec.ordinal()) & 0x7L) << 45)
+                | (((long) protocolCode(protocolMode) & 0x3L) << 48)
+                | (zeroRtt ? (1L << 50) : 0L);
     }
 
     /** Immutable, protocol-specific codec selection. Port lookups run only while resolving a route. */
@@ -203,8 +217,10 @@ final class RssTransportPolicy {
             EgressConfig egress = adaptive
                     ? policy.tcpEgressConfig(base.effectiveClientEgressConfig())
                     : base.effectiveClientEgressConfig();
+            String protoMode = adaptive ? policy.normalizedProtocol() : "socks5";
+            boolean zeroRtt = adaptive && policy.resolvedZeroRtt();
             TcpProfileKey key = new TcpProfileKey(
-                    udpCacheBits(features, adaptive, profile, hop, udp2raw, passthroughMtu, tunnelMtu, sec),
+                    udpCacheBits(features, adaptive, profile, hop, udp2raw, passthroughMtu, tunnelMtu, sec, protoMode, zeroRtt),
                     egress);
             SocksConfig cached = udpCache.get(key);
             if (cached == null) {
@@ -216,6 +232,8 @@ final class RssTransportPolicy {
                 c.setUdp2raw(udp2raw);
                 c.setUdpMtu(passthroughMtu);
                 c.setDailyUdpMtu(tunnelMtu);
+                c.setNativeProtocolMode(protoMode);
+                c.setNativeZeroRtt(zeroRtt);
                 if (adaptive) {
                     c.setSecurityMode(sec);
                     c.setEgressConfig(egress);
@@ -234,7 +252,9 @@ final class RssTransportPolicy {
             HandshakeMode handshake = policy.resolveHandshakeMode(base.effectiveHandshakeMode());
             SecurityMode sec = policy.resolveSecurityMode(base.effectiveSecurityMode());
             EgressConfig egress = policy.tcpEgressConfig(base.effectiveClientEgressConfig());
-            // 4-bit profile ID (bits 4..7) cleanly separates all 5 independent profiles; carrier flags in bits 12..13.
+            String protoMode = adaptive ? policy.normalizedProtocol() : "socks5";
+            boolean zeroRtt = adaptive && policy.resolvedZeroRtt();
+            // 4-bit profile ID (bits 4..7), carrier flags in bits 12..13, protocol/zeroRtt in bits 35..37.
             long bits = (mask & 0x7L)
                     | (adaptive ? (1L << 3) : 0L)
                     | ((profile & 0xFL) << 4)
@@ -243,7 +263,9 @@ final class RssTransportPolicy {
                     | (udp2raw ? (1L << 13) : 0L)
                     | ((tcpUdpMtu & 0x1FFFFL) << 14)
                     | ((long) handshake.ordinal() << 31)
-                    | ((long) sec.ordinal() << 33);
+                    | ((long) sec.ordinal() << 33)
+                    | (((long) protocolCode(protoMode) & 0x3L) << 35)
+                    | (zeroRtt ? (1L << 37) : 0L);
             TcpProfileKey key = new TcpProfileKey(bits, egress);
             SocksConfig cached = cache.get(key);
             if (cached == null) {
@@ -253,6 +275,8 @@ final class RssTransportPolicy {
                 c.setDailyUdpMtu(tcpUdpMtu);
                 c.setUdpHop(hop);
                 c.setUdp2raw(udp2raw);
+                c.setNativeProtocolMode(protoMode);
+                c.setNativeZeroRtt(zeroRtt);
                 c.setHandshakeMode(handshake);
                 c.setSecurityMode(sec);
                 c.setEgressConfig(egress);

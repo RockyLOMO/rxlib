@@ -45,7 +45,9 @@ final class RssFixedUdpEntry extends ChannelInboundHandlerAdapter {
             int pos = data.readerIndex();
             int first4 = data.getInt(pos);
             int ver = (data.getUnsignedByte(pos) >>> 4) & 0x0F;
-            if ((first4 == UdpFirstProtocol.MAGIC || ver == UdpFirstProtocol.VERSION)
+            if ((first4 == UdpFirstProtocol.MAGIC || ver == UdpFirstProtocol.VERSION
+                    || first4 == org.rx.net.transport.core.wire.NativeProtocol.MAGIC
+                    || ver == org.rx.net.transport.core.wire.NativeProtocol.VERSION)
                     && interceptor.test(ctx, packet)) {
                 return;
             }

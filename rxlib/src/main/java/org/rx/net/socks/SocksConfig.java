@@ -165,6 +165,14 @@ public class SocksConfig extends SocketConfig {
     private int adaptiveProfile;
     private boolean udpHop;
     private boolean udp2raw;
+    /** Native v4 protocol preference for enhanced profiles: "auto" (default), "native", or "socks5". */
+    private String nativeProtocolMode = "auto";
+    /** Enables warm 0-RTT Native v4 grant usage on enhanced profiles (default true). */
+    private boolean nativeZeroRtt = true;
+    /** Maximum concurrent reliable streams per Scheme B multiplexed Native session. */
+    private int nativeMaxStreamsPerSession = org.rx.net.transport.core.wire.NativeProtocol.DEFAULT_MAX_STREAMS_PER_SESSION;
+    /** Maximum concurrent native UDP flows per Scheme B multiplexed Native session. */
+    private int nativeMaxFlowsPerSession = org.rx.net.transport.core.wire.NativeProtocol.DEFAULT_MAX_FLOWS_PER_SESSION;
     private int[] requiredTcpCipherPorts;
     private int[] requiredUdpCipherPorts;
 
@@ -210,10 +218,16 @@ public class SocksConfig extends SocketConfig {
         Arrays.sort(copy);
         return copy;
     }
+    public static final int DEFAULT_UDP_HOP_PORT_FIRST = 20000;
+    public static final int DEFAULT_UDP_HOP_PORT_LAST = 20511; // 512 ports inclusive (20000..20511)
+    public static final String DEFAULT_UDP_HOP_PORT_RANGE = DEFAULT_UDP_HOP_PORT_FIRST + "-" + DEFAULT_UDP_HOP_PORT_LAST;
+
     @Setter(AccessLevel.NONE)
     private int dailyPortFirst, dailyPortLast;
     private boolean redirectUdpHops;
     private int fixedUdpPort;
+    /** Optional admin-configured managed external wangyu-/udp2raw carrier (server or client). */
+    private org.rx.net.transport.core.carrier.ManagedUdp2rawConfig managedUdp2raw;
 
     public void setFixedUdpPort(int port) {
         if (port < 0 || port > 65535) {

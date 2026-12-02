@@ -81,7 +81,30 @@ public final class RssServer {
         outConf.setAdaptiveTcp(!"0".equals(options.get("adaptiveTcp")));
         boolean udpHop = !"0".equals(options.get("udpHop")) && !"false".equalsIgnoreCase(options.get("udpHop"));
         outConf.setUdpHop(udpHop);
-        outConf.setDailyPortRange(options.getOrDefault("udpHopPorts", "20000-20127"));
+        outConf.setDailyPortRange(options.getOrDefault("udpHopPorts", SocksConfig.DEFAULT_UDP_HOP_PORT_RANGE));
+        if ("1".equals(options.get("managedUdp2raw")) || "true".equalsIgnoreCase(options.get("managedUdp2raw"))) {
+            org.rx.net.transport.core.carrier.ManagedUdp2rawConfig mc =
+                    new org.rx.net.transport.core.carrier.ManagedUdp2rawConfig().setEnabled(true);
+            if (options.get("udp2rawBin") != null) {
+                mc.setBinaryPath(options.get("udp2rawBin"));
+            }
+            if (options.get("udp2rawListenHost") != null) {
+                mc.setListenHost(options.get("udp2rawListenHost"));
+            }
+            if (options.get("udp2rawListenPort") != null) {
+                mc.setListenPort(Integer.parseInt(options.get("udp2rawListenPort").trim()));
+            }
+            if (options.get("udp2rawRawMode") != null) {
+                mc.setRawMode(options.get("udp2rawRawMode"));
+            }
+            if (options.get("udp2rawAuthMode") != null) {
+                mc.setAuthMode(options.get("udp2rawAuthMode"));
+            }
+            if (options.get("udp2rawSecret") != null) {
+                mc.setCarrierSecret(options.get("udp2rawSecret"));
+            }
+            outConf.setManagedUdp2raw(mc);
+        }
         if (udpHop && (outConf.getDailyPortLast() - outConf.getDailyPortFirst() < 3 || outConf.getDailyPortFirst() == 0
                 || (outConf.getDailyPortLast() - outConf.getDailyPortFirst()) % 2 == 0)) {
             throw new IllegalArgumentException("udpHopPorts requires at least two pairs of dedicated UDP ports");
