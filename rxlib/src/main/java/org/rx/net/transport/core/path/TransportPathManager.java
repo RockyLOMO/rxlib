@@ -20,6 +20,7 @@ import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Random;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -106,6 +107,9 @@ public final class TransportPathManager implements AutoCloseable {
 
     private final UdpFirstProtocol.PacketAuth.DecodedPacket decodedScratch = new UdpFirstProtocol.PacketAuth.DecodedPacket();
     private final Deque<QueuedDatagram> pendingDatagrams = new ArrayDeque<>();
+    private long pendingDatagramsBytes;
+    private boolean inboundPaused;
+    private final BooleanSupplier canDeliverTcpInbound = () -> !this.closed && !this.inboundPaused;
 
     private PathState state;
     private int activeEpoch = 1;
@@ -173,7 +177,7 @@ public final class TransportPathManager implements AutoCloseable {
 
         @Override
         public void onDeliveryAck(long deliveredOffset, boolean finAck) {
-            kcpEngine.resumeBuffer().confirmDelivered(deliveredOffset);
+            kcpEngine.confirmDelivered(deliveredOffset);
             if (finAck) {
                 kcpEngine.resumeBuffer().confirmLocalFin();
             }
@@ -233,7 +237,6 @@ public final class TransportPathManager implements AutoCloseable {
         this.health = health == null ? new PathHealthMonitor() : health;
         this.streamFec = streamFec == null ? new NoopFecEngine(this.alloc) : streamFec;
         this.datagramFec = datagramFec == null ? new NoopFecEngine(this.alloc) : datagramFec;
-        this.tcpStreamDecoder = new StreamFrameCodec.Decoder(this.alloc);
 
         int kcpMtu = computeKcpMtu(udpPath.wireMtu(), this.streamFec.maxOverheadBytes());
         this.streamFec.updateMaxPayloadBytes(kcpMtu);
@@ -269,6 +272,7 @@ public final class TransportPathManager implements AutoCloseable {
                 budget,
                 this.clockMillis
         );
+        this.tcpStreamDecoder = new StreamFrameCodec.Decoder(this.alloc, this.kcpEngine.memorySlice());
 
         if (kcpParams.usePacingCc) {
             this.sendBudget = new SendBudget();
@@ -384,11 +388,54 @@ public final class TransportPathManager implements AutoCloseable {
      * Sends an initial authenticated UDP probe from client so the server immediately binds
      * the client's UDP source address and can flush any server-first stream bytes over UDP.
      */
+    public RecoveryMemoryBudget.Slice memorySlice() {
+        return kcpEngine.memorySlice();
+    }
+
+    public void setBudgetWakeup(Runnable wakeup) {
+        kcpEngine.setBudgetWakeup(wakeup);
+    }
+
+    public void onBudgetAvailable() {
+        if (closed) {
+            return;
+        }
+        kcpEngine.onBudgetAvailable(clockMillis.getAsLong());
+        listener.onWritabilityChanged(isWritable());
+    }
+
+    public boolean isInboundPaused() {
+        return inboundPaused;
+    }
+
+    public void setInboundPaused(boolean paused) {
+        if (closed || this.inboundPaused == paused) {
+            return;
+        }
+        this.inboundPaused = paused;
+        kcpEngine.setInboundPaused(paused);
+        if (state == PathState.TCP_ACTIVE) {
+            if (!paused && tcpStreamDecoder.hasBufferedData()) {
+                tcpStreamDecoder.drainBuffered(tcpStreamListener, canDeliverTcpInbound);
+                sendTcpDeliveryAck(false);
+            }
+            if (tcpPath != null) {
+                tcpPath.setAutoRead(!paused);
+            }
+        }
+    }
+
+    public void onTcpWritabilityChanged() {
+        if (!closed) {
+            listener.onWritabilityChanged(isWritable());
+        }
+    }
+
     public void sendInitialUdpProbe() {
         if (closed || serverRole || !udpPathAttached || !state.isUdpDataPath()) {
             return;
         }
-        sendProbe(health.peekFreshChallenge());
+        sendProbe(health.recordOutstandingProbe(clockMillis.getAsLong()));
     }
 
     /**
@@ -436,8 +483,9 @@ public final class TransportPathManager implements AutoCloseable {
             return kcpEngine.isWritable();
         }
         return state == PathState.TCP_ACTIVE
-                && tcpPath != null && tcpPath.isConnected()
-                && kcpEngine.resumeBuffer().remainingCapacity() > (kcpEngine.resumeBuffer().maxBufferedBytes() / 4L);
+                && tcpPath != null && tcpPath.isConnected() && tcpPath.isWritable()
+                && kcpEngine.resumeBuffer().remainingCapacity() > (kcpEngine.resumeBuffer().maxBufferedBytes() / 4L)
+                && kcpEngine.memorySlice().remainingBytes() >= 4096L;
     }
 
     // ---- Metrics accessors ----
@@ -502,6 +550,14 @@ public final class TransportPathManager implements AutoCloseable {
      * Never writes to both UDP and TCP in the same epoch; freezes during {@code TCP_PREPARE}/{@code UDP_PREPARE}.
      */
     public int writeStream(ByteBuf data) {
+        return writeStreamInternal(data, false);
+    }
+
+    public int writeStreamPreReserved(ByteBuf data) {
+        return writeStreamInternal(data, true);
+    }
+
+    private int writeStreamInternal(ByteBuf data, boolean payloadPreReserved) {
         if (closed || data == null || !data.isReadable()) {
             return 0;
         }
@@ -511,28 +567,28 @@ public final class TransportPathManager implements AutoCloseable {
         long now = clockMillis.getAsLong();
         if (state.isUdpDataPath()) {
             health.updateActivity(now, true);
-            return kcpEngine.write(data);
+            return payloadPreReserved ? kcpEngine.writePreReserved(data) : kcpEngine.write(data);
         }
         if (state == PathState.TCP_ACTIVE) {
-            return writeStreamOverTcp(data);
+            return writeStreamOverTcp(data, payloadPreReserved);
         }
         return 0;
     }
 
-    private int writeStreamOverTcp(ByteBuf src) {
-        if (tcpPath == null || !tcpPath.isConnected()) {
+    private int writeStreamOverTcp(ByteBuf src, boolean payloadPreReserved) {
+        if (tcpPath == null || !tcpPath.isConnected() || !tcpPath.isWritable()) {
             return 0;
         }
         StreamResumeBuffer rb = kcpEngine.resumeBuffer();
         int totalAccepted = 0;
-        while (src.isReadable()) {
+        while (src.isReadable() && tcpPath.isWritable()) {
             int rem = (int) Math.min(Integer.MAX_VALUE, rb.remainingCapacity());
             if (rem <= 0) {
                 break;
             }
             int chunkLen = Math.min(src.readableBytes(), Math.min(rem, StreamFrameCodec.MAX_CHUNK_BYTES));
             ByteBuf slice = src.readSlice(chunkLen);
-            long offset = rb.appendOutbound(slice);
+            long offset = kcpEngine.appendResumeOnly(slice, payloadPreReserved);
             if (offset < 0) {
                 src.readerIndex(src.readerIndex() - chunkLen);
                 break;
@@ -636,20 +692,28 @@ public final class TransportPathManager implements AutoCloseable {
             if (pendingDatagrams.size() >= MAX_NATIVE_UDP_QUEUE) {
                 QueuedDatagram oldest = pendingDatagrams.pollFirst();
                 if (oldest != null) {
+                    int droppedLen = oldest.payload.readableBytes();
                     oldest.payload.release();
+                    pendingDatagramsBytes -= droppedLen;
+                    kcpEngine.memorySlice().release(droppedLen);
                     nativeUdpExpiredDrops++;
                 }
+            }
+            if (!kcpEngine.memorySlice().tryReserve(len)) {
+                nativeUdpExpiredDrops++;
+                return false;
             }
             ByteBuf copy = alloc.ioBuffer(len);
             copy.writeBytes(datagram, datagram.readerIndex(), len);
             pendingDatagrams.addLast(new QueuedDatagram(copy, now, Math.max(20, ttlMillis)));
+            pendingDatagramsBytes += len;
             return true;
         }
         return false;
     }
 
     private boolean sendTcpDatagramFrame(ByteBuf datagram, int ttlMillis) {
-        if (tcpPath == null || !tcpPath.isConnected()) {
+        if (tcpPath == null || !tcpPath.isConnected() || !tcpPath.isWritable()) {
             return false;
         }
         int len = datagram.readableBytes();
@@ -669,6 +733,9 @@ public final class TransportPathManager implements AutoCloseable {
     private void flushPendingDatagrams(long now) {
         while (!pendingDatagrams.isEmpty()) {
             QueuedDatagram q = pendingDatagrams.pollFirst();
+            int len = q.payload.readableBytes();
+            pendingDatagramsBytes -= len;
+            kcpEngine.memorySlice().release(len);
             try {
                 if (now - q.enqueuedMillis > q.ttlMillis) {
                     nativeUdpExpiredDrops++;
@@ -693,7 +760,10 @@ public final class TransportPathManager implements AutoCloseable {
             QueuedDatagram head = pendingDatagrams.peekFirst();
             if (now - head.enqueuedMillis > head.ttlMillis) {
                 pendingDatagrams.pollFirst();
+                int len = head.payload.readableBytes();
                 head.payload.release();
+                pendingDatagramsBytes -= len;
+                kcpEngine.memorySlice().release(len);
                 nativeUdpExpiredDrops++;
             } else {
                 break;
@@ -997,7 +1067,7 @@ public final class TransportPathManager implements AutoCloseable {
                 return true;
             }
             if (pktType == UdpFirstProtocol.PKT_TCP_STREAM) {
-                tcpStreamDecoder.feed(payload, tcpStreamListener);
+                tcpStreamDecoder.feed(payload, tcpStreamListener, canDeliverTcpInbound);
                 sendTcpDeliveryAck(false);
             } else if (pktType == UdpFirstProtocol.PKT_TCP_DATAGRAM) {
                 if (payload.readableBytes() >= 4) {
@@ -1057,6 +1127,9 @@ public final class TransportPathManager implements AutoCloseable {
         }
         long challenge = payload.getLong(payload.readerIndex());
         boolean matched = health.onAuthenticatedProbeAck(now, challenge, state);
+        if (!matched && state.isUdpDataPath()) {
+            health.onAuthenticatedUdpRx(now);
+        }
         if (state == PathState.UDP_SUSPECT) {
             transitionTo(PathState.UDP_ACTIVE, "probe-ack");
         } else if (state == PathState.TCP_ACTIVE && matched && !serverRole && health.isUdpRecovered()) {
@@ -1167,7 +1240,7 @@ public final class TransportPathManager implements AutoCloseable {
             if (newEpoch == activeEpoch) {
                 waitingCommitAck = false;
                 nextSwitchRetryMillis = -1L;
-                kcpEngine.resumeBuffer().confirmDelivered(remoteDelivered);
+                kcpEngine.confirmDelivered(remoteDelivered);
             }
         }
     }
@@ -1187,6 +1260,7 @@ public final class TransportPathManager implements AutoCloseable {
             health.enterTcpActive(now);
 
             // Replay unconfirmed stream bytes + unconfirmed FIN over TCP
+            kcpEngine.confirmDelivered(remoteDeliveredOffset);
             StreamResumeBuffer rb = kcpEngine.resumeBuffer();
             rb.replayFrom(remoteDeliveredOffset, this::sendTcpStreamChunk);
             if (rb.isLocalFin() && !rb.isLocalFinConfirmed()) {
@@ -1200,6 +1274,9 @@ public final class TransportPathManager implements AutoCloseable {
             }
             sendTcpDeliveryAck(true);
             flushPendingDatagrams(now);
+            if (tcpPath != null && inboundPaused) {
+                tcpPath.setAutoRead(false);
+            }
         } else {
             if (tcpActiveEnteredMillis >= 0) {
                 totalTcpFallbackMillis += Math.max(0L, now - tcpActiveEnteredMillis);
@@ -1577,8 +1654,13 @@ public final class TransportPathManager implements AutoCloseable {
         state = PathState.CLOSED;
         recordCloseDiagnostics();
         while (!pendingDatagrams.isEmpty()) {
-            pendingDatagrams.pollFirst().payload.release();
+            QueuedDatagram q = pendingDatagrams.pollFirst();
+            int len = q.payload.readableBytes();
+            q.payload.release();
+            pendingDatagramsBytes -= len;
+            kcpEngine.memorySlice().release(len);
         }
+        pendingDatagramsBytes = 0L;
         kcpEngine.close();
         streamFec.close();
         datagramFec.close();

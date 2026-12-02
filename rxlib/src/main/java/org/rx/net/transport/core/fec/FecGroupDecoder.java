@@ -171,25 +171,21 @@ public final class FecGroupDecoder implements AutoCloseable {
 
         long now = clockMillis.getAsLong();
         DecodeGroup group = activeGroups.get(groupId);
+        boolean newlyCreated = false;
         if (group == null) {
-            int estBytes = isParity ? len : (2 + len);
-            if (memorySlice != null && !memorySlice.canReserve(estBytes)) {
-                stats.evictedGroups++;
-                // Still deliver systematic data shard immediately even if recovery memory is full!
-                if (!isParity) {
-                    deliverDirect(wirePacket, pos + FecGroupEncoder.HEADER_BYTES, len, appOut);
-                }
-                return true;
-            }
             evictIfAtCapacity(now);
             group = new DecodeGroup(groupId, now);
             activeGroups.put(groupId, group);
+            newlyCreated = true;
         }
 
         // Validate against existing group metadata BEFORE copying or allocating.
         if (isParity) {
             if (group.k == 0) {
                 if (group.maxDataShardLen > len) {
+                    if (newlyCreated) {
+                        activeGroups.remove(groupId);
+                    }
                     return false; // Malicious or inconsistent parity length smaller than stored data shard
                 }
                 // Check no already-stored data shard has idx >= k
@@ -207,6 +203,9 @@ public final class FecGroupDecoder implements AutoCloseable {
         } else {
             if (group.k > 0) {
                 if (shardIdx >= group.k || 2 + len > group.shardLen) {
+                    if (newlyCreated) {
+                        activeGroups.remove(groupId);
+                    }
                     return false;
                 }
             }
@@ -219,12 +218,20 @@ public final class FecGroupDecoder implements AutoCloseable {
         }
 
         if (!isParity) {
-            // 1. Systematic fast delivery (0ms added latency!)
+            // 1. Systematic fast delivery (0ms added latency, zero extra held memory!)
             deliverDirect(wirePacket, pos + FecGroupEncoder.HEADER_BYTES, len, appOut);
 
-            // 2. Store [origLen:2B][payload] for potential RS recovery of missing siblings
+            // 2. Atomically reserve BEFORE allocating shard buffer for RS recovery of missing siblings
             int storedLen = 2 + len;
-            byte[] buf = new byte[Math.max(storedLen, group.shardLen)];
+            int allocLen = Math.max(storedLen, group.shardLen);
+            if (memorySlice != null && !memorySlice.tryReserve(allocLen)) {
+                stats.evictedGroups++;
+                if (newlyCreated) {
+                    activeGroups.remove(groupId);
+                }
+                return true;
+            }
+            byte[] buf = new byte[allocLen];
             buf[0] = (byte) ((len >>> 8) & 0xFF);
             buf[1] = (byte) (len & 0xFF);
             wirePacket.getBytes(pos + FecGroupEncoder.HEADER_BYTES, buf, 2, len);
@@ -235,15 +242,22 @@ public final class FecGroupDecoder implements AutoCloseable {
             if (storedLen > group.maxDataShardLen) {
                 group.maxDataShardLen = storedLen;
             }
-            chargeGroupBytes(group, buf.length);
+            recordReservedGroupBytes(group, buf.length);
         } else {
+            if (memorySlice != null && !memorySlice.tryReserve(len)) {
+                stats.evictedGroups++;
+                if (newlyCreated) {
+                    activeGroups.remove(groupId);
+                }
+                return true;
+            }
             byte[] buf = new byte[len];
             wirePacket.getBytes(pos + FecGroupEncoder.HEADER_BYTES, buf, 0, len);
             group.shards[shardIdx] = buf;
             group.shardLens[shardIdx] = len;
             group.present[shardIdx] = true;
             group.receivedParity++;
-            chargeGroupBytes(group, buf.length);
+            recordReservedGroupBytes(group, buf.length);
         }
 
         tryCompleteOrRecover(group, appOut, controlOut);
@@ -410,12 +424,9 @@ public final class FecGroupDecoder implements AutoCloseable {
         releaseGroupBytes(g);
     }
 
-    private void chargeGroupBytes(DecodeGroup g, long delta) {
+    private void recordReservedGroupBytes(DecodeGroup g, long delta) {
         g.memoryBytes += delta;
         bufferedBytes += delta;
-        if (memorySlice != null) {
-            memorySlice.forceReserve(delta);
-        }
     }
 
     private void releaseGroupBytes(DecodeGroup g) {

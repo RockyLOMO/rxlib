@@ -9,7 +9,9 @@ import org.rx.net.rss.profile.RssProfile;
 import org.rx.net.transport.core.path.PathState;
 import org.rx.net.transport.core.path.TransportPathManager;
 import org.rx.net.transport.core.path.UdpCarrierMode;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.channels.ClosedChannelException;
 import java.util.ArrayDeque;
@@ -25,6 +27,8 @@ import java.util.function.Consumer;
 public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
     private static final int USER_WRITABILITY_INDEX = 1;
     private static final int MAX_PENDING_WRITE_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_PAUSED_INBOUND_BYTES = Math.max(16 * 1024,
+            Integer.getInteger("app.rss.adaptive.maxPausedInboundBytes", 256 * 1024));
     private static final long CLOSE_DRAIN_TIMEOUT_MILLIS = Math.max(500L, Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis", 3_000L));
     private static final long FLUSH_BARRIER_TIMEOUT_MILLIS = Math.max(500L, Long.getLong("app.rss.adaptive.flushBarrierTimeoutMillis", 5_000L));
 
@@ -78,6 +82,10 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
     private final Deque<FlushBarrier> flushBarriers = new ArrayDeque<>();
     private int pendingWriteBytes;
     private final Deque<ByteBuf> pausedInbound = new ArrayDeque<>();
+    private int pausedInboundBytes;
+    private int pausedInboundChargedBytes;
+    private long appDeliveredOffset;
+    private long budgetRejectedWrites;
 
     // On the TCP EventLoop. UDP TX counts frames handed to the port, RX counts its authenticated deliveries.
     private long tcpTxBytes, tcpRxBytes, udpTxBytes, udpRxBytes;
@@ -181,6 +189,8 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         this.stream = new AdaptiveTcpStream(
                 ctx.alloc(),
                 this::writeTcp,
+                () -> this.ctx != null && this.ctx.channel().isActive() && this.ctx.channel().isWritable(),
+                null,
                 this::writeUdp,
                 this::deliverInbound,
                 null,
@@ -192,9 +202,16 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
                 carrier,
                 deferredUdp,
                 null,
+                RecoveryMemoryBudget.GLOBAL,
                 this::onStreamWritabilityChanged,
                 this::onPathStateChanged
         );
+        this.stream.setBudgetWakeup(() -> {
+            ChannelHandlerContext c = this.ctx;
+            if (c != null && !closing && c.channel().isActive()) {
+                c.executor().execute(this::onBudgetWakeup);
+            }
+        });
         this.udpReady = stream.usingUdp();
         if (deferredUdp) {
             return;
@@ -346,30 +363,88 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         }
     }
 
+    private void onBudgetWakeup() {
+        if (closing || ctx == null || !ctx.channel().isActive() || stream == null) {
+            return;
+        }
+        stream.onBudgetAvailable();
+        drainPendingWrites();
+        syncInboundPauseState();
+        ctx.flush();
+        schedule();
+    }
+
+    private void syncInboundPauseState() {
+        if (ctx == null || stream == null || closing) {
+            return;
+        }
+        boolean shouldPause = !ctx.channel().config().isAutoRead() || pausedInboundBytes >= MAX_PAUSED_INBOUND_BYTES;
+        stream.setInboundPaused(shouldPause);
+    }
+
     private void deliverInbound(ByteBuf data) {
         if (ctx == null || closing || !ctx.channel().isActive()) {
             data.release();
             return;
         }
-        if (!ctx.channel().config().isAutoRead()) {
+        if (!ctx.channel().config().isAutoRead() || !pausedInbound.isEmpty()) {
+            int len = data.readableBytes();
+            if (stream != null && (stream.memorySlice().tryReserve(len) || stream.memorySlice().tryReserveControl(len))) {
+                pausedInboundChargedBytes += len;
+            }
             pausedInbound.addLast(data);
+            pausedInboundBytes += len;
+            if (stream != null) {
+                stream.setInboundPaused(true);
+            }
             return;
         }
+        appDeliveredOffset += data.readableBytes();
         ctx.fireChannelRead(data);
+        if (!ctx.channel().config().isAutoRead() && stream != null) {
+            stream.setInboundPaused(true);
+        }
     }
 
     @Override
     public void read(ChannelHandlerContext ctx) throws Exception {
         if (!pausedInbound.isEmpty()) {
             while (!pausedInbound.isEmpty() && !closing && ctx.channel().isActive()) {
-                ctx.fireChannelRead(pausedInbound.pollFirst());
+                ByteBuf buf = pausedInbound.pollFirst();
+                int len = buf.readableBytes();
+                pausedInboundBytes = Math.max(0, pausedInboundBytes - len);
+                if (pausedInboundChargedBytes > 0 && stream != null) {
+                    int releaseLen = Math.min(pausedInboundChargedBytes, len);
+                    pausedInboundChargedBytes -= releaseLen;
+                    stream.memorySlice().release(releaseLen);
+                }
+                appDeliveredOffset += len;
+                ctx.fireChannelRead(buf);
                 if (!ctx.channel().config().isAutoRead()) {
                     break;
                 }
             }
             ctx.fireChannelReadComplete();
         }
+        if (stream != null && !closing && ctx.channel().isActive()) {
+            boolean shouldPause = !ctx.channel().config().isAutoRead() || pausedInboundBytes >= MAX_PAUSED_INBOUND_BYTES;
+            stream.setInboundPaused(shouldPause);
+            if (!shouldPause) {
+                ctx.flush();
+                schedule();
+            }
+        }
         super.read(ctx);
+    }
+
+    @Override
+    public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+        if (stream != null && !closing) {
+            stream.onTcpWritabilityChanged();
+            drainPendingWrites();
+            updateChannelWritability();
+        }
+        super.channelWritabilityChanged(ctx);
     }
 
     private void writeUdp(ByteBuf frame) {
@@ -400,6 +475,7 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             if (stream == null || ctx == null || !ctx.channel().isActive()) {
                 return;
             }
+            syncInboundPauseState();
             stream.udp(frame);
             drainPendingWrites();
             if (!closing) {
@@ -425,6 +501,7 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             if (stream == null) {
                 return;
             }
+            syncInboundPauseState();
             stream.tcp(frame);
             drainPendingWrites();
             ctx.flush();
@@ -450,6 +527,7 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
             promise.tryFailure(new ClosedChannelException());
             return;
         }
+        boolean queued = false;
         try {
             if (!bytes.isReadable()) {
                 bytes.release();
@@ -473,21 +551,23 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
                 return;
             }
 
-            if (pendingWrites.isEmpty()) {
-                stream.write(bytes);
-            }
-            if (!bytes.isReadable()) {
+            int len = bytes.readableBytes();
+            if ((long) pendingWriteBytes + len > MAX_PENDING_WRITE_BYTES
+                    || !stream.memorySlice().tryReserve(len)) {
+                budgetRejectedWrites++;
                 bytes.release();
-                ctx.write(Unpooled.EMPTY_BUFFER, promise);
-            } else {
-                // Backpressure: hold remaining bytes in FIFO queue instead of ever overflowing to TCP.
-                pendingWriteBytes += bytes.readableBytes();
-                pendingWrites.addLast(new PendingWrite(bytes, promise));
+                updateChannelWritability();
+                promise.tryFailure(new IOException("Recovery memory budget exhausted"));
+                return;
             }
+            pendingWriteBytes += len;
+            pendingWrites.addLast(new PendingWrite(bytes, promise));
+            queued = true;
+            drainPendingWrites();
             updateChannelWritability();
             schedule();
         } catch (RuntimeException e) {
-            if (bytes.refCnt() > 0) {
+            if (!queued && bytes.refCnt() > 0) {
                 bytes.release();
             }
             promise.tryFailure(e);
@@ -527,7 +607,7 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
                 continue;
             }
             int before = head.buf.readableBytes();
-            int accepted = stream.write(head.buf);
+            int accepted = stream.writePreReserved(head.buf);
             if (accepted <= 0) {
                 break;
             }
@@ -699,6 +779,22 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         super.channelInactive(ctx);
     }
 
+    public int pausedInboundBytes() {
+        return pausedInboundBytes;
+    }
+
+    public int pendingWriteBytes() {
+        return pendingWriteBytes;
+    }
+
+    public long appDeliveredOffset() {
+        return appDeliveredOffset;
+    }
+
+    public long budgetRejectedWrites() {
+        return budgetRejectedWrites;
+    }
+
     private void failPendingWrites() {
         ClosedChannelException err = new ClosedChannelException();
         while (!pendingWrites.isEmpty()) {
@@ -709,6 +805,9 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         while (!flushBarriers.isEmpty()) {
             flushBarriers.pollFirst().promise.tryFailure(err);
         }
+        if (pendingWriteBytes > 0 && stream != null) {
+            stream.memorySlice().release(pendingWriteBytes);
+        }
         pendingWriteBytes = 0;
     }
 
@@ -716,6 +815,11 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         while (!pausedInbound.isEmpty()) {
             pausedInbound.pollFirst().release();
         }
+        if (pausedInboundChargedBytes > 0 && stream != null) {
+            stream.memorySlice().release(pausedInboundChargedBytes);
+        }
+        pausedInboundChargedBytes = 0;
+        pausedInboundBytes = 0;
     }
 
     private static void recordFrames(String path, long txFrames, long txBytes, long rxFrames, long rxBytes) {

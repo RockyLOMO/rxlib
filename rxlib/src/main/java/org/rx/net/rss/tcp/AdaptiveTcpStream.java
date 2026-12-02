@@ -24,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -112,6 +113,30 @@ public final class AdaptiveTcpStream implements AutoCloseable {
                              PathHealthMonitor health,
                              Runnable onWritabilityChanged,
                              Consumer<PathState> onStateChanged) {
+        this(alloc, tcpOut, null, null, udpOut, deliver, nanoClock, profile, maxUdpFrame,
+                serverRole, sessionId, sessionKey, carrierMode, deferredTcpOnly, health,
+                RecoveryMemoryBudget.GLOBAL, onWritabilityChanged, onStateChanged);
+    }
+
+    /** Extended constructor with explicit TCP writability/autoRead hooks and isolated memory budget. */
+    public AdaptiveTcpStream(ByteBufAllocator alloc,
+                             Consumer<ByteBuf> tcpOut,
+                             BooleanSupplier tcpWritable,
+                             Consumer<Boolean> tcpAutoRead,
+                             Consumer<ByteBuf> udpOut,
+                             Consumer<ByteBuf> deliver,
+                             LongSupplier nanoClock,
+                             int profile,
+                             int maxUdpFrame,
+                             boolean serverRole,
+                             long sessionId,
+                             byte[] sessionKey,
+                             UdpCarrierMode carrierMode,
+                             boolean deferredTcpOnly,
+                             PathHealthMonitor health,
+                             RecoveryMemoryBudget budget,
+                             Runnable onWritabilityChanged,
+                             Consumer<PathState> onStateChanged) {
         this.policy = RssProfile.negotiated(profile);
         ByteBufAllocator safeAlloc = alloc == null ? ByteBufAllocator.DEFAULT : alloc;
         LongSupplier safeNanoClock = nanoClock == null ? System::nanoTime : nanoClock;
@@ -119,6 +144,7 @@ public final class AdaptiveTcpStream implements AutoCloseable {
         this.onWritabilityChanged = onWritabilityChanged;
         this.onStateChanged = onStateChanged;
 
+        RecoveryMemoryBudget effectiveBudget = budget == null ? RecoveryMemoryBudget.GLOBAL : budget;
         UdpCarrierMode effectiveCarrier = carrierMode == null ? UdpCarrierMode.DIRECT : carrierMode;
         long effectiveSessionId = sessionId == 0L ? 1L : sessionId;
         byte[] effectiveKey = (sessionKey == null || sessionKey.length == 0) ? DEFAULT_TEST_KEY : sessionKey;
@@ -128,7 +154,7 @@ public final class AdaptiveTcpStream implements AutoCloseable {
                 effectiveKey, effectiveSessionId, policy.adaptiveId, effectiveCarrier,
                 false, serverRole, FIXED_CLIENT_NONCE, FIXED_SERVER_NONCE);
 
-        FecEngine streamFec = createStreamFec(policy, safeAlloc, safeNanoClock, this.clockMillis, nanoClock != null);
+        FecEngine streamFec = createStreamFec(policy, safeAlloc, this.clockMillis, nanoClock != null, effectiveBudget);
         KcpProfileParams kcpParams = KcpProfileParams.forProfile(policy);
         PathHealthMonitor effectiveHealth = health != null ? health : defaultHealthMonitor();
 
@@ -168,6 +194,18 @@ public final class AdaptiveTcpStream implements AutoCloseable {
             @Override
             public boolean isConnected() {
                 return tcpOut != null;
+            }
+
+            @Override
+            public boolean isWritable() {
+                return tcpOut != null && (tcpWritable == null || tcpWritable.getAsBoolean());
+            }
+
+            @Override
+            public void setAutoRead(boolean autoRead) {
+                if (tcpAutoRead != null) {
+                    tcpAutoRead.accept(autoRead);
+                }
             }
 
             @Override
@@ -241,7 +279,7 @@ public final class AdaptiveTcpStream implements AutoCloseable {
                 effectiveHealth,
                 listener,
                 safeAlloc,
-                RecoveryMemoryBudget.GLOBAL,
+                effectiveBudget,
                 this.clockMillis,
                 new Random()
         );
@@ -251,14 +289,15 @@ public final class AdaptiveTcpStream implements AutoCloseable {
     }
 
     private static FecEngine createStreamFec(RssProfile profile, ByteBufAllocator alloc,
-                                             LongSupplier nanoClock, LongSupplier msClock, boolean customClock) {
+                                             LongSupplier msClock, boolean customClock,
+                                             RecoveryMemoryBudget budget) {
         switch (profile) {
             case DAILY:
-                return new XorFecEngine(alloc, nanoClock, UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES);
+                return new XorFecEngine(alloc, msClock, UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES);
             case WEAK:
-                return new ReedSolomonFecEngine(alloc, RsFecProfile.weakAdaptive(), msClock, RecoveryMemoryBudget.GLOBAL);
+                return new ReedSolomonFecEngine(alloc, RsFecProfile.weakAdaptive(), msClock, budget);
             case GAME_FEC:
-                return new ReedSolomonFecEngine(alloc, RsFecProfile.gameFec2x4(), msClock, RecoveryMemoryBudget.GLOBAL);
+                return new ReedSolomonFecEngine(alloc, RsFecProfile.gameFec2x4(), msClock, budget);
             case GAME_REPLICATION:
                 return new ReplicationFecEngine(alloc, customClock ? msClock : null,
                         UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES, 1, null);
@@ -290,6 +329,30 @@ public final class AdaptiveTcpStream implements AutoCloseable {
     /** Writes as many bytes as accepted by the active path (zero TCP overflow while on UDP). Does not release {@code bytes}. */
     public int write(ByteBuf bytes) {
         return manager.writeStream(bytes);
+    }
+
+    public int writePreReserved(ByteBuf bytes) {
+        return manager.writeStreamPreReserved(bytes);
+    }
+
+    public RecoveryMemoryBudget.Slice memorySlice() {
+        return manager.memorySlice();
+    }
+
+    public void setInboundPaused(boolean paused) {
+        manager.setInboundPaused(paused);
+    }
+
+    public void onTcpWritabilityChanged() {
+        manager.onTcpWritabilityChanged();
+    }
+
+    public void setBudgetWakeup(Runnable wakeup) {
+        manager.setBudgetWakeup(wakeup);
+    }
+
+    public void onBudgetAvailable() {
+        manager.onBudgetAvailable();
     }
 
     public void flush() {

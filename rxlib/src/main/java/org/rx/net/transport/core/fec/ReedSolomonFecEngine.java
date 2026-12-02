@@ -36,7 +36,7 @@ public final class ReedSolomonFecEngine implements FecEngine {
         LongSupplier clk = clockMillis == null ? () -> System.nanoTime() / 1_000_000L : clockMillis;
         this.profile = profile;
         this.memorySlice = new RecoveryMemoryBudget.Slice(globalBudget, perSessionDecodeCapBytes);
-        this.encoder = new FecGroupEncoder(a, profile, clk, stats);
+        this.encoder = new FecGroupEncoder(a, profile, clk, stats, this.memorySlice);
         this.decoder = new FecGroupDecoder(a, profile, clk, stats, this.memorySlice);
     }
 
@@ -184,6 +184,7 @@ public final class ReedSolomonFecEngine implements FecEngine {
             return;
         }
         closed = true;
+        encoder.close();
         decoder.close();
         memorySlice.releaseAll();
     }

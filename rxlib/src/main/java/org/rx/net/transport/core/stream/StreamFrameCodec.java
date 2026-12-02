@@ -3,6 +3,8 @@ package org.rx.net.transport.core.stream;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 
+import java.util.function.BooleanSupplier;
+
 /**
  * Compact framing protocol carried inside an ordered reliable byte stream (KCP in UDP epochs or
  * TCP in fallback epochs) to carry monotonic stream offsets, application delivery ACKs, FIN, and RESET.
@@ -71,19 +73,24 @@ public final class StreamFrameCodec {
      */
     public static final class Decoder implements AutoCloseable {
         private final ByteBufAllocator alloc;
+        private final RecoveryMemoryBudget.Slice memorySlice;
         private ByteBuf acc;
+        private int chargedAccBytes;
         private long rxCursor;
         private boolean rxCursorInitialized;
         private boolean closed;
 
         public Decoder(ByteBufAllocator alloc) {
+            this(alloc, null);
+        }
+
+        public Decoder(ByteBufAllocator alloc, RecoveryMemoryBudget.Slice memorySlice) {
             this.alloc = alloc == null ? ByteBufAllocator.DEFAULT : alloc;
+            this.memorySlice = memorySlice;
         }
 
         public void resetEpoch(long expectedStartOffset) {
-            if (acc != null) {
-                acc.clear();
-            }
+            releaseAcc();
             rxCursor = expectedStartOffset;
             rxCursorInitialized = false;
         }
@@ -92,51 +99,111 @@ public final class StreamFrameCodec {
             return acc == null ? 0 : acc.readableBytes();
         }
 
+        public boolean hasBufferedData() {
+            return acc != null && acc.isReadable();
+        }
+
         /**
          * Appends newly received reliable stream bytes and dispatches all complete frames to {@code listener}.
          * Does not release {@code chunk}.
          */
         public void feed(ByteBuf chunk, FrameListener listener) {
+            feed(chunk, listener, null);
+        }
+
+        /**
+         * Appends newly received reliable stream bytes and dispatches complete frames while {@code canDeliverData}
+         * permits inbound data delivery. Any remaining bytes stay buffered in {@code acc} (charged to budget)
+         * until {@link #drainBuffered(FrameListener, BooleanSupplier)} is called.
+         */
+        public void feed(ByteBuf chunk, FrameListener listener, BooleanSupplier canDeliverData) {
             if (closed || chunk == null || !chunk.isReadable()) {
                 return;
             }
             ByteBuf buf;
             if (acc == null || !acc.isReadable()) {
-                if (acc != null) {
-                    acc.release();
-                    acc = null;
-                }
+                releaseAcc();
                 buf = chunk;
             } else {
-                acc.writeBytes(chunk, chunk.readerIndex(), chunk.readableBytes());
+                int add = chunk.readableBytes();
+                reserveAccBytes(add);
+                acc.writeBytes(chunk, chunk.readerIndex(), add);
                 buf = acc;
             }
 
             int startReader = buf.readerIndex();
             try {
-                decodeAvailable(buf, listener);
+                decodeAvailable(buf, listener, canDeliverData);
             } finally {
                 if (buf == chunk) {
                     int leftover = buf.readableBytes();
                     if (leftover > 0 && !closed) {
+                        reserveAccBytes(leftover);
                         acc = alloc.ioBuffer(Math.max(256, leftover));
                         acc.writeBytes(buf, buf.readerIndex(), leftover);
                     }
-                    // Restore caller readerIndex semantics: advance consumed or leave intact?
-                    // Advance caller's readerIndex to end so caller sees full consumption.
                     buf.readerIndex(startReader + (buf.writerIndex() - startReader));
                 } else {
-                    if (!acc.isReadable()) {
-                        acc.release();
-                        acc = null;
-                    } else if (acc.readerIndex() > 4096) {
-                        acc.discardSomeReadBytes();
-                    }
+                    compactOrReleaseAcc();
                 }
             }
         }
 
-        private void decodeAvailable(ByteBuf buf, FrameListener listener) {
+        /**
+         * Drains frames previously paused inside {@code acc} once the consumer resumes reading.
+         */
+        public void drainBuffered(FrameListener listener, BooleanSupplier canDeliverData) {
+            if (closed || acc == null || !acc.isReadable()) {
+                return;
+            }
+            try {
+                decodeAvailable(acc, listener, canDeliverData);
+            } finally {
+                compactOrReleaseAcc();
+            }
+        }
+
+        private void reserveAccBytes(int delta) {
+            if (memorySlice == null || delta <= 0) {
+                return;
+            }
+            if (memorySlice.tryReserve(delta) || memorySlice.tryReserveControl(delta)) {
+                chargedAccBytes += delta;
+            }
+        }
+
+        private void compactOrReleaseAcc() {
+            if (acc == null) {
+                return;
+            }
+            if (!acc.isReadable()) {
+                releaseAcc();
+                return;
+            }
+            if (acc.readerIndex() > 4096) {
+                acc.discardSomeReadBytes();
+            }
+            int cur = acc.readableBytes();
+            if (memorySlice != null && chargedAccBytes > cur) {
+                int diff = chargedAccBytes - cur;
+                chargedAccBytes = cur;
+                memorySlice.release(diff);
+            }
+        }
+
+        private void releaseAcc() {
+            if (acc != null) {
+                acc.release();
+                acc = null;
+            }
+            if (memorySlice != null && chargedAccBytes > 0) {
+                int toRelease = chargedAccBytes;
+                chargedAccBytes = 0;
+                memorySlice.release(toRelease);
+            }
+        }
+
+        private void decodeAvailable(ByteBuf buf, FrameListener listener, BooleanSupplier canDeliverData) {
             while (!closed && buf.isReadable()) {
                 int ridx = buf.readerIndex();
                 int readable = buf.readableBytes();
@@ -150,6 +217,9 @@ public final class StreamFrameCodec {
                         throw new IllegalStateException("Invalid DATA_CONT length: " + len);
                     }
                     if (readable < 3 + len) {
+                        return;
+                    }
+                    if (canDeliverData != null && !canDeliverData.getAsBoolean()) {
                         return;
                     }
                     if (!rxCursorInitialized) {
@@ -170,6 +240,9 @@ public final class StreamFrameCodec {
                         throw new IllegalStateException("Invalid DATA_AT header: offset=" + offset + ", len=" + len);
                     }
                     if (readable < 11 + len) {
+                        return;
+                    }
+                    if (canDeliverData != null && !canDeliverData.getAsBoolean()) {
                         return;
                     }
                     buf.skipBytes(11);
@@ -208,10 +281,7 @@ public final class StreamFrameCodec {
         @Override
         public void close() {
             closed = true;
-            if (acc != null) {
-                acc.release();
-                acc = null;
-            }
+            releaseAcc();
         }
     }
 }

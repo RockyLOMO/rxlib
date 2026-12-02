@@ -28,6 +28,8 @@ public final class PathHealthMonitor {
     public static final long TCP_RECOVERY_MAX_MILLIS = 30_000L;
     public static final int RECOVERY_REQUIRED_CONSECUTIVE = 2;
 
+    private static final int ACTIVE_PROBE_SLOTS = 4;
+
     private final long udpDeadTimeoutMillis;
     private final long activeProbeIntervalMillis;
     private final Random jitterRng;
@@ -36,9 +38,12 @@ public final class PathHealthMonitor {
     private long activityStartMillis = -1L;
     private long lastActiveProbeSentMillis = -1L;
     private int activeProbesSentInWindow;
-    private long pendingProbeChallenge;
-    private long pendingProbeSentMillis = -1L;
-    private boolean hasPendingProbe;
+    private boolean activeProbeAwaitingResponse;
+    // Fixed zero-allocation ring of outstanding active/initial probe challenges, decoupled from RX liveness.
+    private final long[] activeProbeChallenges = new long[ACTIVE_PROBE_SLOTS];
+    private final long[] activeProbeSentMillis = new long[ACTIVE_PROBE_SLOTS];
+    private final boolean[] activeProbePending = new boolean[ACTIVE_PROBE_SLOTS];
+    private int activeProbeCursor;
     private long lastProbeRttMillis = -1L;
     private long probeTimeouts;
 
@@ -47,6 +52,7 @@ public final class PathHealthMonitor {
     private long nextTcpRecoveryProbeMillis = -1L;
     private int consecutiveRecoveryAcks;
     private long recoveryChallenge;
+    private long recoveryProbeSentMillis = -1L;
     private boolean hasPendingRecoveryProbe;
     private boolean fastInitialPromotion;
 
@@ -113,32 +119,48 @@ public final class PathHealthMonitor {
         this.deterministicFailureReason = reason == null ? "local-udp-unavailable" : reason;
     }
 
+    public void clearDeterministicLocalUdpFailure() {
+        this.deterministicLocalUdpFailure = false;
+        this.deterministicFailureReason = null;
+    }
+
     public void initAt(long nowMillis) {
         this.lastAuthUdpRxMillis = nowMillis;
     }
 
     /**
-     * Records verified, non-replayed authenticated UDP reception.
+     * Records verified, non-replayed authenticated UDP reception (liveness only).
+     * Intentionally decoupled from outstanding probe challenge tracking so interleaved
+     * real data packets and delayed {@code PROBE_ACK} frames do not destroy RTT samples.
      * Unauthenticated or replayed packets MUST NEVER call this method.
      */
     public void onAuthenticatedUdpRx(long nowMillis) {
         this.lastAuthUdpRxMillis = nowMillis;
         this.activityStartMillis = -1L;
         this.activeProbesSentInWindow = 0;
-        this.hasPendingProbe = false;
-        this.pendingProbeSentMillis = -1L;
+        this.activeProbeAwaitingResponse = false;
     }
 
     /**
      * Records an authenticated {@code PROBE_ACK} echoing {@code challenge}.
-     * Returns {@code true} if the challenge matched an outstanding probe.
+     * Validates outstanding challenge and timestamp BEFORE clearing pending state and updating liveness;
+     * unmatched, expired, or replayed challenges never pollute {@link #lastProbeRttMillis()}.
+     *
+     * @return {@code true} if the challenge matched an outstanding non-expired probe.
      */
     public boolean onAuthenticatedProbeAck(long nowMillis, long challenge, PathState state) {
+        if (challenge == 0L) {
+            return false;
+        }
         if (state == PathState.TCP_ACTIVE) {
-            if (hasPendingRecoveryProbe && challenge == recoveryChallenge) {
+            if (hasPendingRecoveryProbe && challenge == recoveryChallenge && recoveryProbeSentMillis >= 0L) {
+                long sent = recoveryProbeSentMillis;
                 hasPendingRecoveryProbe = false;
-                lastProbeRttMillis = pendingProbeSentMillis >= 0 ? Math.max(0L, nowMillis - pendingProbeSentMillis) : -1L;
-                pendingProbeSentMillis = -1L;
+                recoveryProbeSentMillis = -1L;
+                long rtt = nowMillis - sent;
+                if (rtt >= 0L && rtt <= Math.max(udpDeadTimeoutMillis, TCP_RECOVERY_MAX_MILLIS)) {
+                    lastProbeRttMillis = rtt;
+                }
                 lastAuthUdpRxMillis = nowMillis;
                 consecutiveRecoveryAcks++;
                 if (consecutiveRecoveryAcks < RECOVERY_REQUIRED_CONSECUTIVE) {
@@ -150,11 +172,23 @@ public final class PathHealthMonitor {
             }
             return false;
         }
-        onAuthenticatedUdpRx(nowMillis);
-        if (challenge == pendingProbeChallenge && pendingProbeSentMillis >= 0) {
-            lastProbeRttMillis = Math.max(0L, nowMillis - pendingProbeSentMillis);
-            pendingProbeSentMillis = -1L;
-            return true;
+        long maxSampleAge = Math.max(udpDeadTimeoutMillis, TCP_RECOVERY_MAX_MILLIS);
+        for (int i = 0; i < ACTIVE_PROBE_SLOTS; i++) {
+            if (activeProbePending[i] && activeProbeChallenges[i] == challenge) {
+                long sent = activeProbeSentMillis[i];
+                activeProbePending[i] = false;
+                activeProbeChallenges[i] = 0L;
+                activeProbeSentMillis[i] = -1L;
+                if (sent >= 0L) {
+                    long rtt = nowMillis - sent;
+                    if (rtt >= 0L && rtt <= maxSampleAge) {
+                        lastProbeRttMillis = rtt;
+                        onAuthenticatedUdpRx(nowMillis);
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
         return false;
     }
@@ -167,8 +201,7 @@ public final class PathHealthMonitor {
         if (!hasActiveTrafficOrUnacked) {
             activityStartMillis = -1L;
             activeProbesSentInWindow = 0;
-            hasPendingProbe = false;
-            pendingProbeSentMillis = -1L;
+            activeProbeAwaitingResponse = false;
             return;
         }
         if (activityStartMillis < 0) {
@@ -194,17 +227,43 @@ public final class PathHealthMonitor {
         return true;
     }
 
+    /**
+     * Registers an outstanding probe challenge and send timestamp for RTT sampling without
+     * advancing the active dead-timeout probe counter (used for initial/spontaneous probes).
+     */
+    public long recordOutstandingProbe(long nowMillis) {
+        long challenge = nextChallenge();
+        recordActiveProbeSlot(challenge, nowMillis);
+        return challenge;
+    }
+
     public long recordActiveProbeSent(long nowMillis) {
-        if (hasPendingProbe) {
+        if (activeProbeAwaitingResponse) {
             probeTimeouts++;
         }
         long challenge = nextChallenge();
-        pendingProbeChallenge = challenge;
-        pendingProbeSentMillis = nowMillis;
+        recordActiveProbeSlot(challenge, nowMillis);
         lastActiveProbeSentMillis = nowMillis;
-        hasPendingProbe = true;
+        activeProbeAwaitingResponse = true;
         activeProbesSentInWindow++;
         return challenge;
+    }
+
+    private void recordActiveProbeSlot(long challenge, long nowMillis) {
+        int slot = activeProbeCursor;
+        activeProbeCursor = (activeProbeCursor + 1) & (ACTIVE_PROBE_SLOTS - 1);
+        activeProbeChallenges[slot] = challenge;
+        activeProbeSentMillis[slot] = nowMillis;
+        activeProbePending[slot] = true;
+    }
+
+    private void clearActiveProbeSlots() {
+        for (int i = 0; i < ACTIVE_PROBE_SLOTS; i++) {
+            activeProbePending[i] = false;
+            activeProbeChallenges[i] = 0L;
+            activeProbeSentMillis[i] = -1L;
+        }
+        activeProbeAwaitingResponse = false;
     }
 
     /**
@@ -254,7 +313,8 @@ public final class PathHealthMonitor {
         tcpRecoveryIntervalMillis = TCP_RECOVERY_INITIAL_MILLIS;
         consecutiveRecoveryAcks = 0;
         hasPendingRecoveryProbe = false;
-        pendingProbeSentMillis = -1L;
+        recoveryProbeSentMillis = -1L;
+        clearActiveProbeSlots();
         nextTcpRecoveryProbeMillis = nowMillis + withJitter(tcpRecoveryIntervalMillis);
     }
 
@@ -269,7 +329,7 @@ public final class PathHealthMonitor {
         tcpRecoveryIntervalMillis = 500L;
         consecutiveRecoveryAcks = 0;
         hasPendingRecoveryProbe = false;
-        pendingProbeSentMillis = -1L;
+        recoveryProbeSentMillis = -1L;
         nextTcpRecoveryProbeMillis = nowMillis;
     }
 
@@ -293,7 +353,7 @@ public final class PathHealthMonitor {
         }
         long challenge = nextChallenge();
         recoveryChallenge = challenge;
-        pendingProbeSentMillis = nowMillis;
+        recoveryProbeSentMillis = nowMillis;
         hasPendingRecoveryProbe = true;
         nextTcpRecoveryProbeMillis = nowMillis + withJitter(tcpRecoveryIntervalMillis);
         return challenge;
@@ -312,12 +372,12 @@ public final class PathHealthMonitor {
         activityStartMillis = -1L;
         lastActiveProbeSentMillis = -1L;
         activeProbesSentInWindow = 0;
-        hasPendingProbe = false;
+        clearActiveProbeSlots();
         hasPendingRecoveryProbe = false;
+        recoveryProbeSentMillis = -1L;
         consecutiveRecoveryAcks = 0;
         tcpRecoveryIntervalMillis = TCP_RECOVERY_INITIAL_MILLIS;
         nextTcpRecoveryProbeMillis = -1L;
-        pendingProbeSentMillis = -1L;
     }
 
     public long nextDeadlineMillis(long nowMillis, PathState state, boolean hasActiveTrafficOrUnacked) {

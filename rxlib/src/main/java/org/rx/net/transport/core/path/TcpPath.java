@@ -10,6 +10,20 @@ public interface TcpPath extends AutoCloseable {
     boolean isConnected();
 
     /**
+     * Returns whether the underlying TCP transport can accept additional outbound frames
+     * without unbounded queueing (maps to Netty {@code Channel.isWritable()}).
+     */
+    default boolean isWritable() {
+        return isConnected();
+    }
+
+    /**
+     * Controls inbound read backpressure on the fallback TCP socket (e.g. {@code ChannelConfig.setAutoRead}).
+     */
+    default void setAutoRead(boolean autoRead) {
+    }
+
+    /**
      * Initiates asynchronous connection to the independent reachable native TCP fallback endpoint.
      * Calls {@code callback.onConnected()} or {@code callback.onFailed(cause)} on the owning EventLoop.
      */

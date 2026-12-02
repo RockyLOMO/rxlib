@@ -25,6 +25,15 @@ import io.netty.buffer.Unpooled;
  * Not thread-safe; intended to be owned by a single Netty {@code EventLoop}.
  */
 public final class KcpCore {
+    /**
+     * Optional atomic memory budget hook for strict inbound pre-reservation and exact segment release accounting.
+     */
+    public interface MemoryBudgetHook {
+        boolean tryReserveInbound(int bytes);
+
+        void releaseBytes(int bytes);
+    }
+
     public static final int IKCP_RTO_NDL = 30;        // no delay min rto
     public static final int IKCP_RTO_MIN = 100;       // normal min rto
     public static final int IKCP_RTO_DEF = 200;
@@ -109,6 +118,8 @@ public final class KcpCore {
     private int wireHeadroom;
 
     private KcpCongestionControl cc;
+    private MemoryBudgetHook memoryHook;
+    private int advertisedWndCap = -1;
     private boolean released;
 
     // Exact byte accounting for memory budgets.
@@ -125,6 +136,7 @@ public final class KcpCore {
     private long txAckCount;
     private long rxDataSegments;
     private long rxDupSegments;
+    private long rxBudgetDrops;
     private long zeroWindowProbes;
     private int minRtt = Integer.MAX_VALUE;
     private int lastAckedDelay;
@@ -249,6 +261,16 @@ public final class KcpCore {
 
     public int current() {
         return current;
+    }
+
+    /**
+     * Updates the current millisecond timestamp prior to {@link #input(ByteBuf)} so RTT and
+     * congestion-control timing stay accurate between periodic {@link #update(int)} ticks.
+     */
+    public void setCurrent(int current) {
+        if (!updated || itimediff(current, this.current) >= 0) {
+            this.current = current;
+        }
     }
 
     public int interval() {
@@ -388,8 +410,29 @@ public final class KcpCore {
         return rxDupSegments;
     }
 
+    public long rxBudgetDrops() {
+        return rxBudgetDrops;
+    }
+
     public long zeroWindowProbes() {
         return zeroWindowProbes;
+    }
+
+    public void setMemoryBudgetHook(MemoryBudgetHook hook) {
+        this.memoryHook = hook;
+    }
+
+    public int advertisedWnd() {
+        return wndUnused();
+    }
+
+    public void setAdvertisedWndCap(int cap) {
+        int prev = wndUnused();
+        this.advertisedWndCap = cap < 0 ? -1 : Math.min(cap, 65535);
+        int next = wndUnused();
+        if ((prev == 0 && next > 0) || (prev > 0 && next == 0)) {
+            probe |= IKCP_ASK_TELL;
+        }
     }
 
     public int lastAckedDelay() {
@@ -515,7 +558,7 @@ public final class KcpCore {
             return -3;
         }
 
-        boolean recover = nrcvQue >= rcvWnd;
+        boolean recover = wndUnused() == 0;
         int len = 0;
         for (KcpSegment p = rcvQueue.next; p != rcvQueue; ) {
             KcpSegment next = p.next;
@@ -530,6 +573,9 @@ public final class KcpCore {
                 nrcvQue--;
                 rcvQueueBytes -= segLen;
                 p.recycle();
+                if (memoryHook != null && segLen > 0) {
+                    memoryHook.releaseBytes(segLen);
+                }
             }
             if (fragment == 0) {
                 break;
@@ -539,7 +585,7 @@ public final class KcpCore {
 
         if (!peek) {
             moveRcvBufToQueue();
-            if (nrcvQue < rcvWnd && recover) {
+            if (wndUnused() > 0 && recover) {
                 probe |= IKCP_ASK_TELL;
             }
         }
@@ -569,7 +615,7 @@ public final class KcpCore {
             }
             return merged;
         }
-        boolean recover = nrcvQue >= rcvWnd;
+        boolean recover = wndUnused() == 0;
         seg.unlink();
         nrcvQue--;
         int segLen = seg.dataLength();
@@ -577,9 +623,12 @@ public final class KcpCore {
         ByteBuf payload = seg.data;
         seg.data = null;
         seg.recycle();
+        if (memoryHook != null && segLen > 0) {
+            memoryHook.releaseBytes(segLen);
+        }
 
         moveRcvBufToQueue();
-        if (nrcvQue < rcvWnd && recover) {
+        if (wndUnused() > 0 && recover) {
             probe |= IKCP_ASK_TELL;
         }
         return payload == null ? Unpooled.EMPTY_BUFFER : payload;
@@ -761,6 +810,9 @@ public final class KcpCore {
                 nsndBuf--;
                 sndBufBytes -= segLen;
                 p.recycle();
+                if (memoryHook != null && segLen > 0) {
+                    memoryHook.releaseBytes(segLen);
+                }
                 return true;
             }
             if (itimediff(sn, p.sn) < 0) {
@@ -784,6 +836,9 @@ public final class KcpCore {
                 nsndBuf--;
                 sndBufBytes -= segLen;
                 p.recycle();
+                if (memoryHook != null && segLen > 0) {
+                    memoryHook.releaseBytes(segLen);
+                }
             } else {
                 break;
             }
@@ -826,11 +881,27 @@ public final class KcpCore {
         ackcount++;
     }
 
+    private boolean hasRcvBufSn(int sn) {
+        for (KcpSegment p = rcvBuf.prev; p != rcvBuf; p = p.prev) {
+            if (p.sn == sn) {
+                return true;
+            }
+            if (itimediff(sn, p.sn) > 0) {
+                break;
+            }
+        }
+        return false;
+    }
+
     private void parseData(KcpSegment newseg) {
         int sn = newseg.sn;
+        int segLen = newseg.dataLength();
         if (itimediff(sn, rcvNxt + rcvWnd) >= 0 || itimediff(sn, rcvNxt) < 0) {
             rxDupSegments++;
             newseg.recycle();
+            if (memoryHook != null && segLen > 0) {
+                memoryHook.releaseBytes(segLen);
+            }
             return;
         }
 
@@ -849,10 +920,13 @@ public final class KcpCore {
         if (!repeat) {
             KcpSegment.addAfter(newseg, p);
             nrcvBuf++;
-            rcvBufBytes += newseg.dataLength();
+            rcvBufBytes += segLen;
         } else {
             rxDupSegments++;
             newseg.recycle();
+            if (memoryHook != null && segLen > 0) {
+                memoryHook.releaseBytes(segLen);
+            }
         }
 
         moveRcvBufToQueue();
@@ -928,22 +1002,32 @@ public final class KcpCore {
             } else if (cmd == IKCP_CMD_PUSH) {
                 rxDataSegments++;
                 if (itimediff(sn, rcvNxt + rcvWnd) < 0) {
-                    ackPush(sn, ts);
                     if (itimediff(sn, rcvNxt) >= 0) {
-                        ByteBuf segBuf = alloc.ioBuffer(len);
-                        if (len > 0) {
-                            segBuf.writeBytes(packet, pos, len);
+                        if (hasRcvBufSn(sn)) {
+                            ackPush(sn, ts);
+                            rxDupSegments++;
+                        } else if (len > 0 && memoryHook != null && !memoryHook.tryReserveInbound(len)) {
+                            // Atomic budget exhausted: do NOT ACK and do NOT allocate; peer ARQ will retransmit.
+                            rxBudgetDrops++;
+                            probe |= IKCP_ASK_TELL;
+                        } else {
+                            ackPush(sn, ts);
+                            ByteBuf segBuf = alloc.ioBuffer(len);
+                            if (len > 0) {
+                                segBuf.writeBytes(packet, pos, len);
+                            }
+                            KcpSegment seg = KcpSegment.newSegment(segBuf);
+                            seg.conv = segConv;
+                            seg.cmd = cmd;
+                            seg.frg = frg;
+                            seg.wnd = wnd;
+                            seg.ts = ts;
+                            seg.sn = sn;
+                            seg.una = una;
+                            parseData(seg);
                         }
-                        KcpSegment seg = KcpSegment.newSegment(segBuf);
-                        seg.conv = segConv;
-                        seg.cmd = cmd;
-                        seg.frg = frg;
-                        seg.wnd = wnd;
-                        seg.ts = ts;
-                        seg.sn = sn;
-                        seg.una = una;
-                        parseData(seg);
                     } else {
+                        ackPush(sn, ts);
                         rxDupSegments++;
                     }
                 }
@@ -989,10 +1073,31 @@ public final class KcpCore {
     }
 
     private int wndUnused() {
-        if (nrcvQue < rcvWnd) {
-            return rcvWnd - nrcvQue;
+        int avail = nrcvQue < rcvWnd ? (rcvWnd - nrcvQue) : 0;
+        if (advertisedWndCap >= 0 && advertisedWndCap < avail) {
+            return advertisedWndCap;
         }
-        return 0;
+        return avail;
+    }
+
+    /**
+     * Immediately emits a standalone {@code IKCP_CMD_WINS} control packet when a window update
+     * is pending (e.g., receive backpressure engaged or released), waking the remote sender in 0.5 RTT.
+     */
+    public void flushWindowUpdateNow() {
+        if (released || (probe & IKCP_ASK_TELL) == 0) {
+            return;
+        }
+        probe &= ~IKCP_ASK_TELL;
+        ByteBuf out = allocPacketBuf();
+        try {
+            encodeHeader(out, conv, IKCP_CMD_WINS, 0, wndUnused(), 0, 0, rcvNxt, 0);
+            out = flushPacket(out);
+        } finally {
+            if (out != null) {
+                out.release();
+            }
+        }
     }
 
     private ByteBuf allocPacketBuf() {
@@ -1381,6 +1486,7 @@ public final class KcpCore {
             cc.release(this);
             cc = null;
         }
+        int totalFreed = sndQueueBytes + sndBufBytes + rcvBufBytes + rcvQueueBytes;
         releaseQueue(sndBuf);
         releaseQueue(rcvBuf);
         releaseQueue(sndQueue);
@@ -1393,6 +1499,9 @@ public final class KcpCore {
         sndBufBytes = 0;
         rcvBufBytes = 0;
         rcvQueueBytes = 0;
+        if (memoryHook != null && totalFreed > 0) {
+            memoryHook.releaseBytes(totalFreed);
+        }
         ackcount = 0;
         ackblock = 0;
         acklist = null;

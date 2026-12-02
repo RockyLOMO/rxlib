@@ -15,6 +15,7 @@ package org.rx.net.transport.core.fec;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import org.rx.net.transport.core.internal.vendor.rs.ReedSolomon;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
 import java.util.Arrays;
 import java.util.function.Consumer;
@@ -49,10 +50,12 @@ public final class FecGroupEncoder {
     private final RsFecProfile profile;
     private final LongSupplier clockMillis;
     private final FecStats stats;
+    private final RecoveryMemoryBudget.Slice memorySlice;
 
     private final byte[][] dataSlots;
     private final int[] dataSlotLens;
     private final byte[][] paritySlots;
+    private long chargedSlotBytes;
 
     private int groupId = 1;
     private int count;
@@ -63,10 +66,16 @@ public final class FecGroupEncoder {
     private int wireHeadroom;
 
     public FecGroupEncoder(ByteBufAllocator alloc, RsFecProfile profile, LongSupplier clockMillis, FecStats stats) {
+        this(alloc, profile, clockMillis, stats, null);
+    }
+
+    public FecGroupEncoder(ByteBufAllocator alloc, RsFecProfile profile, LongSupplier clockMillis,
+                           FecStats stats, RecoveryMemoryBudget.Slice memorySlice) {
         this.alloc = alloc == null ? ByteBufAllocator.DEFAULT : alloc;
         this.profile = profile;
         this.clockMillis = clockMillis == null ? () -> System.nanoTime() / 1_000_000L : clockMillis;
         this.stats = stats == null ? new FecStats() : stats;
+        this.memorySlice = memorySlice;
         this.dataSlots = new byte[profile.maxK()][];
         this.dataSlotLens = new int[profile.maxK()];
         this.paritySlots = new byte[Math.max(1, profile.maxM())][];
@@ -148,8 +157,19 @@ public final class FecGroupEncoder {
 
         // 2. Stage [origLen:2B][payload] into reusable slot buffer for RS parity generation.
         byte[] slot = dataSlots[idx];
+        int needLen = Math.max(encodedShardLen, maxShardLen);
         if (slot == null || slot.length < encodedShardLen) {
-            slot = new byte[Math.max(encodedShardLen, maxShardLen)];
+            int delta = slot == null ? needLen : (needLen - slot.length);
+            if (memorySlice != null && !memorySlice.tryReserve(delta)) {
+                // Global recovery budget exhausted: systematic data packet was already sent;
+                // flush already-staged siblings (if any) without allocating more parity slots.
+                if (count > 0) {
+                    flushParity(false, wireOut);
+                }
+                return;
+            }
+            chargedSlotBytes += delta;
+            slot = new byte[needLen];
             dataSlots[idx] = slot;
         }
         slot[0] = (byte) ((origLen >>> 8) & 0xFF);
@@ -210,6 +230,28 @@ public final class FecGroupEncoder {
         }
 
         long startNanos = System.nanoTime();
+        // Pre-reserve any slot growth atomically before allocating; skip parity cleanly if global budget is full.
+        long neededGrowth = 0L;
+        for (int i = 0; i < actualK; i++) {
+            byte[] slot = dataSlots[i];
+            if (slot.length < shardLen) {
+                neededGrowth += (shardLen - slot.length);
+            }
+        }
+        for (int p = 0; p < actualM; p++) {
+            byte[] pSlot = paritySlots[p];
+            if (pSlot == null) {
+                neededGrowth += shardLen;
+            } else if (pSlot.length < shardLen) {
+                neededGrowth += (shardLen - pSlot.length);
+            }
+        }
+        if (neededGrowth > 0L && memorySlice != null) {
+            if (!memorySlice.tryReserve(neededGrowth)) {
+                return;
+            }
+            chargedSlotBytes += neededGrowth;
+        }
         // Zero-pad shorter data shards in memory only, ensuring equal backing capacity >= shardLen.
         for (int i = 0; i < actualK; i++) {
             byte[] slot = dataSlots[i];
@@ -269,5 +311,16 @@ public final class FecGroupEncoder {
         maxShardLen = 0;
         minShardLen = Integer.MAX_VALUE;
         groupId = 1;
+    }
+
+    public void close() {
+        resetEpoch();
+        Arrays.fill(dataSlots, null);
+        Arrays.fill(paritySlots, null);
+        if (memorySlice != null && chargedSlotBytes > 0L) {
+            long toRelease = chargedSlotBytes;
+            chargedSlotBytes = 0L;
+            memorySlice.release(toRelease);
+        }
     }
 }
