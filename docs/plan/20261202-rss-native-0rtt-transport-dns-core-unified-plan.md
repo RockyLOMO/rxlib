@@ -1,17 +1,18 @@
-# RSS 统一实施总计划：Native 0-RTT、Transport Core、DNS Core 与 weak 性能
+# RSS 统一实施总计划 V2：Native 0-RTT、多路复用、Transport Core、DNS Core 与 weak 性能
 
 > 2026-12-02；合并基线 [master 405f6d71](https://github.com/RockyLOMO/rxlib/commit/405f6d71da3a78653e39c4272daf72a81853dbf7)。
-> 用户决策：合并前述两份计划及对话中的原生协议设计，直接从支持 0-RTT 的最终协议开始，不先交付过渡 1-RTT 协议；优先复用 rxlib 自身公共能力；weak 性能与 DNS Core 同轮实施。
+> 用户决策：合并前述两份计划及对话中的原生协议设计，直接从支持 0-RTT 的最终协议开始，不先交付过渡 1-RTT 协议；优先复用 rxlib 自身公共能力；weak 性能与 DNS Core 同轮实施。V2 用户确认方案 B：共享 Transport Session、每可靠 Stream 独立 KCP；本轮正式实现多路复用，24 小时长稳测试暂缓。
 > 本文是新的唯一实施入口；两份原计划保留历史，不作为独立执行任务：[weak/Transport Core](20261202-rss-weak-performance-and-transport-core-consolidation.md)、[DNS Cache V2](20261202-rss-dns-cache-background-refresh.md)。继续承接 [UDP-first](20261201-rss-udp-first-kcp-udpspeeder-plan.md)、[Review 加固](20261202-rss-udp-first-review-hardening.md) 和 [DNS 路由](20261130-rss-dns-routing-refactor.md)。以下原计划证据均保留其源码基线，不宣称已经修复。本文件仅计划，不是实现报告。
 
 ## A. 总决策与冲突消解
 
-- 架构一步到位，提交仍分可独立回归的小阶段；Native 的 0-RTT、冷连接 1-RTT、早期数据拒绝/恢复、TCP 备用路径从第一版 wire 同时设计，不发布临时 HELLO+CONNECT 协议后再废弃。
+- 架构一步到位，提交仍分可独立回归的小阶段；Native 的 0-RTT、冷连接 1-RTT、多路复用、早期数据拒绝/恢复、TCP 备用路径从第一版 wire 同时设计，不发布临时 HELLO+CONNECT 协议后再废弃。
 - 按 AGENTS.md 使用框架线程池、对象池、Tasks/WheelTimer、MemoryCache/H2StoreCache；Netty EventLoop 保持亲和性，不把异步 IO 转成阻塞任务。Transport Core 是传输唯一所有者；DnsResolveCore 及其公共组件是 DNS Core，不另起重复 DNS cache、resolver 或刷新系统。
-- 优先级：安全、正确性、资源硬限 P0；Native 0-RTT 及 DNS Core 作为本轮交付；weak 先稳定延迟/完成率/吞吐，再省流量、CPU；daily/game 参数专项后置但共同代码必须回归。五档不增加；两种 game 独立。
+- 优先级：安全、正确性、资源硬限 P0；Native 0-RTT、方案 B 多路复用及 DNS Core 作为本轮交付；weak 先稳定延迟/完成率/吞吐，再省流量、CPU；daily/game 参数专项后置但共同代码必须回归。五档不增加；两种 game 独立。
 - plain 现有透明协议与默认行为完全不变，不自动加入 Native 私有握手、KCP 或 FEC。Native 首轮针对四个增强档；将来若需要显式 native+plain，单独确认协议契约，不能借本轮改变 plain。外部 SS/标准 SOCKS5/目标 TCP/UDP 原样。
 - 区分三个维度：业务协议（Native/现有 SOCKS5 兼容）、传输 profile（五档）、物理路径（增强档 UDP 优先、TCP 备用）。UDP 不可达只触发路径切换，不触发协议降级；RPC 暂时断开不代表旧版或标准 SOCKS5；错密钥/认证失败/保护端口不得降低安全级别。标准 SOCKS5 最终出口仅 plain；嵌套 SOCKS5 载体可承载 Native，不混淆外层 CONNECT/ASSOCIATE 与内层业务协议。
 - DNS 只使用当前合法出口；Native 不替代 DNS Core，不让 RPC 能力选择绕过 DNS 路由/ACL。DNS 默认与 V2 一致，保留简洁单任务，不将 transport 动态调度/CPU 监测用于 DNS。
+- 24h soak 移至 Z7 后续专项，不作为本轮发布门槛；仍执行单核 768 MiB、60–300s 流量对照、并发/内存/泄漏/生命周期及故障回归。DNS stale 24h 保留期限不变。
 - 下文 T/D 保留原计划具体证据和工作项，A/N/Z 具有新增决策和统一执行顺序的优先权；历史编号 W、D 阶段仅用于追溯，不再各自单独发版。
 
 ## N. P0：RSS Native 0-RTT 最终协议
@@ -26,26 +27,31 @@
 ### N2. 协议选择与协商
 
 - [ ] 建议配置 protocol=auto|native|socks5（仅内部跳；命名待实现审核），zeroRtt=true|false（增强档且已认证 Native 支持才生效）；plain 默认保持现状，非法组合显式拒绝。auto 优先 Native，明确不支持时才允许合法旧 SOCKS5 兼容；native 强制时拒绝无能力对端。不得因选择 socks5 隐式放弃增强/强制加密。
-- [ ] 扩展已认证 capabilities，返回 Native wire version/range、0-RTT 能力、服务器实例/generation、支持 profile/carrier/security/MTU、ticket grant 支持。利用现有 RPC 连接建立/后台健康维护合并请求，缓存有界并按 peer/user/credential generation/route/security/profile/carrier/MTU/version 隔离。不要在每条业务流热路径调用 capabilities 或阻塞 EventLoop。RPC 暂断时已有有效票据与活会话继续；无票据但已知支持 Native 时冷 1-RTT；能力未知时按显式配置与安全策略处理，不把超时当成“不支持”。
+- [ ] 扩展已认证 capabilities，返回 Native wire version/range、0-RTT、多路复用能力与并发 stream/flow 上限、服务器实例/generation、支持 profile/carrier/security/MTU、ticket grant 支持。利用现有 RPC 连接建立/后台健康维护合并请求，缓存有界并按 peer/user/credential generation/route/security/profile/carrier/MTU/version 隔离。不要在每条业务流热路径调用 capabilities 或阻塞 EventLoop。RPC 暂断时已有有效票据与活会话继续；无票据但已知支持 Native 时冷 1-RTT；能力未知时按显式配置与安全策略处理，不把超时当成“不支持”。
 - [ ] 新 Native wire 明确版本（建议新 RXU/RXTC 版本，最终编号先审查现有 demux 与位域），现有 v3/Lightweight 与外部 SOCKS5 的可兼容范围通过双端测试明确；只保留必要旧协议 adapter，不保留两套增强算法。未知/错误版本不得被误解析成明文 SOCKS5。需要双端升级时明确记录，支持滚动升级的组合须测试。
 - [ ] 认证后的能力撤销/ACL/用户密钥/路由或配置 generation 变化立即失效票据及新 OPEN 权限；活会话按已有策略显式关闭或继续，禁止热更新时半途改变 codec。RPC 返回 grant 不等于授权任意出口，Server 每次 OPEN 重新检查当前策略及限速。
 
-### N3. 首包格式与两种建连路径（同一协议）
+### N3. 首包格式与三种建连路径（同一协议）
 
 候选逻辑帧（不锁死字段字节数，先写 wire spec/golden vectors）：
 
 ```text
-OPEN: version | frameType | session/openId | peer/ticketId | epoch |
-      nonce | profile/carrier/security/MTU | stream/datagram kind |
-      authenticated open metadata (host/port for RSS) |
-      optional early bytes | auth tag
-OPEN_RESULT: same openId | accepted/rejected/connected/status |
-             selected config | serverNonce | early status | auth tag
-DATA / ACK / FIN / RESET / DATAGRAM / PATH_*: existing Core semantics
+SESSION_OPEN / SESSION_ACK: version | sessionId | peer/ticketId | epoch |
+    nonce | profile/carrier/security/MTU | multiplex capabilities/limits | auth tag
+    optional first STREAM_OPEN / DATAGRAM_OPEN (early envelope)
+STREAM_OPEN / DATAGRAM_OPEN: sessionId | streamId/flowId | openId |
+    authenticated open metadata (host/port for RSS) | optional early bytes
+OPEN_RESULT: same sessionId + streamId/flowId + openId | status | early status
+STREAM_DATA / ACK / FIN / RESET: sessionId + streamId + stream state
+DATAGRAM / FLOW_CLOSE: sessionId + flowId + datagram state
+PATH_* / SESSION_CLOSE / GOAWAY: session-level authenticated control
+All frames authenticated; physical packet sequence/epoch is session-level,
+reliable sequence/offset and reassembly are stream-level.
 ```
 
-- [ ] 冷连接：无有效 grant，发送认证 HELLO+OPEN（同一新协议的 cold form）；服务端验证参数/目标、并行实际出站解析/连接，返回握手结果和目标连接结果（可分开通知避免目标慢阻塞密钥确认）。不再在 Native 逻辑 Channel 追加 SOCKS5 CONNECT/ASSOCIATE；目标连接结果仍需等待实际成功，不能提前向本地 SOCKS5 应用返回虚假成功。冷路径不接受任意早期业务。
-- [ ] 热连接：控制面提前得到 grant，直接发送 0-RTT OPEN；可携带已可用的 bounded early data（按 N4/N5）；服务端无需再等待一次客户端握手才能处理 OPEN。握手确认建立正常 epoch/key，OPEN_RESULT 明确 early accepted/rejected/committed offset。第一版即实现两条路径并测试，不先做独立过渡版本。
+- [ ] 冷连接：无有效 grant、无可用 Session，发送认证 SESSION_OPEN + 首个 STREAM_OPEN/DATAGRAM_OPEN（同一新协议的 cold form）；服务端验证参数/目标、并行实际出站解析/连接，返回握手结果和目标连接结果（可分开通知避免目标慢阻塞密钥确认）。不再在 Native 逻辑 Channel 追加 SOCKS5 CONNECT/ASSOCIATE；目标连接结果仍需等待实际成功，不能提前向本地 SOCKS5 应用返回虚假成功。冷路径不接受任意早期业务。
+- [ ] 热建 Session：无可用 Session 但控制面提前得到 grant，直接发送 0-RTT SESSION_OPEN + 首个业务 OPEN；可携带已可用的 bounded early data（按 N4/N5）；服务端无需再等待一次客户端握手才能处理 OPEN。SESSION_ACK 确认正常 epoch/key，独立 OPEN_RESULT 明确该流 early accepted/rejected/committed offset。第一版即实现三条路径并测试，不先做独立过渡版本。
+- [ ] 已认证活 Session：直接发 STREAM_OPEN/DATAGRAM_OPEN，不重新认证、不申请 ticket、不重新建底层连接；无需等待新传输握手即可发 OPEN 与安全策略允许的首批业务数据。每流目标连接结果独立返回，不将 Session ready 当成目标 CONNECT 成功。此为 session reuse（零新增握手），不同于新 Session 的 ticket 0-RTT；分别统计。并发首次连接 single-flight 建 Session，其余 OPEN 有界排队或合并，禁止为每流创建父 Session。
 - [ ] RPC 发放短期可复用授权（grant/ticket + early secret，仅认证加密通道传输），每个 OPEN 另有唯一随机 ID/nonce，服务端实例绑定；优先利用已有控制连接，不为每条业务连接预建 TCP 或要求 RPC 常在线。票据有效期/提前更新窗口初始候选 5min/最后 1min，按容量与实测调整；客户端仅内存缓存，不写日志/磁盘。控制面权限和密钥派生域与业务分离。实际 ticket 格式、签发密钥/回收和生命周期先评审再锁定。
 - [ ] UDP 热路径首包限定于有效 MTU；超限 metadata 拒绝或走受限冷路径，绝不靠 IP 分片。早期可发送字节由真实 MTU、票据上限与预算共同决定；剩余数据由正常 KCP/stream 流处理。普通 UDP 首数据报可作为 early datagram，仍保留源/目标/边界/TTL；不自动重发普通 UDP payload。重复 OPEN 重试不得重复投递首数据报。
 - [ ] 0-RTT 表示发送 OPEN/允许的 early data 无需预先等待本次 RSS 握手响应，不表示目标 TCP 建连、DNS、外层 SOCKS5 或 TCP 三次握手为零，也不保证本地应用会在 CONNECT 成功前提供 payload。单列 0-RTT OPEN 和 actual early data 命中率。
@@ -54,9 +60,9 @@ DATA / ACK / FIN / RESET / DATAGRAM / PATH_*: existing Core semantics
 
 参考 [RFC 9001 §9.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-9.2) 与 [RFC 9846 §8](https://www.rfc-editor.org/rfc/rfc9846.html#section-8) 的 early-data 重放风险；本项目不是 QUIC/TLS 实现，不据此宣称达到其安全证明。
 
-- [ ] 保持 FAST AES-128-GCM + HMAC-SHA256 和强制保护端口；ticket、early traffic、normal traffic、方向、协议版本、profile/route、session/openId/epoch 分离派生，规范 KDF/nonce 编码、AAD、密钥生命周期、密钥轮换；不直接使用现有依赖 serverNonce 的 PacketAuth 作为 early key，不复用 nonce 加密不同明文。使用已有密码学公共组件和标准 KDF，禁止自创 XOR 认证。PSK/early data 不宣称前向保密；明确泄露边界。
+- [ ] 保持 FAST AES-128-GCM + HMAC-SHA256 和强制保护端口；ticket、early traffic、normal traffic、方向、协议版本、profile/route、session/openId/epoch 与 streamId/flowId 上下文绑定并分离派生，规范 KDF/nonce 编码、AAD、密钥生命周期、密钥轮换；不直接使用现有依赖 serverNonce 的 PacketAuth 作为 early key，不复用 nonce 加密不同明文。使用已有密码学公共组件和标准 KDF，禁止自创 XOR 认证。PSK/early data 不宣称前向保密；明确泄露边界。
 - [ ] 先做长度/版本/低成本认证/票据权限/源地址校验及 anti-amplification（未验证地址最多 3 倍已收字节作为候选硬限，不提前无限发送），再分配会话/KCP/RS/目标 socket。地址改变时做认证 challenge，必要时退回同一 Native 的冷握手；不能仅凭长期 PSK、IP 或收到 RPC 返回就信任任意 UDP 源地址。
-- [ ] 原子 claim (server instance/generation, authenticated peer/user, grant, openId)，记录不可变请求摘要及状态（CLAIMED/CONNECTING/ACCEPTED/REJECTED/CLOSED）。重复相同请求返回既有状态/ACK，不二次 connect 或 forward；同 ID 不同内容拒绝；保留 tombstone 至票据/合法重试窗口结束，容量满拒绝新的 early request，不淘汰仍有效的防重放记录。不得用普通 LRU 命中作为唯一抗重放依据。
+- [ ] 原子 claim (server instance/generation, authenticated peer/user, grant/session identity, openId)，绑定 streamId/flowId，记录不可变请求摘要及状态（CLAIMED/CONNECTING/ACCEPTED/REJECTED/CLOSED）。重复相同请求返回既有状态/ACK，不二次 connect 或 forward；同 ID 不同内容拒绝；保留 tombstone 至票据/合法重试窗口结束，容量满拒绝新的 early request，不淘汰仍有效的防重放记录。不得用普通 LRU 命中作为唯一抗重放依据。
 - [ ] 服务端重启/多实例：票据绑定实际服务实例和启动代数，旧代一律拒绝 early；无跨实例原子去重不得在另一个实例执行同一 early OPEN。认证失败、密钥轮换、配置撤销 fail closed；内存预算不足时拒绝 early，不清空 replay state 后继续接受。ACK 丢失不表示未执行，禁止用新 ID 自动重试不确定结果。
 - [ ] 0-RTT OPEN 本身会创建出站连接，必须按上述原子 claim、授权、源地址和资源保护处理；先确认并记录一次 OPEN 执行再触发外部副作用。重试必须复用原身份/请求摘要；超时后若无法证明没有副作用，失败或恢复原会话，不自动转标准 SOCKS5 或换 peer 重放。
 - [ ] 任意 TCP/UDP 业务数据默认不在未确认阶段向目标转发；支持首包加密携带与有界缓冲，确认安全后按 offset/ID 一次交付。显式允许 early forward 的业务仅限有明确可重放语义或可证明同实例有界去重的适配，并经安全测试批准；透明代理无法判断任意应用是否幂等，默认不允许盲目 early forward。不要声称在进程崩溃、外部目标副作用未知时提供端到端 exactly-once。实际 early forward 和仅提前缓存分别统计。
@@ -66,11 +72,56 @@ DATA / ACK / FIN / RESET / DATAGRAM / PATH_*: existing Core semantics
 ### N5. 与路径、资源、会话复用和性能的集成
 
 - [ ] 继续使用 T01/T02/T03 四阶段原子切换；初始 OPEN 半成功/ACK 丢失时共享 openId 和 replay 状态，TCP_BIND 新 challenge，禁止用另一协议重新开同一业务。增强档 20s 无有效 UDP 回包且探测失败（10–30s 配置；本地确定性不可用例外）才 TCP，恢复需两次独立认证探测。TCP 承载同 Native session，不再通过新的 SOCKS5 CONNECT；健康时无业务双发。
-- [ ] 保留现有 per-flow KCP 有序状态、native UDP 非可靠语义、逻辑 offset/epoch、global/per-peer/per-session 内存预算及公平 pacing。可以共享物理 UDP socket、鉴权 grant、公共调度和出口预算，不将所有流放进一个 KCP 有序队列。本轮不强制新增多路复用 wire/长期单 session，多流复用在测量确有必要后另评审；0-RTT 不依赖它。
-- [ ] 初始建议单 OPEN early buffer 不超过 16KiB 且首包不超过有效 MTU、全局 32MiB 候选共享预算包含 pending OPEN、early buffers、replay metadata、候选连接、KCP/FEC/Netty；每 peer/user 有界且保留控制面额度。具体上限按实际容量校准；已接收可靠数据不静默丢弃，预算失败走背压/明确拒绝。复用现有 timer/cache/pool，不每 OPEN 起线程。
+- [ ] 实现 N6 方案 B：共享认证 Transport Session、物理 UDP socket/路径、pacing/出口预算与 timer；每可靠 Stream 独立 KCP、有序状态、offset、压缩状态、流控及关闭；native UDP 独立 DatagramFlow，无 KCP。禁止多个业务共用一个 KCP 有序队列；兼容协议仍按合法旧路径处理。
+- [ ] 初始建议单 OPEN early buffer 不超过 16KiB 且首包不超过有效 MTU、全局 32MiB 候选共享预算包含 pending OPEN、early buffers、replay metadata、候选连接、KCP/FEC/Netty；每 peer/user/session/stream 有界且保留控制面额度。具体上限按实际容量校准；已接收可靠数据不静默丢弃，预算失败走背压/明确拒绝。复用现有 timer/cache/pool，不每 OPEN 起线程。
 - [ ] Native adapter 与 SOCKS5 adapter 复用同一目标路由、用户/ACL、remote unresolved host 解析、SS 入口限速、DNS Core 与 TransportConfig；禁止重复安装业务压缩/AEAD、重复解析 DNS 或双重计费。控制帧优先有界发送，不被 FEC group timeout 拖延；业务压缩保持策略，早期 metadata 不与秘密共压缩。
-- [ ] 新增指标：protocol/version、capability cache hit/miss、ticket hit/expired/reject、cold/hot open RTT、time-to-target-connect、actual early bytes buffered/forwarded、early rejected/unknown、replay blocked、per-peer open budget、RPC per-open 次数（热路径应为零）、同 session path switch；控制标签基数，不记录密钥/票据/目标敏感内容。
+- [ ] 新增指标：protocol/version、capability cache hit/miss、ticket hit/expired/reject、cold/hot open RTT、time-to-target-connect、actual early bytes buffered/forwarded、early rejected/unknown、replay blocked、per-peer open budget、RPC per-open 次数（热路径应为零）、同 session path switch、session reuse hit/miss、streams/session、active/idle sessions、per-stream 排队和公平性；控制标签基数，不记录密钥/票据/目标敏感内容。
 - [ ] 设计验收：模拟 RTT 50/150/250/400ms，旧 SOCKS5 扩展 vs cold Native vs warm Native；热 OPEN 在首个发送批次，cold 只需一个 Native 协议往返（不含目标连接），实测 TTFB/完成率/冷启动 CPU/流量。零 RTT 不是 0ms，不用丢请求降低 P99。TCP/UDP、直连 RSS/嵌套 SOCKS5/固定 udpclient、外部标准 SOCKS5、五档 profile 和 13 个载体组合回归；plain golden wire 不变。错密钥、无 RPC、旧 peer、能力更新及路径切换均覆盖。
+
+### N6. P0：方案 B 多路复用（本轮必做，非预留接口）
+
+#### N6.1 目标模型与隔离
+
+```text
+TransportPeer (authenticated peer + allowed route)
+  └── TransportSession (compatible effective configuration)
+        ├── ReliableStream A: KCP A / window / offsets / FIN
+        ├── ReliableStream B: KCP B / window / offsets / FIN
+        ├── DatagramFlow C: datagram / TTL / association
+        └── DatagramFlow D: datagram / TTL / association
+        shared: authenticated envelope, epoch, UDP carrier,
+                path state, fallback TCP, scheduler, budget
+```
+
+- [ ] 优先重构现有 TransportSession、TransportPathManager、RssUdpFirstSession/Hub/Channel、KcpCore 与 FecEngineFactory，形成 Core 的 Peer/Session/Stream/Flow 边界；类名仅候选，不平行重写整套。RSS 每个 TCP 业务 Channel 对应独立 Stream，UDP association/合法路由 flow 对应独立 DatagramFlow。保持真实目标连接与业务连接对应，不复用无关目标 TCP。
+- [ ] Session pool key 隔离 authenticated peer/用户及授权 scope、credential/config generation、route/outer carrier、profile、有效 MTU、security/保护端口、compression policy、egress、wire version；不跨用户/密钥/不同 profile/安全策略共享。目标地址是 stream metadata；每次 OPEN 仍执行 ACL/端口策略/限速，只有有效配置兼容才复用。plain、外部标准 SOCKS5 不强制 multiplex。
+- [ ] 默认复用兼容活 Session；不为每流开底层 Session，也不强制全 peer 仅一个 Session。Session/Stream/Flow 上限、空闲回收、per-peer 数、内存/FD 均有界；满载背压或在预算内新建 Session。初始候选每 Session 64 个并发逻辑业务、每兼容 key 最多 2 个活 Session、空闲 60s 回收；按基线确定，禁止预分配所有窗口/缓存，容量满不触发协议或 TCP 降级。
+- [ ] Stream ID/Flow ID 明确命名空间、分配方向/冲突、会话内唯一且不重用（耗尽 drain/新 Session）；认证 header/AAD 绑定 sessionId、stream/flow ID、类型、epoch 与 packet sequence；openId 幂等重试；未确认/已关闭 ID 有界丢弃或 RESET，未知 DATA 不自动分配 stream。防重放窗口覆盖合法并发乱序范围。
+- [ ] Session CONNECTING/ACTIVE/DRAINING/CLOSED 与物理路径状态独立；Stream OPENING/ACTIVE/HALF_CLOSED/CLOSED/RESET；DatagramFlow 按 idle/TTL 回收。单流失败/FIN/RESET 只影响本流，最后一个流关闭后 Session 可留待复用；GOAWAY 停止接新流并有界 drain。父 Session 失效才影响全部子流，不盲目重连重放副作用。热更新隔离 generation。
+- [ ] Session 拥有 EventLoop 或现有安全调度边界，跨 loop 操作保持有序与引用计数；复用 Tasks/对象池/Netty allocator，统一 deadline 仅活跃子流注册，不每流固定 tick；禁止阻塞 RPC/DNS/H2。
+
+#### N6.2 独立可靠传输与共享出口
+
+- [ ] 每可靠流独立 KCP conv/序号、send/receive window、ACK/UNA、重传、RTT/RTO、reassembly、业务压缩、offset/FIN/RESET，按需分配。共享 carrier 不在 KCP 外再增加全 Session UDP 有序重传层。普通 UDP 独立数据报边界、非可靠语义、TTL，不进任何 KCP。
+- [ ] Session 共享密钥体系而非重复 nonce；优先全 Session 单调 packet sequence + 每方向/epoch 密钥，stream/flow ID 与 frame type 纳入认证；若采用独立子流 key/seq 则严格域分离。切换/rekey 防 nonce 回绕。控制帧独立有界幂等重试，不被 bulk 丢包卡住。
+- [ ] FEC 初版按 Stream/Flow 独立分组，工厂/矩阵缓存共享；不跨业务流、epoch、安全上下文或 profile 组包，不等其他流填组。控制帧不等待 FEC；保留各档参数、普通 UDP 无 ARQ。跨流 FEC 仅后续有证据再评审。
+- [ ] 真实 peer/carrier 出口统一拥塞预算，Session 统一 pacing，子流独立 KCP 窗口/流控；单一总带宽控制权，不将 N 条 cwnd/BDP 简单相加。实际 wire bytes（头、ACK、FEC/复制、重传）计费。DRR/等价有界公平调度候选，控制/短交互有界优先，bulk 不独占；慢消费者不阻塞其他 Stream。P0 基础公平/硬限必做，T08/T09 细调。
+- [ ] global/peer/session/stream 预算与背压覆盖总/每流窗口、队列、pending OPEN、replay、FEC/重组及 fallback；保留控制额度，慢流只暂停自身，不无限积压、不降级；关闭释放 ByteBuf、KCP/FEC、目标 channel、定时器、预算。验证 768 MiB 下无跨流内存放大。
+
+#### N6.3 共享路径切换与故障边界
+
+- [ ] Session 物理路径/epoch 统一；健康 UDP 时所有业务流 UDP，持续不可达才在 Session 层一次 dial/认证/绑定 fallback TCP，不每 Stream dial。保留 20s 默认、10–30s 范围、两次认证探测回切、四阶段 PREPARE/READY/COMMIT/COMMIT_ACK。OPEN/FIN/RESET 与切换竞态按 barrier 与 openId 幂等处理，不双发。
+- [ ] 切换冻结旧 epoch，保存各可靠流发送/接收 offset/ACK cursor 与未确认数据；有界 per-stream resume state 分批控制帧协商，仅重放未确认可靠数据，不重复交付、不跨 epoch FEC；普通 UDP 不主动重发。新 OPEN 受控排队或新路径确认后发送；失败按真实状态恢复/关闭，不重新连接目标。KCP ACK 不等同目标已收数据。
+- [ ] 共享原生 TCP fallback 固有跨流 TCP HOL；方案 B 隔离保证针对健康 UDP 的独立可靠交付，不宣称 TCP 消除 HOL。用有界 frame/公平排队降低影响；单流慢、拥塞或丢包不触发 fallback。共享 Session 故障影响多个流，允许受控多 Session，不追求最大复用率。
+- [ ] hop/udp2raw 互斥，每 Session 一个选定 carrier；NAT rebind/端口跳跃/映射重启在 Session 认证路径层处理，不重建每流。外层 SOCKS5 必要 TCP 控制连接独立统计。
+
+#### N6.4 必须验收
+
+- [ ] 同兼容 key 1/4/8/16/32 并发可靠流 + 多 UDP flow，核对 Session 复用、目标与独立 KCP、热 OPEN 无新握手/RPC、单流失败/FIN/RESET 不影响其他流；不同用户/ACL/安全/载体不能串用，未授权 ID 拒绝。
+- [ ] 确定性丢 bulk Stream A 有序数据，验证 Stream B 可交付数据不等待 A 修复；慢读/零窗口/bulk 与短交互混跑，记录 P95/P99/完成率/聚合与单流 goodput、公平性、内存峰值。共享拥塞可影响延迟，禁止额外跨流有序阻塞。
+- [ ] 并发首次 OPEN、重复 OPEN、迟到 ACK、ID 冲突/重放、未知 ID flood、预算耗尽、close/reload、GOAWAY、空闲回收、Session 上限、序号回绕、控制丢失；无重复目标 socket、泄漏、串流、无界队列。
+- [ ] 多活 TCP Stream + UDP Flow 同时 UDP→TCP→UDP、单向黑洞、TCP_BIND 重放、切换中新增/关闭流、ACK 丢失；每流 SHA-256/顺序、数据报边界/TTL、目标连接不重复、旧路径关闭、业务单路径与同会话恢复；另测 TCP fallback HOL。
+- [ ] 比较旧 per-flow session、Native 单流与复用模式的 session/socket/tick 数、握手/RPC/线字节、CPU s/GiB、堆/direct/RSS、TTFB/P99；不以复用率替代性能。参数可调整但不退回单 KCP 多业务。
 
 ## T. Transport Core 收口与 weak 性能（保留原计划详细工作项）
 
@@ -79,7 +130,7 @@ DATA / ACK / FIN / RESET / DATAGRAM / PATH_*: existing Core semantics
 | 优先级 | 内容 |
 | --- | --- |
 | P0 | 握手/绑定安全、初始握手半成功恢复、传输配置与 codec 单一所有者、补齐普通 UDP 压缩/分片、发送队列内存硬限 |
-| P1 | weak 单流/上传/多并发性能、动态 deadline、共享出口预算、流量/CPU 优化、固定载体公网对照、同一活会话切换及长稳验收 |
+| P1 | weak 单流/上传/多并发性能、动态 deadline、共享出口预算、流量/CPU 优化、固定载体公网对照、多 Stream 同一活会话切换及本轮资源/稳定性验收（24h soak 延后） |
 | P2 | daily 专项性能、game-fec/game-replication 专项性能、端口跳跃专项调优 |
 
 P0/P1 是本轮交付范围。daily/game 后置的是性能专项，不是安全、正确性或共享组件回归；plain 必须原样透明。禁止为了提升 weak 而破坏其他 profile、RPC、公共 TCP/UDP 或现有端口安全契约。
@@ -142,7 +193,7 @@ weak 优化优先级：可靠交付与资源安全为硬约束；先达到稳定
 | 模拟链路 | RTT 50/150/250/400ms，独立双向 0/1/5/10/20/30% 丢包，非对称丢包、burst、乱序、限带/真实拥塞 |
 | 真实公网 | 至少 3–5 轮交错/随机化测试，记录每轮 RTT/丢包基线和测窗时间；公网本身不可固定随机种子，netem 使用固定种子 |
 | 故障 | 同一存活会话 UDP→TCP→UDP、单向黑洞、初始 ACK 丢失、载体短断、udp2raw 外部进程重启 |
-| 资源 | 1 vCPU / 768 MiB，24h soak；RSS 与外部进程合计 CPU/内存、FD、direct memory、GC、预算拒绝 |
+| 资源 | 1 vCPU / 768 MiB；有限时长稳态/并发/连接反复创建释放（与 60–300s 性能测窗配合）；RSS 与外部进程合计 CPU/内存、FD、direct memory、GC、预算拒绝；24h soak 移至 Z7 |
 
 #### T3.3 记录与验收
 
@@ -283,14 +334,14 @@ RSS / SOCKS5 / RPC / 其他 TCP 与 UDP
 - [ ] 空闲无任务不高频扫描；每个 EventLoop 可用共享 deadline scheduler，先评估现有 timer 能力，避免引入额外线程或复杂全局锁。限制零延时 busy-spin，单次处理有界，取消陈旧任务，使用单调时钟。
 - [ ] 验证 weak 吞吐/P99 无回归，空闲 10/100/500/1000 session 的实际 tick/CPU、活跃与空闲切换、FEC 8ms、控制/close deadline；共享修复也验证 game 1ms 超时，不承诺 JVM 硬实时。
 
-#### T8.2 多 Session 共享出口预算和公平调度（T08）
+#### T8.2 多 Stream / Session 共享出口预算和公平调度（T08）
 
 证据：TransportPathManager 每 session 独立 SendBudget / BdpPacingCongestionControl / UdpPacingScheduler；当前 4 并发吞吐明显不足。是否由竞争导致仍需观测，不能仅凭独立 controller 断言根因。
 
 - [ ] 先采集各 session goodput、delivery rate、cwnd、snd/rmtWnd、RTT、retransmit、FEC encode/decode CPU、发送排队、socket drop、EventLoop CPU/profile、线程调度。区分 CPU/RS、实际公网、窗口/ACK、pacing budget 等瓶颈。
-- [ ] 按可观测瓶颈选择轻量级共享 peer/carrier egress budget（保留 per-session KCP/CC、独立安全状态），DRR/等价有界公平调度候选；总体额度不是简单累加每条流的 BDP。服务端共享 socket 与客户端多个 socket 按实际出口/peer 组织，避免跨无关路径误限速；不能把端口跳跃当成独立额外带宽。
-- [ ] 控制/短交互保留有界优先级和带宽额度，bulk 公平；所有 parity、copy、retransmit、ACK、实际线路字节计费，不能只在发送后统计。无单一 session 永久独占，不因共享控制器引入 HOL 或频繁跨线程同步。与 N5 一致，本轮不强制新增 multiplex wire 协议。
-- [ ] 验收 1/4/8/16/32 并发聚合、单流公平性、冷/热及混合交互；若共享预算收益不足或成本过高，保留简单架构并记录证据，不强行引入复杂控制器。
+- [ ] 按可观测瓶颈选择轻量级共享 peer/carrier egress budget（保留 per-stream KCP/流控、per-session 安全状态；统一 peer/carrier 出口 CC），DRR/等价有界公平调度候选；总体额度不是简单累加每条流的 BDP。服务端共享 socket 与客户端多个 socket 按实际出口/peer 组织，避免跨无关路径误限速；不能把端口跳跃当成独立额外带宽。
+- [ ] 控制/短交互保留有界优先级和带宽额度，bulk 公平；所有 parity、copy、retransmit、ACK、实际线路字节计费，不能只在发送后统计。无单一 stream/session 永久独占，不因共享控制器引入健康 UDP 跨流 HOL 或频繁跨线程同步。按 N6 实现多路复用，P0 基础公平/硬限不可延期；T08 优化算法与参数。
+- [ ] 验收 1/4/8/16/32 并发聚合、单流公平性、冷/热及混合交互；若复杂公平算法收益不足或成本过高，保留简单有界共享调度并记录证据；N6 独立流与共享 Session、基础公平及总预算仍必做。
 
 #### T8.3 weak 上传、单流及并发吞吐（T09）
 
@@ -413,19 +464,20 @@ Tasks.schedulePeriod(refreshTick, 1000)
 | 阶段 | 实施内容 | 必须交付/通过 |
 | --- | --- | --- |
 | Z0 | 固化当前 master 与 T2/T3 历史基线；隔离测试环境；阅读 AGENTS、.memory 与已有代码；冻结 weak C/D 对照 | 源码/配置/脚本/指标及差距；旧问题复现，安全问题优先；不以历史数字替代实测 |
-| Z1 | N1–N5 正式 Native wire、配置/能力/票据/安全状态规范与 golden vectors；T04 有效 TransportConfig、单一 pipeline 工厂、T01/T02/T03 绑定与协商；T06 全局预算基础 | 0-RTT/cold/拒绝/切换同一 wire；安全/兼容测试先行；不提交临时协议 |
-| Z2 | 实现 Native 能力与 grant、OPEN/OPEN_RESULT、热/冷、early data 边界、原子去重与路径恢复；RSS adapter 接入；T04 收口 codec / Egress；T06 pacing/背压硬限 | 热 OPEN 无 per-flow RPC/额外握手，安全测试全过；plain wire 不变；旧 SOCKS5 合法兼容、同会话 UDP→TCP→UDP、预算与泄漏 |
-| Z3 | T05 普通 UDP 压缩/分片/重组/MTU；完整 Native UDP association 与合法 early datagram；清除已无调用旧增强入口 | 大报文与 TTL/加密/分片/FEC、13 载体组合、端口策略、外部协议回归 |
+| Z1 | N1–N6 正式 Native multiplex wire、配置/能力/票据/安全状态规范与 golden vectors；T04 有效 TransportConfig、单一 pipeline 工厂、T01/T02/T03 绑定与协商；T06 全局预算基础 | 0-RTT/cold/活 Session OPEN/拒绝/切换同一 multiplex wire；安全/兼容测试先行；不提交临时协议 |
+| Z2 | 实现 Native 能力与 grant、OPEN/OPEN_RESULT、热/冷、early data 边界、原子去重与路径恢复；N6 Peer/Session/Stream、独立 KCP、共享调度/预算、流级生命周期；RSS adapter 接入；T04 收口 codec / Egress；T06 pacing/背压硬限 | 热 OPEN 无 per-flow RPC/额外握手，安全测试全过；plain wire 不变；旧 SOCKS5 合法兼容、独立流/跨流隔离、同多流会话 UDP→TCP→UDP、预算与泄漏 |
+| Z3 | T05 普通 UDP 压缩/分片/重组/MTU；完整 Native DatagramFlow/UDP association 与合法 early datagram；清除已无调用旧增强入口 | 大报文与 TTL/加密/分片/FEC、13 载体组合、端口策略、外部协议回归 |
 | Z4 | DNS Core D1/D2/D3：统一 cache/entry/loader、TTL/rcode、真实 TTL RPC/标准 SOCKS5、一个背景定时任务、删除重复 RSS 缓存 | 真实 TTL/stale/路由隔离/热刷新/关闭，前后台同 key 合并，不增加专用线程或 L2 扫描；可与 Z2/Z3 独立实现，合并验收依赖最终路由 |
 | Z5 | T07/T08/T09 动态 deadline、weak 上传/下载/并发、混合公平性、冗余和 CPU/流量；单项 A/B | 先到吞吐和稳定性约束，再降成本；保留独立 benchmark commits 与数据 |
-| Z6 | 全集成：Native/旧兼容、DNS Core + weak 混合负载、C/D 主对照、双 JDK、768MiB/1核 24h、真实同会话故障恢复 | 完整报告，安全/资源硬门槛、吞吐/延迟/流量/CPU、失败与剩余问题；无跳过后宣称完成 |
-| Z7 | P2 后续 daily/game 专项及 hop 周期调优（T9） | game 两档同条件对比；不阻塞已通过共同硬门槛的本轮发布 |
+| Z6 | 全集成：Native/旧兼容、DNS Core + weak 混合负载、C/D 主对照、双 JDK、768MiB/1核有限时长资源/稳定性回归、真实多流同会话故障恢复 | 完整报告，安全/资源硬门槛、吞吐/延迟/流量/CPU、失败与剩余问题；无跳过后宣称完成 |
+| Z7 | P2 后续 daily/game 专项、hop 周期调优（T9）及 24h soak（暂缓） | game 两档同条件对比；24h soak 作为后续待办并记录未执行，不阻塞已通过共同硬门槛的本轮发布 |
 
 ### Z.1 交叉验收清单
 
 - [ ] 统一代码审查：公共 ThreadPool/ObjectPool/Tasks/cache 优先；Transport Core 唯一有效配置、codec 和协议安全所有者；DNS Core 唯一 DNS cache/刷新；RSS Native/标准 SOCKS5 仅业务适配。无新运行时 JAR/JNI、无 kcptun、GFW 不恢复。
 - [ ] Native 冷连接、warm grant、0-RTT OPEN/early data 安全边界、票据撤销、RPC 中断/重连、明确协议降级、无凭据冷路径、普通/增强 profile、直接/嵌套/udpclient 的真实抓包和目标连接计数；禁止双业务路径、目标副作用重复及未授权降级。
-- [ ] T1–T9 原计划全部 P0/P1 验收；C/D 为 weak/Hysteria2 正式主对照，均 hop 关闭/udp2raw 开启；A/B 可选诊断；80% 吞吐按上传/下载/并发分别报告，P99 110% 为候选门槛，资源 1vCPU/768MiB 24h；不能用单流好成绩或历史 960MiB 测试替代。
+- [ ] T1–T9 原计划全部 P0/P1 验收；C/D 为 weak/Hysteria2 正式主对照，均 hop 关闭/udp2raw 开启；A/B 可选诊断；80% 吞吐按上传/下载/并发分别报告，P99 110% 为候选门槛，资源 1vCPU/768MiB 本轮有限时长回归；24h soak 明确延期，不计为已通过；不能用单流好成绩或历史 960MiB 测试替代。
+- [ ] N6 多路复用为本轮硬门槛：共享会话、独立 KCP、普通 UDP 无 ARQ、stream/flow 生命周期和安全隔离、总预算/公平调度、活多流会话切换、热 OPEN 无新增 RPC/握手；健康 UDP 无跨流有序阻塞，TCP fallback HOL 如实记录。
 - [ ] D1–D7 验收全部执行；DNS 混合 weak 及 Native 冷/热同时压测，PROXY 不泄漏到本机；默认 RSS prefetch/serveExpired 开、通用 DNS 默认关、TTL 60s stale/24h 保留/1800ms timeout、5s RSS 负缓存、一个后台在途；记录 cache memory、refresh、业务尾延迟。
 - [ ] 安全与资源：失败复现再修，真实编解码计数，跨 EventLoop/backpressure、PARANOID LEAK=0、故障和半关闭、认证/重放/放大、资源总预算。保留已有协议必要控制连接及独立外部安全边界。
 - [ ] 每阶段按依赖拆小 commit，不将测试断言放宽当修复；先 master Java8，显式 -DskipTests=false，优先 GitHub Actions；验证后按 AGENTS git merge master 到 rss-21，不 cherry-pick，检查祖先关系，再 JDK21 回归/打包。真实 VPS 用授权隔离端口/目录，清理资源。先兼容测试再启用新 wire，回滚为明确旧版本/配置，不自动降低安全策略，不丢已接受业务。
@@ -433,4 +485,4 @@ Tasks.schedulePeriod(refreshTick, 1000)
 
 ### Z.2 非目标、候选参数与风险
 
-不替换 KCP/RS/XOR/复制基础，不新增 profile、不自动启动外部 udp2raw、不复刻 QUIC/Hysteria2，不强制公共 RPC 转 UDP，不改无关 NodeRegistry/SS 用户限速业务；DNS Core 统一不等于新建第三缓存层或 DNS 调度体系。早期数据重放、加密 nonce、跨重启副作用、目标连接状态与路径切换是关键风险，先审查协议与复现，不宣称任意透明应用 0-RTT 安全可重放。具体新 wire 版本/类名、票据 5min/1min、early budget、3倍放大限制、32MiB、共享公平算法、80% 吞吐/110% P99 候选及 DNS 1000ms/30s/30min 初值需按基线与安全审查验证。旧计划的源码证据不等于最新代码已复现问题。此提交只合并计划，不执行 Java/Maven/真机测试。
+不替换 KCP/RS/XOR/复制基础，不新增 profile、不自动启动外部 udp2raw、不复刻 QUIC/Hysteria2，不强制公共 RPC 转 UDP，不改无关 NodeRegistry/SS 用户限速业务；DNS Core 统一不等于新建第三缓存层或 DNS 调度体系。早期数据重放、加密 nonce、跨重启副作用、目标连接状态与路径切换是关键风险，先审查协议与复现，不宣称任意透明应用 0-RTT 安全可重放。共享 Session 扩大故障影响范围，TCP fallback 固有 HOL 不能承诺消除；24h soak 待 Z7，不降低其他安全/资源门槛。具体新 wire 版本/类名、每 Session/peer 上限及 idle 参数、票据 5min/1min、early budget、3倍放大限制、32MiB、共享公平算法、80% 吞吐/110% P99 候选及 DNS 1000ms/30s/30min 初值需按基线与安全审查验证。旧计划的源码证据不等于最新代码已复现问题。此提交只更新计划，不执行 Java/Maven/真机测试。
