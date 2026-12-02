@@ -1,4 +1,4 @@
-name: JDK 8 Unit Tests
+name: "[TEST] JDK 8"
 
 # Manual-only workflow. Do not add push or pull_request triggers.
 on:

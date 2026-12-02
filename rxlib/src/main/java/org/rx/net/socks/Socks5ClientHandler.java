@@ -54,7 +54,8 @@ public final class Socks5ClientHandler extends ProxyHandler {
     private final Socks5CommandType commandType;
     @Getter @Setter private boolean adaptiveTcp;
     @Getter @Setter private int adaptiveProfile;
-    @Getter @Setter private boolean udpHop = true;
+    @Getter @Setter private boolean udpHop;
+    @Getter @Setter private boolean udp2raw;
     @Getter @Setter private InetSocketAddress adaptiveUdpAddress;
     @Getter @Setter private int adaptiveUdpMtu;
     @Getter @Setter private UpstreamSupport upstreamSupport;
@@ -166,7 +167,7 @@ public final class Socks5ClientHandler extends ProxyHandler {
             if (lwSelected) {
                 lwState = org.rx.net.transport.core.TransportCoreCarrier.beginLightweightClient(
                         ctx.channel(), password, adaptiveTcp && commandType == Socks5CommandType.CONNECT,
-                        adaptiveProfile, udpHop, adaptiveUdpAddress, adaptiveUdpMtu);
+                        adaptiveProfile, udpHop, udp2raw, adaptiveUdpAddress, adaptiveUdpMtu);
                 ctx.pipeline().replace(decoderName, decoderName, new Socks5PasswordAuthResponseDecoder());
                 ctx.pipeline().addAfter(decoderName, org.rx.net.transport.core.TransportCoreCarrier.LIGHTWEIGHT_ACK_DECODER,
                         new org.rx.net.transport.core.TransportCoreCarrier.LightweightAckDecoder());
@@ -181,7 +182,7 @@ public final class Socks5ClientHandler extends ProxyHandler {
             } else if (resAuthMethod == Socks5AuthMethod.PASSWORD) {
                 if (lwOffered && adaptiveTcp) {
                     org.rx.diagnostic.DiagnosticMetrics.record("rss.tcp.adaptive.negotiationFallback", 1,
-                            adaptiveProfile == 1 ? "profile=game" : adaptiveProfile == 2 ? "profile=weak" : "profile=daily");
+                            org.rx.net.rss.profile.RssProfile.tagForId(adaptiveProfile));
                 }
                 // In case of password authentication, send an authentication request.
                 ctx.pipeline().replace(decoderName, decoderName, new Socks5PasswordAuthResponseDecoder());

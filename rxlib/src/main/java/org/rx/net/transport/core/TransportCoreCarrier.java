@@ -85,16 +85,18 @@ public final class TransportCoreCarrier {
 
     private static final byte LW_MAGIC_0 = 'R';
     private static final byte LW_MAGIC_1 = 'X';
-    private static final byte LW_VERSION = 1;
+    private static final byte LW_VERSION_PLAIN = 1;
+    /** Incompatible v3 lightweight version for 5-profile UDP-first enhanced sessions (plain stays v1). */
+    private static final byte LW_VERSION_V3 = 3;
     private static final int LW_FLAG_COMPRESS = 1 << 0;
     private static final int LW_FLAG_ADAPTIVE_UDP = 1 << 1;
     private static final int LW_FLAG_UDP_HOP = 1 << 2;
-    private static final int LW_PROFILE_SHIFT = 3;
-    private static final int LW_PROFILE_MASK = 0x3 << LW_PROFILE_SHIFT;
+    private static final int LW_FLAG_UDP2RAW = 1 << 3;
+    private static final int LW_PROFILE_SHIFT = 4;
+    private static final int LW_PROFILE_MASK = 0x07 << LW_PROFILE_SHIFT;
     private static final int LW_CLIENT_EXT_BYTES = 2 + 1 + 1 + 1 + 2 + 8 + TransportProtocol.CLIENT_NONCE_BYTES; // 35 B
     private static final int LW_SERVER_ACK_BYTES = 2 + 1 + 1 + 1 + 2 + 2 + 2 + TransportProtocol.SERVER_NONCE_BYTES + TransportProtocol.AUTH_TAG_BYTES; // 43 B
 
-    private static final String[] PROFILE_TAGS = {"profile=daily", "profile=game", "profile=weak"};
     private static final int DEFAULT_HANDSHAKE_TIMEOUT_MILLIS = 10_000;
     private static final int MAX_PENDING_WRITES = 32;
     private static final int MAX_PENDING_BYTES = 64 * 1024;
@@ -159,6 +161,7 @@ public final class TransportCoreCarrier {
         boolean adaptive = sc.isAdaptiveTcp();
         int profile = sc.getAdaptiveProfile();
         boolean udpHop = sc.isUdpHop();
+        boolean udp2raw = sc.isUdp2raw();
         InetSocketAddress adaptiveUdpAddr = null;
         int localMtu = sc.resolveDailyUdpMtu();
         String peerId = "";
@@ -177,6 +180,7 @@ public final class TransportCoreCarrier {
             adaptive = isConnect && (h.isAdaptiveTcp() || sc.isAdaptiveTcp());
             profile = h.isAdaptiveTcp() ? h.getAdaptiveProfile() : sc.getAdaptiveProfile();
             udpHop = h.isAdaptiveTcp() ? h.isUdpHop() : sc.isUdpHop();
+            udp2raw = h.isAdaptiveTcp() ? h.isUdp2raw() : sc.isUdp2raw();
             adaptiveUdpAddr = h.getAdaptiveUdpAddress();
             if (h.getAdaptiveUdpMtu() > 0) {
                 localMtu = h.getAdaptiveUdpMtu();
@@ -193,6 +197,7 @@ public final class TransportCoreCarrier {
             adaptive = w.isAdaptiveTcp() || sc.isAdaptiveTcp();
             profile = w.isAdaptiveTcp() ? w.getAdaptiveProfile() : sc.getAdaptiveProfile();
             udpHop = w.isAdaptiveTcp() ? w.isUdpHop() : sc.isUdpHop();
+            udp2raw = w.isAdaptiveTcp() ? w.isUdp2raw() : sc.isUdp2raw();
             adaptiveUdpAddr = w.getAdaptiveUdpAddress();
             if (w.getAdaptiveUdpMtu() > 0) {
                 localMtu = w.getAdaptiveUdpMtu();
@@ -201,6 +206,10 @@ public final class TransportCoreCarrier {
         }
 
         adaptive = adaptive && (ctx.channel().remoteAddress() instanceof InetSocketAddress);
+        org.rx.net.transport.core.path.UdpCarrierMode.resolve(!adaptive, udpHop, udp2raw);
+        if (adaptive && profile == 0) {
+            profile = org.rx.net.rss.profile.RssProfile.DAILY_ID;
+        }
         if (wantAead && sc.effectiveSecurityMode() == SecurityMode.NONE) {
             throw new IllegalStateException("Protected RSS TCP connection cannot use SecurityMode.NONE");
         }
@@ -221,7 +230,7 @@ public final class TransportCoreCarrier {
                 : DEFAULT_MAX_INFLATE_BYTES;
         return new ClientOptions(
                 peerId, authSecretBytes, wantAead, wantCompress, compLevel,
-                adaptive, profile, udpHop, adaptiveUdpAddr, localMtu,
+                adaptive, profile, udpHop, udp2raw, adaptiveUdpAddr, localMtu,
                 healthListener, timeoutMs, maxInflate);
     }
 
@@ -424,6 +433,7 @@ public final class TransportCoreCarrier {
         final boolean adaptiveUdp;
         final int adaptiveProfile;
         final boolean udpHop;
+        final boolean udp2raw;
         final InetSocketAddress adaptiveUdpTarget;
         final int localUdpMtu;
         final Consumer<Boolean> udpHealthListener;
@@ -434,14 +444,27 @@ public final class TransportCoreCarrier {
                              boolean adaptiveUdp, int adaptiveProfile, boolean udpHop, InetSocketAddress adaptiveUdpTarget,
                              int localUdpMtu, Consumer<Boolean> udpHealthListener,
                              int handshakeTimeoutMillis, int maxInflateBytes) {
+            this(peerId, authSecretBytes, aead, compress, compressionLevel,
+                    adaptiveUdp, adaptiveProfile, udpHop, false, adaptiveUdpTarget,
+                    localUdpMtu, udpHealthListener, handshakeTimeoutMillis, maxInflateBytes);
+        }
+
+        public ClientOptions(String peerId, byte[] authSecretBytes, boolean aead, boolean compress, int compressionLevel,
+                             boolean adaptiveUdp, int adaptiveProfile, boolean udpHop, boolean udp2raw,
+                             InetSocketAddress adaptiveUdpTarget,
+                             int localUdpMtu, Consumer<Boolean> udpHealthListener,
+                             int handshakeTimeoutMillis, int maxInflateBytes) {
+            org.rx.net.transport.core.path.UdpCarrierMode.resolve(!adaptiveUdp, udpHop, udp2raw);
             this.peerId = peerId == null ? "" : peerId;
             this.authSecretBytes = authSecretBytes;
             this.aead = aead;
             this.compress = compress;
             this.compressionLevel = compress ? Math.max(1, Math.min(9, compressionLevel > 0 ? compressionLevel : 3)) : 0;
             this.adaptiveUdp = adaptiveUdp;
-            this.adaptiveProfile = adaptiveProfile;
+            this.adaptiveProfile = adaptiveUdp && adaptiveProfile == 0
+                    ? org.rx.net.rss.profile.RssProfile.DAILY_ID : adaptiveProfile;
             this.udpHop = udpHop;
+            this.udp2raw = udp2raw;
             this.adaptiveUdpTarget = adaptiveUdpTarget;
             this.localUdpMtu = localUdpMtu;
             this.udpHealthListener = udpHealthListener;
@@ -553,9 +576,12 @@ public final class TransportCoreCarrier {
                     flags |= TransportProtocol.FLAG_COMPRESS;
                 }
                 if (opts.adaptiveUdp) {
-                    flags |= TransportProtocol.FLAG_ADAPTIVE_UDP | TransportProtocol.encodeProfileFlag(opts.adaptiveProfile);
+                    flags |= TransportProtocol.FLAG_ADAPTIVE_UDP | TransportProtocol.FLAG_UDP_FIRST
+                            | TransportProtocol.encodeProfileFlag(opts.adaptiveProfile);
                     if (opts.udpHop) {
                         flags |= TransportProtocol.FLAG_UDP_HOP;
+                    } else if (opts.udp2raw) {
+                        flags |= TransportProtocol.FLAG_UDP2RAW;
                     }
                 }
                 int wireMtu = opts.adaptiveUdp ? opts.localUdpMtu : 0;
@@ -608,6 +634,10 @@ public final class TransportCoreCarrier {
                 }
                 boolean ackAdaptive = (ack.flags & TransportProtocol.FLAG_ADAPTIVE_UDP) != 0;
                 boolean ackUdpHop = (ack.flags & TransportProtocol.FLAG_UDP_HOP) != 0;
+                boolean ackUdp2raw = (ack.flags & TransportProtocol.FLAG_UDP2RAW) != 0;
+                if (ackUdpHop && ackUdp2raw) {
+                    throw new CorruptedFrameException("Server returned mutually exclusive udpHop and udp2raw");
+                }
                 int ackProfile = 0;
                 if (ackAdaptive) {
                     if (!opts.adaptiveUdp) {
@@ -620,6 +650,12 @@ public final class TransportCoreCarrier {
                     if (!opts.udpHop && ackUdpHop) {
                         throw new CorruptedFrameException("Server enabled UDP hop when client disabled it");
                     }
+                    if (opts.udp2raw != ackUdp2raw) {
+                        throw new CorruptedFrameException("Transport Core udp2raw carrier mismatch");
+                    }
+                    if (opts.udp2raw && opts.adaptiveUdpTarget == null) {
+                        throw new CorruptedFrameException("udp2raw carrier requires an explicit external UDP mapping");
+                    }
                     if (ack.serverUdpPort <= 0 || ack.serverUdpAliasPort <= 0
                             || (!ackUdpHop && ack.serverUdpPort != ack.serverUdpAliasPort)
                             || !RssUdpMtuBudget.valid(ack.udpMtu)
@@ -627,7 +663,8 @@ public final class TransportCoreCarrier {
                         throw new CorruptedFrameException("Incompatible adaptive UDP endpoints or MTU");
                     }
                 } else if (opts.adaptiveUdp) {
-                    DiagnosticMetrics.record("rss.tcp.adaptive.negotiationFallback", 1, PROFILE_TAGS[opts.adaptiveProfile]);
+                    DiagnosticMetrics.record("rss.tcp.adaptive.negotiationFallback", 1,
+                            org.rx.net.rss.profile.RssProfile.tagForId(opts.adaptiveProfile));
                 }
 
                 ByteBuf leftover = in.isReadable() ? in.readRetainedSlice(in.readableBytes()) : null;
@@ -644,7 +681,7 @@ public final class TransportCoreCarrier {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                                 opts.authSecretBytes, sessionId, clientNonce, ack.serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), sessionId, adaptiveKey, null,
-                                ack.serverUdpPort, ack.serverUdpAliasPort, ackProfile, ackUdpHop,
+                                ack.serverUdpPort, ack.serverUdpAliasPort, ackProfile, ackUdpHop, ackUdp2raw,
                                 opts.adaptiveUdpTarget, ack.udpMtu, opts.udpHealthListener);
                         firstPostHandler = "rssAdaptiveLength";
                     }
@@ -900,15 +937,22 @@ public final class TransportCoreCarrier {
                 }
 
                 boolean wantAdaptive = (hello.flags & TransportProtocol.FLAG_ADAPTIVE_UDP) != 0;
+                boolean wantHop = (hello.flags & TransportProtocol.FLAG_UDP_HOP) != 0;
+                boolean wantUdp2raw = (hello.flags & TransportProtocol.FLAG_UDP2RAW) != 0;
+                if (wantHop && wantUdp2raw) {
+                    throw new CorruptedFrameException("Client requested mutually exclusive udpHop and udp2raw");
+                }
                 int profile = wantAdaptive ? TransportProtocol.decodeProfileFlag(hello.flags) : 0;
                 if (wantAdaptive && !RssUdpMtuBudget.valid(hello.udpMtu)) {
                     throw new CorruptedFrameException("Invalid client adaptive UDP MTU: " + hello.udpMtu);
                 }
                 boolean enableAdaptive = wantAdaptive && opts.adaptivePort != null;
                 boolean effectiveHop = enableAdaptive
-                        && ((hello.flags & TransportProtocol.FLAG_UDP_HOP) != 0)
+                        && wantHop
+                        && !wantUdp2raw
                         && opts.serverUdpHop
                         && opts.adaptivePort.isHopping();
+                boolean effectiveUdp2raw = enableAdaptive && wantUdp2raw;
                 int primaryPort = enableAdaptive ? opts.adaptivePort.port() : 0;
                 int aliasPort = enableAdaptive ? (effectiveHop ? opts.adaptivePort.aliasPort() : primaryPort) : 0;
                 int negotiatedMtu = enableAdaptive
@@ -926,9 +970,12 @@ public final class TransportCoreCarrier {
                     ackFlags |= TransportProtocol.FLAG_COMPRESS;
                 }
                 if (enableAdaptive) {
-                    ackFlags |= TransportProtocol.FLAG_ADAPTIVE_UDP | TransportProtocol.encodeProfileFlag(profile);
+                    ackFlags |= TransportProtocol.FLAG_ADAPTIVE_UDP | TransportProtocol.FLAG_UDP_FIRST
+                            | TransportProtocol.encodeProfileFlag(profile);
                     if (effectiveHop) {
                         ackFlags |= TransportProtocol.FLAG_UDP_HOP;
+                    } else if (effectiveUdp2raw) {
+                        ackFlags |= TransportProtocol.FLAG_UDP2RAW;
                     }
                 }
 
@@ -954,7 +1001,7 @@ public final class TransportCoreCarrier {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                                 authSecretBytes, hello.sessionId, hello.clientNonce, serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), hello.sessionId, adaptiveKey, opts.adaptivePort,
-                                primaryPort, aliasPort, profile, effectiveHop, null, negotiatedMtu, null);
+                                primaryPort, aliasPort, profile, effectiveHop, effectiveUdp2raw, null, negotiatedMtu, null);
                         firstPostHandler = "rssAdaptiveLength";
                     }
                     if (wantAead) {
@@ -1078,6 +1125,14 @@ public final class TransportCoreCarrier {
                                                                 boolean adaptiveTcp, int adaptiveProfile,
                                                                 boolean udpHop, InetSocketAddress adaptiveUdpTarget,
                                                                 int localUdpMtu) {
+        return beginLightweightClient(channel, password, adaptiveTcp, adaptiveProfile, udpHop, false, adaptiveUdpTarget, localUdpMtu);
+    }
+
+    public static LightweightClientState beginLightweightClient(Channel channel, String password,
+                                                                boolean adaptiveTcp, int adaptiveProfile,
+                                                                boolean udpHop, boolean udp2raw,
+                                                                InetSocketAddress adaptiveUdpTarget,
+                                                                int localUdpMtu) {
         SocksConfig sc = channel.attr(ATTR_CLIENT_SOCKS_CONFIG).get();
         boolean wantCompress = sc != null && sc.getTransportFlags() != null
                 && (sc.getTransportFlags().has(TransportFlags.COMPRESS_READ)
@@ -1086,6 +1141,16 @@ public final class TransportCoreCarrier {
                 ? Math.max(1, Math.min(9, sc.getTcpCompressionLevel() > 0 ? sc.getTcpCompressionLevel() : 3))
                 : 0;
         boolean wantAdaptive = adaptiveTcp && (channel.remoteAddress() instanceof InetSocketAddress);
+        boolean effUdp2raw = udp2raw || (sc != null && sc.isUdp2raw());
+        org.rx.net.transport.core.path.UdpCarrierMode.resolve(!wantAdaptive, udpHop, effUdp2raw);
+        if (wantAdaptive && effUdp2raw && adaptiveUdpTarget == null) {
+            throw new IllegalArgumentException("udp2raw carrier requires an explicit external UDP mapping");
+        }
+        int effProfile = wantAdaptive && adaptiveProfile == 0
+                ? org.rx.net.rss.profile.RssProfile.DAILY_ID : adaptiveProfile;
+        if (wantAdaptive && (effProfile < 1 || effProfile > 4)) {
+            throw new IllegalArgumentException("Invalid enhanced RSS profile ID: " + effProfile);
+        }
         int effectiveMtu = localUdpMtu > 0 ? localUdpMtu : (sc != null ? sc.resolveDailyUdpMtu() : 0);
         if (wantAdaptive && !RssUdpMtuBudget.valid(effectiveMtu)) {
             throw new IllegalArgumentException("Invalid adaptive UDP MTU: " + effectiveMtu);
@@ -1102,7 +1167,7 @@ public final class TransportCoreCarrier {
                 secret,
                 currentEgress(channel),
                 wantCompress, compLevel,
-                wantAdaptive, adaptiveProfile, udpHop, adaptiveUdpTarget, effectiveMtu, maxInflate);
+                wantAdaptive, effProfile, udpHop, effUdp2raw, adaptiveUdpTarget, effectiveMtu, maxInflate);
     }
 
     public static ByteBuf encodeLightweightClientExt(io.netty.buffer.ByteBufAllocator alloc, LightweightClientState st) {
@@ -1110,16 +1175,20 @@ public final class TransportCoreCarrier {
         if (st.wantCompress) {
             flags |= LW_FLAG_COMPRESS;
         }
+        byte ver = LW_VERSION_PLAIN;
         if (st.wantAdaptive) {
-            flags |= LW_FLAG_ADAPTIVE_UDP | ((st.adaptiveProfile & 0x3) << LW_PROFILE_SHIFT);
+            ver = LW_VERSION_V3;
+            flags |= LW_FLAG_ADAPTIVE_UDP | ((st.adaptiveProfile & 0x07) << LW_PROFILE_SHIFT);
             if (st.udpHop) {
                 flags |= LW_FLAG_UDP_HOP;
+            } else if (st.udp2raw) {
+                flags |= LW_FLAG_UDP2RAW;
             }
         }
         ByteBuf buf = alloc.ioBuffer(LW_CLIENT_EXT_BYTES, LW_CLIENT_EXT_BYTES);
         buf.writeByte(LW_MAGIC_0);
         buf.writeByte(LW_MAGIC_1);
-        buf.writeByte(LW_VERSION);
+        buf.writeByte(ver);
         buf.writeByte(flags);
         buf.writeByte(st.compLevel);
         buf.writeShort(st.wantAdaptive ? (st.localUdpMtu & 0xFFFF) : 0);
@@ -1134,7 +1203,11 @@ public final class TransportCoreCarrier {
             throw new CorruptedFrameException("Missing RSS lightweight ack state");
         }
         try {
-            if (!TransportProtocol.verifyLightweightAckMac(st.authSecretBytes, LW_VERSION, ack.flags,
+            byte expectedVer = st.wantAdaptive ? LW_VERSION_V3 : LW_VERSION_PLAIN;
+            if (ack.version != expectedVer) {
+                throw new CorruptedFrameException("RSS lightweight ack version mismatch: expected " + expectedVer + ", got " + ack.version);
+            }
+            if (!TransportProtocol.verifyLightweightAckMac(st.authSecretBytes, ack.version, ack.flags,
                     st.expectedEgress.wireCode(), ack.serverCompLevel, ack.negotiatedMtu,
                     ack.primaryPort, ack.aliasPort, st.sessionId, st.clientNonce, ack.serverNonce, ack.serverMac)) {
                 throw new CorruptedFrameException("RSS lightweight ack HMAC authentication failed");
@@ -1145,16 +1218,23 @@ public final class TransportCoreCarrier {
             }
             boolean ackAdaptive = (ack.flags & LW_FLAG_ADAPTIVE_UDP) != 0;
             boolean ackUdpHop = (ack.flags & LW_FLAG_UDP_HOP) != 0;
+            boolean ackUdp2raw = (ack.flags & LW_FLAG_UDP2RAW) != 0;
+            if (ackUdpHop && ackUdp2raw) {
+                throw new CorruptedFrameException("Server returned mutually exclusive udpHop and udp2raw");
+            }
             int ackProfile = (ack.flags & LW_PROFILE_MASK) >>> LW_PROFILE_SHIFT;
             if (ackAdaptive) {
                 if (!st.wantAdaptive) {
                     throw new CorruptedFrameException("Unexpected server lightweight adaptive UDP activation");
                 }
-                if (ackProfile > 2 || ackProfile != st.adaptiveProfile) {
+                if (ackProfile < 1 || ackProfile > 4 || ackProfile != st.adaptiveProfile) {
                     throw new CorruptedFrameException("RSS lightweight adaptive profile mismatch");
                 }
                 if (!st.udpHop && ackUdpHop) {
                     throw new CorruptedFrameException("Server enabled UDP hop when client disabled it");
+                }
+                if (st.udp2raw != ackUdp2raw) {
+                    throw new CorruptedFrameException("RSS lightweight udp2raw carrier mismatch");
                 }
                 if (ack.primaryPort <= 0 || ack.aliasPort <= 0
                         || (!ackUdpHop && ack.primaryPort != ack.aliasPort)
@@ -1163,7 +1243,8 @@ public final class TransportCoreCarrier {
                     throw new CorruptedFrameException("Incompatible lightweight adaptive UDP endpoints or MTU");
                 }
             } else if (st.wantAdaptive) {
-                DiagnosticMetrics.record("rss.tcp.adaptive.negotiationFallback", 1, PROFILE_TAGS[st.adaptiveProfile]);
+                DiagnosticMetrics.record("rss.tcp.adaptive.negotiationFallback", 1,
+                        org.rx.net.rss.profile.RssProfile.tagForId(st.adaptiveProfile));
             }
 
             ChannelPipeline pipeline = ctx.pipeline();
@@ -1171,7 +1252,7 @@ public final class TransportCoreCarrier {
                 byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                         st.authSecretBytes, st.sessionId, st.clientNonce, ack.serverNonce);
                 AdaptiveTcpHandler.install(ctx.channel(), st.sessionId, adaptiveKey, null,
-                        ack.primaryPort, ack.aliasPort, ackProfile, ackUdpHop,
+                        ack.primaryPort, ack.aliasPort, ackProfile, ackUdpHop, ackUdp2raw,
                         st.adaptiveUdpTarget, ack.negotiatedMtu, adaptiveUdpHealthListener(upstreamSupport));
             }
             if (ackCompress) {
@@ -1211,13 +1292,14 @@ public final class TransportCoreCarrier {
         final boolean wantAdaptive;
         final int adaptiveProfile;
         final boolean udpHop;
+        final boolean udp2raw;
         final InetSocketAddress adaptiveUdpTarget;
         final int localUdpMtu;
         final int maxInflateBytes;
 
         LightweightClientState(long sessionId, byte[] clientNonce, byte[] authSecretBytes, EgressCodec expectedEgress,
                                boolean wantCompress, int compLevel, boolean wantAdaptive, int adaptiveProfile,
-                               boolean udpHop, InetSocketAddress adaptiveUdpTarget, int localUdpMtu, int maxInflateBytes) {
+                               boolean udpHop, boolean udp2raw, InetSocketAddress adaptiveUdpTarget, int localUdpMtu, int maxInflateBytes) {
             this.sessionId = sessionId;
             this.clientNonce = clientNonce;
             this.authSecretBytes = authSecretBytes;
@@ -1227,6 +1309,7 @@ public final class TransportCoreCarrier {
             this.wantAdaptive = wantAdaptive;
             this.adaptiveProfile = adaptiveProfile;
             this.udpHop = udpHop;
+            this.udp2raw = udp2raw;
             this.adaptiveUdpTarget = adaptiveUdpTarget;
             this.localUdpMtu = localUdpMtu;
             this.maxInflateBytes = maxInflateBytes;
@@ -1234,6 +1317,7 @@ public final class TransportCoreCarrier {
     }
 
     public static final class LightweightAck {
+        final byte version;
         final int flags;
         final int serverCompLevel;
         final int negotiatedMtu;
@@ -1242,8 +1326,9 @@ public final class TransportCoreCarrier {
         final byte[] serverNonce;
         final byte[] serverMac;
 
-        LightweightAck(int flags, int serverCompLevel, int negotiatedMtu, int primaryPort, int aliasPort,
+        LightweightAck(byte version, int flags, int serverCompLevel, int negotiatedMtu, int primaryPort, int aliasPort,
                        byte[] serverNonce, byte[] serverMac) {
+            this.version = version;
             this.flags = flags;
             this.serverCompLevel = serverCompLevel;
             this.negotiatedMtu = negotiatedMtu;
@@ -1270,8 +1355,12 @@ public final class TransportCoreCarrier {
             if (in.readableBytes() >= 2 && in.getByte(pos + 1) != LW_MAGIC_1) {
                 throw new CorruptedFrameException("Invalid RSS lightweight ack magic[1]");
             }
-            if (in.readableBytes() >= 3 && in.getByte(pos + 2) != LW_VERSION) {
-                throw new CorruptedFrameException("Unsupported RSS lightweight ack version");
+            byte ver = 0;
+            if (in.readableBytes() >= 3) {
+                ver = in.getByte(pos + 2);
+                if (ver != LW_VERSION_PLAIN && ver != LW_VERSION_V3) {
+                    throw new CorruptedFrameException("Unsupported RSS lightweight ack version: " + ver);
+                }
             }
             if (in.readableBytes() < LW_SERVER_ACK_BYTES) {
                 return;
@@ -1287,7 +1376,7 @@ public final class TransportCoreCarrier {
             byte[] serverMac = new byte[TransportProtocol.AUTH_TAG_BYTES];
             in.readBytes(serverMac);
             decoded = true;
-            out.add(new LightweightAck(flags, serverCompLevel, negotiatedMtu, primaryPort, aliasPort, serverNonce, serverMac));
+            out.add(new LightweightAck(ver, flags, serverCompLevel, negotiatedMtu, primaryPort, aliasPort, serverNonce, serverMac));
             ctx.pipeline().remove(this);
         }
     }
@@ -1312,9 +1401,13 @@ public final class TransportCoreCarrier {
                 fail(ctx, in, "Invalid RSS lightweight ext magic[1]");
                 return;
             }
-            if (in.readableBytes() >= 3 && in.getByte(pos + 2) != LW_VERSION) {
-                fail(ctx, in, "Unsupported RSS lightweight ext version");
-                return;
+            byte reqVer = 0;
+            if (in.readableBytes() >= 3) {
+                reqVer = in.getByte(pos + 2);
+                if (reqVer != LW_VERSION_PLAIN && reqVer != LW_VERSION_V3) {
+                    fail(ctx, in, "Unsupported RSS lightweight ext version: " + reqVer);
+                    return;
+                }
             }
             if (in.readableBytes() < LW_CLIENT_EXT_BYTES) {
                 return;
@@ -1344,17 +1437,33 @@ public final class TransportCoreCarrier {
                 }
                 SocksConfig sc = server.getConfig();
                 boolean wantAdaptive = (reqFlags & LW_FLAG_ADAPTIVE_UDP) != 0;
-                int profile = (reqFlags & LW_PROFILE_MASK) >>> LW_PROFILE_SHIFT;
-                if (wantAdaptive && (profile > 2 || !RssUdpMtuBudget.valid(clientMtu))) {
+                boolean wantHop = (reqFlags & LW_FLAG_UDP_HOP) != 0;
+                boolean wantUdp2raw = (reqFlags & LW_FLAG_UDP2RAW) != 0;
+                if (wantHop && wantUdp2raw) {
+                    fail(ctx, in, "RSS lightweight rejected mutually exclusive udpHop and udp2raw");
+                    return;
+                }
+                if (!wantAdaptive && (wantHop || wantUdp2raw)) {
+                    fail(ctx, in, "plain profile does not support udpHop or udp2raw");
+                    return;
+                }
+                if (wantAdaptive && reqVer != LW_VERSION_V3) {
+                    fail(ctx, in, "Legacy v1 lightweight adaptive UDP is incompatible; v3 is required");
+                    return;
+                }
+                int profile = wantAdaptive ? ((reqFlags & LW_PROFILE_MASK) >>> LW_PROFILE_SHIFT) : 0;
+                if (wantAdaptive && (profile < 1 || profile > 4 || !RssUdpMtuBudget.valid(clientMtu))) {
                     fail(ctx, in, "Invalid RSS lightweight adaptive profile or MTU");
                     return;
                 }
                 AdaptiveUdpPort adaptivePort = server.getAdaptivePort();
                 boolean enableAdaptive = wantAdaptive && adaptivePort != null;
                 boolean effectiveHop = enableAdaptive
-                        && ((reqFlags & LW_FLAG_UDP_HOP) != 0)
+                        && wantHop
+                        && !wantUdp2raw
                         && sc.isUdpHop()
                         && adaptivePort.isHopping();
+                boolean effectiveUdp2raw = enableAdaptive && wantUdp2raw;
                 int primaryPort = enableAdaptive ? adaptivePort.port() : 0;
                 int aliasPort = enableAdaptive ? (effectiveHop ? adaptivePort.aliasPort() : primaryPort) : 0;
                 int negotiatedMtu = enableAdaptive
@@ -1370,21 +1479,24 @@ public final class TransportCoreCarrier {
                     ackFlags |= LW_FLAG_COMPRESS;
                 }
                 if (enableAdaptive) {
-                    ackFlags |= LW_FLAG_ADAPTIVE_UDP | ((profile & 0x3) << LW_PROFILE_SHIFT);
+                    ackFlags |= LW_FLAG_ADAPTIVE_UDP | ((profile & 0x07) << LW_PROFILE_SHIFT);
                     if (effectiveHop) {
                         ackFlags |= LW_FLAG_UDP_HOP;
+                    } else if (effectiveUdp2raw) {
+                        ackFlags |= LW_FLAG_UDP2RAW;
                     }
                 }
+                byte ackVer = reqVer;
                 byte[] serverNonce = TransportProtocol.randomBytes(TransportProtocol.SERVER_NONCE_BYTES);
                 EgressCodec selectedEgress = currentEgress(ctx.channel());
-                byte[] serverMac = TransportProtocol.computeLightweightAckMac(secret, LW_VERSION, ackFlags,
+                byte[] serverMac = TransportProtocol.computeLightweightAckMac(secret, ackVer, ackFlags,
                         selectedEgress.wireCode(), compLevel, negotiatedMtu, primaryPort, aliasPort,
                         sessionId, clientNonce, serverNonce);
 
                 ByteBuf ackBuf = ctx.alloc().ioBuffer(LW_SERVER_ACK_BYTES, LW_SERVER_ACK_BYTES);
                 ackBuf.writeByte(LW_MAGIC_0);
                 ackBuf.writeByte(LW_MAGIC_1);
-                ackBuf.writeByte(LW_VERSION);
+                ackBuf.writeByte(ackVer);
                 ackBuf.writeByte(ackFlags);
                 ackBuf.writeByte(compLevel);
                 ackBuf.writeShort(negotiatedMtu & 0xFFFF);
@@ -1406,7 +1518,7 @@ public final class TransportCoreCarrier {
                     if (enableAdaptive) {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(secret, sessionId, clientNonce, serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), sessionId, adaptiveKey, adaptivePort,
-                                primaryPort, aliasPort, profile, effectiveHop, null, negotiatedMtu, null);
+                                primaryPort, aliasPort, profile, effectiveHop, effectiveUdp2raw, null, negotiatedMtu, null);
                         firstPostHandler = "rssAdaptiveLength";
                     }
                     if (enableCompress) {

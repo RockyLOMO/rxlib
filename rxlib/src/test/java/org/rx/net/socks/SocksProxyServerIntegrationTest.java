@@ -1379,6 +1379,9 @@ class SocksProxyServerIntegrationTest {
 
         SocksConfig configB = new SocksConfig(proxyBPort);
         configB.setDailyUdpFeatures(daily ? 7 : 0);
+        if (daily) {
+            configB.setUdpHop(true);
+        }
         configB.getWhiteList();
         SocksProxyServer proxyB = new SocksProxyServer(configB);
 
@@ -1397,6 +1400,9 @@ class SocksProxyServerIntegrationTest {
         proxyA.onUdpRoute.replace((s, e) -> {
             SocksConfig bConf = new SocksConfig(proxyBPort);
             bConf.setDailyUdpFeatures(daily ? 4 : 0);
+            if (daily) {
+                bConf.setUdpHop(true);
+            }
             bConf.setUdpPortHoppingEnabled(!daily);
             bConf.setUdpPortHoppingHopCount(3);
             bConf.setUdpPortHoppingMinActiveHops(3);
@@ -1851,40 +1857,44 @@ class SocksProxyServerIntegrationTest {
     }
 
     @Test
-    @Timeout(value = 20)
+    @Timeout(value = 40)
     void shadowsocksTcpAdaptiveHopSurvivesUdpOutage() throws Exception {
         verifyAdaptiveHop(EgressCodec.NONE, false, 15796);
     }
 
     @Test
-    @Timeout(25)
+    @Timeout(40)
     void pskAdaptiveHopSurvivesUdpOutage() throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(org.rx.net.transport.core.TransportCoreCarrier.isRssTcpPskConfigured());
         verifyAdaptiveHop(EgressCodec.NONE, true, 15795);
     }
 
     @Test
-    @Timeout(25)
+    @Timeout(40)
     void storedEgressAdaptiveHopSurvivesUdpOutage() throws Exception {
         verifyAdaptiveHop(EgressCodec.ZLIB_STORED, false, 15797);
     }
 
     @Test
-    @Timeout(25)
+    @Timeout(40)
     void storedEgressPskAdaptiveHopSurvivesUdpOutage() throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(org.rx.net.transport.core.TransportCoreCarrier.isRssTcpPskConfigured());
         verifyAdaptiveHop(EgressCodec.ZLIB_STORED, true, 15798);
     }
 
     private void verifyAdaptiveHop(EgressCodec egress, boolean psk, int port) throws Exception {
+        String prevDeadTimeout = System.setProperty("app.rss.udp.deadTimeoutMillis", "10000");
+        try {
         SocksConfig cfg = new SocksConfig(port);
         cfg.setRequiredTcpCipherPorts(new int[0]);
         cfg.setEgressCodec(egress);
         cfg.setAdaptiveTcp(true);
-        cfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        cfg.setUdpHop(true);
+        cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         SocksConfig uplink = new SocksConfig();
         uplink.setAdaptiveTcp(true);
-        uplink.setAdaptiveProfile(psk ? 2 : 0);
+        uplink.setAdaptiveProfile(psk ? SocksConfig.ADAPTIVE_WEAK : SocksConfig.ADAPTIVE_DAILY);
+        uplink.setUdpHop(true);
         uplink.setEgressCodec(egress);
         uplink.setTransportFlags(cfg.getTransportFlags());
         if (psk) {
@@ -1916,7 +1926,7 @@ class SocksProxyServerIntegrationTest {
                     hop.set(ch);
                 }
             }));
-            app.setSoTimeout(6000);
+            app.setSoTimeout(18000);
             org.rx.net.socks.encryption.ICrypto crypto = org.rx.net.socks.encryption.ICrypto.get(ss.getMethod(), ss.getPassword());
             for (int i = 0; i < 3; i++) {
                 if (i == 1) {
@@ -1936,7 +1946,7 @@ class SocksProxyServerIntegrationTest {
                 }
                 StringBuilder echoed = new StringBuilder();
                 while (echoed.length() < payload.length()) {
-                    ByteBuf encrypted = Unpooled.wrappedBuffer(readAtLeast(app.getInputStream(), 1, 2048, 5000));
+                    ByteBuf encrypted = Unpooled.wrappedBuffer(readAtLeast(app.getInputStream(), 1, 2048, 18000));
                     try {
                         ByteBuf clear = crypto.decrypt(encrypted);
                         try {
@@ -1949,6 +1959,13 @@ class SocksProxyServerIntegrationTest {
                     }
                 }
                 assertEquals(payload, echoed.toString());
+            }
+        }
+        } finally {
+            if (prevDeadTimeout == null) {
+                System.clearProperty("app.rss.udp.deadTimeoutMillis");
+            } else {
+                System.setProperty("app.rss.udp.deadTimeoutMillis", prevDeadTimeout);
             }
         }
     }
@@ -1989,7 +2006,7 @@ class SocksProxyServerIntegrationTest {
             try (SocksProxyServer server = new SocksProxyServer(cfg, new SocksAuthenticator(Collections.singletonList(user)))) {
                 int port = ((InetSocketAddress) server.tcpChannels.get(0).localAddress()).getPort();
                 InetSocketAddress address = new InetSocketAddress("127.0.0.1", port);
-                for (int profile = 0; profile <= 2; profile++) {
+                for (int profile = 1; profile <= 4; profile++) {
                     SocksConfig clientCfg = new SocksConfig();
                     clientCfg.setRssPrivateTransport(true);
                     clientCfg.setAdaptiveTcp(true);
@@ -2024,7 +2041,8 @@ class SocksProxyServerIntegrationTest {
     void adaptiveNoHopStreamCoexistsWithHoppingStreamOnSameServer() throws Exception {
         SocksConfig cfg = new SocksConfig(15800);
         cfg.setAdaptiveTcp(true);
-        cfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        cfg.setUdpHop(true);
+        cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         SocksUser user = new SocksUser("warm");
         user.setPassword("test-pass");
         try (SocksProxyServer server = new SocksProxyServer(cfg, new SocksAuthenticator(Collections.singletonList(user)))) {
@@ -2074,7 +2092,8 @@ class SocksProxyServerIntegrationTest {
     void adaptiveNoHopHonorsNegotiatedMtuThroughForwarderWhileHoppingCoexists() throws Exception {
         SocksConfig cfg = new SocksConfig(15810);
         cfg.setAdaptiveTcp(true);
-        cfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        cfg.setUdpHop(true);
+        cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         SocksUser user = new SocksUser("warm");
         user.setPassword("test-pass");
         int clientMtu = 512;

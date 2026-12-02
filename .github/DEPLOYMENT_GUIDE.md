@@ -99,7 +99,7 @@ powershell .github/scripts/verify-release.ps1
 ## 二、发布操作
 
 1. 确保 `pom.xml` 中版本为 **SNAPSHOT**（如 `2.21.11-SNAPSHOT`），代码已提交
-2. **GitHub → Actions** → 选择 **Publish Release to Maven Central (with GPG Sign & Auto Version Management)**
+2. **GitHub → Actions** → 选择 **[PUBLISH] Maven Central**（`.github/workflows/publish-maven.yml`）
 3. **Run workflow**
 4. 建议参数：
    - **`version`**：留空 → 从 `pom.xml` 读出版本并去掉 `-SNAPSHOT`
@@ -109,7 +109,7 @@ powershell .github/scripts/verify-release.ps1
 **GitHub CLI（可选）**
 
 ```bash
-gh workflow run "Publish Release to Maven Central (with GPG Sign & Auto Version Management)" \
+gh workflow run "[PUBLISH] Maven Central" \
   -f version="" \
   -f create_tag=true
 ```

@@ -21,6 +21,7 @@ class RpcTransportClientPoolImpl extends Disposable implements RpcTransportClien
     final NetObjectPool<TransportClient> pool;
 
     public RpcTransportClientPoolImpl(RpcClientConfig<?> template) {
+        template.getTransportConfig().validateSecurity(false, template.getLocalAddress() != null);
         int maxSize = Math.max(1, template.getMaxPoolSize());
         int minIdleSize = Math.max(0, Math.min(template.getMinPoolSize(), maxSize));
         int borrowTimeout = template.getTcpConfig().getConnectTimeoutMillis();

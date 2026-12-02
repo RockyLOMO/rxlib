@@ -6,10 +6,18 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.socket.DatagramPacket;
 import io.netty.util.collection.LongObjectHashMap;
 import org.rx.net.rss.udp.RssDatagramHandler;
+import org.rx.net.transport.core.path.UdpFirstProtocol;
+
+import java.util.function.BiPredicate;
 
 /** All group relay sockets and their shared ingress use this channel's event loop. */
 final class RssFixedUdpEntry extends ChannelInboundHandlerAdapter {
     private final LongObjectHashMap<RssDatagramHandler> routes = new LongObjectHashMap<>();
+    private volatile BiPredicate<ChannelHandlerContext, DatagramPacket> udpFirstInterceptor;
+
+    void setUdpFirstInterceptor(BiPredicate<ChannelHandlerContext, DatagramPacket> interceptor) {
+        this.udpFirstInterceptor = interceptor;
+    }
 
     void register(long prefix, RssDatagramHandler wire) {
         if (routes.containsKey(prefix)) {
@@ -32,6 +40,16 @@ final class RssFixedUdpEntry extends ChannelInboundHandlerAdapter {
         }
         DatagramPacket packet = (DatagramPacket) msg;
         ByteBuf data = packet.content();
+        BiPredicate<ChannelHandlerContext, DatagramPacket> interceptor = udpFirstInterceptor;
+        if (interceptor != null && data.readableBytes() >= 6) {
+            int pos = data.readerIndex();
+            int first4 = data.getInt(pos);
+            int ver = (data.getUnsignedByte(pos) >>> 4) & 0x0F;
+            if ((first4 == UdpFirstProtocol.MAGIC || ver == UdpFirstProtocol.VERSION)
+                    && interceptor.test(ctx, packet)) {
+                return;
+            }
+        }
         RssDatagramHandler wire = data.readableBytes() >= 20 ? routes.get(data.getLong(data.readerIndex())) : null;
         if (wire == null) {
             packet.release();

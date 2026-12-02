@@ -381,11 +381,105 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Def
 
     private void connectPrepared(Channel inbound, Socks5AddressType dstAddrType, SocksContext e,
             short[] reconnectionAttempts) {
-        if (e.getUpstream() instanceof SocksTcpUpstream
-                && reconnectionAttempts == null && tryWarmConnect(inbound, dstAddrType, e)) {
-            return;
+        if (e.getUpstream() instanceof SocksTcpUpstream) {
+            SocksTcpUpstream tcpUpstream = (SocksTcpUpstream) e.getUpstream();
+            if (tryConnectUdpFirst(inbound, dstAddrType, e, tcpUpstream, reconnectionAttempts)) {
+                return;
+            }
+            if (reconnectionAttempts == null && tryWarmConnect(inbound, dstAddrType, e)) {
+                return;
+            }
         }
         connectSlow(inbound, dstAddrType, e, reconnectionAttempts);
+    }
+
+    private boolean tryConnectUdpFirst(Channel inbound, Socks5AddressType dstAddrType, SocksContext e,
+                                       SocksTcpUpstream tcpUpstream, short[] reconnectionAttempts) {
+        SocketConfig upConf = tcpUpstream.getConfig();
+        if (!(upConf instanceof SocksConfig) || !((SocksConfig) upConf).isAdaptiveTcp()) {
+            return false;
+        }
+        if (tcpUpstream.connectAddressHint() instanceof LocalAddress) {
+            return false;
+        }
+        SocksConfig sc = (SocksConfig) upConf;
+        AuthenticEndpoint svrEp = tcpUpstream.getServerEndpoint();
+        if (svrEp == null) {
+            return false;
+        }
+        boolean wantPsk = sc.getTransportFlags() != null && sc.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
+        boolean hasSecret = wantPsk
+                ? (sc.getRssTcpPsk() != null || TransportCoreCarrier.isRssTcpPskConfigured())
+                : ((svrEp.getPassword() != null && !svrEp.getPassword().isEmpty())
+                || (sc.getRssCoreAuthSecret() != null && !sc.getRssCoreAuthSecret().isEmpty()));
+        if (!hasSecret) {
+            return false;
+        }
+
+        SocksProxyServer server = Sockets.getAttr(inbound, SocksContext.SOCKS_SVR);
+        SocksConfig config = server.config;
+        EventLoop sessionLoop = inbound instanceof LocalChannel
+                ? Sockets.reactor(Sockets.ReactorNames.SHARED_TCP, true).next()
+                : inbound.eventLoop();
+
+        ChannelFuture outboundFuture = org.rx.net.rss.tcp.RssUdpFirstSession.connectClient(
+                sessionLoop,
+                sc,
+                svrEp,
+                tcpUpstream.getUpstreamSupport(),
+                tcpUpstream.getDestination(),
+                false,
+                outbound -> {
+                    outbound.attr(SocksContext.SOCKS_SVR).set(server);
+                    server.trackClientUdpFirstSession(outbound.session());
+                    tcpUpstream.bindActiveConnection(outbound);
+                    ensureFrontendHandlers(inbound, outbound);
+                },
+                outbound -> {
+                    if (server.cipherRoute(e.getFirstDestination())) {
+                        onBackendConnected(inbound, outbound, e);
+                    }
+                }
+        );
+        SocksContext.markCtx(inbound, outboundFuture, e);
+        inbound.closeFuture().addListener(cf -> {
+            if (!outboundFuture.isDone()) {
+                outboundFuture.channel().close();
+            }
+        });
+        outboundFuture.addListener((ChannelFutureListener) f -> {
+            if (!f.isSuccess()) {
+                if (!inbound.isActive()) {
+                    return;
+                }
+                if (!server.onReconnecting.isEmpty()) {
+                    server.publishEvent(server.onReconnecting, e);
+                    short[] attempts = reconnectionAttempts;
+                    if (attempts == null) {
+                        attempts = new short[]{0};
+                    }
+                    if (!e.isCancel() && attempts[0] < 16) {
+                        attempts[0]++;
+                        connect(inbound, dstAddrType, e, attempts);
+                        return;
+                    }
+                }
+                log.warn("socks5[{}] UDP-first connect {}[{}] fail: {}",
+                        config.getListenPort(), e.getUpstream().getDestination(), e.getFirstDestination(),
+                        f.cause() == null ? "unknown" : f.cause().toString());
+                inbound.writeAndFlush(new DefaultSocks5CommandResponse(Socks5CommandStatus.FAILURE, dstAddrType))
+                        .addListener(ChannelFutureListener.CLOSE);
+                return;
+            }
+            Channel outbound = f.channel();
+            if (!inbound.isActive()) {
+                outbound.close();
+                return;
+            }
+            EndpointTracer.TCP.link(Sockets.getOriginRemoteAddress(inbound), outbound);
+            relay(inbound, outbound, dstAddrType, e);
+        });
+        return true;
     }
 
     private boolean tryWarmConnect(Channel inbound, Socks5AddressType dstAddrType, SocksContext e) {

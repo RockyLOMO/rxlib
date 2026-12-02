@@ -1,4 +1,4 @@
-name: Build & Push to ssh - rssGateway
+name: "[DEPLOY] RSS Gateway"
 # copy logback
 on:
   workflow_dispatch:    # 支持手动触发
@@ -24,7 +24,7 @@ permissions:
 jobs:
   publish:
     if: github.event_name != 'push' || contains(github.event.head_commit.message, 'skip ci') != true
-    uses: ./.github/workflows/rss-publish.yml
+    uses: ./.github/workflows/deploy-rss.yml
     with:
       role: client
       mode: ${{ inputs.deploy_mode || 'replace' }}

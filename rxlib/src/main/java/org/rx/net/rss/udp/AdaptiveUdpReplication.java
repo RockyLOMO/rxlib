@@ -11,13 +11,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /** Directional Game UDP state. Each physical copy is authenticated separately by RssDatagramHandler. */
-final class AdaptiveUdpReplication {
-    static final int DATA_HEADER = 5, REPORT = 3;
+public final class AdaptiveUdpReplication {
+    public static final int DATA_HEADER = 5, REPORT = 3;
     private static final int WINDOW = 32, SHORT_HISTORY = 256, LONG_HISTORY = 1024;
     // At most 8 MiB of extended report histories per JVM. Release on handler removal.
     private static final AtomicInteger extendedHistories = new AtomicInteger();
     private static final int MAX_EXTENDED = (8 << 20) / (LONG_HISTORY * 5);
-    static final AtomicLong GLOBAL_EXTRAS = new AtomicLong(System.nanoTime());
+    public static final AtomicLong GLOBAL_EXTRAS = new AtomicLong(System.nanoTime());
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
     private static final long FEEDBACK_TIMEOUT = TimeUnit.SECONDS.toNanos(5);
     private final UdpSequenceWindow delivered = new UdpSequenceWindow(UdpSequenceWindow.FEC_SIZE);
@@ -29,18 +29,18 @@ final class AdaptiveUdpReplication {
     private final AtomicLong processBudget;
     private long budgetTime, feedbackTime;
 
-    AdaptiveUdpReplication(AtomicLong processBudget) {
-        this.processBudget = processBudget;
+    public AdaptiveUdpReplication(AtomicLong processBudget) {
+        this.processBudget = processBudget == null ? GLOBAL_EXTRAS : processBudget;
     }
     private int warmupCount, next, highest, reportAt, lastReport, clean, lossy, overprovisioned;
     private boolean sending, observing, feedback;
     // Each sender chooses its initial multiplier. Feedback always uses the actual sent counts.
     private static final int INITIAL_COPIES = io.netty.util.internal.SystemPropertyUtil.getInt("app.rss.game.initialCopies", 1);
-    int copies = INITIAL_COPIES == 2 ? 2 : 1;
-    long expiredReports, invalidReports, queueSuppressed, rateSuppressed, globalSuppressed;
-    long sentCopies, sentUnique, receivedCopies, receivedUnique, lost, sampled, suppressed, changes;
+    public int copies = INITIAL_COPIES == 2 ? 2 : 1;
+    public long expiredReports, invalidReports, queueSuppressed, rateSuppressed, globalSuppressed;
+    public long sentCopies, sentUnique, receivedCopies, receivedUnique, lost, sampled, suppressed, changes;
 
-    int begin(long now) {
+    public int begin(long now) {
         if (!sending) {
             sending = true;
             feedbackTime = budgetTime = now;
@@ -59,7 +59,7 @@ final class AdaptiveUdpReplication {
         return seq;
     }
 
-    boolean extra(int seq, int wireBytes, boolean writable, long now) {
+    public boolean extra(int seq, int wireBytes, boolean writable, long now) {
         // Virtual finish time limits both PPS and bytes, with eight packets of burst credit.
         long cost = Math.max((SECOND + 511) / 512, (wireBytes * SECOND + 524287) / 524288);
         long finish = now + Math.max(0L, budgetTime - now) + cost;
@@ -94,7 +94,7 @@ final class AdaptiveUdpReplication {
         sentMillis = times;
     }
 
-    void close() {
+    public void close() {
         if (sent != null && sent.length == LONG_HISTORY) extendedHistories.decrementAndGet();
         sent = null;
         sentMillis = null;
@@ -107,8 +107,8 @@ final class AdaptiveUdpReplication {
         return finish - now <= SECOND / 64 && processBudget.compareAndSet(previous, finish);
     }
 
-    void read(ByteBuf b, ByteBufAllocator alloc, long now, boolean writable,
-              Consumer<ByteBuf> deliver, Consumer<ByteBuf> reply) {
+    public void read(ByteBuf b, ByteBufAllocator alloc, long now, boolean writable,
+                     Consumer<ByteBuf> deliver, Consumer<ByteBuf> reply) {
         int pos = b.readerIndex();
         if (b.readableBytes() < DATA_HEADER) return;
         int copy = b.getUnsignedByte(pos), seq = b.getInt(pos + 1);

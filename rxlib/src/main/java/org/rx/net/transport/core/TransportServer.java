@@ -189,23 +189,11 @@ public final class TransportServer extends Disposable implements EventPublisher<
     }
 
     private void validateServerConfig(boolean localCarrier) {
-        if (config.isEnableEncryption() && !TransportProtocol.hasAuthSecret(config.getAuthSecret())) {
-            throw new IllegalArgumentException("TransportServer encryption requires non-empty authSecret");
-        }
-        if (!localCarrier) {
-            resolveEffectiveEgress(config.getTcpServerConfig()).validateServer();
-        }
+        config.validateSecurity(true, localCarrier);
     }
 
     private EgressConfig resolveEffectiveEgress(TcpServerConfig tcpConf) {
-        EgressConfig top = config.effectiveEgressConfig();
-        if (top.getTcpCodec() != EgressCodec.NONE) {
-            return top;
-        }
-        if (tcpConf != null && tcpConf.getEgressConfig() != null) {
-            return tcpConf.getEgressConfig();
-        }
-        return EgressConfig.none();
+        return config.resolveEffectiveEgress(tcpConf);
     }
 
     private void initChannel(Channel ch, TcpServerConfig tcpConf, boolean localCarrier) {
@@ -373,8 +361,16 @@ public final class TransportServer extends Disposable implements EventPublisher<
             if (hello == null) {
                 return;
             }
-            if (!TransportProtocol.verifyHelloAuth(config.getAuthSecret(), hello)) {
-                log.warn("TransportServer rejected unauthenticated handshake from {}", ctx.channel().remoteAddress());
+            boolean requireAuth = config.isEnableEncryption() || TransportProtocol.hasAuthSecret(config.getAuthSecret());
+            boolean clientSentAuth = (hello.flags & TransportProtocol.FLAG_AUTH) != 0;
+            if (requireAuth) {
+                if (!clientSentAuth || !TransportProtocol.verifyHelloAuth(config.getAuthSecret(), hello)) {
+                    log.warn("TransportServer rejected unauthenticated handshake from {}", ctx.channel().remoteAddress());
+                    rejectAndClose(ctx, in);
+                    return;
+                }
+            } else if (clientSentAuth) {
+                log.warn("TransportServer rejected authenticated client without server authSecret from {}", ctx.channel().remoteAddress());
                 rejectAndClose(ctx, in);
                 return;
             }
@@ -394,13 +390,16 @@ public final class TransportServer extends Disposable implements EventPublisher<
                 return;
             }
             boolean clientWantsAead = (hello.flags & TransportProtocol.FLAG_AEAD) != 0;
-            if (config.isEnableEncryption() && !clientWantsAead) {
+            if (config.isEnableEncryption()
+                    && (!clientWantsAead || config.effectiveSecurityMode() == org.rx.net.SecurityMode.NONE)) {
                 log.warn("TransportServer rejected unencrypted client from {}", ctx.channel().remoteAddress());
                 rejectAndClose(ctx, in);
                 return;
             }
-            if (clientWantsAead && !TransportProtocol.hasAuthSecret(config.getAuthSecret())) {
-                log.warn("TransportServer rejected AEAD client without server authSecret from {}", ctx.channel().remoteAddress());
+            if (clientWantsAead
+                    && (!TransportProtocol.hasAuthSecret(config.getAuthSecret())
+                    || config.effectiveSecurityMode() == org.rx.net.SecurityMode.NONE)) {
+                log.warn("TransportServer rejected AEAD client without FAST server authSecret from {}", ctx.channel().remoteAddress());
                 rejectAndClose(ctx, in);
                 return;
             }
@@ -426,8 +425,12 @@ public final class TransportServer extends Disposable implements EventPublisher<
             int negotiatedMtu = RssUdpMtuBudget.negotiate(config.getUdpMtu(), hello.udpMtu);
             int serverUdpPort = useAdaptive ? udp.port() : 0;
             int ackFlags = 0;
+            int negotiatedProfile = org.rx.net.rss.profile.RssProfile.DAILY_ID;
             if (useAdaptive || deferredAdaptive) {
-                ackFlags |= TransportProtocol.FLAG_ADAPTIVE_UDP;
+                negotiatedProfile = TransportProtocol.decodeProfileFlag(hello.flags);
+                ackFlags |= TransportProtocol.FLAG_ADAPTIVE_UDP
+                        | TransportProtocol.FLAG_UDP_FIRST
+                        | TransportProtocol.encodeProfileFlag(negotiatedProfile);
             }
             if (useAead) {
                 ackFlags |= TransportProtocol.FLAG_AEAD;
@@ -451,7 +454,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
                         sessionId, hello.clientNonce, serverNonce);
                 AdaptiveTcpHandler.install(ch, sessionId, adaptiveKey, udp, serverUdpPort, serverUdpPort,
-                        0, false, null, negotiatedMtu);
+                        negotiatedProfile, false, null, negotiatedMtu);
                 adaptiveHandler = p.get(AdaptiveTcpHandler.class);
             } else if (deferredAdaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
@@ -477,7 +480,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
 
             DefaultTransportSession session = new DefaultTransportSession(sessionId, localPeerId,
                     hello.peerId, ch, config.getMaxFrameBytes(), useAdaptive || deferredAdaptive, adaptiveHandler,
-                    adaptiveKey, useAead, useCompress, selectedEgress);
+                    adaptiveKey, requireAuth, useAead, useCompress, selectedEgress);
             p.addLast("coreFrameDecoder", new LengthFieldBasedFrameDecoder(config.getMaxFrameBytes() + 1, 0, 4, 0, 4));
             p.addLast("coreSession", new ServerSessionHandler(session, admitted));
             admitted = false; // ownership transferred to ServerSessionHandler

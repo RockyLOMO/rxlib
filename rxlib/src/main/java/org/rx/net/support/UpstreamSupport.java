@@ -34,25 +34,32 @@ public class UpstreamSupport {
     public static final long DEFAULT_PASSIVE_COOLDOWN_MILLIS = 15_000L;
     private String routeId;
     private boolean standardSocks5;
-    private org.rx.net.EgressCodec egressCodec = org.rx.net.EgressCodec.NONE;
     private org.rx.net.EgressConfig egressConfig = org.rx.net.EgressConfig.none();
+
+    public org.rx.net.EgressCodec getEgressCodec() {
+        return egressConfig == null || egressConfig.getTcpCodec() == null
+                ? org.rx.net.EgressCodec.NONE : egressConfig.getTcpCodec();
+    }
 
     public void setEgressCodec(org.rx.net.EgressCodec codec) {
         org.rx.net.EgressCodec eff = codec == null ? org.rx.net.EgressCodec.NONE : codec;
-        this.egressCodec = eff;
-        this.egressConfig = eff == org.rx.net.EgressCodec.NONE
-                ? org.rx.net.EgressConfig.none() : org.rx.net.EgressConfig.client(eff);
+        org.rx.net.EgressConfig next = this.egressConfig == null
+                ? org.rx.net.EgressConfig.none() : this.egressConfig.copy();
+        next.setTcpCodec(eff);
+        next.setAllowedCodecs(null);
+        next.validateClient();
+        this.egressConfig = next;
     }
 
     public void setEgressConfig(org.rx.net.EgressConfig cfg) {
         this.egressConfig = cfg == null ? org.rx.net.EgressConfig.none() : cfg.copy();
-        this.egressCodec = this.egressConfig.getTcpCodec();
     }
     private AuthenticEndpoint endpoint;
     private SocksRpcContract facade;
     private AuthenticEndpoint tcpClient;
     private InetSocketAddress udpClient;
     private InetSocketAddress adaptiveUdpClient;
+    private int udpPort;
     private boolean udp2raw;
     private int configuredWeight;
     private volatile boolean healthy = true;

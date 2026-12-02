@@ -93,6 +93,13 @@ public class SocketConfig implements Serializable {
         return transportFlags;
     }
 
+    public void setTransportFlags(FlagsEnum<TransportFlags> transportFlags) {
+        if (transportFlags != null) {
+            TransportFlags.validateNumericFlags(transportFlags.getValue());
+        }
+        this.transportFlags = transportFlags;
+    }
+
     public byte[] getCipherKey() {
         if (cipherKey == null) {
             RxConfig.NetConfig conf = RxConfig.INSTANCE.getNet();

@@ -25,13 +25,14 @@ public final class TcpWarmPoolKey implements Serializable {
                                       InetSocketAddress adaptiveUdpClient) {
         String addr = Sockets.toString(endpoint.getEndpoint());
         long cipherKeyHash = config.getCipherKey() == null ? 0L : CodecUtil.hash64(config.getCipherKey());
-        boolean udpHop = !(config instanceof SocksConfig) || ((SocksConfig) config).isUdpHop();
+        boolean udpHop = config instanceof SocksConfig && ((SocksConfig) config).isUdpHop();
+        boolean udp2raw = config instanceof SocksConfig && ((SocksConfig) config).isUdp2raw();
         String adaptiveUdpText = !udpHop && adaptiveUdpClient != null ? Sockets.toString(adaptiveUdpClient) : null;
         return new TcpWarmPoolKey(endpoint.getParameters().get(org.rx.net.support.UpstreamSupport.POOL_GENERATION), endpoint.getParameters().get(SocksConnectionTagRegistry.PARAM_NAME), addr, endpoint.getUsername(), endpoint.getPassword(),
                 reactorName, config.getConnectTimeoutMillis(), config.getTransportFlags().getValue(), config.getCipher(), cipherKeyHash,
                 config instanceof SocksConfig && ((SocksConfig) config).isAdaptiveTcp(),
                 config instanceof SocksConfig ? ((SocksConfig) config).getAdaptiveProfile() : 0, config.getTcpCompressionLevel(),
-                udpHop, adaptiveUdpText,
+                udpHop, udp2raw, adaptiveUdpText,
                 config instanceof SocksConfig
                         ? ((SocksConfig) config).effectiveClientEgressConfig().copy()
                         : (config.getEgressConfig() != null ? config.getEgressConfig().copy() : org.rx.net.EgressConfig.none()),
@@ -55,6 +56,7 @@ public final class TcpWarmPoolKey implements Serializable {
     private final int adaptiveProfile;
     private final int tcpCompressionLevel;
     private final boolean udpHop;
+    private final boolean udp2raw;
     private final String adaptiveUdpClientText;
     private final org.rx.net.EgressConfig egressConfig;
     private final int adaptiveUdpMtu;
@@ -71,7 +73,7 @@ public final class TcpWarmPoolKey implements Serializable {
                           long cipherKeyHash, boolean adaptiveTcp, int adaptiveProfile, int tcpCompressionLevel,
                           boolean udpHop, String adaptiveUdpClientText) {
         this(null, trafficUser, endpointText, username, password, reactorName, connectTimeoutMillis, transportFlagsBits,
-                cipher, cipherKeyHash, adaptiveTcp, adaptiveProfile, tcpCompressionLevel, udpHop, adaptiveUdpClientText,
+                cipher, cipherKeyHash, adaptiveTcp, adaptiveProfile, tcpCompressionLevel, udpHop, false, adaptiveUdpClientText,
                 org.rx.net.EgressConfig.none(), 0, false, org.rx.net.HandshakeMode.LIGHTWEIGHT, org.rx.net.SecurityMode.FAST);
     }
 
@@ -79,14 +81,14 @@ public final class TcpWarmPoolKey implements Serializable {
                           String reactorName, int connectTimeoutMillis, int transportFlagsBits, short cipher,
                           long cipherKeyHash, boolean adaptiveTcp) {
         this(trafficUser, endpointText, username, password, reactorName, connectTimeoutMillis, transportFlagsBits,
-                cipher, cipherKeyHash, adaptiveTcp, 0, -1, true, null);
+                cipher, cipherKeyHash, adaptiveTcp, 0, -1, false, null);
     }
 
     public TcpWarmPoolKey(String trafficUser, String endpointText, String username, String password,
                           String reactorName, int connectTimeoutMillis, int transportFlagsBits, short cipher,
                           long cipherKeyHash, boolean adaptiveTcp, int adaptiveProfile, int tcpCompressionLevel) {
         this(trafficUser, endpointText, username, password, reactorName, connectTimeoutMillis, transportFlagsBits,
-                cipher, cipherKeyHash, adaptiveTcp, adaptiveProfile, tcpCompressionLevel, true, null);
+                cipher, cipherKeyHash, adaptiveTcp, adaptiveProfile, tcpCompressionLevel, false, null);
     }
 
     public TcpWarmPoolKey(String trafficUser, String endpointText, String username, String password,

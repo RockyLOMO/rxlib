@@ -101,6 +101,7 @@ public class SocksTcpUpstream extends Upstream {
         destinationPrepared = true;
         SocksRpcContract facade = next.getFacade();
         if (facade == null || config.getTransportFlags().has(TransportFlags.RSS_PSK_AES)
+                || (config instanceof SocksConfig && ((SocksConfig) config).isAdaptiveTcp())
                 || (!SocksRpcContract.FAKE_IPS.contains(destination.getHostString()) && !SocksRpcContract.FAKE_PORTS.contains(destination.getPort())
                 && Sockets.isValidIp(destination.getHostString()))) {
             return destination;
@@ -313,6 +314,7 @@ public class SocksTcpUpstream extends Upstream {
         proxyHandler.setAdaptiveTcp(((SocksConfig) config).isAdaptiveTcp());
         proxyHandler.setAdaptiveProfile(((SocksConfig) config).getAdaptiveProfile());
         proxyHandler.setUdpHop(((SocksConfig) config).isUdpHop());
+        proxyHandler.setUdp2raw(((SocksConfig) config).isUdp2raw());
         proxyHandler.setAdaptiveUdpMtu(((SocksConfig) config).resolveDailyUdpMtu());
         proxyHandler.setAdaptiveUdpAddress(next.getAdaptiveUdpClient());
         proxyHandler.setUpstreamSupport(next);

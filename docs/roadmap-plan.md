@@ -6,6 +6,16 @@
 
 ---
 
+## RSS UDP-first（KCP + UDPspeeder RS）重构进展与待验收项（2026-12-01）
+
+- **代码与双 JDK 回归已落地（`master` `06898b92`..P2）**：详见 [plan/20261201-rss-udp-first-kcp-udpspeeder-plan.md](plan/20261201-rss-udp-first-kcp-udpspeeder-plan.md) 与 [rss-transport.md](rss-transport.md)。核心变更：源码内置 MIT KCP、Backblaze GF(2^8) RS 与 UDPspeeder Mode-1 FEC 分组管理及 BDP delivery-rate pacing CC（零新增运行依赖）；固定五档 profile（`plain`/`daily`/`weak`/`game-fec`/`game-replication`，拒绝旧 `"game"`）；`udpHop` 与 `udp2raw` 严格互斥且默认 `false`；增强模式全部切至 UDP-first 互斥路径状态机，移除旧 TCP repair、bulk overflow 与尾包 TCP 探测；双 JDK（JDK 21 / Temurin JDK 8）27 类 `287/287`（5 跳过）`PARANOID LEAK=0` 回归通过（见 [test-benchmarks.md](test-benchmarks.md) §9）。
+- **待真机验收（未完成，不可视为公网已验收）**：
+  - [ ] 公网高丢包 VPS `182.255.85.247` 同条件 A/B：新五档 vs 旧四档 vs Hysteria2（Brutal/BBR），3–5 个固定随机种子，双向 IP 字节 / goodput / P95 / P99 / CPU s/GiB / 峰值 RSS。
+  - [ ] 外部独立部署 `udp2raw` 与 `udpHop` 实机抓包对照（独立计量 `udp2raw` 外层字节与进程 CPU）。
+  - [ ] 真实 `1 vCPU / 768 MiB` 整机 24h 长稳压测（验证 32 MiB `RecoveryMemoryBudget`、堆外 Direct 内存与 FD 回收）。
+
+---
+
 ## Pool / 并发当前工作入口（2026-11-30）
 
 - [R7 Review 与精简加固计划](plan/20261130-pool-r7-review.md)：共享预算空转、采样与 cgroup 有效性、SERIAL 无主链、非阻塞边界等；尚待修复/复现。V5 已落地的容量、采样和终结器契约在参考手册里，不再单列一份设计计划。
@@ -253,8 +263,8 @@ UDP over TCP 会改变传输时延和丢包行为，TCP 丢包可造成队头阻
 
 ## P3 · 长期备选 / 暂缓项（按真实瓶颈触发）
 
-- **抗突发丢包编解码**：仅当单 XOR FEC 在 25% 名义冗余预算内无法满足突发丢包目标时，再评估 RS 8:2 或交织 XOR（Interleaved XOR）。
-- **TCP 补传有界 UDP 快速重传**：此前独立 Repair Wire 候选已测试淘汰；若未来重启需引入独立能力协商字段。
+- **抗突发丢包编解码**：`weak`（RS 20:10 / 10:5）与 `game-fec`（RS 2:4）已于 2026-12-01 通过内置 Backblaze GF(2^8) RS + UDPspeeder Mode-1 落地；`daily` 保持轻载 XOR，后续按公网 VPS A/B 实测决定是否继续微调参数。
+- **独立 TCP 补传通道**：已于 2026-12-01 UDP-first 重构中彻底移除（增强模式由 KCP+FEC 独立恢复，仅在持续 UDP 黑洞超时或本机 UDP 不可用时互斥切入 TCP 兜底）。
 - **出站伪装与配置扩展**：`egress.udpCodec` 除 `none` 外的编码格式、`EgressCodec` 后续扩展协议（如真 TLS / HTTP2 外壳）、以及 `socksServers` 配置项更名为 `upstreams`。
 - **Shadowsocks 服务端先发 FIN 半关闭**：当前完整支持客户端先发 FIN 的单向半关闭；若需支持后端先 `shutdownOutput` 且客户端持续读取的双向半关闭，需单独设计。
 - **高频路径微优化与结构整理**（当前无瓶颈证据，暂缓）：大包聚合/零拷贝批量写、`SaltHistory` 多域 O(1) 淘汰、以及 P3 级包名重构（`net.handler`/`net.flow`/`net.rss.security`/`net.socks.udp2raw` 等）。

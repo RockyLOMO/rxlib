@@ -205,23 +205,11 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     }
 
     private void validateClientConfig(boolean localCarrier) {
-        if (config.isEnableEncryption() && !TransportProtocol.hasAuthSecret(config.getAuthSecret())) {
-            throw new IllegalArgumentException("TransportClient encryption requires non-empty authSecret");
-        }
-        if (!localCarrier) {
-            resolveEffectiveEgress(config.getTcpClientConfig()).validateClient();
-        }
+        config.validateSecurity(false, localCarrier);
     }
 
     private EgressConfig resolveEffectiveEgress(TcpClientConfig tcpConf) {
-        EgressConfig top = config.effectiveEgressConfig();
-        if (top.getTcpCodec() != EgressCodec.NONE) {
-            return top;
-        }
-        if (tcpConf != null && tcpConf.getEgressConfig() != null) {
-            return tcpConf.getEgressConfig();
-        }
-        return EgressConfig.none();
+        return config.resolveEffectiveEgress(tcpConf);
     }
 
     private synchronized CompletableFuture<Void> beginLocalConnect(@NonNull LocalAddress localAddress) {
@@ -447,7 +435,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         public void channelActive(ChannelHandlerContext ctx) throws Exception {
             int flags = 0;
             if (requestAdaptive || requestDeferredAdaptive) {
-                flags |= TransportProtocol.FLAG_ADAPTIVE_UDP;
+                flags |= TransportProtocol.FLAG_ADAPTIVE_UDP
+                        | TransportProtocol.FLAG_UDP_FIRST
+                        | TransportProtocol.encodeProfileFlag(org.rx.net.rss.profile.RssProfile.DAILY_ID);
             }
             if (requestCompress) {
                 flags |= TransportProtocol.FLAG_COMPRESS;
@@ -480,8 +470,15 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             if (ack == null) {
                 return;
             }
-            if (!TransportProtocol.verifyHelloAckAuth(config.getAuthSecret(), clientNonce, ack)) {
-                failHandshake(ctx, new SecurityException("Transport server handshake authentication failed"));
+            boolean requireAuth = config.isEnableEncryption() || TransportProtocol.hasAuthSecret(config.getAuthSecret());
+            boolean serverSentAuth = (ack.flags & TransportProtocol.FLAG_AUTH) != 0;
+            if (requireAuth) {
+                if (!serverSentAuth || !TransportProtocol.verifyHelloAckAuth(config.getAuthSecret(), clientNonce, ack)) {
+                    failHandshake(ctx, new SecurityException("Transport server handshake authentication failed"));
+                    return;
+                }
+            } else if (serverSentAuth) {
+                failHandshake(ctx, new SecurityException("Transport server sent authenticated handshake without client authSecret"));
                 return;
             }
             if (ack.egressCode != egressCodec.wireCode()) {
@@ -494,8 +491,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                 failHandshake(ctx, new SecurityException("Transport server downgraded required AEAD encryption"));
                 return;
             }
-            if (useAead && !TransportProtocol.hasAuthSecret(config.getAuthSecret())) {
-                failHandshake(ctx, new SecurityException("Transport server enabled AEAD without shared authSecret"));
+            if (useAead && (!TransportProtocol.hasAuthSecret(config.getAuthSecret())
+                    || config.effectiveSecurityMode() == org.rx.net.SecurityMode.NONE)) {
+                failHandshake(ctx, new SecurityException("Transport server enabled AEAD without FAST authSecret"));
                 return;
             }
             boolean useCompress = requestCompress && (ack.flags & TransportProtocol.FLAG_COMPRESS) != 0;
@@ -519,8 +517,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             if (adaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
                         ack.sessionId, clientNonce, ack.serverNonce);
+                int ackProfile = TransportProtocol.decodeProfileFlag(ack.flags);
                 AdaptiveTcpHandler.install(ch, ack.sessionId, adaptiveKey, null,
-                        ack.serverUdpPort, ack.serverUdpPort, 0, false, null, negotiatedMtu);
+                        ack.serverUdpPort, ack.serverUdpPort, ackProfile, false, null, negotiatedMtu);
                 adaptiveHandler = p.get(AdaptiveTcpHandler.class);
             } else if (deferredAdaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
@@ -549,7 +548,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             currentAttemptReconnect = false;
             DefaultTransportSession created = new DefaultTransportSession(ack.sessionId, localPeerId,
                     ack.peerId, ch, config.getMaxFrameBytes(), adaptive || deferredAdaptive, adaptiveHandler,
-                    adaptiveKey, useAead, useCompress, egressCodec);
+                    adaptiveKey, requireAuth, useAead, useCompress, egressCodec);
             p.addLast("coreFrameDecoder", new LengthFieldBasedFrameDecoder(config.getMaxFrameBytes() + 1, 0, 4, 0, 4));
             p.addLast("coreSession", new ClientSessionHandler(created));
 

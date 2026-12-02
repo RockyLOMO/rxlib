@@ -31,6 +31,7 @@ final class DefaultTransportSession implements TransportSession {
     private final boolean adaptiveNegotiated;
     private final AdaptiveTcpHandler adaptiveHandler;
     private final byte[] adaptiveUdpKey;
+    private final boolean authenticated;
     private final boolean encrypted;
     private final boolean compressed;
     private final EgressCodec egressCodec;
@@ -43,7 +44,8 @@ final class DefaultTransportSession implements TransportSession {
 
     DefaultTransportSession(long sessionId, String localPeerId, String remotePeerId, Channel channel,
                             int maxFrameBytes, boolean adaptiveNegotiated, AdaptiveTcpHandler adaptiveHandler,
-                            byte[] adaptiveUdpKey, boolean encrypted, boolean compressed, EgressCodec egressCodec) {
+                            byte[] adaptiveUdpKey, boolean authenticated, boolean encrypted, boolean compressed,
+                            EgressCodec egressCodec) {
         this.sessionId = sessionId;
         this.localPeerId = localPeerId;
         this.remotePeerId = remotePeerId;
@@ -54,6 +56,7 @@ final class DefaultTransportSession implements TransportSession {
         this.adaptiveNegotiated = adaptiveNegotiated;
         this.adaptiveHandler = adaptiveHandler;
         this.adaptiveUdpKey = adaptiveUdpKey;
+        this.authenticated = authenticated;
         this.encrypted = encrypted;
         this.compressed = compressed;
         this.egressCodec = egressCodec == null ? EgressCodec.NONE : egressCodec;
@@ -92,6 +95,11 @@ final class DefaultTransportSession implements TransportSession {
     @Override
     public boolean isAdaptiveUdpNegotiated() {
         return adaptiveNegotiated;
+    }
+
+    @Override
+    public boolean isAuthenticated() {
+        return authenticated;
     }
 
     @Override

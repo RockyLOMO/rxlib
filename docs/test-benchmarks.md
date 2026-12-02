@@ -305,3 +305,35 @@
 - **VPS 结束快照**：进程 RSS `210,260 KiB`（`~205.3 MiB`，37 OS LWPs），JVM 堆内 `39.77 MiB`、Netty `pooledDirect = 8.00 MiB`、JVM `BufferPoolMXBean("direct") = 8.67 MiB`、活跃线程 `26`；整机 `free -m` 峰值已用 `414 / 960 MiB`（可用 `546 MiB`，远低于 `768 MiB` 整机红线）。
 - **VPS `nftables` IP 层总计量**：TCP（`18960,18961`）`1,691 pkts / 305,147 B` 入、`1,814 pkts / 309,726 B` 出；Adaptive UDP（`18970-18979`）`104 pkts / 9,673 B` 入、`97 pkts / 9,346 B` 出。
 - **泄漏与清理**：客户端与 VPS **`PARANOID LEAK = 0`**；清理复核 **`CLEANUP_VERIFY PROC:0 DIR:clean NFT:0`**，整机可用内存回落至 `747 / 960 MiB`，生产服务零触碰。
+
+---
+
+## 9. 2026-12-01 · RSS UDP-first（内置 MIT KCP + UDPspeeder RS FEC + 五档互斥载体）双 JDK `PARANOID` 回归与本地模拟验证
+
+> **验收范围说明**：本节记录 P0-0 至 P2 全部代码落地后的 **JDK 21 / JDK 8 双版本 `PARANOID` 回归**与**本地确定性模拟网络验证**；**真实公网 VPS（`182.255.85.247`）新旧版本 / Hysteria2 同条件 A/B、外部 `udp2raw` 实机抓包以及 `1 vCPU / 768 MiB` 24h 长稳压测尚未执行**（待用户确认远端执行窗口后补齐，不以本地模拟替代公网验收）。
+
+### 9.1 分阶段提交与零新增运行依赖核验
+- **分阶段提交（`master`）**：`06898b92`（P0-0 许可证审查与 `THIRD-PARTY-LICENSES.md`）→ `15edb03d`（P0-1 MIT KCP 内核与可靠流恢复引擎）→ `15b8a9c9`（P0-2 UDP-first v3 协议、互斥路径状态机与 `daily` XOR 适配）→ `425b98e8`（P1-1 Backblaze RS + UDPspeeder Mode-1 分组编解码与 `game-replication`）→ `51b2d65f`（P1-2 `SendBudget` 与 BDP delivery-rate pacing CC）→ `7eb3e506`（P1-3 五档契约、`udpHop`/`udp2raw` 互斥与默认 `false`、4-bit v3 wire、RS 原生 UDP 数据报）→ P2（`AdaptiveTcpStream`/`AdaptiveTcpHandler` 全量接入 UDP-first KCP+FEC、移除旧 TCP repair / bulk overflow / 尾包 TCP 探测、修复 `UdpRelayGroupManager` v2 协商与 `FlushBarrier` 有界关闭排空、双 JDK 回归与文档更新）。
+- **零新增运行依赖**：`pom.xml` / `rxlib/pom.xml` 零变更，无 JNI、无外部 KCP/FEC JAR、无外部拉起守护进程。
+
+### 9.2 双 JDK `PARANOID` 27 类全量回归
+- **命令**：`mvn -pl rxlib test "-Dmaven.test.skip=false" "-DskipTests=false" "-Dtest=KcpCoreAndEngineTest,TransportPathManagerTest,ReedSolomonAndFecEngineTest,BdpPacingAndProfileTuningTest,FiveProfileAndCarrierMatrixTest,FiveProfileWireAndDatagramTest,RssDatagramRsFecTest,AdaptiveTcpStreamTest,AdaptiveUdpPortTest,AdaptiveUdpReplicationTest,RssDatagramHandlerTest,EgressCodecTest,TransportCoreTest,TransportCoreCarrierTest,DailyRelayGroupTest,Socks5SessionPoolTest,SocksProxyServerIntegrationTest,ShadowsocksServerIntegrationTest,Socks5ClientIntegrationTest,RrpIntegrationTest,RrpRawRelayTest,RendezvousAndPathSelectorTest,RemotingUdpEventRouteTest,RssLightweightAndRpcOptimizationTest,RssReviewFixesTest,RssRound3ConfigAndAuthTest,RssTest" "-DargLine=-Dio.netty.leakDetection.level=PARANOID"`
+- **Temurin JDK 21（`21.0.12.1`）**：`287` 用例运行、`0` 失败、`0` 错误、`5` 既有平台/可选环境跳过、**`PARANOID LEAK: 0`**（总耗时 `04:57`）。
+- **Temurin JDK 8（`1.8.0_504`）**：`287` 用例运行、`0` 失败、`0` 错误、`5` 既有平台/可选环境跳过、**`PARANOID LEAK: 0`**（总耗时 `05:17`）。
+- **打包验证**：`mvn -pl rxlib package -DskipTests=true` 成功产出 `rxlib-2.22.8-SNAPSHOT.jar`（Strict `--release 8`）。
+
+### 9.3 本地模拟网络与核心不变式验证覆盖
+| 验证类 | 关键验证点与结论 |
+| --- | --- |
+| `KcpCoreAndEngineTest`（4 项） | MIT KCP 24 B 线格式 Golden Vector 逐字节核对、12% 丢包+乱序流式无损传输、FIN 半关闭、背压暂停/恢复与 `RecoveryMemoryBudget` 关闭归零 |
+| `TransportPathManagerTest`（3 项） | 互斥路径状态机零双路径业务重叠（`overlapSendViolations == 0`）、持续 UDP 黑洞经 `udpDeadTimeoutMillis` 切入 `TCP_ACTIVE` 无损续传、2 次独立认证探针恢复回 `UDP_ACTIVE`、防重放与过期 epoch 丢弃、原生 UDP 走 TCP 兜底时保留长度边界与 TTL |
+| `ReedSolomonAndFecEngineTest`（4 项） | Backblaze GF(2^8) RS 矩阵奇偶恢复（含 `weak` 20:10 / 10:5 突发连续丢包 10 包全恢复、`game-fec` 2:4 单组丢 4 包恢复）、`game-replication` 1–3× 复制收敛、恶意 header 认证前置拦截与 `RecoveryMemoryBudget` 硬顶不越界 |
+| `BdpPacingAndProfileTuningTest`（4 项） | `BdpPacingCongestionControl` + `SendBudget` 在高损/高 RTT 下的 delivery-rate pacing 收敛与 `wireOverheadMultiplier` 防 RS 冗余反馈螺旋、`weak` 20:10/10:5 参数节流、`game-fec` vs `game-replication` 低尾延迟对比 |
+| `FiveProfileAndCarrierMatrixTest` / `FiveProfileWireAndDatagramTest` / `RssDatagramRsFecTest`（7 项） | 五档（`plain`/`daily`/`weak`/`game-fec`/`game-replication`）与三载体（普通 UDP / `udpHop` / `udp2raw`）全 13 种合法组合通过、旧 `"game"` 显式报错迁移提示、`plain` 拒载增强载体、`udpHop`+`udp2raw` 互斥拒绝、缓存/池键隔离、4-bit v3 wire、`RssDatagramHandler` 真实 RS 数据报恢复 |
+| `AdaptiveTcpStreamTest`（5 项） | 四增强档 12% 丢包下纯 UDP 100% SHA-256 无损交付且 `tcpBusinessBytes == 0`；1.5 MiB 大流通过背压留在 UDP（绝不回退 TCP）；20% 丢包 + 120ms RTT 持续超过 `udpDeadTimeoutMillis` 仍保持 UDP 零回退；UDP 黑洞切 TCP 再双探针恢复 UDP 零丢零重；延迟 UDP 升轨、优雅关闭排空与 `RecoveryMemoryBudget.GLOBAL.usedBytes() == 0` |
+| `RssTest` / `ShadowsocksServerIntegrationTest` / `SocksProxyServerIntegrationTest` / `RendezvousAndPathSelectorTest` 等（260 项） | 四增强档跨直连/嵌套 SOCKS/固定 UDP 上游矩阵 E2E、4 组半关闭（含 `PRE_CONNECT_FIN` 有序 `FlushBarrier`）、双向同时打洞升轨与断洞无缝切回 Relay TCP、认证 fail-closed 与轻量 `0x8c` / `RXTC` v3 全通 |
+
+### 9.4 尚未执行的公网真机与长稳验收项
+- [ ] VPS `182.255.85.247` 同条件 A/B：新五档 vs 旧四档 vs Hysteria2（Brutal/BBR）、3–5 个固定随机种子、双向 `nftables` IP 字节 / goodput / P95 / P99 / CPU s/GiB / 峰值 RSS。
+- [ ] 外部独立部署 `udp2raw` 进程与 `udpHop` 实机抓包（核对 `udp2raw` 外层字节/CPU 单列且无跳端口流量）。
+- [ ] Linux `1 vCPU / 768 MiB` 整机 24h 长稳压测（验证 32 MiB `RecoveryMemoryBudget`、堆外直接内存与 FD 回收不 OOM）。

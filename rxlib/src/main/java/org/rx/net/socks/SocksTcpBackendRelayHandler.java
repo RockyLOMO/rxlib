@@ -1,10 +1,14 @@
 package org.rx.net.socks;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.socket.ChannelInputShutdownEvent;
+import io.netty.channel.socket.DuplexChannel;
 import io.netty.handler.proxy.ProxyConnectException;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.core.Strings;
@@ -60,6 +64,44 @@ public class SocksTcpBackendRelayHandler extends ChannelInboundHandlerAdapter {
             }
         }
         super.channelWritabilityChanged(ctx);
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt instanceof ChannelInputShutdownEvent) {
+            SocksContext sc = SocksContext.ctx(ctx.channel(), false);
+            if (sc != null && sc.inbound != null && sc.inbound.isActive()) {
+                Channel inbound = sc.inbound;
+                TcpBandwidthPacer dl = inbound.attr(SocksTcpFrontendRelayHandler.ATTR_DOWNLOAD_PACER).get();
+                Runnable halfCloseInbound = () -> {
+                    if (!inbound.isActive()) {
+                        return;
+                    }
+                    if (inbound instanceof DuplexChannel) {
+                        DuplexChannel duplex = (DuplexChannel) inbound;
+                        if (duplex.isInputShutdown()) {
+                            Sockets.closeOnFlushed(inbound);
+                        } else if (!duplex.isOutputShutdown()) {
+                            duplex.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener((ChannelFutureListener) f -> {
+                                if (!f.isSuccess() || !duplex.isActive()) {
+                                    Sockets.closeOnFlushed(duplex);
+                                    return;
+                                }
+                                duplex.shutdownOutput();
+                            });
+                        }
+                    } else {
+                        Sockets.closeOnFlushed(inbound);
+                    }
+                };
+                if (dl != null && dl.deferEof(halfCloseInbound)) {
+                    return;
+                }
+                halfCloseInbound.run();
+                return;
+            }
+        }
+        super.userEventTriggered(ctx, evt);
     }
 
     @Override

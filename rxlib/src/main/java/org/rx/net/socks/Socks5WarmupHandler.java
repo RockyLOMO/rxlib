@@ -43,7 +43,8 @@ public final class Socks5WarmupHandler extends ChannelDuplexHandler {
     private final CompletableFuture<Channel> readyFuture = new CompletableFuture<>();
     @Getter @Setter private boolean adaptiveTcp;
     @Getter @Setter private int adaptiveProfile;
-    @Getter @Setter private boolean udpHop = true;
+    @Getter @Setter private boolean udpHop;
+    @Getter @Setter private boolean udp2raw;
     @Getter @Setter private InetSocketAddress adaptiveUdpAddress;
     @Getter @Setter private int adaptiveUdpMtu;
     @Getter @Setter private org.rx.net.support.UpstreamSupport upstreamSupport;
@@ -187,7 +188,7 @@ public final class Socks5WarmupHandler extends ChannelDuplexHandler {
         if (lwSelected) {
             try {
                 lwState = org.rx.net.transport.core.TransportCoreCarrier.beginLightweightClient(
-                        ctx.channel(), password, adaptiveTcp, adaptiveProfile, udpHop, adaptiveUdpAddress, adaptiveUdpMtu);
+                        ctx.channel(), password, adaptiveTcp, adaptiveProfile, udpHop, udp2raw, adaptiveUdpAddress, adaptiveUdpMtu);
                 ctx.pipeline().replace(decoderName, decoderName, new Socks5PasswordAuthResponseDecoder());
                 ctx.pipeline().addAfter(decoderName, org.rx.net.transport.core.TransportCoreCarrier.LIGHTWEIGHT_ACK_DECODER,
                         new org.rx.net.transport.core.TransportCoreCarrier.LightweightAckDecoder());
@@ -209,7 +210,7 @@ public final class Socks5WarmupHandler extends ChannelDuplexHandler {
         }
         if (lwOffered && adaptiveTcp) {
             org.rx.diagnostic.DiagnosticMetrics.record("rss.tcp.adaptive.negotiationFallback", 1,
-                    adaptiveProfile == 1 ? "profile=game" : adaptiveProfile == 2 ? "profile=weak" : "profile=daily");
+                    org.rx.net.rss.profile.RssProfile.tagForId(adaptiveProfile));
         }
         ctx.pipeline().replace(decoderName, decoderName, new Socks5PasswordAuthResponseDecoder());
         ctx.writeAndFlush(new DefaultSocks5PasswordAuthRequest(

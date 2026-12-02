@@ -18,6 +18,12 @@ import io.netty.util.AttributeKey;
 import io.netty.util.internal.ThrowableUtil;
 import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.Sockets;
+import org.rx.net.rss.profile.RssProfile;
+import org.rx.net.transport.core.fec.FecEngineFactory;
+import org.rx.net.transport.core.fec.FecGroupEncoder;
+import org.rx.net.transport.core.fec.FecStats;
+import org.rx.net.transport.core.fec.ReedSolomonFecEngine;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
@@ -36,7 +42,7 @@ import java.util.function.Predicate;
 /** One RPC-negotiated UDP association. Both server ports run on the primary relay's event loop. */
 public final class RssDatagramHandler extends ChannelDuplexHandler {
     public static final int HEADER_BYTES = AdaptiveUdpFec.WIRE_HEADROOM;
-    public static final int LZ4 = 1, AES = 2, FEC = 4, GAME = 8, WEAK = 16;
+    public static final int LZ4 = 1, AES = 2, FEC = 4, GAME = 8, WEAK = 16, GAME_FEC = 32;
     static final long HOP_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final AttributeKey<RecvByteBufAllocator> ORIGINAL_ALLOCATOR = AttributeKey.valueOf("rssDailyOriginalAllocator");
     private static final EncoderException MTU_EXCEEDED_ERROR = ThrowableUtil.unknownStackTrace(
@@ -54,15 +60,17 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
     private final RssDatagramMac mac;
     private final RssDatagramFragmenter fragmenter;
     private final AdaptiveUdpReplication game;
-    private final boolean useFec, weak;
+    private final boolean useXorFec, useRsFec, weak, gameFec;
     private long latestBindingSeq;
     private final Consumer<ByteBuf> emit = this::sendFrame;
     private final Consumer<ByteBuf> emitNoFlush = f -> sendFrame(f, false);
+    private final Consumer<ByteBuf> emitRsControl = this::sendRsControlFrame;
     private final Consumer<ByteBuf> deliver = this::deliver;
     private final RssDatagramFragmenter.FrameEmitter emitFragment = this::emitFragmentFrame;
     private ChannelHandlerContext main, returnPath;
     private InetSocketAddress logicalPeer, physicalPeer;
     private AdaptiveUdpFec fec;
+    private ReedSolomonFecEngine rsFec;
     private ScheduledFuture<?> timer;
     private ChannelPromise dataPromise;
     private FragmentWriteAggregator activeFragAggregator;
@@ -155,25 +163,30 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
 
     private RssDatagramHandler(String token, InetSocketAddress primary, InetSocketAddress alias, Predicate<InetSocketAddress> knownTarget,
                          LongSupplier clock, int features, UUID salt, byte[] key, AtomicLong processBudget, int mtu, boolean fragEnabled, boolean fixed) {
-        if (features <= 0 || (features & ~(LZ4 | AES | FEC | GAME | WEAK)) != 0
-                || (features & GAME) != 0 && (features & (WEAK | FEC)) != 0
+        if (features <= 0 || (features & ~(LZ4 | AES | FEC | GAME | WEAK | GAME_FEC)) != 0
+                || (features & GAME) != 0 && (features & (WEAK | FEC | GAME_FEC)) != 0
+                || (features & GAME_FEC) != 0 && (features & (GAME | WEAK | FEC)) != 0
                 || (features & WEAK) != 0 && (features & FEC) == 0) {
             throw new IllegalArgumentException("invalid UDP extension mask");
         }
         UUID id = UUID.fromString(token);
-        useFec = (features & FEC) != 0;
         weak = (features & WEAK) != 0;
-        game = !useFec && (features & GAME) != 0 ? new AdaptiveUdpReplication(processBudget) : null;
-        mac = (fixed || (features & (GAME | WEAK)) != 0) && (features & AES) == 0 ? new RssDatagramMac(key, id, features, primary == null) : null;
+        gameFec = (features & GAME_FEC) != 0;
+        useRsFec = weak || gameFec;
+        useXorFec = (features & FEC) != 0 && !weak;
+        game = !useXorFec && !useRsFec && (features & GAME) != 0 ? new AdaptiveUdpReplication(processBudget) : null;
+        mac = (fixed || (features & (GAME | GAME_FEC | WEAK)) != 0) && (features & AES) == 0 ? new RssDatagramMac(key, id, features, primary == null) : null;
         cipher = (features & AES) != 0 ? new RssDatagramCipher(key, id, salt, primary == null, features) : null;
         // Never allow unauthenticated fragment reassembly: outer cipher/mac or per-group RPC authSecret is required.
         boolean canAuthFragments = cipher != null || mac != null || (key != null && key.length == 32);
         fragmenter = fragEnabled && features != AES && canAuthFragments
                 ? new RssDatagramFragmenter(id, features, primary == null, cipher == null && mac == null ? key : null)
                 : null;
-        int algorithmOverhead = useFec ? AdaptiveUdpFec.MAX_OVERHEAD : game == null ? 0 : AdaptiveUdpReplication.DATA_HEADER;
+        int algorithmOverhead = useRsFec ? (FecGroupEncoder.HEADER_BYTES + 2)
+                : useXorFec ? AdaptiveUdpFec.MAX_OVERHEAD
+                : game == null ? 0 : AdaptiveUdpReplication.DATA_HEADER;
         budget = new RssUdpMtuBudget(mtu, wireOverhead() + algorithmOverhead,
-                useFec ? AdaptiveUdpFec.MAX_SHARD_BYTES : RssUdpMtuBudget.MAX_DATAGRAM);
+                (useXorFec || useRsFec) ? AdaptiveUdpFec.MAX_SHARD_BYTES : RssUdpMtuBudget.MAX_DATAGRAM);
         tokenHigh = id.getMostSignificantBits();
         tokenLow = id.getLeastSignificantBits();
         this.primary = logicalPeer = physicalPeer = primary;
@@ -209,7 +222,17 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
         main = returnPath = ctx;
         ctx.channel().attr(ORIGINAL_ALLOCATOR).setIfAbsent(ctx.channel().config().getRecvByteBufAllocator());
         sizeReceiveBuffer(ctx);
-        fec = useFec ? new AdaptiveUdpFec(ctx.alloc(), clock, weak, wireOverhead()) : null;
+        fec = useXorFec ? new AdaptiveUdpFec(ctx.alloc(), clock, false, wireOverhead()) : null;
+        if (useRsFec) {
+            RssProfile profile = gameFec ? RssProfile.GAME_FEC : RssProfile.WEAK;
+            rsFec = (ReedSolomonFecEngine) FecEngineFactory.create(profile, true, ctx.alloc(),
+                    () -> TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()), true,
+                    RecoveryMemoryBudget.GLOBAL, wireOverhead(), null);
+            rsFec.setWireHeadroom(HEADER_BYTES);
+            rsFec.updateMaxPayloadBytes(Math.min(AdaptiveUdpFec.MAX_SHARD_BYTES, budget.payloadLimit));
+        } else {
+            rsFec = null;
+        }
         started = lastMetrics = clock.getAsLong();
     }
 
@@ -230,6 +253,7 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
         recordMetrics();
         if (fragmenter != null) fragmenter.close();
         if (fec != null) fec.close();
+        if (rsFec != null) rsFec.close();
         if (game != null) game.close();
         main = returnPath = null;
     }
@@ -299,7 +323,14 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
                 sendFrame(main.alloc().ioBuffer(HEADER_BYTES, HEADER_BYTES).setIndex(HEADER_BYTES, HEADER_BYTES));
             }
             if (b.isReadable()) {
-                if (fec != null) {
+                if (rsFec != null) {
+                    if (b.getUnsignedByte(b.readerIndex()) == FecGroupEncoder.VER_FEEDBACK) {
+                        rsFec.onControl(b, emit);
+                    } else {
+                        rsFec.decode(b, deliver, emitRsControl);
+                    }
+                    scheduleTick();
+                } else if (fec != null) {
                     fec.read(b, deliver, emit);
                     scheduleTick();
                 } else if (game != null) {
@@ -374,7 +405,7 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
                     }
                     if (fragEmitted && !fragFlushed && returnPath != null && returnPath.channel().isActive()) {
                         returnPath.flush();
-                        if (fec != null) {
+                        if (fec != null || rsFec != null) {
                             scheduleTick();
                         }
                     }
@@ -395,8 +426,10 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
             dataPromise = promise;
             if (game != null) {
                 sendGame(data, true);
+            } else if (rsFec != null) {
+                rsFec.encode(data, false, emit);
+                scheduleTick();
             } else if (fec != null) {
-                if (weak && !returnPath.channel().isWritable()) fec.cancelPendingParity();
                 fec.write(data, emit);
                 scheduleTick();
             } else {
@@ -448,9 +481,18 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
             } finally {
                 fragFrame.release();
             }
+        } else if (rsFec != null) {
+            try {
+                rsFec.encode(fragFrame, false, emitNoFlush);
+            } finally {
+                fragFrame.release();
+            }
+            if (flush) {
+                returnPath.flush();
+                scheduleTick();
+            }
         } else if (fec != null) {
             try {
-                if (weak && !returnPath.channel().isWritable()) fec.cancelPendingParity();
                 fec.write(fragFrame, emitNoFlush);
             } finally {
                 fragFrame.release();
@@ -543,6 +585,20 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
         return changed;
     }
 
+    private void sendRsControlFrame(ByteBuf ctrl) {
+        try {
+            if (main == null || !ctrl.isReadable()) {
+                return;
+            }
+            int len = ctrl.readableBytes();
+            ByteBuf framed = main.alloc().ioBuffer(HEADER_BYTES + len, HEADER_BYTES + len + 16);
+            framed.setIndex(HEADER_BYTES, HEADER_BYTES).writeBytes(ctrl, ctrl.readerIndex(), len);
+            sendFrame(framed, true);
+        } finally {
+            ctrl.release();
+        }
+    }
+
     private void sendFrame(ByteBuf frame) {
         sendFrame(frame, true);
     }
@@ -550,7 +606,10 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
     private void sendFrame(ByteBuf frame, boolean flush) {
         int pos = frame.readerIndex();
         ChannelPromise pending = null;
-        if (dataPromise != null && frame.isReadable() && (fec == null || frame.getUnsignedByte(pos) <= AdaptiveUdpFec.SHARD)) {
+        if (dataPromise != null && frame.isReadable()
+                && ((fec == null && rsFec == null)
+                || (fec != null && frame.getUnsignedByte(pos) <= AdaptiveUdpFec.SHARD)
+                || (rsFec != null && (frame.getUnsignedByte(pos) & FecGroupEncoder.FLAG_PARITY) == 0))) {
             pending = dataPromise;
             dataPromise = null;
         }
@@ -627,7 +686,9 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
                 return;
             }
         }
-        main.fireChannelRead(new DatagramPacket(payload, (InetSocketAddress) main.channel().localAddress(), logicalPeer));
+        java.net.SocketAddress local = main.channel().localAddress();
+        InetSocketAddress recipient = local instanceof InetSocketAddress ? (InetSocketAddress) local : null;
+        main.fireChannelRead(new DatagramPacket(payload, recipient, logicalPeer));
     }
 
     private int wireOverhead() {
@@ -684,6 +745,18 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
                 DiagnosticMetrics.record("rss.udp.daily.rx.evictedGroups", fec.evictedGroups, side);
                 DiagnosticMetrics.record("rss.udp.daily.rx.unprotectedGroups", fec.unprotectedRxGroups, side);
             }
+            if (rsFec != null) {
+                FecStats s = rsFec.stats();
+                DiagnosticMetrics.record("rss.udp.rs.tx.rawPackets", s.rawPackets, side);
+                DiagnosticMetrics.record("rss.udp.rs.tx.parityPackets", s.parityPackets, side);
+                DiagnosticMetrics.record("rss.udp.rs.tx.parityBytes", s.parityBytes, side);
+                DiagnosticMetrics.record("rss.udp.rs.rx.recoveredPackets", s.recoveredPackets, side);
+                DiagnosticMetrics.record("rss.udp.rs.rx.recoveredBytes", s.recoveredBytes, side);
+                DiagnosticMetrics.record("rss.udp.rs.rx.unrecoverableGroups", s.unrecoverableGroups, side);
+                DiagnosticMetrics.record("rss.udp.rs.targetK", rsFec.profile().targetK(), side);
+                DiagnosticMetrics.record("rss.udp.rs.targetM", rsFec.profile().targetM(), side);
+                DiagnosticMetrics.record("rss.udp.rs.bufferedBytes", rsFec.bufferedBytes(), side);
+            }
             DiagnosticMetrics.record("rss.udp.daily.tx.payloadBytes", payloadBytes, side);
             DiagnosticMetrics.record("rss.udp.daily.tx.encodedBytes", encodedBytes, side);
             DiagnosticMetrics.record("rss.udp.daily.tx.mtuDrops", mtuDrops, side);
@@ -729,7 +802,9 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
 
     private long nextTimerDelayMillis() {
         long delay = -1L;
-        if (fec != null) {
+        if (rsFec != null) {
+            delay = rsFec.nextDelayMillis(TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()));
+        } else if (fec != null) {
             delay = fec.nextDelayMillis();
             if (delay < 0) {
                 delay = fec.nextIdleCleanupDelayMillis();
@@ -760,8 +835,9 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
             if (fragmenter != null) {
                 fragmenter.expire(clock.getAsLong());
             }
-            if (fec != null) {
-                if (weak && !returnPath.channel().isWritable()) fec.cancelPendingParity();
+            if (rsFec != null) {
+                rsFec.tick(TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()), emit, emitRsControl);
+            } else if (fec != null) {
                 fec.tick(emit);
             }
             scheduleTick();
