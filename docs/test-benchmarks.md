@@ -334,6 +334,87 @@
 | `RssTest` / `ShadowsocksServerIntegrationTest` / `SocksProxyServerIntegrationTest` / `RendezvousAndPathSelectorTest` 等（260 项） | 四增强档跨直连/嵌套 SOCKS/固定 UDP 上游矩阵 E2E、4 组半关闭（含 `PRE_CONNECT_FIN` 有序 `FlushBarrier`）、双向同时打洞升轨与断洞无缝切回 Relay TCP、认证 fail-closed 与轻量 `0x8c` / `RXTC` v3 全通 |
 
 ### 9.4 尚未执行的公网真机与长稳验收项
-- [ ] VPS `182.255.85.247` 同条件 A/B：新五档 vs 旧四档 vs Hysteria2（Brutal/BBR）、3–5 个固定随机种子、双向 `nftables` IP 字节 / goodput / P95 / P99 / CPU s/GiB / 峰值 RSS。
+- [x] VPS `182.255.85.247` 同条件公网对比（已于 §10 完成 `rssClient ↔ vps247` Direct WAN / Hysteria2 / 旧版 Dec 1 RSS / 新版 R1–R5 RSS 对标、零 TCP 证明、普通 UDP 100 PPS 及冷黑洞 TCP+UDP 兜底与恢复验证；多随机种子 100 MiB 长流仍保留于 §10.4）。
 - [ ] 外部独立部署 `udp2raw` 进程与 `udpHop` 实机抓包（核对 `udp2raw` 外层字节/CPU 单列且无跳端口流量）。
 - [ ] Linux `1 vCPU / 768 MiB` 整机 24h 长稳压测（验证 32 MiB `RecoveryMemoryBudget`、堆外直接内存与 FD 回收不 OOM）。
+
+---
+
+## 10. 2026-12-02 · RSS UDP-first 第二轮 Review 加固（R1–R5）双 JDK `PARANOID` 回归与 `rssClient ↔ vps247` 真实公网对比实测
+
+> 承接 [20261202 Review 加固计划](plan/20261202-rss-udp-first-review-hardening.md)（16 项审查缺陷，独立提交 R1–R5 + 真实 WAN 冷黑洞超时与 `authSecret` 脱敏补丁）。所有公网测试均在隔离临时端口与 `/tmp/rss-bench-20261202` 下执行，完成后彻底清理并核验生产进程零受影响。
+
+### 10.1 分阶段提交与双 JDK `PARANOID` 回归基线
+
+| 阶段 | `master` 提交 | 覆盖审查项 | Temurin JDK 8 (`1.8.0_504`) `PARANOID` | OpenJDK 21 (`21.0.12.1`) `PARANOID` |
+| --- | :---: | --- | --- | --- |
+| **R1** | `b46521a06` | `03` KCP 接收背压、`05` 原子 `RecoveryMemoryBudget`、`12` probe RTT 采样顺序 | `29/29` 通过，`LEAK=0` | 含入统一回归 |
+| **R2** | `d4fab500b` | `01` 独立零 TCP 锚点 UDP-first 会话、`02` 4 阶段切换屏障、`09` 双向探测、`10` FIN/RESET/fatal、`11` 瞬态 UDP 重建 | `54/54` 通过，`LEAK=0` | 含入统一回归 |
+| **R3** | `730da5505` | `04` 增强普通 UDP 路径管理与 UDP-over-TCP 兜底、`06`+`15` 统一 `FecEngineFactory` 与 `weak` 自适应 RS | `45` 通过 / `1` 跳过，`LEAK=0` | 含入统一回归 |
+| **R4** | `ebceb558a` | `07` 统一 carrier `UdpPacingScheduler` + `SendBudget` 双桶线速、`08` 动态 BDP 窗口 `512 -> 2048`、KCP SACK/Karn RTT/busy-spin 修复 | `34/34` 通过，`LEAK=0` | 含入统一回归 |
+| **R5** | `cf2dc538b` | `13` 删除 `TransportFlags.GFW`（`0x4000` 退役拒绝）、`14` 统一 `EgressConfig`、`16` `FAST` fail-closed RPC 安全 + `AdaptiveTcpHandler.isPhysicalTcpWritable()` 写水位死锁修复 | 14 类全通（含 `R5` 8/8、`RssTest` 81/81、`TransportCoreTest` 11/11、`RemotingTest` 22/22、`EgressCodecTest` 11/11、`SocksProxyServerIntegrationTest` 21/21 等），`LEAK=0` | 合并至 `rss-21`（`d7f2b825e`）：12 类 **`85/85`（1 跳过），`LEAK=0`**，Fat JAR 打包通过 |
+| **补丁** | `b4939c8c5` | 真实 WAN 发现并修复：`ShadowsocksServer -> inServer` 本地跳超时扩展以覆盖 20s 冷 UDP 黑洞判定 + `TransportConfig.authSecret` `@JSONField(serialize=false)` 日志脱敏 | `26/26` 通过（`R5`、`R2`、`TransportCoreTest`），`LEAK=0` | 合并至 `rss-21`（`bffe98c4e`）：`15/15` 通过，`LEAK=0`，Fat JAR 重打包通过 |
+
+### 10.2 真实公网高丢包对比实测：`rssClient ↔ vps247 (182.255.85.247)`
+
+- **拓扑与环境**：
+  - **Client (`rssClient`, `192.168.31.4`)**：Ubuntu 24、6 vCPU / 14 GiB、OpenJDK `21.0.13`；隔离端口 `inServer=16885`、各 profile 独立 Shadowsocks AEAD (`aes-256-gcm`) 入站 `16890–16897`（与生产完全一致的端到端入站路径）。
+  - **Server (`vps247`, `182.255.85.247`)**：Debian 12、**1 vCPU / 960 MiB**、OpenJDK `21.0.13`、`-Xms128m -Xmx160m -XX:MaxDirectMemorySize=160m -Dapp.net.reactorThreadAmount=1 -udpHop=1 -udpHopPorts=21000-21019 -tcpEgressCodec=auto`（隔离端口 `19900`/`19901`/`19910`，不触碰线上 `9900`/`445`）。
+  - **实时公网基线（Phase 0，同测窗实测）**：IPv4 ICMP 15 包平均 RTT **`181.3 ms`**（`180.0–182.9 ms`）、丢包 **`6.7%`**（同日不同测窗波动 `6.7%–20%`）；直连原始 UDP 100 PPS（200 包 × 256 B）送达 **`89.5%`**（`179/200`，即 **10.5% 真实公网 UDP 丢包**）、P50 `190.4 ms`、P99 `196.6 ms`、抖动 `0.94 ms`。
+  - **数据负载**：确定性不可压缩 SHA-256 链随机载荷，所有完整下载/上传均逐字节校验 `SHA-256`；纯 TCP 档位在 10%+ 高丢包下受 Mathis 物理上限约束使用 1 MiB + 50s 时间上限避免阻塞整套基准。
+
+#### A. TCP 建连延迟与吞吐对比（Hysteria2 vs 旧版 Dec 1 RSS vs 新版 R1–R5 RSS）
+
+| 实现与 Profile | 冷 `GET /ping` P50 (ms) | 单流 4 MiB 下载 (KiB/s / SHA) | 单流 10 MiB 下载 (KiB/s / SHA) | 4×4 MiB 并发聚合 (KiB/s / SHA) | 4 MiB 上传 (KiB/s / SHA) | 说明 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Hysteria2** (`:1081 → :445`, 同测窗) | `187.3` | `227.3` (`18.0s`, OK) | `902.4` (`11.35s`, OK) | **`1948.5`** (`8.41s`, OK) | **`3607.3`** (`1.14s`, OK) | 热测窗曾达 `3810 / 5094 KiB/s` |
+| 旧 Dec 1 RSS · `plain` | 超时 | `17.9` *(1M 50s 截断)* | — | `79.0` *(4×1M 截断)* | `263.4` *(1M OK)* | 纯 TCP 受 10.5% 丢包物理限速 |
+| 旧 Dec 1 RSS · `daily` | `917.7` | `25.6` *(50s 截断 1.25M)* | `21.0` *(50s 截断 1.03M)* | `90.8` *(截断)* | `1487.5` (OK) | 旧 TCP 锚点 + 5 RTT 建连 |
+| 旧 Dec 1 RSS · `weak` | `967.4` | `34.5` *(50s 截断 1.70M)* | `29.4` *(50s 截断 1.44M)* | `99.3` *(截断)* | `1028.7` (OK) | 旧小窗 + TCP 锚点下行极慢 |
+| 旧 Dec 1 RSS · `weak-hop` | `947.0` | `26.7` *(50s 截断 1.31M)* | — | — | — | 同上 |
+| 旧 Dec 1 RSS · `game` | `988.5` | `26.7` *(50s 截断 1.31M)* | — | — | — | 旧版单一 `game` 档 |
+| 新 R1–R5 RSS · `plain` | `1001.2` | `35.7` *(1M `28.7s`, OK)* | — | `75.6` *(4×1M 截断)* | `436.0` *(1M OK)* | 保持原生 TCP 零增强 |
+| 新 R1–R5 RSS · `plain+zlib-stored` | `989.3` | `22.1` *(1M `46.3s`, OK)* | — | — | — | Server `AUTO` 识别 RFC1950 |
+| 新 R1–R5 RSS · `plain+http` | `1542.5` | `16.8` *(1M 50s 截断)* | — | — | — | Server `AUTO` 识别 HTTP 模板 |
+| 新 R1–R5 RSS · `daily` | `704.6` | `20.4` *(50s 截断 1.00M)* | `19.1` *(50s 截断 0.94M)* | `77.9` *(截断)* | 超时 | 无 FEC + AIMD `nc=false` 在 10.5% 丢包按预期受限（定位低丢包链路） |
+| **新 R1–R5 RSS · `weak`** | **`650.3`** | **`281.9`** (`14.53s`, OK) | **`1301.9`** (`7.87s`, OK)<br>复测 **`1445.0`** (`7.09s`, OK) | **`759.4`** (`21.58s`, OK) | `614.3` (`6.67s`, OK) | **较旧 `weak` 10M 提速 `44×–49×`，单流 10M 超同窗 Hysteria2 `+44%`** |
+| **新 R1–R5 RSS · `weak-hop`** (`21000-21019`) | **`551.8`** | **`334.1`** (`12.26s`, OK) | **`740.7`** (`13.83s`, OK) | **`709.4`** (`23.10s`, OK) | `722.2` (`5.67s`, OK) | 真实 `nft` 跳端口全通，建连降 **-395 ms** |
+| **新 R1–R5 RSS · `game-fec`** | **`544.4`** | **`554.6`** (`7.39s`, OK) | — | — | — | **建连最低（-444 ms），4M 较旧 `game` 提速 `20.8×`、超 Hysteria2 `2.4×`** |
+| 新 R1–R5 RSS · `game-replication` | `670.4` | `166.8` (`24.56s`, OK) | — | — | — | 低延迟复制档（非大流定位），SHA 完整 |
+
+#### B. 普通 UDP 100 PPS 对比（200 包 × 256 B，10 ms 间隔，截止线 350 ms，实时 10.5% 原始丢包）
+
+| 实现与 Profile | 送达率 (`rx/200`) | 截止内 (`<=350ms`) | 重复包 | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | 抖动 (ms) |
+| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| **直连原始 WAN UDP** (`:18081`) | `89.5%` (`179`) | `89.5%` | `0` | `190.4` | `192.6` | `196.6` | `197.3` | `0.94` |
+| 旧 Dec 1 RSS · `plain` | `86.0%` (`172`) | `16.5%` | `0` | `656.1` | `962.1` | `985.9` | `994.1` | `7.44` |
+| 旧 Dec 1 RSS · `daily` | `91.0%` (`182`) | `68.5%` | `0` | `188.8` | `633.2` | `691.3` | `693.1` | `6.83` |
+| 旧 Dec 1 RSS · `weak` | `88.0%` (`176`) | `88.0%` | `0` | `188.3` | `201.5` | `222.0` | `226.8` | `4.06` |
+| 旧 Dec 1 RSS · `game` | `96.5%` (`193`) | `96.5%` | `0` | `177.2` | `204.5` | `252.5` | `258.3` | `3.40` |
+| 新 R1–R5 RSS · `plain` | `92.0%` (`184`) | `42.0%` | `0` | `440.2` | `927.6` | `993.7` | `1002.6` | `5.97` |
+| 新 R1–R5 RSS · `daily`（R3 XOR） | `92.0%` (`184`) | `92.0%` | `0` | `195.2` | `206.8` | `257.2` | `279.3` | `4.98` |
+| **新 R1–R5 RSS · `weak`（R3 自适应 RS）** | **`99.5%` (`199`)** | **`99.5%`** | **`0`** | **`174.6`** | **`181.9`** | **`192.6`** | **`198.0`** | `2.74` |
+| **新 R1–R5 RSS · `game-fec`（R3 RS 2:4）** | **`99.5%` (`199`)** | **`99.5%`** | **`0`** | `185.4` | `196.6` | `204.4` | `208.0` | `3.00` |
+| **新 R1–R5 RSS · `game-replication`（R3 复制）** | **`97.5%` (`195`)** | **`97.5%`** | **`0`** | `185.2` | `189.7` | `195.9` | `202.6` | **`1.38`** |
+
+#### C. 零 TCP 锚点实证、真实 WAN 冷黑洞回退与恢复、安全脱敏与 VPS 资源
+
+- **健康路径零业务 TCP socket 实证（Phase 3b）**：客户端通过 `u-weak` 下载 10 MiB 期间（`7.086s`、`1445.0 KiB/s`、`sha_ok=true`），每 0.5 s 采样 `vps247` `ss -tnp state established '( sport = :19900 )'`，7 次连续采样结果全为 **`[0, 0, 0, 0, 0, 0, 0]`（`max = 0`）**，证明 R2 独立 UDP-first 会话在健康路径下真正实现零业务 TCP 连接。
+- **真实公网冷 UDP 黑洞 → TCP 双路兜底 → 解除黑洞恢复（`b4939c8c5` 复测）**：
+  - 在 `vps247` 插入 `nft` 规则 `drop udp dport { 19900, 21000-21019 }` 制造 100% UDP 黑洞：
+    - **TCP 业务流（`u-weak` 1 MiB 下载）**：在等待 20 s UDP 死亡门槛后自动 dial `:19900` TCP fallback，`ttfb = 21.85 s`，完整下载 `1,048,576 B`（**`sha_ok = true`**）。
+    - **普通 UDP 业务（`u-weak` 50 包回显）**：经 `21.99 s` 触发 UDP-over-TCP 兜底（`ss :19900 = 1`），送达 **`50/50 = 100.0%`**、`0` 重复、P50 `226.6 ms`、出口至 `:18081` 仍为原生 UDP。
+  - 删除 `nft` 黑洞表后：新建 `u-weak` 4 MiB 下载立即恢复纯 UDP（`420.0 KiB/s`、`ttfb = 584.0 ms`、`sha_ok = true`、**`ss :19900 = 0`**）。
+- **密钥脱敏与 1 vCPU / 960 MiB 资源快照**：
+  - 复测 `rssClient` 全量日志（`rss-a_info.log` / `rss-a_error.log` / `cli.log`）：`grep -c authSecret` 全部为 **`0`**。
+  - `vps247` 全程运行结束快照：PID `109402` 平均 CPU `24.0%–28.1%`、**`VmRSS = 322,852 kB`（~315 MiB）**、`VmSwap = 2,648 kB`、`Threads = 34`（同时线上 6 个生产进程零中断、清理后 `/tmp/rss-bench-20261202` 与临时 `nft` 表均归零）。
+
+### 10.3 实测结论与发现
+1. **R1–R5 硬性收益在真实高丢包公网全部兑现**：相比旧版 Dec 1 RSS，新版 `weak` 10 MiB 单流下载提速 **`44×–49×`**（`29.4 → 1301.9–1445.0 KiB/s`，超过同测窗 Hysteria2 `902.4 KiB/s`），`weak`/`weak-hop`/`game-fec` 冷建连延迟降低 **317–444 ms**，普通 UDP 100 PPS 送达率由原始 `89.5%` / 旧 `weak` `88.0%` 提升至 **`99.5%`** 且保持 `0` 重复包与 `<200 ms` P99。
+2. **`daily` 定位清晰**：`daily` 关闭 FEC 且开启 AIMD 拥塞控制（`nc=false`），在 10.5% 真实丢包下与 `plain` 同处 Mathis 吞吐天花板（`~20 KiB/s`），验证了高丢包公网应使用 `weak`（RS + BDP pacing），`daily` 面向低丢包省流场景。
+3. **4 并发聚合吞吐仍弱于 Hysteria2**（`weak` 4×4 MiB `759.4 KiB/s` vs Hysteria2 `1948.5 KiB/s`）：实测反映单核 `vps247`（`-Dapp.net.reactorThreadAmount=1`）上 4 路并发 RS 编解码与 pacing 竞争仍有优化空间，可作为后续针对性调优基线。
+
+### 10.4 尚未执行的验收项
+- [ ] Linux `1 vCPU / 768 MiB` 整机 **24h 长稳压测**（验证 32 MiB `RecoveryMemoryBudget`、Netty 堆外 direct memory 与 FD 长期无漂移）。
+- [ ] 外置独立部署 **`udp2raw` 进程**与 `udpHop` 实机抓包对照（单列 `udp2raw` 外层线字节与 CPU）。
+- [ ] 公网 3–5 固定随机种子 **100 MiB 持续大流**多轮交错压测及精确双向 `nftables` 字节 / CPU s/GiB 归档。
