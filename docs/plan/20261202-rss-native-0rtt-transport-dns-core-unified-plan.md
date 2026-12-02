@@ -1,7 +1,7 @@
-# RSS 统一实施总计划 V2：Native 0-RTT、多路复用、Transport Core、DNS Core 与 weak 性能
+# RSS 统一实施总计划 V3：Native 0-RTT、多路复用、自动载体管理、Transport Core、DNS Core 与 weak 性能
 
 > 2026-12-02；合并基线 [master 405f6d71](https://github.com/RockyLOMO/rxlib/commit/405f6d71da3a78653e39c4272daf72a81853dbf7)。
-> 用户决策：合并前述两份计划及对话中的原生协议设计，直接从支持 0-RTT 的最终协议开始，不先交付过渡 1-RTT 协议；优先复用 rxlib 自身公共能力；weak 性能与 DNS Core 同轮实施。V2 用户确认方案 B：共享 Transport Session、每可靠 Stream 独立 KCP；本轮正式实现多路复用，24 小时长稳测试暂缓。
+> 用户决策：合并前述两份计划及对话中的原生协议设计，直接从支持 0-RTT 的最终协议开始，不先交付过渡 1-RTT 协议；优先复用 rxlib 自身公共能力；weak 性能与 DNS Core 同轮实施。V2 用户确认方案 B：共享 Transport Session、每可靠 Stream 独立 KCP；本轮正式实现多路复用，24 小时长稳测试暂缓。V3 用户确认保留旧 RSS SOCKS5 增强协议；外部 udp2raw 由 RSS 自动创建/维护/释放，Server 单实例共享，端口跳跃 Server 全局共享端口池；udp2raw 不再加密，原 RSS 包作为透明 payload 发送，不重复压缩/冗余。
 > 本文是新的唯一实施入口；两份原计划保留历史，不作为独立执行任务：[weak/Transport Core](20261202-rss-weak-performance-and-transport-core-consolidation.md)、[DNS Cache V2](20261202-rss-dns-cache-background-refresh.md)。继续承接 [UDP-first](20261201-rss-udp-first-kcp-udpspeeder-plan.md)、[Review 加固](20261202-rss-udp-first-review-hardening.md) 和 [DNS 路由](20261130-rss-dns-routing-refactor.md)。以下原计划证据均保留其源码基线，不宣称已经修复。本文件仅计划，不是实现报告。
 
 ## A. 总决策与冲突消解
@@ -11,6 +11,8 @@
 - 优先级：安全、正确性、资源硬限 P0；Native 0-RTT、方案 B 多路复用及 DNS Core 作为本轮交付；weak 先稳定延迟/完成率/吞吐，再省流量、CPU；daily/game 参数专项后置但共同代码必须回归。五档不增加；两种 game 独立。
 - plain 现有透明协议与默认行为完全不变，不自动加入 Native 私有握手、KCP 或 FEC。Native 首轮针对四个增强档；将来若需要显式 native+plain，单独确认协议契约，不能借本轮改变 plain。外部 SS/标准 SOCKS5/目标 TCP/UDP 原样。
 - 区分三个维度：业务协议（Native/现有 SOCKS5 兼容）、传输 profile（五档）、物理路径（增强档 UDP 优先、TCP 备用）。UDP 不可达只触发路径切换，不触发协议降级；RPC 暂时断开不代表旧版或标准 SOCKS5；错密钥/认证失败/保护端口不得降低安全级别。标准 SOCKS5 最终出口仅 plain；嵌套 SOCKS5 载体可承载 Native，不混淆外层 CONNECT/ASSOCIATE 与内层业务协议。
+- 保留旧 RSS SOCKS5 增强协议及其合法增强档/载体能力，Native 优先但不强制淘汰；标准第三方 SOCKS5 降级为 plain 与旧 RSS 增强兼容是两种不同情况。共享传输算法与载体管理，不另造第二套 KCP/FEC/加密实现，不要求旧 peer 支持新 wire/自动载体 RPC。
+- 四个增强档按上游配置可选 Direct / Hop / 外部 udp2raw；同一 Session/上游 hop 与 udp2raw 严格互斥，同一 Server 可同时服务三类。RSS 自动管理载体为本轮 P0，详见 C；不再要求用户为每个上游手动部署固定 UDP 映射。外部程序仍为预装原版可执行文件，无新增 JAR/JNI。
 - DNS 只使用当前合法出口；Native 不替代 DNS Core，不让 RPC 能力选择绕过 DNS 路由/ACL。DNS 默认与 V2 一致，保留简洁单任务，不将 transport 动态调度/CPU 监测用于 DNS。
 - 24h soak 移至 Z7 后续专项，不作为本轮发布门槛；仍执行单核 768 MiB、60–300s 流量对照、并发/内存/泄漏/生命周期及故障回归。DNS stale 24h 保留期限不变。
 - 下文 T/D 保留原计划具体证据和工作项，A/N/Z 具有新增决策和统一执行顺序的优先权；历史编号 W、D 阶段仅用于追溯，不再各自单独发版。
@@ -28,7 +30,7 @@
 
 - [ ] 建议配置 protocol=auto|native|socks5（仅内部跳；命名待实现审核），zeroRtt=true|false（增强档且已认证 Native 支持才生效）；plain 默认保持现状，非法组合显式拒绝。auto 优先 Native，明确不支持时才允许合法旧 SOCKS5 兼容；native 强制时拒绝无能力对端。不得因选择 socks5 隐式放弃增强/强制加密。
 - [ ] 扩展已认证 capabilities，返回 Native wire version/range、0-RTT、多路复用能力与并发 stream/flow 上限、服务器实例/generation、支持 profile/carrier/security/MTU、ticket grant 支持。利用现有 RPC 连接建立/后台健康维护合并请求，缓存有界并按 peer/user/credential generation/route/security/profile/carrier/MTU/version 隔离。不要在每条业务流热路径调用 capabilities 或阻塞 EventLoop。RPC 暂断时已有有效票据与活会话继续；无票据但已知支持 Native 时冷 1-RTT；能力未知时按显式配置与安全策略处理，不把超时当成“不支持”。
-- [ ] 新 Native wire 明确版本（建议新 RXU/RXTC 版本，最终编号先审查现有 demux 与位域），现有 v3/Lightweight 与外部 SOCKS5 的可兼容范围通过双端测试明确；只保留必要旧协议 adapter，不保留两套增强算法。未知/错误版本不得被误解析成明文 SOCKS5。需要双端升级时明确记录，支持滚动升级的组合须测试。
+- [ ] 新 Native wire 明确版本（建议新 RXU/RXTC 版本，最终编号先审查现有 demux 与位域），现有 v3/Lightweight 与外部 SOCKS5 的可兼容范围通过双端测试明确；保留旧 RSS SOCKS5 增强协议 adapter 和合法 wire 兼容，复用公共增强算法；不可将旧增强能力当作 plain 或删除其仍在使用的入口。未知/错误版本不得被误解析成明文 SOCKS5。需要双端升级时明确记录，支持滚动升级的组合须测试。
 - [ ] 认证后的能力撤销/ACL/用户密钥/路由或配置 generation 变化立即失效票据及新 OPEN 权限；活会话按已有策略显式关闭或继续，禁止热更新时半途改变 codec。RPC 返回 grant 不等于授权任意出口，Server 每次 OPEN 重新检查当前策略及限速。
 
 ### N3. 首包格式与三种建连路径（同一协议）
@@ -123,6 +125,48 @@ TransportPeer (authenticated peer + allowed route)
 - [ ] 多活 TCP Stream + UDP Flow 同时 UDP→TCP→UDP、单向黑洞、TCP_BIND 重放、切换中新增/关闭流、ACK 丢失；每流 SHA-256/顺序、数据报边界/TTL、目标连接不重复、旧路径关闭、业务单路径与同会话恢复；另测 TCP fallback HOL。
 - [ ] 比较旧 per-flow session、Native 单流与复用模式的 session/socket/tick 数、握手/RPC/线字节、CPU s/GiB、堆/direct/RSS、TTFB/P99；不以复用率替代性能。参数可调整但不退回单 KCP 多业务。
 
+## C. P0：统一自动载体管理（Direct / Port Hopping / 外部 udp2raw）
+
+### C1. 现状、目标与所有权
+
+- 基线 [aac4c8a](https://github.com/RockyLOMO/rxlib/commit/aac4c8a5363b4c2187a63a23078e0a7703c54a2e)：[RssUpstreamManager.java](https://github.com/RockyLOMO/rxlib/blob/aac4c8a5363b4c2187a63a23078e0a7703c54a2e/rxlib/src/main/java/org/rx/util/rss/RssUpstreamManager.java#L587-L601) 当前要求外部固定映射；[RssServer.java](https://github.com/RockyLOMO/rxlib/blob/aac4c8a5363b4c2187a63a23078e0a7703c54a2e/rxlib/src/main/java/org/rx/util/rss/RssServer.java) 使用 fixedUdpPort；[AdaptiveUdpPort.java](https://github.com/RockyLOMO/rxlib/blob/aac4c8a5363b4c2187a63a23078e0a7703c54a2e/rxlib/src/main/java/org/rx/net/rss/tcp/AdaptiveUdpPort.java) 有主/别名端口、探测；[rss-udp-hops.sh](https://github.com/RockyLOMO/rxlib/blob/aac4c8a5363b4c2187a63a23078e0a7703c54a2e/rxlib/src/main/resources/rss-udp-hops.sh) 已有 nftables 配对映射、stdin EOF/trap 清理；[deploy/rss-hops.sh](https://github.com/RockyLOMO/rxlib/blob/aac4c8a5363b4c2187a63a23078e0a7703c54a2e/deploy/rss-hops.sh) 已有端口预留和防火墙部署；[ShellCommand.java](https://github.com/RockyLOMO/rxlib/blob/aac4c8a5363b4c2187a63a23078e0a7703c54a2e/rxlib/src/main/java/org/rx/core/ShellCommand.java) 已有进程树关闭/正常退出 hook。
+- 仓库原 org.rx.net.socks.Udp2raw* 是 Java 自有 UDP 数据报封装，不等于 wangyu-/udp2raw 外部 raw socket 程序；现有 SocksRpcContract.openUdp2rawTunnel 等接口需先核对语义，不能误复用旧 wire/密钥/压缩/冗余作为外部进程控制。新能力名/版本明确区分 ExternalRawCarrier，保留仍被旧协议使用的 Java 实现及兼容接口，不再增加重复算法。
+- Transport Core 拥有通用 TransportCarrierManager/CarrierLease/DirectUdpCarrier/PortHoppingCarrier/ExternalUdp2rawCarrier（类名建议）；复用现有固定入口、AdaptiveUdpPort、ShellCommand、Disposable、Tasks、线程池与 EventLoop。RSS 只将上游有效配置、认证 RPC 授权映射到 acquire/release；不让 Core 依赖 RSS 业务。公共载体资源以 RSS runtime/server 为所有者，按实际物理入口管理，不按用户、Stream、Flow 启进程或创建跳跃范围。
+- 配置/实例关系：plain 不支持 hop/udp2raw；四个增强档可选，默认两者关闭；每上游和 Session 互斥且热更新/协商同样检查。Native 与旧 RSS 增强通过已认证 capability 判断自动载体支持；旧 peer 如只支持原显式映射或 hop 静态范围，保留其合法兼容方式，不自动降安全。外部标准 SOCKS5 最终出口仅 plain；嵌套 SOCKS5 不可假定能传 raw socket 封装，只有已验证的映射/载体才允许。
+
+### C2. udp2raw：Server 单实例、Client 按上游复用、透明载荷
+
+- [ ] 一个 RSS Server runtime 默认且本轮只管理一个外部 udp2raw Server 实例、一处公网 raw 入口、一处逻辑固定 UDP 入口；所有兼容客户端共享该实例。Server 全局确定 raw mode、外部认证参数、可执行版本、入口与本地转发配置；冲突申请拒绝，不能由客户端改变共享实例参数或另开 Server 实例。RSS 用户/Session 仍独立鉴权、限速、ACL、重放保护及资源配额；不依赖外部共享载体密钥区分用户。若部署多个独立 RSS Server 实例，各自有独立资源所有权及不冲突端口。
+- [ ] RSS Client 每个不同远端 raw endpoint/兼容 carrier key 至多一个外部 udp2raw Client 进程，多个上游项实际指向同一兼容入口时复用；多个不同 Server 各自实例。多 Stream/Flow/Session 共享该本地映射，不为每个连接启动进程；根据真实 udp2raw conversation/socket 解复用做并发回归。原生 UDP 和 hop 不启动 udp2raw。服务端公网端口在管理员允许范围内分配，客户端本地 UDP 回环端口独立分配；不要求两端本地端口号相同。TCP fallback 保持独立原生 TCP 入口。
+- [ ] **强制透明载体：两端外部 udp2raw 使用 --cipher-mode none，不使用 AES/XOR 二次加密，不做二次压缩、FEC、复制或业务 ARQ；输入 RSS 已处理的 UDP payload，输出必须逐字节相同。** udp2raw 必要的 raw 封装、会话头、控制/保活与校验不属于业务变换，不声称线上 IP 包字节完全相同或零开销。RSS Transport Core 原有认证、AES-128-GCM、压缩、KCP、FEC 及保护端口策略不变，外部 raw carrier 不是安全边界，不能因此关闭内层认证/加密。对于原有显式明文 bypass，必须保持明确策略、不冒充已加密；管理模式不得把未授权明文流量送入公开入口。
+- [ ] 外部 --auth-mode 与 cipher 独立；用户仅明确不加密，因此初版保留固定版本的上游默认载体认证（或安全审查后选择兼容认证参数），不擅自改为 none。上游明确不推荐关闭 cipher/auth，内层认证无法保护外部握手/状态分配，必须保留外层限额/来源校验/必要控制保护，做 CPU/流量及异常输入对照；若要进一步关闭外部认证，须单独确认并通过安全测试。参考 [udp2raw 官方 README](https://github.com/wangyu-/udp2raw/blob/unified/README.md)、[命令选项源码](https://github.com/wangyu-/udp2raw/blob/unified/misc.cpp)。固定已验证可执行版本、平台/架构与完整性校验，默认不自动下载/升级，不通过 RPC 指定任意可执行路径或命令参数。
+- [ ] Server 固定入口仅监听必要内部地址（优先 loopback），由外部进程转发；Client 监听回环 UDP 端口，不开放公共代理。管理端口分配由 OS/原子本地 allocator 和实际 bind/readiness 确认，避免先探测空闲再无保护抢占；发生冲突重试有界，禁止抢占他人端口。raw TCP 端口还需检查 TCP listener/防火墙规则冲突，端口范围与 hop、RPC、SS、生产服务隔离。
+- [ ] 启动和探测经统一 carrier manager，RPC 申请/续租、固定入口注册、Transport Core 双向认证探测成功才 READY。健康时所有数据、ACK、FEC 和探测均走已选 carrier，不暗中直连裸 UDP；进程异常重建仍使用同一逻辑会话/epoch 管理，不直接重开目标。持续不可用按原 20s/10–30s 门槛进入 TCP fallback，恢复后两次独立认证探测再切回，业务不双发。
+
+### C3. RPC 自动申请与资源生命周期
+
+- [ ] 管理模式建议 Client 只需 upstream transport.udp2raw=true 或 udpHop=true；Server 配置管理员许可、预装 executable、允许 raw mode、专用端口池及实例/租约配额。默认关闭自动创建能力，管理员显式启用；沿用合法显式映射兼容。具体字段由现有 RssClientConf/RssTransportPolicy/SocksConfig 继承及热更新规则审查后确定。
+- [ ] 认证 FAST RPC capability 与 acquire/renew/release/status（候选名）绑定用户/peer/实例 generation、请求 ID、允许的 carrier 参数及租约；幂等 single-flight、并发原子引用计数、权限/配额/限频，客户端不能指定任意命令、脚本、外部目标、系统规则或公网端口。返回结构化 endpoint/lease/generation/必要载体参数，秘密仅认证加密 RPC 传输，不输出日志或明文文件/命令行；若外部程序必须使用配置文件，使用最小权限临时文件并清理，核对进程可见性。
+- [ ] 生命周期 DISABLED→STARTING→READY↔RECOVERING→DRAINING→CLOSED；首个引用触发启动，共享资源单一所有者；其他申请等待同一有界启动结果；配置未变复用，变化按 generation drain/rebuild；失败原子回滚进程、规则、端口与租约，不能留下半成功状态。启动/停止和进程等待由已有业务池/异步 IO 执行，禁止阻塞 EventLoop；统一 Tasks 定时维护，不每实例起监控线程。
+- [ ] 候选租约 180s、续租 30s、最后引用释放后延迟 60s、异常重启退避 1–30s；有效已认证数据面活动可在权限未撤销且绑定正确租约的情况下续期，不能仅因 RPC 短断关闭正常业务，普通 raw 收包不算授权续租。共享 Server 实例仅最后有效引用释放/过期才停止；显式 server shutdown 强制收尾。Client 删除上游/热更新/退出释放本地引用并尽力通知远端；断线或强杀由远端租约回收。
+- [ ] 进程生命周期三层：正常 close/Disposable/ShellCommand shutdown hook；Linux systemd/cgroup 或父进程绑定 supervisor（stdin EOF、parent death 等经实测确认）保证 JVM 异常退出也收尾，Windows 使用经过验证的 Job Object/服务进程组等平台机制；远端 lease 回收。不能仅依赖 ShutdownHook、PID 名称或 udp2raw -a 自动规则清理；kill -9/OOM 后规则/子进程必须由独立可靠 owner/supervisor 清理，或者明确不支持 managed mode 而拒绝启动。Linux 进程组、容器及 Windows 具体能力按部署环境验证，不为实现新增 JNI 依赖。
+- [ ] 规则按 owner/instance generation 标记，专用 chain/table，原子安装/删除；不 flush 全局防火墙、不杀同名不属于 RSS 的进程；启动恢复只清理证实本 owner 遗留资源，防 PID 重用和并发实例。二进制权限、CAP_NET_RAW/CAP_NET_ADMIN、systemd/防火墙预配置由管理员部署；Java 不无条件 root，不远程提权；不支持平台显式失败或走用户批准的既有映射，不默默绕过配置。
+
+### C4. 端口跳跃：Server 全局专用池与冲突保护
+
+- [ ] Server 一套共享端口范围（现有默认 20000–20127，共 128 个端口，保持可配置），所有 hop Client 共用，不每个 Client 分配一段。根据现有配对映射和认证跳跃状态共享有限 UDP Socket；不要求一次性绑定 128 个真实 socket，也不擅自改成全范围指向单 socket。复用 rss-udp-hops.sh/AdaptiveUdpPort，Linux 优先 nftables 内核转发、原子规则、限制目标本机地址/协议/接口范围，正确处理回包源端口与 conntrack。平台无内核转发支持时，仅在现有明确许可方式下使用有限真实绑定方案，不新增默认用户态转发层。
+- [ ] **端口预留与转发生命周期分离。** 管理员部署阶段复用 deploy/rss-hops.sh，将完整专用范围合并入 net.ipv4.ip_local_reserved_ports（包括既有保留项，必要时持久化）；启动/运行检查实际 network namespace 和 sysctl 值，不覆盖其他预留，不临时改全局 ephemeral range。Linux 自动分配端口（bind(0)/connect）避开预留，但显式 bind(port) 不受限制，预留不等于独占，依据 [Linux kernel 文档](https://docs.kernel.org/networking/ip-sysctl.html)。RSS 普通 relay/DNS/出站 UDP、固定入口、raw 入口不得显式选用 hop 专用范围；独立预留或排除自身分配器端口。部署期防火墙许可与运行期转发分开，长期端口预留可保留，RSS 退出必须删除本实例运行时转发/临时放行。
+- [ ] 激活前核查完整范围真实 TCP/UDP 绑定（按协议/地址/namespace）、现有 nft/iptables 规则、已保留端口的归属及其他服务；发现冲突拒绝安装，不强占、不把现有流量重定向。多 JVM/管理器用独占 owner lock 与原子登记；保护显式绑定需专用端口运维约束或真正绑定/隔离，单靠 sysctl/启动扫描无法防后来第三方显式 bind。运行期检测异常占用并告警、停止有冲突的受管转发或按管理员策略重新配置，不能静默吞其他服务流量；对要求严格排他的环境必须采用独占绑定/独立 network namespace 或明确拒绝启用共享重定向。处理检查与安装竞态，不能把 /proc 扫描当成独占证明。
+- [ ] 第一个合法 hop lease 启动/复用共享端口池与 nftables，后续引用共享；最后引用释放/过期后延迟停用，Server 正常退出立即停用，异常退出由 C3 owner/supervisor 清理。现有 shell stdin EOF/trap 机制需验证父进程被强杀、管道继承、shell 强杀等失败路径；删除自有规则并处理自有旧 conntrack 映射的生命周期，不全局清 conntrack。规则停止不代表云安全组/部署永久放行自动取消，明确责任边界。
+- [ ] 同一 Server 可同时运行 direct、hop、一个 udp2raw 实例，入口与端口互不冲突；单 Session/上游只选一种。原有 60s/30s hop 周期差异保留 T9 后续调优，不在本轮凭空换算法。
+
+### C5. 必须测试与性能测量
+
+- [ ] 两个以上 Client 共享唯一 udp2raw Server，同 Client 多个上游 key 复用/不兼容拒绝，多个不同远端各一个 Client；并发 acquire/release、RPC 授权/配额、lease 丢失、热更新、失败启动、进程重启、正常退出/kill -9/OOM 模拟、远端崩溃、owner 重启、端口抢占、无权限和不支持平台；检查残留进程/端口/规则/临时文件及不误杀外部进程。
+- [ ] 验证双方实际 --cipher-mode none，内层 wire 按原安全策略、外部前后 UDP payload 比较 SHA-256/长度/边界；无重复压缩/FEC/复制/AEAD，raw 头部/控制实际字节计入 MTU 和线流量。认证失败、攻击性外部握手/洪泛、错误 raw 参数、inner replay、非法 RPC 命令或端口请求不影响正常业务；不记录秘密。
+- [ ] hop 全范围多 Client、普通 UDP bind(0) 大量分配、显式 bind 冲突/后启动冲突、预留合并与持久化、多实例 owner、IPv4/IPv6、NAT 回包源端口、conntrack、关闭后规则失效、非 RSS 服务不受影响；外部 raw/hop 并存、互斥非法组合、同会话切换与普通 UDP 无 ARQ。
+- [ ] C/D 正式 weak/Hysteria2 仍均 hop 关、udp2raw 开，使用同版本外部程序、cipher none、相同外部 auth/raw mode、有效 MTU、资源与测量边界；weak 由 RSS 自动管理，Hysteria2 可用等效独立管理，启动成本与稳态分开。Z0 可先用既有合法固定映射冻结历史基线，Z6 必须验收自动管理路径。统计子进程 CPU/RSS、进程/socket 数量、载体启动/恢复/清理耗时、有效线字节，不能把关闭外部加密的收益误归 KCP。
+
 ## T. Transport Core 收口与 weak 性能（保留原计划详细工作项）
 
 ### T1. 目标、范围与优先级
@@ -177,7 +221,7 @@ weak 优化优先级：可靠交付与资源安全为硬约束；先达到稳定
 | D | Hysteria2 | 关 | 开 | **正式部署验收主组** |
 
 - C/D 是用户指定的正式主对照，不以 A/B 替代。A/B 为可选诊断基线，用于分离外部载体开销；所有组均关闭跳跃。旧 weak-hop 成绩只作历史参考。
-- Hysteria2 固定单端口，核对客户端实际生效配置及抓包；不能仅凭服务端开放端口范围判断是否启用跳跃。weak 显式 udpHop=false，C 使用已有固定 udpclient 映射。udp2raw 为独立部署的可选外部载体，不由 rxlib 启动。两者使用同一版本、同类外层载体配置、同等有效 MTU 和网络环境，分别记录原生 UDP 及外部封装成本。
+- Hysteria2 固定单端口，核对客户端实际生效配置及抓包；不能仅凭服务端开放端口范围判断是否启用跳跃。weak 显式 udpHop=false，C 按 C 章自动管理外部 udp2raw（Z0 可用原显式固定映射冻结基线）；双方外部 udp2raw 使用 cipher none、同版本/认证/raw mode、同等有效 MTU 和网络环境，分别记录原生 UDP 及外部封装成本。
 - 记录 Hysteria2 版本、BBR/Brutal 模式、Brutal bandwidth 参数、QUIC datagram/stream 设置；不得把不同模式的成绩合并成一个最优数字。真实可用带宽先校准；测试负载、限速、CPU/内存资源、上游应用、目标服务器与测量区间一致。两协议不同时抢占链路。
 - 检查双方实际走预定载体，无端口跳跃、无隐式原生 UDP 旁路或 TCP fallback 混入性能样本。若触发 fallback，记录原因并作为单独故障样本，不混入 healthy UDP 性能统计。
 - 只在授权的隔离环境执行；保护生产配置、进程及流量，测试完成清理临时规则、文件和进程。不得在计划/日志输出认证密钥。
@@ -264,7 +308,7 @@ RSS / SOCKS5 / RPC / 其他 TCP 与 UDP
                          event loop, channel, socket options
 ```
 
-这是职责图，不是强制每种路径串联所有层。流压缩与数据报压缩的生命周期不同；协议级数据加密与外部 SS/TLS/udp2raw 是不同信任边界；Egress ZLIB_STORED 是格式包装而非业务压缩。不能因为算法名相同就删除必要层。
+这是职责图，不是强制每种路径串联所有层。流压缩与数据报压缩的生命周期不同；协议级数据加密与外部 SS/TLS 是不同信任边界；外部 udp2raw 仅透明载体，不重复加密；Egress ZLIB_STORED 是格式包装而非业务压缩。不能因为算法名相同就删除必要层。
 
 - [ ] Sockets 仅保留 socket 创建/连接/绑定、Bootstrap、DNS、EventLoop、通用 Channel 操作、Socket options 与基础 IO 诊断；TLS 证书构造等通用基础工具可保留，但是否安装/何时安装由 Core 传输配置决定。
 - [ ] addTcpClientHandler/addTcpServerHandler 暂作薄委托入口（不再自行做 profile/压缩/加密/egress 决策）；清点调用方迁移后，删除无引用入口。旧公共 API 如需暂保，仅做配置适配，不保留第二套运行时协议逻辑。不要为整理目录大范围机械搬迁。
@@ -286,7 +330,7 @@ RSS / SOCKS5 / RPC / 其他 TCP 与 UDP
 - [ ] 压缩：统一 zlib stream encoder/decoder 工厂、最大解压预算、异常和关闭处理、安装命名与幂等检查，替换 Sockets、TransportClient/Server、TransportCoreCarrier、RssUdpFirstSession 各自创建逻辑；保留 lazy encoder 避免未连接关闭时无效 trailer 的语义。TCP 普通不压缩的策略不因默认值迁移而改变；保护端口仅在显式允许时压缩，避免压缩与秘密混合产生风险。
 - [ ] UDP：复用已有 RssDatagramCompression 实现及压缩收益/跳过策略（源码名 LZ4，实际 wire 算法需核对），不在本轮未经核实擅自更换算法。先恢复新路径功能，再按 weak 实测优化；流 zlib 不能直接装到 UDP datagram 上。
 - [ ] 加密认证：盘点 CipherEncoder/Decoder、TransportAeadCodec、UdpFirstProtocol.PacketAuth、RssDatagramCipher/Mac、AdaptiveUdpPort。统一密钥派生、方向/epoch/nonce、replay 策略和公共密码学实现；流 AEAD 与包 AEAD 保留各自正确 framing。不能将同一逻辑层重复加密/认证当成安全提升，也不能删除可靠流跨路径、FEC 分片及控制面需要的独立认证。对 legacy adaptive 路径逐个验证真实编码次数后再合并或退役。
-- [ ] Egress：保留 EgressConfig 唯一出口配置，NONE、ZLIB_STORED、HTTP、服务端 AUTO；仅 TCP stream 适用现有包装器，确认仅安装一次。不要为健康 UDP 机械增加 HTTP/zlib stream 包装；udp2raw 是独立载体，不算业务压缩或 Core Egress。GFW 不恢复。
+- [ ] Egress：保留 EgressConfig 唯一出口配置，NONE、ZLIB_STORED、HTTP、服务端 AUTO；仅 TCP stream 适用现有包装器，确认仅安装一次。不要为健康 UDP 机械增加 HTTP/zlib stream 包装；udp2raw 是自动管理的独立透明载体，cipher none，不算业务压缩或 Core Egress。GFW 不恢复。
 - [ ] 建议目录 compression/security/datagram/egress/stream/fec/path；类名仅参考。优先小步重构与最少修改现有实现，不重复 copy 已有 codec，不新增运行时依赖。
 
 #### T5.5 防重复处理验收
@@ -464,12 +508,12 @@ Tasks.schedulePeriod(refreshTick, 1000)
 | 阶段 | 实施内容 | 必须交付/通过 |
 | --- | --- | --- |
 | Z0 | 固化当前 master 与 T2/T3 历史基线；隔离测试环境；阅读 AGENTS、.memory 与已有代码；冻结 weak C/D 对照 | 源码/配置/脚本/指标及差距；旧问题复现，安全问题优先；不以历史数字替代实测 |
-| Z1 | N1–N6 正式 Native multiplex wire、配置/能力/票据/安全状态规范与 golden vectors；T04 有效 TransportConfig、单一 pipeline 工厂、T01/T02/T03 绑定与协商；T06 全局预算基础 | 0-RTT/cold/活 Session OPEN/拒绝/切换同一 multiplex wire；安全/兼容测试先行；不提交临时协议 |
+| Z1 | N1–N6 正式 Native multiplex wire、C1–C4 载体管理/授权/安全与生命周期设计、配置/能力/票据/安全状态规范与 golden vectors；T04 有效 TransportConfig、单一 pipeline 工厂、T01/T02/T03 绑定与协商；T06 全局预算基础 | 0-RTT/cold/活 Session OPEN/拒绝/切换同一 multiplex wire；安全/兼容测试先行；不提交临时协议 |
 | Z2 | 实现 Native 能力与 grant、OPEN/OPEN_RESULT、热/冷、early data 边界、原子去重与路径恢复；N6 Peer/Session/Stream、独立 KCP、共享调度/预算、流级生命周期；RSS adapter 接入；T04 收口 codec / Egress；T06 pacing/背压硬限 | 热 OPEN 无 per-flow RPC/额外握手，安全测试全过；plain wire 不变；旧 SOCKS5 合法兼容、独立流/跨流隔离、同多流会话 UDP→TCP→UDP、预算与泄漏 |
-| Z3 | T05 普通 UDP 压缩/分片/重组/MTU；完整 Native DatagramFlow/UDP association 与合法 early datagram；清除已无调用旧增强入口 | 大报文与 TTL/加密/分片/FEC、13 载体组合、端口策略、外部协议回归 |
+| Z3 | C1–C5 外部 udp2raw 单实例自动管理、hop 全局端口池/动态规则、RPC lease、退出清理；T05 普通 UDP 压缩/分片/重组/MTU；完整 Native DatagramFlow/UDP association 与合法 early datagram；清除已无调用旧增强入口 | 大报文与 TTL/加密/分片/FEC、13 载体组合、端口策略、外部协议回归；原包透明、端口冲突/异常退出清理、兼容旧 RSS |
 | Z4 | DNS Core D1/D2/D3：统一 cache/entry/loader、TTL/rcode、真实 TTL RPC/标准 SOCKS5、一个背景定时任务、删除重复 RSS 缓存 | 真实 TTL/stale/路由隔离/热刷新/关闭，前后台同 key 合并，不增加专用线程或 L2 扫描；可与 Z2/Z3 独立实现，合并验收依赖最终路由 |
 | Z5 | T07/T08/T09 动态 deadline、weak 上传/下载/并发、混合公平性、冗余和 CPU/流量；单项 A/B | 先到吞吐和稳定性约束，再降成本；保留独立 benchmark commits 与数据 |
-| Z6 | 全集成：Native/旧兼容、DNS Core + weak 混合负载、C/D 主对照、双 JDK、768MiB/1核有限时长资源/稳定性回归、真实多流同会话故障恢复 | 完整报告，安全/资源硬门槛、吞吐/延迟/流量/CPU、失败与剩余问题；无跳过后宣称完成 |
+| Z6 | 全集成：Native/旧兼容、DNS Core + weak 混合负载、C/D 自动载体主对照、双 JDK、768MiB/1核有限时长资源/稳定性回归、真实多流同会话故障恢复 | 完整报告，安全/资源硬门槛、吞吐/延迟/流量/CPU、失败与剩余问题；无跳过后宣称完成 |
 | Z7 | P2 后续 daily/game 专项、hop 周期调优（T9）及 24h soak（暂缓） | game 两档同条件对比；24h soak 作为后续待办并记录未执行，不阻塞已通过共同硬门槛的本轮发布 |
 
 ### Z.1 交叉验收清单
@@ -478,6 +522,7 @@ Tasks.schedulePeriod(refreshTick, 1000)
 - [ ] Native 冷连接、warm grant、0-RTT OPEN/early data 安全边界、票据撤销、RPC 中断/重连、明确协议降级、无凭据冷路径、普通/增强 profile、直接/嵌套/udpclient 的真实抓包和目标连接计数；禁止双业务路径、目标副作用重复及未授权降级。
 - [ ] T1–T9 原计划全部 P0/P1 验收；C/D 为 weak/Hysteria2 正式主对照，均 hop 关闭/udp2raw 开启；A/B 可选诊断；80% 吞吐按上传/下载/并发分别报告，P99 110% 为候选门槛，资源 1vCPU/768MiB 本轮有限时长回归；24h soak 明确延期，不计为已通过；不能用单流好成绩或历史 960MiB 测试替代。
 - [ ] N6 多路复用为本轮硬门槛：共享会话、独立 KCP、普通 UDP 无 ARQ、stream/flow 生命周期和安全隔离、总预算/公平调度、活多流会话切换、热 OPEN 无新增 RPC/握手；健康 UDP 无跨流有序阻塞，TCP fallback HOL 如实记录。
+- [ ] C1–C5 自动载体管理为本轮硬门槛：Server 单 udp2raw 实例、Client 按兼容上游共享、cipher none 且内层安全不变、hop 全局预留/冲突保护、RPC lease、正常和异常退出清理；旧 RSS 增强合法兼容，明确平台权限及未验证限制。
 - [ ] D1–D7 验收全部执行；DNS 混合 weak 及 Native 冷/热同时压测，PROXY 不泄漏到本机；默认 RSS prefetch/serveExpired 开、通用 DNS 默认关、TTL 60s stale/24h 保留/1800ms timeout、5s RSS 负缓存、一个后台在途；记录 cache memory、refresh、业务尾延迟。
 - [ ] 安全与资源：失败复现再修，真实编解码计数，跨 EventLoop/backpressure、PARANOID LEAK=0、故障和半关闭、认证/重放/放大、资源总预算。保留已有协议必要控制连接及独立外部安全边界。
 - [ ] 每阶段按依赖拆小 commit，不将测试断言放宽当修复；先 master Java8，显式 -DskipTests=false，优先 GitHub Actions；验证后按 AGENTS git merge master 到 rss-21，不 cherry-pick，检查祖先关系，再 JDK21 回归/打包。真实 VPS 用授权隔离端口/目录，清理资源。先兼容测试再启用新 wire，回滚为明确旧版本/配置，不自动降低安全策略，不丢已接受业务。
@@ -485,4 +530,4 @@ Tasks.schedulePeriod(refreshTick, 1000)
 
 ### Z.2 非目标、候选参数与风险
 
-不替换 KCP/RS/XOR/复制基础，不新增 profile、不自动启动外部 udp2raw、不复刻 QUIC/Hysteria2，不强制公共 RPC 转 UDP，不改无关 NodeRegistry/SS 用户限速业务；DNS Core 统一不等于新建第三缓存层或 DNS 调度体系。早期数据重放、加密 nonce、跨重启副作用、目标连接状态与路径切换是关键风险，先审查协议与复现，不宣称任意透明应用 0-RTT 安全可重放。共享 Session 扩大故障影响范围，TCP fallback 固有 HOL 不能承诺消除；24h soak 待 Z7，不降低其他安全/资源门槛。具体新 wire 版本/类名、每 Session/peer 上限及 idle 参数、票据 5min/1min、early budget、3倍放大限制、32MiB、共享公平算法、80% 吞吐/110% P99 候选及 DNS 1000ms/30s/30min 初值需按基线与安全审查验证。旧计划的源码证据不等于最新代码已复现问题。此提交只更新计划，不执行 Java/Maven/真机测试。
+不替换 KCP/RS/XOR/复制基础，不新增 profile、不翻译/内嵌外部 udp2raw raw socket 代码、不自动下载或升级可执行程序（按 C 自动启动/管理预装程序）、不复刻 QUIC/Hysteria2，不强制公共 RPC 转 UDP，不改无关 NodeRegistry/SS 用户限速业务；DNS Core 统一不等于新建第三缓存层或 DNS 调度体系。早期数据重放、加密 nonce、跨重启副作用、目标连接状态与路径切换是关键风险，先审查协议与复现，不宣称任意透明应用 0-RTT 安全可重放。共享 Session 扩大故障影响范围，TCP fallback 固有 HOL 不能承诺消除；24h soak 待 Z7，不降低其他安全/资源门槛。外部 udp2raw 认证模式、系统权限、父进程异常退出与端口独占/conntrack 必须实测；具体 carrier 类名/租约/端口配置、新 wire 版本/类名、每 Session/peer 上限及 idle 参数、票据 5min/1min、early budget、3倍放大限制、32MiB、共享公平算法、80% 吞吐/110% P99 候选及 DNS 1000ms/30s/30min 初值需按基线与安全审查验证。旧计划的源码证据不等于最新代码已复现问题。此提交只更新计划，不执行 Java/Maven/真机测试。
