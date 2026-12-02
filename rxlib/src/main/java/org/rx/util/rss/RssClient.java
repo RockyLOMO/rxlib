@@ -813,7 +813,21 @@ public final class RssClient {
         dnsServer.setTtl(60 * conf.dnsTtlMinutes);
         dnsServer.setNegativeTtl(DnsServer.DEFAULT_NEGATIVE_TTL);
         dnsServer.setInterceptorBreakerOpenMillis(RxConfig.INSTANCE.getNet().getDns().getInterceptorBreakerOpenMillis());
-        dnsServer.setInterceptors(dnsInterceptors);
+        // D1/D2/D7: Configure instance-local RSS DNS Core cache without mutating global RxConfig.INSTANCE
+        // and without allocating an unused legacy interceptorCache (RSS routes via queryHandler -> unified responseCache).
+        RxConfig.DnsCacheConfig rssCache = RxConfig.INSTANCE.getNet().getDns().getCache().copy();
+        rssCache.setCacheEnabled(true);
+        rssCache.setPrefetch(true);
+        rssCache.setServeExpired(true);
+        if (rssCache.getServeExpiredTtlSeconds() <= 0) {
+            rssCache.setServeExpiredTtlSeconds(86400);
+        }
+        if (rssCache.getServeExpiredReplyTtlSeconds() <= 0) {
+            rssCache.setServeExpiredReplyTtlSeconds(60);
+        }
+        rssCache.setStorage(RxConfig.DnsCacheConfig.StorageMode.MEMORY);
+        rssCache.setNegativeTtlCapSeconds(DnsServer.DEFAULT_NEGATIVE_TTL);
+        dnsServer.setCacheConfig(rssCache);
     }
 
     static boolean inServerRestartRequired(RssClientConf oldConf, RssClientConf newConf) {

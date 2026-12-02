@@ -68,7 +68,6 @@ final class RssUpstreamManager {
     static final int DEFAULT_HEALTH_CHECK_SECONDS = 5;
     static final int DEFAULT_HEALTH_FAILURE_THRESHOLD = 3;
 
-    final RssDnsInterceptor.Answers dnsAnswers = new RssDnsInterceptor.Answers();
     final RssSocks5DnsTransport socks5Dns = new RssSocks5DnsTransport();
     final RandomList<UpstreamSupport> socksServers;
     final RandomList<DnsResolveInterceptor> dnsInterceptors;

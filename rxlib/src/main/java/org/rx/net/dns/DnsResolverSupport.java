@@ -164,12 +164,14 @@ abstract class DnsResolverSupport extends Disposable {
     @Setter
     int negativeTtl = DnsServer.DEFAULT_NEGATIVE_TTL;
     final Object cacheWriteLock = new Object();
+    volatile RxConfig.DnsCacheConfig cacheConfigOverride;
     volatile RandomList<DnsResolveInterceptor> interceptors;
     volatile Cache<String, List<InetAddress>> interceptorCache;
     volatile Cache<String, DnsResponseCacheEntry> responseCache;
     final Cache<String, DomainCacheKeys> domainKeyCache = new MemoryCache<>(b -> b.maximumSize(4096));
     final Map<String, Promise<List<InetAddress>>> resolvingPromises = new ConcurrentHashMap<>();
     final Map<String, Promise<DnsResponseCacheEntry>> responseRefreshPromises = new ConcurrentHashMap<>();
+    final Map<String, java.util.concurrent.CompletableFuture<byte[]>> foregroundWireInFlight = new ConcurrentHashMap<>();
     final Map<DnsResolveInterceptor, Long> interceptorBreakerUntil = new ConcurrentHashMap<>();
     final AtomicLong responseCacheFreshHits = new AtomicLong();
     final AtomicLong responseCacheStaleHits = new AtomicLong();
@@ -178,8 +180,59 @@ abstract class DnsResolverSupport extends Disposable {
     final AtomicLong responseCachePrefetchSuccess = new AtomicLong();
     final AtomicLong responseCachePrefetchFailure = new AtomicLong();
     final AtomicLong responseCacheUpstreamFailServedExpired = new AtomicLong();
+    final AtomicLong responseCacheBgRefreshStarted = new AtomicLong();
+    final AtomicLong responseCacheBgRefreshSuccess = new AtomicLong();
+    final AtomicLong responseCacheBgRefreshSkippedBusy = new AtomicLong();
+    final java.util.concurrent.atomic.AtomicBoolean backgroundRefreshInFlight = new java.util.concurrent.atomic.AtomicBoolean();
+    volatile java.util.concurrent.ScheduledFuture<?> backgroundRefreshTimer;
+    volatile BackgroundWireRefresher backgroundWireRefresher;
     @Setter
     long interceptorBreakerOpenMillis = DEFAULT_INTERCEPTOR_BREAKER_MILLIS;
+
+    /**
+     * Optional callback used by {@link DnsServer}'s single 1000ms periodic hot-L1 background refresher when
+     * entries originate from a custom {@link DnsQueryHandler} (e.g. RSS DNS adapter).
+     */
+    public interface BackgroundWireRefresher {
+        /** Validates generation, ACL, and route scope BEFORE querying upstream and BEFORE writing back to cache. */
+        boolean isValid(Object refreshContext);
+
+        /** Fetches fresh raw DNS wire reply off the EventLoop (returns null on failure). */
+        byte[] refresh(String domain, int qType, int qClass, Object refreshContext) throws Exception;
+    }
+
+    public RxConfig.DnsCacheConfig effectiveCacheConfig() {
+        RxConfig.DnsCacheConfig cfg = cacheConfigOverride != null
+                ? cacheConfigOverride
+                : RxConfig.INSTANCE.getNet().getDns().getCache();
+        cfg.normalize();
+        return cfg;
+    }
+
+    public void setBackgroundWireRefresher(BackgroundWireRefresher refresher) {
+        this.backgroundWireRefresher = refresher;
+    }
+
+    @SuppressWarnings("unchecked")
+    void forEachResponseCacheInMemory(java.util.function.BiConsumer<String, DnsResponseCacheEntry> action) {
+        Cache<String, DnsResponseCacheEntry> cache = responseCache;
+        if (cache == null || action == null) {
+            return;
+        }
+        if (cache instanceof H2StoreCache) {
+            ((H2StoreCache<String, DnsResponseCacheEntry>) cache).forEachInMemory(action);
+        } else if (cache instanceof MemoryCache) {
+            ((MemoryCache<String, DnsResponseCacheEntry>) cache).forEachInMemory(action);
+        }
+    }
+
+    void stopBackgroundRefreshTimer() {
+        java.util.concurrent.ScheduledFuture<?> t = backgroundRefreshTimer;
+        if (t != null) {
+            backgroundRefreshTimer = null;
+            t.cancel(false);
+        }
+    }
 
     public synchronized void setInterceptors(RandomList<DnsResolveInterceptor> interceptors) {
         checkNotClosed();
@@ -201,6 +254,8 @@ abstract class DnsResolverSupport extends Disposable {
     }
 
     void closeCaches() {
+        stopBackgroundRefreshTimer();
+        foregroundWireInFlight.clear();
         Cache<?, ?> oldInterceptor, oldResponse;
         synchronized (cacheWriteLock) {
             interceptors = null;
@@ -233,8 +288,7 @@ abstract class DnsResolverSupport extends Disposable {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     Cache<String, List<InetAddress>> newInterceptorCache() {
-        RxConfig.DnsCacheConfig config = RxConfig.INSTANCE.getNet().getDns().getCache();
-        config.normalize();
+        RxConfig.DnsCacheConfig config = effectiveCacheConfig();
         switch (config.getStorage()) {
             case MEMORY:
                 return newMemoryInterceptorCache(config);
@@ -250,8 +304,7 @@ abstract class DnsResolverSupport extends Disposable {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     Cache<String, DnsResponseCacheEntry> newResponseCache() {
-        RxConfig.DnsCacheConfig config = RxConfig.INSTANCE.getNet().getDns().getCache();
-        config.normalize();
+        RxConfig.DnsCacheConfig config = effectiveCacheConfig();
         if (!config.isResponseCacheEnabled()) {
             return null;
         }
@@ -266,6 +319,26 @@ abstract class DnsResolverSupport extends Disposable {
                 return (Cache) new H2StoreCache<String, DnsResponseCacheEntry>(
                         EntityDatabase.DEFAULT, config.getMaximumSize(), 2);
         }
+    }
+
+    /**
+     * Configures an instance-local {@link RxConfig.DnsCacheConfig} override without mutating global
+     * {@link RxConfig#INSTANCE} (D1/D2). Rebuilds {@code responseCache} cleanly.
+     */
+    synchronized void applyCacheConfigOverride(RxConfig.DnsCacheConfig config) {
+        this.cacheConfigOverride = config == null ? null : config.copy();
+        if (this.cacheConfigOverride != null) {
+            this.cacheConfigOverride.normalize();
+        }
+        Cache<String, DnsResponseCacheEntry> next = newResponseCache();
+        Cache<?, ?> old;
+        synchronized (cacheWriteLock) {
+            old = responseCache;
+            responseCache = next;
+            responseRefreshPromises.clear();
+            foregroundWireInFlight.clear();
+        }
+        closeOwnedCache(old);
     }
 
     MemoryCache<String, List<InetAddress>> newMemoryInterceptorCache(RxConfig.DnsCacheConfig config) {

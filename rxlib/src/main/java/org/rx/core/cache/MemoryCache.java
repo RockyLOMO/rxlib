@@ -127,6 +127,22 @@ public class MemoryCache<TK, TV> implements Cache<TK, TV> {
         expireVariably.setExpiresAfter(key, millis, TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Read-only iteration over currently resident in-memory entries without recording Caffeine hits or touching policies.
+     */
+    public void forEachInMemory(java.util.function.BiConsumer<TK, TV> action) {
+        if (action == null) {
+            return;
+        }
+        for (Map.Entry<TK, TV> entry : cache.asMap().entrySet()) {
+            TK k = entry.getKey();
+            TV v = entry.getValue();
+            if (k != null && v != null) {
+                action.accept(k, v);
+            }
+        }
+    }
+
     @Override
     public int size() {
         return (int) cache.estimatedSize();

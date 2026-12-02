@@ -558,14 +558,39 @@ public final class RxConfig {
         int prefetchThresholdPercent = 10;
         boolean serveExpired;
         int serveExpiredTtlSeconds = 86400;
-        int serveExpiredReplyTtlSeconds = 30;
+        int serveExpiredReplyTtlSeconds = 60;
         int serveExpiredClientTimeoutMillis = 1800;
+        int negativeTtlCapSeconds = 0;
+        int hotWindowSeconds = 1800;
+        int hotMinHits = 2;
+        long backgroundRefreshPeriodMillis = 1000L;
+        long backgroundFailureCooldownMillis = 30_000L;
         StorageMode storage = StorageMode.HYBRID;
         int maximumSize = 4096;
         long maximumBytes;
 
         public boolean isResponseCacheEnabled() {
             return cacheEnabled || prefetch || serveExpired;
+        }
+
+        public DnsCacheConfig copy() {
+            DnsCacheConfig c = new DnsCacheConfig();
+            c.cacheEnabled = this.cacheEnabled;
+            c.prefetch = this.prefetch;
+            c.prefetchThresholdPercent = this.prefetchThresholdPercent;
+            c.serveExpired = this.serveExpired;
+            c.serveExpiredTtlSeconds = this.serveExpiredTtlSeconds;
+            c.serveExpiredReplyTtlSeconds = this.serveExpiredReplyTtlSeconds;
+            c.serveExpiredClientTimeoutMillis = this.serveExpiredClientTimeoutMillis;
+            c.negativeTtlCapSeconds = this.negativeTtlCapSeconds;
+            c.hotWindowSeconds = this.hotWindowSeconds;
+            c.hotMinHits = this.hotMinHits;
+            c.backgroundRefreshPeriodMillis = this.backgroundRefreshPeriodMillis;
+            c.backgroundFailureCooldownMillis = this.backgroundFailureCooldownMillis;
+            c.storage = this.storage;
+            c.maximumSize = this.maximumSize;
+            c.maximumBytes = this.maximumBytes;
+            return c;
         }
 
         public void normalize() {
@@ -582,6 +607,21 @@ public final class RxConfig {
             }
             if (serveExpiredClientTimeoutMillis < 0) {
                 serveExpiredClientTimeoutMillis = 0;
+            }
+            if (negativeTtlCapSeconds < 0) {
+                negativeTtlCapSeconds = 0;
+            }
+            if (hotWindowSeconds < 1) {
+                hotWindowSeconds = 1;
+            }
+            if (hotMinHits < 1) {
+                hotMinHits = 1;
+            }
+            if (backgroundRefreshPeriodMillis < 50L) {
+                backgroundRefreshPeriodMillis = 50L;
+            }
+            if (backgroundFailureCooldownMillis < 100L) {
+                backgroundFailureCooldownMillis = 100L;
             }
             if (maximumSize < 1) {
                 maximumSize = 1;
