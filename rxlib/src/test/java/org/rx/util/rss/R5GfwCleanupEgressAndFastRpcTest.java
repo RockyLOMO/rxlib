@@ -502,6 +502,23 @@ public class R5GfwCleanupEgressAndFastRpcTest {
 
         sB.rpcAuthSecret = "per-up-v2";
         assertTrue(RssClient.hasConfigChanged(a, b), "Hot-reload must detect per-upstream rpcAuthSecret change");
+
+        // TransportConfig.authSecret must never leak into JSON/Remoting config logs either
+        TransportConfig tc = TransportConfig.pureTcpClient(new InetSocketAddress("127.0.0.1", 19901));
+        tc.setAuthSecret("derived-transport-secret-xyz");
+        assertFalse(toJsonString(tc).contains("derived-transport-secret-xyz"),
+                "TransportConfig.authSecret must be excluded from JSON serialization/logs");
+        assertFalse(tc.toString().contains("derived-transport-secret-xyz"),
+                "TransportConfig.authSecret must be excluded from toString()");
+
+        // Shadowsocks -> local inServer hop must outlive cold UDP-first blackhole fallback threshold
+        RssClientConf c = new RssClientConf();
+        c.connectTimeoutSeconds = 10;
+        SocksConfig toIn = RssRuntime.createShadowToInConfig(c);
+        long expectedMin = org.rx.net.rss.tcp.AdaptiveTcpStream.configuredDeadTimeoutMillis() + 10_000L;
+        assertTrue(toIn.getConnectTimeoutMillis() >= expectedMin,
+                "Shadow->inServer local hop connectTimeoutMillis=" + toIn.getConnectTimeoutMillis()
+                        + " must exceed UDP deadTimeout + outbound connectTimeout=" + expectedMin);
     }
 
     private static boolean containsBytes(byte[] haystack, byte[] needle) {

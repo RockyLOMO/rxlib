@@ -992,8 +992,7 @@ final class RssRuntime implements AutoCloseable {
         }
         enableShadowIngressReusePort(ssConf);
         ShadowsocksServer ssSvr = new ShadowsocksServer(ssConf);
-        SocksConfig toInConf = new SocksConfig();
-        toInConf.setOptimalSettings(RssSupport.IN_OPS);
+        SocksConfig toInConf = createShadowToInConfig(conf);
         UpstreamSupport localUpstream = ShadowServerRef.newLocalUpstream(localEndpoint);
         ShadowServerRef ref = new ShadowServerRef(usr.getUsername(), usr.getSsPort(), usr.getSsPwd(), cipher,
                 localUpstream, localRouteSignature, ssSvr, usr.getRouteMatcher(),
@@ -1001,6 +1000,21 @@ final class RssRuntime implements AutoCloseable {
         ssSvr.onTcpRoute.replace((s, e) -> RssRouter.routeShadow(this, ref, toInConf, e, true));
         ssSvr.onUdpRoute.replace((s, e) -> RssRouter.routeShadow(this, ref, toInConf, e, false));
         return ref;
+    }
+
+    /**
+     * Local Shadowsocks -> inServer hop timeout must outlive cold UDP-first blackhole fallback
+     * (udpDeadTimeoutMillis + outbound connect timeout) so Shadowsocks does not abort inServer
+     * before RssUdpFirstSession dials TCP fallback.
+     */
+    static SocksConfig createShadowToInConfig(RssClientConf conf) {
+        SocksConfig toInConf = new SocksConfig();
+        toInConf.setOptimalSettings(RssSupport.IN_OPS);
+        long configuredOutboundMs = conf == null ? 0L : Math.max(1L, conf.connectTimeoutSeconds) * 1000L;
+        long baseConnectMs = Math.max(configuredOutboundMs, toInConf.getConnectTimeoutMillis());
+        long budgetMs = org.rx.net.rss.tcp.AdaptiveTcpStream.configuredDeadTimeoutMillis() + baseConnectMs + 5_000L;
+        toInConf.setConnectTimeoutMillis((int) Math.min(Integer.MAX_VALUE, budgetMs));
+        return toInConf;
     }
 
     static final class RssInServer {
