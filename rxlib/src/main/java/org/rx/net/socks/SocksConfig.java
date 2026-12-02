@@ -93,8 +93,6 @@ public class SocksConfig extends SocketConfig {
     /** @deprecated Use {@link #ADAPTIVE_GAME_REPLICATION} or {@link #ADAPTIVE_GAME_FEC}. */
     @Deprecated
     public static final int ADAPTIVE_GAME = RssProfile.GAME_REPLICATION_ID;
-    @Setter(AccessLevel.NONE)
-    private org.rx.net.EgressCodec egressCodec = org.rx.net.EgressCodec.NONE;
     private boolean adaptiveTcp;
     /** Enables private RSS↔RSS TCP transport policies (disabled on standard third-party SOCKS5). */
     private boolean rssPrivateTransport;
@@ -124,20 +122,27 @@ public class SocksConfig extends SocketConfig {
         return securityMode == null ? org.rx.net.SecurityMode.FAST : securityMode;
     }
 
+    public org.rx.net.EgressCodec getEgressCodec() {
+        org.rx.net.EgressConfig cfg = getEgressConfig();
+        return cfg == null || cfg.getTcpCodec() == null ? org.rx.net.EgressCodec.NONE : cfg.getTcpCodec();
+    }
+
     public void setEgressCodec(org.rx.net.EgressCodec codec) {
         org.rx.net.EgressCodec effective = codec == null ? org.rx.net.EgressCodec.NONE : codec;
-        this.egressCodec = effective;
         org.rx.net.EgressConfig cur = getEgressConfig();
         if (cur == null) {
             super.setEgressConfig(effective == org.rx.net.EgressCodec.AUTO
                     ? org.rx.net.EgressConfig.serverAutoAll()
-                    : org.rx.net.EgressConfig.server(effective));
+                    : org.rx.net.EgressConfig.client(effective));
         } else {
             org.rx.net.EgressConfig next = cur.copy();
             next.setTcpCodec(effective);
-            if (effective == org.rx.net.EgressCodec.AUTO
-                    && (next.getAllowedCodecs() == null || next.getAllowedCodecs().isEmpty())) {
-                next.setAllowedCodecs(org.rx.net.EgressConfig.serverAutoAll().getAllowedCodecs());
+            if (effective == org.rx.net.EgressCodec.AUTO) {
+                if (next.getAllowedCodecs() == null || next.getAllowedCodecs().isEmpty()) {
+                    next.setAllowedCodecs(org.rx.net.EgressConfig.serverAutoAll().getAllowedCodecs());
+                }
+            } else {
+                next.setAllowedCodecs(null);
             }
             super.setEgressConfig(next);
         }
@@ -145,25 +150,17 @@ public class SocksConfig extends SocketConfig {
 
     @Override
     public void setEgressConfig(org.rx.net.EgressConfig egressConfig) {
-        super.setEgressConfig(egressConfig);
-        this.egressCodec = egressConfig == null || egressConfig.getTcpCodec() == null
-                ? org.rx.net.EgressCodec.NONE : egressConfig.getTcpCodec();
+        super.setEgressConfig(egressConfig == null ? null : egressConfig.copy());
     }
 
     public org.rx.net.EgressConfig effectiveClientEgressConfig() {
         org.rx.net.EgressConfig cfg = getEgressConfig();
-        if (cfg != null) {
-            return cfg;
-        }
-        return org.rx.net.EgressConfig.client(egressCodec == null ? org.rx.net.EgressCodec.NONE : egressCodec);
+        return cfg != null ? cfg : org.rx.net.EgressConfig.none();
     }
 
     public org.rx.net.EgressConfig effectiveServerEgressConfig() {
         org.rx.net.EgressConfig cfg = getEgressConfig();
-        if (cfg != null) {
-            return cfg;
-        }
-        return org.rx.net.EgressConfig.server(egressCodec == null ? org.rx.net.EgressCodec.NONE : egressCodec);
+        return cfg != null ? cfg : org.rx.net.EgressConfig.none();
     }
     private int adaptiveProfile;
     private boolean udpHop;

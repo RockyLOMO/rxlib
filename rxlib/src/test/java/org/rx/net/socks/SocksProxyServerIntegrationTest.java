@@ -1890,7 +1890,7 @@ class SocksProxyServerIntegrationTest {
         cfg.setEgressCodec(egress);
         cfg.setAdaptiveTcp(true);
         cfg.setUdpHop(true);
-        cfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         SocksConfig uplink = new SocksConfig();
         uplink.setAdaptiveTcp(true);
         uplink.setAdaptiveProfile(psk ? SocksConfig.ADAPTIVE_WEAK : SocksConfig.ADAPTIVE_DAILY);
@@ -2042,7 +2042,7 @@ class SocksProxyServerIntegrationTest {
         SocksConfig cfg = new SocksConfig(15800);
         cfg.setAdaptiveTcp(true);
         cfg.setUdpHop(true);
-        cfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         SocksUser user = new SocksUser("warm");
         user.setPassword("test-pass");
         try (SocksProxyServer server = new SocksProxyServer(cfg, new SocksAuthenticator(Collections.singletonList(user)))) {
@@ -2093,7 +2093,7 @@ class SocksProxyServerIntegrationTest {
         SocksConfig cfg = new SocksConfig(15810);
         cfg.setAdaptiveTcp(true);
         cfg.setUdpHop(true);
-        cfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         SocksUser user = new SocksUser("warm");
         user.setPassword("test-pass");
         int clientMtu = 512;

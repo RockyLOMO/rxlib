@@ -109,9 +109,7 @@ public final class RssClient {
     public static void launch(Map<String, String> options, int port) {
         YamlConfigSource<RssClientConf> source = new YamlConfigSource<RssClientConf>("rss", RssClientConf.class, "conf.yml")
                 .setValidator(RssClient::validateForRuntime)
-                .setChangeDetector((oldConfig, newConfig) -> !Strings.hashEquals(toJsonString(oldConfig), toJsonString(newConfig))
-                        || !Strings.hashEquals(oldConfig == null ? null : oldConfig.wowEndpointWriterKey, newConfig.wowEndpointWriterKey)
-                        || !sameLocalCommands(oldConfig == null ? null : oldConfig.ddnsLocalCommands, newConfig.ddnsLocalCommands))
+                .setChangeDetector(RssClient::hasConfigChanged)
                 .setDebounceMillis(RSS_RELOAD_DEBOUNCE_MILLIS);
         RssRuntime rt = null;
         try {
@@ -446,6 +444,44 @@ public final class RssClient {
         return true;
     }
 
+    static boolean hasConfigChanged(RssClientConf oldConfig, RssClientConf newConfig) {
+        if (oldConfig == newConfig) {
+            return false;
+        }
+        if (oldConfig == null || newConfig == null) {
+            return true;
+        }
+        if (!Strings.hashEquals(toJsonString(oldConfig), toJsonString(newConfig))
+                || !Strings.hashEquals(oldConfig.wowEndpointWriterKey, newConfig.wowEndpointWriterKey)
+                || !sameLocalCommands(oldConfig.ddnsLocalCommands, newConfig.ddnsLocalCommands)
+                || !Strings.hashEquals(oldConfig.rpcAuthSecret, newConfig.rpcAuthSecret)
+                || !Strings.hashEquals(
+                        oldConfig.nodeService == null ? null : oldConfig.nodeService.authToken,
+                        newConfig.nodeService == null ? null : newConfig.nodeService.authToken)) {
+            return true;
+        }
+        return !sameUpstreamRpcSecrets(oldConfig.socksServers, newConfig.socksServers);
+    }
+
+    private static boolean sameUpstreamRpcSecrets(List<RssClientConf.SocksServer> a, List<RssClientConf.SocksServer> b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null || a.size() != b.size()) {
+            return false;
+        }
+        for (int i = 0; i < a.size(); i++) {
+            RssClientConf.SocksServer sa = a.get(i);
+            RssClientConf.SocksServer sb = b.get(i);
+            String secA = sa == null ? null : sa.rpcAuthSecret;
+            String secB = sb == null ? null : sb.rpcAuthSecret;
+            if (!Strings.hashEquals(secA, secB)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static boolean sameLocalCommands(List<String[]> a, List<String[]> b) {
         if (a == b) {
             return true;
@@ -560,11 +596,19 @@ public final class RssClient {
     }
 
     private static boolean normalizeAndValidateSocksServerIds(RssClientConf conf, org.rx.net.EgressConfig globalEgress) {
+        if (conf.rpcAuthSecret != null && conf.rpcAuthSecret.trim().isEmpty()) {
+            log.warn("Invalid rssConf: rpcAuthSecret cannot be blank");
+            return false;
+        }
         Set<String> ids = new LinkedHashSet<>();
         for (RssClientConf.SocksServer spec : conf.socksServers) {
             if (spec == null || spec.type == null || spec.weight == null || spec.weight < 0
                     || spec.endpoint == null || !validEndpoint(spec.endpoint.getInetEndpoint())) {
                 log.warn("Invalid RSS upstream type, endpoint or weight");
+                return false;
+            }
+            if (spec.rpcAuthSecret != null && spec.rpcAuthSecret.trim().isEmpty()) {
+                log.warn("Invalid upstream {}: rpcAuthSecret cannot be blank", spec.id);
                 return false;
             }
             spec.id = trimToNull(spec.id);
@@ -584,6 +628,15 @@ public final class RssClient {
                 log.warn("Invalid upstream {}: udpclient requires paired TCP and distinct ordinary/adaptive UDP mappings; nested SOCKS5 requires both a proxy and an RSS endpoint", spec.id);
                 return false;
             }
+            boolean standard = spec.type == RssClientConf.UpstreamType.SOCKS5 && spec.rssEndpoint == null;
+            if (!standard && weightOf(spec) > 0) {
+                AuthenticEndpoint peer = spec.rssEndpoint != null ? spec.rssEndpoint : spec.endpoint;
+                String explicitSecret = spec.rpcAuthSecret != null ? spec.rpcAuthSecret : conf.rpcAuthSecret;
+                if (!RssSupport.hasRpcAuthMaterial(explicitSecret, peer.getPassword())) {
+                    log.warn("Invalid upstream {}: RSS FAST RPC requires non-empty rpcAuthSecret or peer password", spec.id);
+                    return false;
+                }
+            }
             if (spec.type != RssClientConf.UpstreamType.SOCKS5 && spec.rpcEndpoint == null && conf.rpcPort == 0
                     && spec.endpoint.requireEndpoint().getPort() == 65535) {
                 log.warn("Upstream {} requires an explicit rpcEndpoint", spec.id);
@@ -591,7 +644,6 @@ public final class RssClient {
             }
             if (spec.egress != null) {
                 try {
-                    boolean standard = spec.type == RssClientConf.UpstreamType.SOCKS5 && spec.rssEndpoint == null;
                     org.rx.net.EgressConfig parsed = spec.egress.toClientEgressConfig(standard ? null : globalEgress);
                     if (standard && parsed.getTcpCodec() != org.rx.net.EgressCodec.NONE) {
                         throw new IllegalArgumentException("Standard SOCKS5 upstream cannot enable RSS TCP egress codec");

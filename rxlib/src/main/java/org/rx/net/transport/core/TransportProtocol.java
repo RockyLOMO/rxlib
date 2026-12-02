@@ -174,7 +174,7 @@ final class TransportProtocol {
 
     static boolean verifyHelloAuth(String authSecret, Hello hello) {
         if (!hasAuthSecret(authSecret)) {
-            return true;
+            return false;
         }
         return verifyHelloAuth(secretBytes(authSecret), hello);
     }
@@ -283,7 +283,7 @@ final class TransportProtocol {
 
     static boolean verifyHelloAckAuth(String authSecret, byte[] clientNonce, HelloAck ack) {
         if (!hasAuthSecret(authSecret)) {
-            return true;
+            return false;
         }
         return verifyHelloAckAuth(secretBytes(authSecret), clientNonce, ack);
     }

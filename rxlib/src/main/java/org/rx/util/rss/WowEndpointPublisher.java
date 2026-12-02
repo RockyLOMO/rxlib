@@ -39,7 +39,9 @@ final class WowEndpointPublisher implements AutoCloseable {
             if (selected.getPort() != endpoint.getPort() || !selected.getHostString().equalsIgnoreCase(endpoint.getHostString())) return null;
         }
         WowEndpointPublisher publisher = new WowEndpointPublisher(conf.wowEndpointClientId, conf.wowEndpointWriterKey, conf.wowEndpointReadyFile);
-        rpc.setSensitiveMethods(WowEndpointRegistry.SENSITIVE_METHODS);
+        java.util.Set<String> sensitive = new java.util.LinkedHashSet<String>(RssSupport.RSS_RPC_SENSITIVE_METHODS);
+        sensitive.addAll(WowEndpointRegistry.SENSITIVE_METHODS);
+        rpc.setSensitiveMethods(sensitive);
         rpc.setInitHandler((facade, client) -> publisher.start(facade, client));
         return publisher;
     }

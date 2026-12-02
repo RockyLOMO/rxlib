@@ -110,7 +110,24 @@ public final class RssRpcApp implements SocksRpcContract {
     @SneakyThrows
     @Override
     public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
+        requireAuthenticatedRpcSession("resolveHost");
         return DnsClient.remoteClient().resolveAll(host);
+    }
+
+    private static void requireAuthenticatedRpcSession(String method) {
+        RemotingContext ctx;
+        try {
+            ctx = RemotingContext.context();
+        } catch (IllegalArgumentException e) {
+            return; // Direct in-process invocation outside network RPC
+        }
+        if (ctx == null) {
+            return;
+        }
+        org.rx.net.transport.core.TransportSession session = ctx.getClient();
+        if (session == null || !session.isConnected() || !session.isAuthenticated() || !session.isEncrypted()) {
+            throw new SecurityException("RPC method " + method + " requires authenticated FAST encrypted session");
+        }
     }
 
     @Override

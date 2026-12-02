@@ -205,7 +205,7 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
         this.stream = new AdaptiveTcpStream(
                 ctx.alloc(),
                 this::writeTcp,
-                () -> this.ctx != null && this.ctx.channel().isActive() && this.ctx.channel().isWritable(),
+                this::isPhysicalTcpWritable,
                 null,
                 this::writeUdp,
                 this::deliverInbound,
@@ -427,6 +427,15 @@ public final class AdaptiveTcpHandler extends ChannelDuplexHandler {
     private void onStreamWritabilityChanged() {
         drainPendingWrites();
         updateChannelWritability();
+    }
+
+    private boolean isPhysicalTcpWritable() {
+        ChannelHandlerContext c = this.ctx;
+        if (c == null || !c.channel().isActive()) {
+            return false;
+        }
+        ChannelOutboundBuffer ob = c.channel().unsafe().outboundBuffer();
+        return ob == null || ob.totalPendingWriteBytes() < c.channel().config().getWriteBufferHighWaterMark();
     }
 
     private void updateChannelWritability() {

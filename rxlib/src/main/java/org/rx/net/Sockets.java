@@ -1032,12 +1032,16 @@ public final class Sockets {
         boolean adaptiveHybrid = isSocks && !rssPrivate && sc.isAdaptiveTcp();
         boolean useCoreCarrier = rssPrivate || adaptiveHybrid;
         FlagsEnum<TransportFlags> flags = config.getTransportFlags();
+        boolean hasNonSocksEgress = !isSocks && config.getEgressConfig() != null
+                && config.getEgressConfig().getTcpCodec() != EgressCodec.NONE;
         if (flags == null) {
-            if (!useCoreCarrier && !(isSocks && sc.effectiveServerEgressConfig().getTcpCodec() != EgressCodec.NONE)) {
+            if (!useCoreCarrier && !(isSocks && sc.effectiveServerEgressConfig().getTcpCodec() != EgressCodec.NONE)
+                    && !hasNonSocksEgress) {
                 return channel;
             }
             flags = TransportFlags.NONE.flags();
         }
+        TransportFlags.validateNumericFlags(flags.getValue());
 
         ZlibWrapper zlib = ZlibWrapper.ZLIB;
         // 入站事件（如数据读取、连接建立等）由 ChannelInboundHandler 处理，传播方向是从 pipeline 的 head 到 tail。
@@ -1047,9 +1051,6 @@ public final class Sockets {
             pipeline.addLast(getSelfSignedTls().newHandler(channel.alloc()));
         }
 
-        // 先压缩再加密
-        // 支持LengthField?
-        boolean g = flags.has(TransportFlags.GFW);
         if (channel.attr(EgressCodec.ATTR_SELECTED).get() == null && pipeline.get(EgressCodec.AUTO_DETECTOR_NAME) == null) {
             if (rssPrivate) {
                 EgressCodec.installServer(pipeline, sc.effectiveServerEgressConfig(),
@@ -1059,19 +1060,12 @@ public final class Sockets {
                 if (egress.getTcpCodec() != EgressCodec.NONE) {
                     EgressCodec.installServer(pipeline, egress, EgressCodec.InnerProtocol.RSS_SOCKS);
                 }
-            } else if (config.getEgressConfig() != null && config.getEgressConfig().getTcpCodec() != EgressCodec.NONE) {
+            } else if (hasNonSocksEgress) {
                 EgressCodec.installServer(pipeline, config.getEgressConfig(), EgressCodec.InnerProtocol.TRANSPORT_CORE);
             }
         }
-        if (!g && !useCoreCarrier) {
-            if (flags.has(TransportFlags.COMPRESS_READ)) {
-                pipeline.addLast(ZIP_DECODER, ZlibCodecFactory.newZlibDecoder(zlib));
-            }
-            if (flags.has(TransportFlags.COMPRESS_WRITE)) {
-                pipeline.addLast(ZIP_ENCODER, newTcpCompressionEncoder(config, zlib));
-            }
-        }
 
+        // 先压缩再加密（outbound tail->head: ZIP_ENCODER -> CipherEncoder；inbound head->tail: CipherDecoder -> ZIP_DECODER）
         boolean hasCipherR = flags.has(TransportFlags.CIPHER_READ),
                 hasCipherW = flags.has(TransportFlags.CIPHER_WRITE);
         if (hasCipherR || hasCipherW) {
@@ -1090,7 +1084,7 @@ public final class Sockets {
         if (useCoreCarrier) {
             pipeline.addLast(org.rx.net.transport.core.TransportCoreCarrier.HANDLER_NAME,
                     org.rx.net.transport.core.TransportCoreCarrier.serverHandler(sc, strictCore));
-        } else if (g) {
+        } else {
             if (flags.has(TransportFlags.COMPRESS_READ)) {
                 pipeline.addLast(ZIP_DECODER, ZlibCodecFactory.newZlibDecoder(zlib));
             }
@@ -1126,20 +1120,22 @@ public final class Sockets {
                 || sc.effectiveClientEgressConfig().getTcpCodec() != EgressCodec.NONE)));
         boolean rssPrivate = isSocks && sc.isRssPrivateTransport();
         boolean hasSocksEgress = isSocks && sc.effectiveClientEgressConfig().getTcpCodec() != EgressCodec.NONE;
+        boolean hasNonSocksEgress = !isSocks && config.getEgressConfig() != null
+                && config.getEgressConfig().getTcpCodec() != EgressCodec.NONE;
         if (flags == null) {
-            if (!useCoreCarrier && !hasSocksEgress && !rssPrivate) {
+            if (!useCoreCarrier && !hasSocksEgress && !rssPrivate && !hasNonSocksEgress) {
                 return channel;
             }
             flags = TransportFlags.NONE.flags();
         }
+        TransportFlags.validateNumericFlags(flags.getValue());
 
         ZlibWrapper zlib = ZlibWrapper.ZLIB;
         ChannelPipeline pipeline = channel.pipeline();
         if (channel.attr(EgressCodec.ATTR_SELECTED).get() == null) {
             if (isSocks && (useCoreCarrier || rssPrivate || hasSocksEgress)) {
                 EgressCodec.installClient(pipeline, sc.effectiveClientEgressConfig());
-            } else if (!isSocks && config.getEgressConfig() != null
-                    && config.getEgressConfig().getTcpCodec() != EgressCodec.NONE) {
+            } else if (hasNonSocksEgress) {
                 EgressCodec.installClient(pipeline, config.getEgressConfig());
             }
         }
@@ -1155,17 +1151,7 @@ public final class Sockets {
             pipeline.addLast(tls.newHandler(channel.alloc(), SNISpoofing.getHostString(), SNISpoofing.getPort()));
         }
 
-        boolean g = flags.has(TransportFlags.GFW);
         boolean deferBusinessZlib = useCoreCarrier || rssPrivate || (isSocks && sc.isAdaptiveTcp());
-        if (!g && !deferBusinessZlib) {
-            if (flags.has(TransportFlags.COMPRESS_READ)) {
-                pipeline.addLast(ZIP_DECODER, ZlibCodecFactory.newZlibDecoder(zlib));
-            }
-            if (flags.has(TransportFlags.COMPRESS_WRITE)) {
-                pipeline.addLast(ZIP_ENCODER, newTcpClientCompressionEncoder(channel, config, zlib));
-            }
-        }
-
         boolean hasCipherR = flags.has(TransportFlags.CIPHER_READ),
                 hasCipherW = flags.has(TransportFlags.CIPHER_WRITE);
         if (hasCipherR || hasCipherW) {
@@ -1181,7 +1167,7 @@ public final class Sockets {
             pipeline.addLast(CipherEncoder.DEFAULT.channelHandlers());
         }
 
-        if (g && !deferBusinessZlib) {
+        if (!deferBusinessZlib) {
             if (flags.has(TransportFlags.COMPRESS_READ)) {
                 pipeline.addLast(ZIP_DECODER, ZlibCodecFactory.newZlibDecoder(zlib));
             }

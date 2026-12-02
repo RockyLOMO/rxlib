@@ -32,8 +32,8 @@ public class RssClientConf {
                     for (String field : obj.keySet()) {
                         switch (field) {
                             case "id": case "weight": case "type": case "endpoint": case "rssEndpoint":
-                            case "rpcEndpoint": case "tcpClient": case "udpClient": case "adaptiveUdpClient":
-                            case "udpPort": case "egress":
+                            case "rpcEndpoint": case "rpcAuthSecret": case "tcpClient": case "udpClient":
+                            case "adaptiveUdpClient": case "udpPort": case "egress":
                                 break;
                             default:
                                 throw new IllegalArgumentException("Unknown RSS upstream field: " + field);
@@ -46,6 +46,7 @@ public class RssClientConf {
                     }
                     server.rssEndpoint = readSocksServerEndpoint(obj.get("rssEndpoint"));
                     server.rpcEndpoint = readSocketAddress(obj.get("rpcEndpoint"));
+                    server.rpcAuthSecret = obj.getString("rpcAuthSecret");
                     server.setId(obj.getString("id"));
                     server.setWeight(obj.getInteger("weight"));
                     Object endpoint = obj.get("endpoint");
@@ -177,6 +178,10 @@ public class RssClientConf {
     public int rpcMaxSize = 6;
     // RSS Server RPC 固定端口；0 表示按同 host 首个 socksServer 端口 +1 推导。
     public int rpcPort;
+    /** Optional explicit FAST transport authSecret for RSS private RPC (distinct from business rpcToken). */
+    @JSONField(serialize = false)
+    @ToString.Exclude
+    public String rpcAuthSecret;
     public int rpcRequestTimeoutMillis = 3000;
     public int upstreamHealthCheckSeconds = RssClient.DEFAULT_UPSTREAM_HEALTH_CHECK_SECONDS;
     public int upstreamHealthFailureThreshold = RssClient.DEFAULT_UPSTREAM_HEALTH_FAILURE_THRESHOLD;
@@ -326,6 +331,8 @@ public class RssClientConf {
         public UpstreamType type = UpstreamType.RSS;
         public AuthenticEndpoint rssEndpoint;
         public InetSocketAddress rpcEndpoint;
+        @JSONField(serialize = false)
+        public String rpcAuthSecret;
         public Integer weight;
         public AuthenticEndpoint endpoint;
         public AuthenticEndpoint tcpClient;

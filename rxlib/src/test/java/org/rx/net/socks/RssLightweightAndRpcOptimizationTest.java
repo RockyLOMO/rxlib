@@ -369,7 +369,7 @@ class RssLightweightAndRpcOptimizationTest {
         serverCfg.setHandshakeMode(HandshakeMode.LIGHTWEIGHT);
         serverCfg.setAdaptiveTcp(true);
         serverCfg.setDailyPortRange("26200-26203");
-        serverCfg.setTransportFlags(TransportFlags.GFW.flags(TransportFlags.COMPRESS_BOTH).flags());
+        serverCfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         serverCfg.setEgressConfig(EgressConfig.serverAutoAll());
 
         try (TcpEchoServer echo = new TcpEchoServer();
