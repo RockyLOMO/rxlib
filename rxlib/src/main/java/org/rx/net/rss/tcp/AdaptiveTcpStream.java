@@ -26,6 +26,7 @@ import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -66,6 +67,9 @@ public final class AdaptiveTcpStream implements AutoCloseable {
     private final TransportPathManager manager;
     private final Runnable onWritabilityChanged;
     private final Consumer<PathState> onStateChanged;
+    private final Runnable onRemoteFin;
+    private final IntConsumer onReset;
+    private final Consumer<Throwable> onFatalError;
 
     public static long configuredDeadTimeoutMillis() {
         long raw = Long.getLong("app.rss.udp.deadTimeoutMillis", PathHealthMonitor.DEFAULT_UDP_DEAD_TIMEOUT_MILLIS);
@@ -137,12 +141,42 @@ public final class AdaptiveTcpStream implements AutoCloseable {
                              RecoveryMemoryBudget budget,
                              Runnable onWritabilityChanged,
                              Consumer<PathState> onStateChanged) {
+        this(alloc, tcpOut, tcpWritable, tcpAutoRead, udpOut, deliver, nanoClock, profile, maxUdpFrame,
+                serverRole, sessionId, sessionKey, carrierMode, deferredTcpOnly, health, budget,
+                onWritabilityChanged, onStateChanged, null, null, null);
+    }
+
+    /** Full constructor including FIN / RESET / fatal lifecycle callbacks. */
+    public AdaptiveTcpStream(ByteBufAllocator alloc,
+                             Consumer<ByteBuf> tcpOut,
+                             BooleanSupplier tcpWritable,
+                             Consumer<Boolean> tcpAutoRead,
+                             Consumer<ByteBuf> udpOut,
+                             Consumer<ByteBuf> deliver,
+                             LongSupplier nanoClock,
+                             int profile,
+                             int maxUdpFrame,
+                             boolean serverRole,
+                             long sessionId,
+                             byte[] sessionKey,
+                             UdpCarrierMode carrierMode,
+                             boolean deferredTcpOnly,
+                             PathHealthMonitor health,
+                             RecoveryMemoryBudget budget,
+                             Runnable onWritabilityChanged,
+                             Consumer<PathState> onStateChanged,
+                             Runnable onRemoteFin,
+                             IntConsumer onReset,
+                             Consumer<Throwable> onFatalError) {
         this.policy = RssProfile.negotiated(profile);
         ByteBufAllocator safeAlloc = alloc == null ? ByteBufAllocator.DEFAULT : alloc;
         LongSupplier safeNanoClock = nanoClock == null ? System::nanoTime : nanoClock;
         this.clockMillis = () -> TimeUnit.NANOSECONDS.toMillis(safeNanoClock.getAsLong());
         this.onWritabilityChanged = onWritabilityChanged;
         this.onStateChanged = onStateChanged;
+        this.onRemoteFin = onRemoteFin;
+        this.onReset = onReset;
+        this.onFatalError = onFatalError;
 
         RecoveryMemoryBudget effectiveBudget = budget == null ? RecoveryMemoryBudget.GLOBAL : budget;
         UdpCarrierMode effectiveCarrier = carrierMode == null ? UdpCarrierMode.DIRECT : carrierMode;
@@ -245,6 +279,20 @@ public final class AdaptiveTcpStream implements AutoCloseable {
             }
 
             @Override
+            public void onStreamRemoteFin() {
+                if (AdaptiveTcpStream.this.onRemoteFin != null) {
+                    AdaptiveTcpStream.this.onRemoteFin.run();
+                }
+            }
+
+            @Override
+            public void onStreamReset(int reasonCode) {
+                if (AdaptiveTcpStream.this.onReset != null) {
+                    AdaptiveTcpStream.this.onReset.accept(reasonCode);
+                }
+            }
+
+            @Override
             public void onStateChanged(PathState previous, PathState current, int epoch, String reason) {
                 if (AdaptiveTcpStream.this.onStateChanged != null) {
                     AdaptiveTcpStream.this.onStateChanged.accept(current);
@@ -255,6 +303,13 @@ public final class AdaptiveTcpStream implements AutoCloseable {
             public void onWritabilityChanged(boolean writable) {
                 if (AdaptiveTcpStream.this.onWritabilityChanged != null) {
                     AdaptiveTcpStream.this.onWritabilityChanged.run();
+                }
+            }
+
+            @Override
+            public void onFatalError(Throwable cause) {
+                if (AdaptiveTcpStream.this.onFatalError != null) {
+                    AdaptiveTcpStream.this.onFatalError.accept(cause);
                 }
             }
         };
@@ -288,9 +343,9 @@ public final class AdaptiveTcpStream implements AutoCloseable {
         }
     }
 
-    private static FecEngine createStreamFec(RssProfile profile, ByteBufAllocator alloc,
-                                             LongSupplier msClock, boolean customClock,
-                                             RecoveryMemoryBudget budget) {
+    static FecEngine createStreamFec(RssProfile profile, ByteBufAllocator alloc,
+                                     LongSupplier msClock, boolean customClock,
+                                     RecoveryMemoryBudget budget) {
         switch (profile) {
             case DAILY:
                 return new XorFecEngine(alloc, msClock, UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES);
@@ -304,6 +359,12 @@ public final class AdaptiveTcpStream implements AutoCloseable {
             default:
                 return new NoopFecEngine(alloc);
         }
+    }
+
+    static FecEngine createDatagramFec(RssProfile profile, ByteBufAllocator alloc,
+                                       LongSupplier msClock, boolean customClock,
+                                       RecoveryMemoryBudget budget) {
+        return createStreamFec(profile, alloc, msClock, customClock, budget);
     }
 
     public RssProfile profile() {
@@ -405,6 +466,18 @@ public final class AdaptiveTcpStream implements AutoCloseable {
 
     public void onDeterministicUdpUnavailable(String reason) {
         manager.onDeterministicUdpUnavailable(reason);
+    }
+
+    public void onTransientUdpCarrierFailure(String reason) {
+        manager.onTransientUdpCarrierFailure(reason);
+    }
+
+    public void onTcpDisconnected(Throwable cause) {
+        manager.onTcpDisconnected(cause);
+    }
+
+    public void reset(int reasonCode) {
+        manager.resetStream(reasonCode);
     }
 
     @Override

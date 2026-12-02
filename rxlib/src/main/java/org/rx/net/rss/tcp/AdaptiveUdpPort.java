@@ -44,6 +44,7 @@ public final class AdaptiveUdpPort implements AutoCloseable {
     private final int virtualAlias;
     private volatile boolean closed;
     private volatile BiPredicate<InetSocketAddress, ByteBuf> controlPacketHandler;
+    private volatile BiPredicate<Channel, DatagramPacket> rawPacketInterceptor;
     // Both sockets share one UDP EventLoop. Includes authenticated port-hop probes and framing.
     private long txPackets, txBytes, rxPackets, rxBytes;
 
@@ -184,6 +185,23 @@ public final class AdaptiveUdpPort implements AutoCloseable {
 
     public void setControlPacketHandler(BiPredicate<InetSocketAddress, ByteBuf> handler) {
         this.controlPacketHandler = handler;
+    }
+
+    /**
+     * Installs a raw datagram interceptor evaluated BEFORE legacy peer decoding (e.g., for v3
+     * {@code UdpFirstProtocol} sessions). The interceptor borrows {@code packet} and must retain
+     * it if handing off asynchronously; returning {@code true} consumes the packet.
+     */
+    public void setRawPacketInterceptor(BiPredicate<Channel, DatagramPacket> interceptor) {
+        this.rawPacketInterceptor = interceptor;
+    }
+
+    public Channel primaryChannel() {
+        return bind.channel();
+    }
+
+    public Channel aliasChannel() {
+        return aliasBind == null ? null : aliasBind.channel();
     }
 
     public InetSocketAddress localAddress() {
@@ -361,6 +379,10 @@ public final class AdaptiveUdpPort implements AutoCloseable {
     }
 
     private void receive(Channel path, DatagramPacket packet) {
+        BiPredicate<Channel, DatagramPacket> raw = rawPacketInterceptor;
+        if (raw != null && raw.test(path, packet)) {
+            return;
+        }
         ByteBuf wire = packet.content();
         int bytes = wire.readableBytes(), i = wire.readerIndex();
         BiPredicate<InetSocketAddress, ByteBuf> ctrl = controlPacketHandler;

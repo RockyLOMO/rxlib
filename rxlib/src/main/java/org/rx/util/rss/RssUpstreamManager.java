@@ -132,6 +132,9 @@ final class RssUpstreamManager {
                 support.setConfiguredWeight(weight);
                 support.setUdpClient(spec.udpClient);
                 support.setAdaptiveUdpClient(spec.adaptiveUdpClient);
+                if (spec.udpPort != null && spec.udpPort > 0) {
+                    support.setUdpPort(spec.udpPort);
+                }
                 socksServers.add(support, weight);
                 supportByServerId.put(spec.id, support);
                 addDnsInterceptorWeight(dnsInterceptors, facade, weight);

@@ -94,6 +94,14 @@ final class UdpRelayGroupManager extends Disposable {
         return caps;
     }
 
+    RssFixedUdpEntry getFixedEntry() {
+        return fixedEntry;
+    }
+
+    Channel getFixedChannel() {
+        return fixedChannel;
+    }
+
     int reservedGroupCount() {
         return reservedGroups.get();
     }

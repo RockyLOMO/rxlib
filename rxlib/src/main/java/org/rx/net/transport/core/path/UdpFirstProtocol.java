@@ -32,6 +32,7 @@ public final class UdpFirstProtocol {
 
     public static final int FLAG_AEAD = 1;
     public static final int FLAG_COMPRESS = 1 << 1;
+    public static final int FLAG_DATAGRAM_ONLY = 1 << 2;
 
     public static final int PKT_HELLO = 1;
     public static final int PKT_HELLO_ACK = 2;
@@ -49,6 +50,10 @@ public final class UdpFirstProtocol {
     public static final int PKT_TCP_DATAGRAM = 14;
     public static final int PKT_NAT_REBIND_CHALLENGE = 15;
     public static final int PKT_NAT_REBIND_ACK = 16;
+    public static final int PKT_HEALTH_ADVISORY = 17;
+    public static final int PKT_TCP_BIND = 18;
+
+    public static final int HEALTH_ADVISORY_PEER_RX_DEAD = 1;
 
     public static final int PATH_UDP = 1;
     public static final int PATH_TCP = 2;
@@ -67,6 +72,7 @@ public final class UdpFirstProtocol {
 
     private static final byte[] HELLO_DOMAIN = "rxlib-udp-first-hello-v3".getBytes(StandardCharsets.UTF_8);
     private static final byte[] HELLO_ACK_DOMAIN = "rxlib-udp-first-hello-ack-v3".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] TCP_BIND_DOMAIN = "rxlib-udp-first-tcp-bind-v3".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SESSION_KEY_DOMAIN = "rxlib-udp-first-session-v3".getBytes(StandardCharsets.UTF_8);
 
     private UdpFirstProtocol() {
@@ -326,6 +332,104 @@ public final class UdpFirstProtocol {
         packet.getBytes(pos + 28, serverNonce);
         return new HelloAck(profileId, carrier, securityFlags, compLevel,
                 negotiatedMtu, serverUdpPort, serverUdpAliasPort, sessionId, epoch, serverNonce);
+    }
+
+    /**
+     * Authenticated on-demand TCP fallback attachment preface for binding an independently dialed
+     * native TCP socket onto an existing UDP-first session/epoch without pre-built TCP anchors.
+     */
+    public static final class TcpBind {
+        public final long sessionId;
+        public final int epoch;
+        public final byte[] clientNonce;
+        public final String peerId;
+
+        public TcpBind(long sessionId, int epoch, byte[] clientNonce, String peerId) {
+            if (epoch < 1) {
+                throw new IllegalArgumentException("epoch must be >= 1");
+            }
+            if (clientNonce == null || clientNonce.length != CLIENT_NONCE_BYTES) {
+                throw new IllegalArgumentException("clientNonce must be 20 bytes");
+            }
+            this.sessionId = sessionId;
+            this.epoch = epoch;
+            this.clientNonce = Arrays.copyOf(clientNonce, CLIENT_NONCE_BYTES);
+            this.peerId = peerId == null ? "" : peerId;
+        }
+    }
+
+    public static ByteBuf encodeTcpBind(ByteBufAllocator alloc, TcpBind bind, byte[] authSecret) {
+        byte[] peerBytes = bind.peerId.getBytes(StandardCharsets.UTF_8);
+        if (peerBytes.length > MAX_PEER_ID_BYTES) {
+            throw new IllegalArgumentException("peerId exceeds 64 bytes");
+        }
+        int bodyLen = 4 + 1 + 1 + 8 + 4 + CLIENT_NONCE_BYTES + 1 + peerBytes.length;
+        ByteBuf out = alloc.ioBuffer(bodyLen + AUTH_TAG_BYTES);
+        out.writeInt(MAGIC);
+        out.writeByte(VERSION);
+        out.writeByte(PKT_TCP_BIND);
+        out.writeLong(bind.sessionId);
+        out.writeInt(bind.epoch);
+        out.writeBytes(bind.clientNonce);
+        out.writeByte(peerBytes.length);
+        out.writeBytes(peerBytes);
+
+        byte[] raw = new byte[bodyLen];
+        out.getBytes(out.readerIndex(), raw);
+        byte[] tag = deriveHandshakeTag(authSecret, TCP_BIND_DOMAIN, raw, 0, raw.length, null);
+        out.writeBytes(tag);
+        return out;
+    }
+
+    public static TcpBind decodeAndVerifyTcpBind(ByteBuf packet, SecretLookup secretLookup) {
+        if (packet == null || secretLookup == null) {
+            return null;
+        }
+        int readable = packet.readableBytes();
+        int minLen = 4 + 1 + 1 + 8 + 4 + CLIENT_NONCE_BYTES + 1 + AUTH_TAG_BYTES;
+        if (readable < minLen) {
+            return null;
+        }
+        int pos = packet.readerIndex();
+        if (packet.getInt(pos) != MAGIC
+                || packet.getUnsignedByte(pos + 4) != VERSION
+                || packet.getUnsignedByte(pos + 5) != PKT_TCP_BIND) {
+            return null;
+        }
+        long sessionId = packet.getLong(pos + 6);
+        int epoch = packet.getInt(pos + 14);
+        if (epoch < 1) {
+            return null;
+        }
+        int peerLenOffset = pos + 18 + CLIENT_NONCE_BYTES;
+        int peerLen = packet.getUnsignedByte(peerLenOffset);
+        if (peerLen > MAX_PEER_ID_BYTES) {
+            return null;
+        }
+        int bodyLen = (peerLenOffset - pos) + 1 + peerLen;
+        if (readable != bodyLen + AUTH_TAG_BYTES) {
+            return null;
+        }
+        byte[] peerBytes = new byte[peerLen];
+        if (peerLen > 0) {
+            packet.getBytes(peerLenOffset + 1, peerBytes);
+        }
+        String peerId = new String(peerBytes, StandardCharsets.UTF_8);
+        byte[] secret = secretLookup.lookupSecret(peerId);
+        if (secret == null || secret.length == 0) {
+            return null;
+        }
+        byte[] raw = new byte[bodyLen];
+        packet.getBytes(pos, raw);
+        byte[] receivedTag = new byte[AUTH_TAG_BYTES];
+        packet.getBytes(pos + bodyLen, receivedTag);
+        byte[] expectedTag = deriveHandshakeTag(secret, TCP_BIND_DOMAIN, raw, 0, raw.length, null);
+        if (!MessageDigest.isEqual(expectedTag, receivedTag)) {
+            return null;
+        }
+        byte[] clientNonce = new byte[CLIENT_NONCE_BYTES];
+        packet.getBytes(pos + 18, clientNonce);
+        return new TcpBind(sessionId, epoch, clientNonce, peerId);
     }
 
     /**

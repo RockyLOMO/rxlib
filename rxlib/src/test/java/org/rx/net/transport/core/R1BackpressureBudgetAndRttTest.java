@@ -502,6 +502,7 @@ public class R1BackpressureBudgetAndRttTest {
 
     @Test
     public void adaptiveTcpHandlerBoundsPausedInboundAndRejectsOversizedSingleWriteWithoutLeak() {
+        long beforeUsed = RecoveryMemoryBudget.GLOBAL.usedBytes();
         byte[] key = new byte[32];
         for (int i = 0; i < key.length; i++) {
             key[i] = (byte) (0x41 + i);
@@ -559,6 +560,6 @@ public class R1BackpressureBudgetAndRttTest {
             client.finishAndReleaseAll();
             server.finishAndReleaseAll();
         }
-        assertEquals(0L, RecoveryMemoryBudget.GLOBAL.usedBytes(), "Global budget must drain to exact 0 after close");
+        assertEquals(beforeUsed, RecoveryMemoryBudget.GLOBAL.usedBytes(), "Global budget must drain back to baseline after close");
     }
 }

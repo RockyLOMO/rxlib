@@ -52,6 +52,8 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
     private volatile org.rx.net.transport.core.TransportCoreCarrier.NonceReplayCache coreReplayCache;
     @Getter
     volatile org.rx.net.rss.tcp.AdaptiveUdpPort adaptivePort;
+    volatile RssUdpFirstHub udpFirstHub;
+    final java.util.Set<org.rx.net.rss.tcp.RssUdpFirstSession> clientUdpFirstSessions = ConcurrentHashMap.newKeySet();
     final AtomicInteger activeChannels = new AtomicInteger();
 
     /** Lazy-allocated replay cache: zero memory overhead for standard SOCKS5 / pure-plain servers. */
@@ -93,6 +95,10 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
 
     UdpRelayGroupManager getUdpRelayGroupManager() {
         return udpRelayGroupManager;
+    }
+
+    RssUdpFirstHub getUdpFirstHub() {
+        return udpFirstHub;
     }
 
     public boolean isBind() {
@@ -201,6 +207,7 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
             } catch (Exception e) {
                 log.warn("Adaptive UDP listener unavailable, continuing over TCP", e);
             }
+            udpFirstHub = new RssUdpFirstHub(this);
         }
         if (udp2rawEntryManager != null) {
             udp2rawEntryManager.start();
@@ -242,6 +249,10 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
         }
         // SocksPortUnificationServerHandler
         Sockets.addTcpServerHandler(channel, config);
+        RssUdpFirstHub hub = udpFirstHub;
+        if (hub != null) {
+            hub.installTcpFallbackAttachHandler(channel);
+        }
         pipeline.addLast(Socks5ServerEncoder.DEFAULT)
                 .addLast(Socks5InitialRequestDecoder.class.getSimpleName(), new Socks5InitialRequestDecoder())
                 .addLast(Socks5InitialRequestHandler.class.getSimpleName(), Socks5InitialRequestHandler.DEFAULT);
@@ -255,8 +266,23 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
         channel.closeFuture().addListener(f -> activeChannels.updateAndGet(v -> v > 0 ? v - 1 : 0));
     }
 
+    void trackClientUdpFirstSession(org.rx.net.rss.tcp.RssUdpFirstSession session) {
+        if (session == null) {
+            return;
+        }
+        clientUdpFirstSessions.add(session);
+        session.channel().closeFuture().addListener(f -> clientUdpFirstSessions.remove(session));
+    }
+
     @Override
     protected void dispose() {
+        for (org.rx.net.rss.tcp.RssUdpFirstSession session : clientUdpFirstSessions.toArray(new org.rx.net.rss.tcp.RssUdpFirstSession[0])) {
+            session.closeAndWait(1_000L);
+        }
+        clientUdpFirstSessions.clear();
+        if (udpFirstHub != null) {
+            udpFirstHub.close();
+        }
         if (adaptivePort != null) {
             adaptivePort.close();
         }

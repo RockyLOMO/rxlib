@@ -1,0 +1,1704 @@
+package org.rx.net.rss.tcp;
+
+import io.netty.bootstrap.Bootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.ChannelPipeline;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.DefaultChannelPromise;
+import io.netty.channel.EventLoop;
+import io.netty.channel.FixedRecvByteBufAllocator;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.socket.DatagramPacket;
+import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
+import io.netty.handler.codec.compression.JdkZlibDecoder;
+import io.netty.handler.codec.compression.ZlibCodecFactory;
+import io.netty.handler.codec.compression.ZlibWrapper;
+import io.netty.handler.codec.socksx.v5.DefaultSocks5CommandRequest;
+import io.netty.handler.codec.socksx.v5.Socks5AddressType;
+import io.netty.handler.codec.socksx.v5.Socks5ClientEncoder;
+import io.netty.handler.codec.socksx.v5.Socks5CommandResponse;
+import io.netty.handler.codec.socksx.v5.Socks5CommandResponseDecoder;
+import io.netty.handler.codec.socksx.v5.Socks5CommandStatus;
+import io.netty.handler.codec.socksx.v5.Socks5CommandType;
+import io.netty.handler.proxy.ProxyConnectException;
+import io.netty.util.NetUtil;
+import lombok.extern.slf4j.Slf4j;
+import org.rx.diagnostic.DiagnosticMetrics;
+import org.rx.net.AuthenticEndpoint;
+import org.rx.net.EgressCodec;
+import org.rx.net.SecurityMode;
+import org.rx.net.Sockets;
+import org.rx.net.TransportFlags;
+import org.rx.net.rss.RssUdpMtuBudget;
+import org.rx.net.rss.profile.RssProfile;
+import org.rx.net.socks.RssSocksCarrier;
+import org.rx.net.socks.SocksConfig;
+import org.rx.net.support.UpstreamSupport;
+import org.rx.net.transport.core.TransportCoreCarrier;
+import org.rx.net.transport.core.fec.FecEngine;
+import org.rx.net.transport.core.fec.NoopFecEngine;
+import org.rx.net.transport.core.path.PathHealthMonitor;
+import org.rx.net.transport.core.path.PathState;
+import org.rx.net.transport.core.path.TcpPath;
+import org.rx.net.transport.core.path.TransportPathManager;
+import org.rx.net.transport.core.path.UdpCarrierMode;
+import org.rx.net.transport.core.path.UdpFirstProtocol;
+import org.rx.net.transport.core.path.UdpPath;
+import org.rx.net.transport.core.stream.KcpProfileParams;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.UnsupportedAddressTypeException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+
+/**
+ * Independent UDP-first RSS session (Item 01) managing a logical {@link RssUdpFirstChannel}
+ * without any pre-built TCP socket dependency.
+ *
+ * <p>Key properties:
+ * <ul>
+ *   <li>Client starts in {@code UDP_CONNECTING} with zero TCP sockets, performs 1-RTT authenticated
+ *       {@code PKT_HELLO}/{@code PKT_HELLO_ACK} directly over UDP, and immediately enters {@code UDP_ACTIVE}.</li>
+ *   <li>On-demand native TCP sockets are dialed strictly when UDP is confirmed dead for
+ *       {@code udpDeadTimeoutMillis} (or deterministic local UDP failure), and are genuinely closed via
+ *       {@link TcpPath#disconnect()} once UDP recovers after 2 consecutive authenticated challenges.</li>
+ *   <li>Closing an old/stale TCP socket while on {@code UDP_ACTIVE} or {@code UDP_SUSPECT} NEVER tears down
+ *       the logical session.</li>
+ *   <li>Supports both reliable TCP business streams ({@code datagramOnly = false}) and enhanced normal UDP
+ *       sessions ({@code datagramOnly = true}) across all 4 enhanced profiles and all 3 carrier modes
+ *       ({@code DIRECT}, {@code UDP_HOP}, {@code UDP2RAW}) plus nested {@link RssSocksCarrier}.</li>
+ * </ul>
+ * Confined to a single Netty IO {@link EventLoop}.
+ * </p>
+ */
+@Slf4j
+public final class RssUdpFirstSession {
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final long TICK_INTERVAL_MILLIS = 10L;
+    private static final long HELLO_RETRY_MILLIS = 1_500L;
+    private static final long HOP_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60L);
+    private static final long UDP_REBUILD_INITIAL_BACKOFF_MILLIS = 5_000L;
+    private static final long UDP_REBUILD_MAX_BACKOFF_MILLIS = 30_000L;
+
+    private static final String SOCKS_ENC = "rssUdpFirstSocksEnc";
+    private static final String SOCKS_DEC = "rssUdpFirstSocksDec";
+    private static final String SOCKS_CONNECT = "rssUdpFirstSocksConnect";
+    private static final String TCP_LEN_DEC = "rssUdpFirstTcpLen";
+    private static final String TCP_IN_HANDLER = "rssUdpFirstTcpIn";
+
+    private final EventLoop sessionLoop;
+    private final boolean serverRole;
+    private final boolean datagramOnly;
+    private final SocksConfig config;
+    private final AuthenticEndpoint serverEndpoint;
+    private final UpstreamSupport upstreamSupport;
+    private final InetSocketAddress targetDestination;
+    private final RecoveryMemoryBudget memoryBudget;
+
+    private final long sessionId;
+    private final String peerId;
+    private final byte[] authSecret;
+    private final byte[] clientNonce;
+    private final byte[] serverNonce;
+    private final RssProfile profile;
+    private final UdpCarrierMode carrierMode;
+    private final int negotiatedMtu;
+    private final int securityFlags;
+    private final int compressionLevel;
+
+    private final RssUdpFirstChannel logicalChannel;
+    private final LongSupplier clockMillis = () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+
+    // Client-side handshake & connect state
+    private ChannelPromise connectPromise;
+    private Consumer<RssUdpFirstChannel> onHandshakeConnected;
+    private boolean handshakeCompleted;
+    private long connectStartMillis;
+    private int helloAttempts;
+    private long lastHelloSentMillis = -1L;
+    private boolean initialTcpDialing;
+    private boolean udpSocketBound;
+    private boolean udpUnavailableDeterministic;
+    private ScheduledFuture<?> helloTimer;
+    private ScheduledFuture<?> udpRebuildTimer;
+    private long udpRebuildBackoffMillis = UDP_REBUILD_INITIAL_BACKOFF_MILLIS;
+
+    // UDP transport channels & endpoints
+    private final boolean fixedUdpTarget;
+    private Channel udpPrimaryChannel;
+    private Channel udpAliasChannel;
+    private RssSocksCarrier udpPrimaryCarrier;
+    private RssSocksCarrier udpAliasCarrier;
+    private volatile InetSocketAddress udpPeerPrimary;
+    private volatile InetSocketAddress udpPeerAlias;
+    private Channel serverUdpReturnChannel;
+    private final int serverPrimaryUdpPort;
+    private final int serverAliasUdpPort;
+    private long hopEpochStartNanos = System.nanoTime();
+
+    // On-demand fallback TCP socket (null while UDP-only!)
+    private Channel fallbackTcpChannel;
+    private boolean tcpDialInFlight;
+
+    // Core path manager & native datagram listener
+    private TransportPathManager pathManager;
+    private Consumer<ByteBuf> nativeDatagramListener;
+    private Runnable onClosedCallback;
+    private ScheduledFuture<?> tickTimer;
+    private volatile boolean closed;
+
+    // Metrics counters
+    private volatile int tcpFallbackDialCount;
+    private volatile int tcpFallbackCloseCount;
+
+    /**
+     * Initiates a client-side UDP-first RSS session (zero pre-built TCP sockets).
+     *
+     * @param sessionLoop       IO EventLoop compatible with DatagramChannel and SocketChannel
+     * @param config            client SocksConfig with {@code isAdaptiveTcp() == true}
+     * @param serverEndpoint    remote RSS server endpoint and credentials
+     * @param upstreamSupport   optional upstream support for UDP endpoint overrides and health feedback
+     * @param targetDestination final SOCKS5 CONNECT target (ignored when {@code datagramOnly == true})
+     * @param datagramOnly      true for enhanced normal UDP sessions (R3), false for reliable TCP streams
+     * @param preConnectInit    optional pipeline hook invoked on {@link RssUdpFirstChannel} before activation
+     * @param onSocksConnected  optional callback invoked on {@code sessionLoop} once SOCKS5 CONNECT succeeds
+     */
+    public static ChannelFuture connectClient(EventLoop sessionLoop,
+                                              SocksConfig config,
+                                              AuthenticEndpoint serverEndpoint,
+                                              UpstreamSupport upstreamSupport,
+                                              InetSocketAddress targetDestination,
+                                              boolean datagramOnly,
+                                              Consumer<RssUdpFirstChannel> preConnectInit,
+                                              Consumer<RssUdpFirstChannel> onSocksConnected) {
+        return connectClient(sessionLoop, config, serverEndpoint, upstreamSupport, targetDestination,
+                datagramOnly, RecoveryMemoryBudget.GLOBAL, preConnectInit, onSocksConnected);
+    }
+
+    public static ChannelFuture connectClient(EventLoop sessionLoop,
+                                              SocksConfig config,
+                                              AuthenticEndpoint serverEndpoint,
+                                              UpstreamSupport upstreamSupport,
+                                              InetSocketAddress targetDestination,
+                                              boolean datagramOnly,
+                                              RecoveryMemoryBudget budget,
+                                              Consumer<RssUdpFirstChannel> preConnectInit,
+                                              Consumer<RssUdpFirstChannel> onSocksConnected) {
+        RssUdpFirstSession session;
+        try {
+            session = new RssUdpFirstSession(sessionLoop, config, serverEndpoint, upstreamSupport,
+                    targetDestination, datagramOnly, budget, onSocksConnected);
+        } catch (Throwable err) {
+            RssUdpFirstChannel failedCh = new RssUdpFirstChannel(null,
+                    serverEndpoint == null ? null : serverEndpoint.getConnectEndpoint());
+            ChannelPromise failed = new DefaultChannelPromise(failedCh, sessionLoop);
+            failed.tryFailure(err);
+            return failed;
+        }
+        ChannelPromise promise = new DefaultChannelPromise(session.logicalChannel, sessionLoop);
+        session.connectPromise = promise;
+        Runnable startTask = () -> {
+            if (promise.isDone()) {
+                session.closeInternal();
+                return;
+            }
+            if (preConnectInit != null) {
+                try {
+                    preConnectInit.accept(session.logicalChannel);
+                } catch (Throwable err) {
+                    session.failConnect(err);
+                    return;
+                }
+            }
+            session.startClientConnect();
+        };
+        if (sessionLoop.inEventLoop()) {
+            startTask.run();
+        } else {
+            sessionLoop.execute(startTask);
+        }
+        return promise;
+    }
+
+    /**
+     * Creates a server-side UDP-first session from an authenticated {@link UdpFirstProtocol.Hello}.
+     * Must be called on {@code sessionLoop}.
+     */
+    public static RssUdpFirstSession createServer(EventLoop sessionLoop,
+                                                  SocksConfig config,
+                                                  UdpFirstProtocol.Hello hello,
+                                                  byte[] authSecret,
+                                                  Channel initialUdpChannel,
+                                                  InetSocketAddress clientUdpAddress,
+                                                  int serverPrimaryUdpPort,
+                                                  int serverAliasUdpPort,
+                                                  Channel initialFallbackTcp,
+                                                  RecoveryMemoryBudget budget,
+                                                  Consumer<RssUdpFirstChannel> channelConfigurer,
+                                                  Runnable onClosed) {
+        return new RssUdpFirstSession(sessionLoop, config, hello, authSecret,
+                initialUdpChannel, clientUdpAddress, serverPrimaryUdpPort, serverAliasUdpPort,
+                initialFallbackTcp, budget, channelConfigurer, onClosed);
+    }
+
+    // ---- Client constructor ----
+
+    private RssUdpFirstSession(EventLoop sessionLoop,
+                               SocksConfig config,
+                               AuthenticEndpoint serverEndpoint,
+                               UpstreamSupport upstreamSupport,
+                               InetSocketAddress targetDestination,
+                               boolean datagramOnly,
+                               RecoveryMemoryBudget budget,
+                               Consumer<RssUdpFirstChannel> onHandshakeConnected) {
+        this.sessionLoop = sessionLoop;
+        this.serverRole = false;
+        this.datagramOnly = datagramOnly;
+        this.config = config;
+        this.serverEndpoint = serverEndpoint;
+        this.upstreamSupport = upstreamSupport;
+        this.targetDestination = targetDestination;
+        this.memoryBudget = budget == null ? RecoveryMemoryBudget.GLOBAL : budget;
+        this.onHandshakeConnected = onHandshakeConnected;
+
+        if (config == null || serverEndpoint == null) {
+            throw new IllegalArgumentException("config and serverEndpoint are required");
+        }
+        if (!datagramOnly && targetDestination == null) {
+            throw new IllegalArgumentException("targetDestination is required for stream sessions");
+        }
+
+        boolean wantPsk = config.getTransportFlags() != null
+                && config.getTransportFlags().has(TransportFlags.RSS_PSK_AES);
+        if (wantPsk && config.effectiveSecurityMode() == SecurityMode.NONE) {
+            throw new IllegalStateException("Protected RSS UDP-first session cannot run with SecurityMode.NONE");
+        }
+        String rawUser = serverEndpoint.getUsername();
+        this.peerId = rawUser == null ? "" : rawUser;
+        String rawPwd = serverEndpoint.getPassword() != null
+                ? serverEndpoint.getPassword() : config.getRssCoreAuthSecret();
+        byte[] secret = wantPsk
+                ? (config.getRssTcpPsk() != null ? config.getRssTcpPsk() : TransportCoreCarrier.configuredRssTcpPsk())
+                : (rawPwd == null || rawPwd.isEmpty() ? null : rawPwd.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (secret == null || secret.length == 0) {
+            throw new IllegalStateException(wantPsk
+                    ? "Missing RSS_TCP_AES_KEY for protected RSS UDP-first session"
+                    : "RSS UDP-first session requires non-empty authentication secret (fail-closed)");
+        }
+        this.authSecret = Arrays.copyOf(secret, secret.length);
+
+        int rawProfile = config.getAdaptiveProfile();
+        this.profile = RssProfile.negotiated(rawProfile == 0 ? RssProfile.DAILY_ID : rawProfile);
+        this.carrierMode = UdpCarrierMode.resolve(false, config.isUdpHop(), config.isUdp2raw());
+
+        boolean useAead = wantPsk || config.effectiveSecurityMode() != SecurityMode.NONE;
+        boolean wantCompress = !datagramOnly && config.getTransportFlags() != null
+                && (config.getTransportFlags().has(TransportFlags.COMPRESS_READ)
+                || config.getTransportFlags().has(TransportFlags.COMPRESS_WRITE));
+        this.compressionLevel = wantCompress
+                ? Math.max(1, Math.min(9, config.getTcpCompressionLevel() > 0 ? config.getTcpCompressionLevel() : 3))
+                : 0;
+        int secFlags = 0;
+        if (useAead) {
+            secFlags |= UdpFirstProtocol.FLAG_AEAD;
+        }
+        if (wantCompress) {
+            secFlags |= UdpFirstProtocol.FLAG_COMPRESS;
+        }
+        if (datagramOnly) {
+            secFlags |= UdpFirstProtocol.FLAG_DATAGRAM_ONLY;
+        }
+        this.securityFlags = secFlags;
+
+        int rawMtu = config.resolveDailyUdpMtu();
+        if (rawMtu <= 0) {
+            rawMtu = SocksConfig.DEFAULT_DAILY_UDP_MTU;
+        }
+        this.negotiatedMtu = RssUdpMtuBudget.negotiate(rawMtu, RssUdpMtuBudget.MAX_DATAGRAM);
+
+        long sid;
+        do {
+            sid = SECURE_RANDOM.nextLong();
+        } while (sid == 0L);
+        this.sessionId = sid;
+        this.clientNonce = new byte[UdpFirstProtocol.CLIENT_NONCE_BYTES];
+        SECURE_RANDOM.nextBytes(this.clientNonce);
+        this.serverNonce = null;
+
+        InetSocketAddress explicitUdp = upstreamSupport != null ? upstreamSupport.getAdaptiveUdpClient() : null;
+        this.fixedUdpTarget = (carrierMode == UdpCarrierMode.UDP2RAW || (!config.isUdpHop() && explicitUdp != null))
+                && explicitUdp != null;
+        if (this.fixedUdpTarget) {
+            this.udpPeerPrimary = explicitUdp;
+            this.udpPeerAlias = explicitUdp;
+        } else if (upstreamSupport != null && upstreamSupport.getUdpPort() > 0) {
+            InetSocketAddress svr = serverEndpoint.requireEndpoint();
+            InetSocketAddress target = svr.isUnresolved()
+                    ? InetSocketAddress.createUnresolved(svr.getHostString(), upstreamSupport.getUdpPort())
+                    : new InetSocketAddress(svr.getAddress(), upstreamSupport.getUdpPort());
+            this.udpPeerPrimary = target;
+            this.udpPeerAlias = target;
+        } else {
+            InetSocketAddress svr = serverEndpoint.requireEndpoint();
+            this.udpPeerPrimary = svr;
+            this.udpPeerAlias = svr;
+        }
+        this.serverPrimaryUdpPort = 0;
+        this.serverAliasUdpPort = 0;
+
+        this.logicalChannel = new RssUdpFirstChannel(null, serverEndpoint.getConnectEndpoint());
+        this.logicalChannel.attachSession(this);
+    }
+
+    // ---- Server constructor ----
+
+    private RssUdpFirstSession(EventLoop sessionLoop,
+                               SocksConfig config,
+                               UdpFirstProtocol.Hello hello,
+                               byte[] authSecret,
+                               Channel initialUdpChannel,
+                               InetSocketAddress clientUdpAddress,
+                               int serverPrimaryUdpPort,
+                               int serverAliasUdpPort,
+                               Channel initialFallbackTcp,
+                               RecoveryMemoryBudget budget,
+                               Consumer<RssUdpFirstChannel> channelConfigurer,
+                               Runnable onClosed) {
+        this.sessionLoop = sessionLoop;
+        this.serverRole = true;
+        this.datagramOnly = (hello.securityFlags & UdpFirstProtocol.FLAG_DATAGRAM_ONLY) != 0;
+        this.config = config;
+        this.serverEndpoint = null;
+        this.upstreamSupport = null;
+        this.targetDestination = null;
+        this.memoryBudget = budget == null ? RecoveryMemoryBudget.GLOBAL : budget;
+        this.onClosedCallback = onClosed;
+
+        this.sessionId = hello.sessionId;
+        this.peerId = hello.peerId;
+        this.authSecret = Arrays.copyOf(authSecret, authSecret.length);
+        this.clientNonce = Arrays.copyOf(hello.clientNonce, hello.clientNonce.length);
+        this.serverNonce = new byte[UdpFirstProtocol.SERVER_NONCE_BYTES];
+        SECURE_RANDOM.nextBytes(this.serverNonce);
+        this.profile = RssProfile.negotiated(hello.profileId);
+        this.carrierMode = hello.carrierMode;
+        int serverMtu = config.resolveDailyUdpMtu();
+        if (serverMtu <= 0) {
+            serverMtu = SocksConfig.DEFAULT_DAILY_UDP_MTU;
+        }
+        this.negotiatedMtu = RssUdpMtuBudget.negotiate(Math.min(serverMtu, hello.udpMtu > 0 ? hello.udpMtu : serverMtu),
+                RssUdpMtuBudget.MAX_DATAGRAM);
+        this.securityFlags = hello.securityFlags;
+        boolean allowCompress = !datagramOnly && (hello.securityFlags & UdpFirstProtocol.FLAG_COMPRESS) != 0
+                && hello.compressionLevel > 0;
+        this.compressionLevel = allowCompress
+                ? Math.max(1, Math.min(9, config.getTcpCompressionLevel() > 0 ? config.getTcpCompressionLevel() : hello.compressionLevel))
+                : 0;
+
+        this.fixedUdpTarget = false;
+        this.serverUdpReturnChannel = initialUdpChannel;
+        this.udpPeerPrimary = clientUdpAddress;
+        this.udpPeerAlias = clientUdpAddress;
+        this.serverPrimaryUdpPort = serverPrimaryUdpPort;
+        this.serverAliasUdpPort = serverAliasUdpPort > 0 ? serverAliasUdpPort : serverPrimaryUdpPort;
+        this.fallbackTcpChannel = initialFallbackTcp;
+
+        InetSocketAddress remoteAddr = clientUdpAddress != null ? clientUdpAddress
+                : (initialFallbackTcp != null && initialFallbackTcp.remoteAddress() instanceof InetSocketAddress
+                ? (InetSocketAddress) initialFallbackTcp.remoteAddress() : null);
+        InetSocketAddress localAddr = initialUdpChannel != null && initialUdpChannel.localAddress() instanceof InetSocketAddress
+                ? (InetSocketAddress) initialUdpChannel.localAddress()
+                : (initialFallbackTcp != null && initialFallbackTcp.localAddress() instanceof InetSocketAddress
+                ? (InetSocketAddress) initialFallbackTcp.localAddress() : null);
+
+        this.logicalChannel = new RssUdpFirstChannel(localAddr, remoteAddr);
+        this.logicalChannel.attachSession(this);
+        this.handshakeCompleted = true;
+
+        // Register logical channel synchronously on sessionLoop BEFORE activating path manager or pipeline.
+        sessionLoop.register(logicalChannel);
+
+        if (channelConfigurer != null) {
+            channelConfigurer.accept(logicalChannel);
+        }
+
+        if (!datagramOnly && compressionLevel > 0) {
+            int maxInflate = config.getMaxBusinessInflateBytes() > 0
+                    ? config.getMaxBusinessInflateBytes() : SocksConfig.DEFAULT_MAX_BUSINESS_INFLATE_BYTES;
+            ChannelPipeline p = logicalChannel.pipeline();
+            if (p.get(Sockets.ZIP_DECODER) == null) {
+                p.addFirst(Sockets.ZIP_ENCODER, ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, compressionLevel));
+                p.addFirst(Sockets.ZIP_DECODER, newBoundedZlibDecoder(maxInflate));
+            }
+        }
+
+        boolean aead = (securityFlags & UdpFirstProtocol.FLAG_AEAD) != 0;
+        UdpFirstProtocol.PacketAuth auth = UdpFirstProtocol.PacketAuth.derive(
+                this.authSecret, sessionId, profile.adaptiveId, carrierMode, aead, true, this.clientNonce, this.serverNonce);
+        initPathManager(auth, initialFallbackTcp != null, initialUdpChannel != null);
+        if (initialFallbackTcp != null) {
+            installFallbackTcpHandlers(initialFallbackTcp, this);
+        }
+        logicalChannel.markActive();
+        startTickTimer();
+    }
+
+    // ---- Accessors ----
+
+    public EventLoop eventLoop() {
+        return sessionLoop;
+    }
+
+    public long sessionId() {
+        return sessionId;
+    }
+
+    public String peerId() {
+        return peerId;
+    }
+
+    public boolean isDatagramOnly() {
+        return datagramOnly;
+    }
+
+    public boolean matchesClientNonce(byte[] candidate) {
+        return candidate != null && MessageDigest.isEqual(this.clientNonce, candidate);
+    }
+
+    public int currentEpoch() {
+        return pathManager != null ? pathManager.activeEpoch() : 1;
+    }
+
+    public RssUdpFirstChannel channel() {
+        return logicalChannel;
+    }
+
+    public boolean isClosed() {
+        return closed;
+    }
+
+    public boolean usingUdp() {
+        return pathManager != null && pathManager.state().isUdpDataPath();
+    }
+
+    public PathState pathState() {
+        if (closed) {
+            return PathState.CLOSED;
+        }
+        return pathManager == null ? PathState.UDP_CONNECTING : pathManager.state();
+    }
+
+    public TransportPathManager pathManager() {
+        return pathManager;
+    }
+
+    public int tcpFallbackDialCount() {
+        return tcpFallbackDialCount;
+    }
+
+    public int tcpFallbackCloseCount() {
+        return tcpFallbackCloseCount;
+    }
+
+    public boolean hasFallbackTcpSocket() {
+        Channel ch = fallbackTcpChannel;
+        return ch != null && ch.isOpen();
+    }
+
+    public void setNativeDatagramListener(Consumer<ByteBuf> listener) {
+        this.nativeDatagramListener = listener;
+    }
+
+    public boolean sendNativeDatagram(ByteBuf payload, int ttlMillis) {
+        if (closed || pathManager == null) {
+            payload.release();
+            return false;
+        }
+        return pathManager.sendNativeDatagram(payload, ttlMillis);
+    }
+
+    // ---- Package-private bridge called by RssUdpFirstChannel on sessionLoop ----
+
+    RecoveryMemoryBudget.Slice memorySlice() {
+        return pathManager == null ? null : pathManager.memorySlice();
+    }
+
+    void setInboundPaused(boolean paused) {
+        if (pathManager != null) {
+            pathManager.setInboundPaused(paused);
+        }
+    }
+
+    boolean isWritable() {
+        return pathManager != null && pathManager.isWritable();
+    }
+
+    int writeStream(ByteBuf buf) {
+        if (closed || pathManager == null) {
+            return 0;
+        }
+        return pathManager.writeStream(buf);
+    }
+
+    void flushStreamNow() {
+        if (!closed && pathManager != null) {
+            pathManager.tick(clockMillis.getAsLong());
+        }
+    }
+
+    void shutdownStreamOutput() {
+        if (!closed && pathManager != null) {
+            pathManager.shutdownStreamOutput();
+        }
+    }
+
+    boolean hasPendingOutbound() {
+        return pathManager != null && pathManager.hasPendingOutbound();
+    }
+
+    boolean isOutputDrained() {
+        return pathManager == null || pathManager.isOutputDrained();
+    }
+
+    long txConfirmedOffset() {
+        return pathManager == null ? 0L : pathManager.resumeBuffer().txConfirmedOffset();
+    }
+
+    void closeFromChannel() {
+        closeInternal();
+    }
+
+    // ---- Server-side HELLO_ACK builder & packet/TCP entry points ----
+
+    public ByteBuf encodeServerHelloAck(ByteBufAllocator alloc) {
+        UdpFirstProtocol.HelloAck ack = new UdpFirstProtocol.HelloAck(
+                profile.adaptiveId,
+                carrierMode,
+                securityFlags,
+                compressionLevel,
+                negotiatedMtu,
+                serverPrimaryUdpPort,
+                serverAliasUdpPort,
+                sessionId,
+                1,
+                serverNonce
+        );
+        return UdpFirstProtocol.encodeHelloAck(alloc, ack, clientNonce, authSecret);
+    }
+
+    /**
+     * Delivers an incoming UDP packet for this session (may be called from any thread; marshals to {@code sessionLoop}).
+     * Ownership of {@code packetBytes} is transferred to this method (always released).
+     */
+    public void onServerUdpPacket(Channel ingressChannel, InetSocketAddress sender, ByteBuf packetBytes) {
+        if (closed) {
+            packetBytes.release();
+            return;
+        }
+        if (sessionLoop.inEventLoop()) {
+            handleServerUdpPacketOnLoop(ingressChannel, sender, packetBytes);
+        } else {
+            try {
+                sessionLoop.execute(() -> handleServerUdpPacketOnLoop(ingressChannel, sender, packetBytes));
+            } catch (RuntimeException rejected) {
+                packetBytes.release();
+            }
+        }
+    }
+
+    private void handleServerUdpPacketOnLoop(Channel ingressChannel, InetSocketAddress sender, ByteBuf packetBytes) {
+        try {
+            if (closed || pathManager == null) {
+                return;
+            }
+            this.serverUdpReturnChannel = ingressChannel;
+            if (udpPeerPrimary == null && sender != null) {
+                udpPeerPrimary = sender;
+                udpPeerAlias = sender;
+                logicalChannel.updateAddresses(null, sender);
+            }
+            pathManager.onUdpPacket(packetBytes, sender);
+            logicalChannel.checkFlushBarriersAndCloseDrain();
+        } finally {
+            packetBytes.release();
+        }
+    }
+
+    /**
+     * Attaches an authenticated on-demand fallback TCP channel to this server session (on {@code PKT_TCP_BIND}).
+     */
+    public void attachServerFallbackTcp(Channel tcpChannel, int bindEpoch) {
+        Runnable task = () -> {
+            if (closed || !tcpChannel.isActive()) {
+                Sockets.closeOnFlushed(tcpChannel);
+                return;
+            }
+            if (pathManager != null && bindEpoch < pathManager.activeEpoch()) {
+                log.debug("rss-udp-first[{}] rejecting stale TCP_BIND epoch={} active={}",
+                        sessionId, bindEpoch, pathManager.activeEpoch());
+                Sockets.closeOnFlushed(tcpChannel);
+                return;
+            }
+            Channel old = this.fallbackTcpChannel;
+            this.fallbackTcpChannel = tcpChannel;
+            if (old != null && old != tcpChannel && old.isOpen()) {
+                old.close();
+            }
+            installFallbackTcpHandlers(tcpChannel, this);
+            if (pathManager != null) {
+                pathManager.onTcpWritabilityChanged();
+            }
+        };
+        if (sessionLoop.inEventLoop()) {
+            task.run();
+        } else {
+            sessionLoop.execute(task);
+        }
+    }
+
+    /**
+     * Installs the 2-byte length decoder and fallback frame handler onto {@code tcpChannel} if not already present.
+     * Safe to invoke synchronously from the TCP channel's EventLoop right after enqueuing {@link #attachServerFallbackTcp}.
+     */
+    public static void installFallbackTcpHandlers(Channel tcpChannel, RssUdpFirstSession session) {
+        ChannelPipeline p = tcpChannel.pipeline();
+        if (p.get(TCP_LEN_DEC) == null) {
+            p.addLast(TCP_LEN_DEC, new LengthFieldBasedFrameDecoder(AdaptiveTcpStream.MAX_TCP_FRAME + 2, 0, 2, 0, 2));
+        }
+        if (p.get(TCP_IN_HANDLER) == null) {
+            p.addLast(TCP_IN_HANDLER, new TcpFallbackInboundHandler(session, tcpChannel));
+        }
+    }
+
+    /**
+     * Delivers a length-decoded fallback TCP frame to this session (transfers ownership of {@code frame}).
+     */
+    public void onFallbackTcpFrame(Channel sourceTcp, ByteBuf frame) {
+        if (closed) {
+            frame.release();
+            return;
+        }
+        if (sessionLoop.inEventLoop()) {
+            handleFallbackTcpFrameOnLoop(sourceTcp, frame);
+        } else {
+            try {
+                sessionLoop.execute(() -> handleFallbackTcpFrameOnLoop(sourceTcp, frame));
+            } catch (RuntimeException rejected) {
+                frame.release();
+            }
+        }
+    }
+
+    private void handleFallbackTcpFrameOnLoop(Channel sourceTcp, ByteBuf frame) {
+        try {
+            if (closed || sourceTcp != fallbackTcpChannel) {
+                return;
+            }
+            if (!serverRole && !handshakeCompleted) {
+                UdpFirstProtocol.HelloAck ack = UdpFirstProtocol.decodeAndVerifyHelloAck(frame, clientNonce, authSecret);
+                if (ack != null && ack.sessionId == sessionId && ack.epoch == 1) {
+                    completeClientHandshake(ack, true);
+                }
+                return;
+            }
+            if (pathManager != null) {
+                pathManager.onTcpFrame(frame);
+                logicalChannel.checkFlushBarriersAndCloseDrain();
+            }
+        } finally {
+            frame.release();
+        }
+    }
+
+    // (Fallback TCP handlers installed via static installFallbackTcpHandlers)
+
+    // ---- Client UDP-first connect sequence ----
+
+    private void startClientConnect() {
+        if (closed) {
+            return;
+        }
+        sessionLoop.register(logicalChannel);
+        this.connectStartMillis = clockMillis.getAsLong();
+
+        InetSocketAddress target = udpPeerPrimary;
+        if (target == null) {
+            failConnect(new IllegalStateException("Missing UDP target endpoint"));
+            return;
+        }
+        if (target.isUnresolved() && config.getSocksCarrierProxy() == null) {
+            Sockets.resolveUdpEndpointAsync(target, null).whenCompleteAsync((resolved, error) -> {
+                if (closed) {
+                    return;
+                }
+                if (error != null || resolved == null || resolved.isUnresolved()) {
+                    onInitialUdpBindFailure(error != null ? error : new IOException("UDP DNS resolution failed"));
+                    return;
+                }
+                this.udpPeerPrimary = resolved;
+                this.udpPeerAlias = resolved;
+                bindClientUdpSockets(false);
+            }, sessionLoop);
+        } else {
+            bindClientUdpSockets(false);
+        }
+    }
+
+    private void bindClientUdpSockets(boolean rebuilding) {
+        if (closed) {
+            return;
+        }
+        closeClientUdpSockets();
+        InetSocketAddress target = udpPeerPrimary;
+        InetSocketAddress bindAddr;
+        if (target != null && !target.isUnresolved() && target.getAddress() != null && target.getAddress().isLoopbackAddress()) {
+            bindAddr = new InetSocketAddress(target.getAddress(), 0);
+        } else {
+            bindAddr = new InetSocketAddress(0);
+        }
+        AuthenticEndpoint outerProxy = config.getSocksCarrierProxy();
+        int outerMtu = config.getSocksCarrierOuterMtu();
+        int recvBufSize = Math.max(2048, negotiatedMtu + (outerProxy == null ? 64 : 128));
+
+        Bootstrap b = new Bootstrap()
+                .group(sessionLoop)
+                .channel(Sockets.udpChannelClass())
+                .option(ChannelOption.SO_REUSEADDR, false)
+                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(recvBufSize))
+                .handler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel ch) {
+                        RssSocksCarrier carrier = outerProxy == null ? null
+                                : new RssSocksCarrier(udpPeerPrimary, udpPeerAlias, true, outerMtu);
+                        if (carrier != null) {
+                            ch.pipeline().addLast(carrier);
+                        }
+                        ch.pipeline().addLast(new ClientUdpInboundHandler(carrier, false, rebuilding));
+                    }
+                });
+
+        b.bind(bindAddr).addListener((ChannelFutureListener) f -> {
+            if (closed) {
+                if (f.channel() != null && f.channel().isOpen()) {
+                    f.channel().close();
+                }
+                return;
+            }
+            if (!f.isSuccess()) {
+                if (rebuilding) {
+                    scheduleUdpRebuild();
+                } else {
+                    onInitialUdpBindFailure(f.cause());
+                }
+                return;
+            }
+            this.udpPrimaryChannel = f.channel();
+            this.udpSocketBound = true;
+            this.udpRebuildBackoffMillis = UDP_REBUILD_INITIAL_BACKOFF_MILLIS;
+            if (logicalChannel.localAddress() == null) {
+                logicalChannel.updateAddresses(f.channel().localAddress(), null);
+            }
+            if (carrierMode == UdpCarrierMode.UDP_HOP && !fixedUdpTarget) {
+                bindClientAliasUdpSocket(bindAddr, outerProxy, outerMtu, recvBufSize);
+            }
+            if (outerProxy == null) {
+                if (rebuilding) {
+                    if (pathManager != null) {
+                        pathManager.notifyUdpPathAttached();
+                    }
+                } else {
+                    sendClientHelloAndArmTimer();
+                }
+            }
+        });
+    }
+
+    private void bindClientAliasUdpSocket(InetSocketAddress bindAddr, AuthenticEndpoint outerProxy,
+                                          int outerMtu, int recvBufSize) {
+        Bootstrap b = new Bootstrap()
+                .group(sessionLoop)
+                .channel(Sockets.udpChannelClass())
+                .option(ChannelOption.SO_REUSEADDR, false)
+                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(recvBufSize))
+                .handler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel ch) {
+                        RssSocksCarrier carrier = outerProxy == null ? null
+                                : new RssSocksCarrier(udpPeerPrimary, udpPeerAlias, true, outerMtu);
+                        if (carrier != null) {
+                            ch.pipeline().addLast(carrier);
+                        }
+                        ch.pipeline().addLast(new ClientUdpInboundHandler(carrier, true, false));
+                    }
+                });
+        b.bind(bindAddr).addListener((ChannelFutureListener) f -> {
+            if (closed) {
+                if (f.channel() != null && f.channel().isOpen()) {
+                    f.channel().close();
+                }
+                return;
+            }
+            if (f.isSuccess()) {
+                this.udpAliasChannel = f.channel();
+            }
+        });
+    }
+
+    private void onInitialUdpBindFailure(Throwable cause) {
+        if (closed || handshakeCompleted) {
+            return;
+        }
+        boolean deterministic = isDeterministicLocalUdpFailure(cause);
+        if (deterministic) {
+            udpUnavailableDeterministic = true;
+            log.warn("rss-udp-first[{}] deterministic local UDP unavailable ({}), falling back to TCP",
+                    sessionId, cause == null ? "unknown" : cause.getMessage());
+            dialInitialTcpFallback();
+            return;
+        }
+        // Transient local bind/DNS error: wait for deadTimeoutMillis before dialing TCP, and schedule UDP rebuild.
+        log.debug("rss-udp-first[{}] transient UDP bind/resolve error: {}",
+                sessionId, cause == null ? "unknown" : cause.getMessage());
+        armHelloTimerIfNeeded();
+        scheduleUdpRebuild();
+    }
+
+    private static boolean isDeterministicLocalUdpFailure(Throwable cause) {
+        return cause instanceof SecurityException || cause instanceof UnsupportedAddressTypeException;
+    }
+
+    private void sendClientHelloAndArmTimer() {
+        if (closed || handshakeCompleted) {
+            return;
+        }
+        sendClientHelloOverUdp();
+        armHelloTimerIfNeeded();
+    }
+
+    private void armHelloTimerIfNeeded() {
+        if (helloTimer != null || closed || handshakeCompleted) {
+            return;
+        }
+        helloTimer = sessionLoop.scheduleAtFixedRate(this::onHelloTimerTick,
+                HELLO_RETRY_MILLIS, HELLO_RETRY_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelHelloTimer() {
+        ScheduledFuture<?> t = helloTimer;
+        if (t != null) {
+            helloTimer = null;
+            t.cancel(false);
+        }
+    }
+
+    private void onHelloTimerTick() {
+        if (closed || handshakeCompleted) {
+            cancelHelloTimer();
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        long deadTimeout = AdaptiveTcpStream.configuredDeadTimeoutMillis();
+        if (!initialTcpDialing && (udpUnavailableDeterministic || (now - connectStartMillis) >= deadTimeout)) {
+            dialInitialTcpFallback();
+            return;
+        }
+        if (udpSocketBound && udpPrimaryChannel != null && udpPrimaryChannel.isActive()) {
+            sendClientHelloOverUdp();
+        }
+    }
+
+    private void sendClientHelloOverUdp() {
+        Channel ch = udpPrimaryChannel;
+        InetSocketAddress dst = udpPeerPrimary;
+        if (closed || ch == null || !ch.isActive() || dst == null) {
+            return;
+        }
+        UdpFirstProtocol.Hello hello = buildClientHello();
+        ByteBuf encoded = UdpFirstProtocol.encodeHello(ch.alloc(), hello, authSecret);
+        ch.writeAndFlush(new DatagramPacket(encoded, dst));
+        helloAttempts++;
+        lastHelloSentMillis = clockMillis.getAsLong();
+    }
+
+    private UdpFirstProtocol.Hello buildClientHello() {
+        return new UdpFirstProtocol.Hello(
+                profile.adaptiveId,
+                carrierMode,
+                securityFlags,
+                compressionLevel,
+                negotiatedMtu,
+                sessionId,
+                1,
+                clientNonce,
+                peerId
+        );
+    }
+
+    private void dialInitialTcpFallback() {
+        if (closed || handshakeCompleted || initialTcpDialing) {
+            return;
+        }
+        initialTcpDialing = true;
+        cancelHelloTimer();
+        tcpFallbackDialCount++;
+        dialRawTcpChannel(ch -> {
+            if (closed || handshakeCompleted) {
+                ch.close();
+                return;
+            }
+            this.fallbackTcpChannel = ch;
+            ch.pipeline().addLast(TCP_LEN_DEC, new LengthFieldBasedFrameDecoder(AdaptiveTcpStream.MAX_TCP_FRAME + 2, 0, 2, 0, 2));
+            ch.pipeline().addLast(TCP_IN_HANDLER, new TcpFallbackInboundHandler(this, ch));
+            // Send raw self-describing PKT_HELLO (starts with "RXU3" — passes EgressCodec NONE/ZLIB_STORED/HTTP/AUTO).
+            ByteBuf helloBuf = UdpFirstProtocol.encodeHello(ch.alloc(), buildClientHello(), authSecret);
+            ch.writeAndFlush(helloBuf).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
+        }, this::failConnect);
+    }
+
+    private void completeClientHandshake(UdpFirstProtocol.HelloAck ack, boolean viaInitialTcpFallback) {
+        if (closed || handshakeCompleted) {
+            return;
+        }
+        handshakeCompleted = true;
+        cancelHelloTimer();
+
+        if (!fixedUdpTarget && udpPeerPrimary != null && !udpPeerPrimary.isUnresolved()) {
+            InetAddress ip = udpPeerPrimary.getAddress();
+            int pPort = ack.serverUdpPort > 0 ? ack.serverUdpPort : udpPeerPrimary.getPort();
+            int aPort = ack.serverUdpAliasPort > 0 ? ack.serverUdpAliasPort : pPort;
+            this.udpPeerPrimary = new InetSocketAddress(ip, pPort);
+            this.udpPeerAlias = new InetSocketAddress(ip, aPort);
+            if (udpPrimaryCarrier != null) {
+                udpPrimaryCarrier.updatePeers(udpPeerPrimary, udpPeerAlias);
+            }
+            if (udpAliasCarrier != null) {
+                udpAliasCarrier.updatePeers(udpPeerPrimary, udpPeerAlias);
+            }
+        }
+
+        boolean aead = (ack.securityFlags & UdpFirstProtocol.FLAG_AEAD) != 0;
+        UdpFirstProtocol.PacketAuth auth = UdpFirstProtocol.PacketAuth.derive(
+                authSecret, sessionId, ack.profileId, ack.carrierMode, aead, false, clientNonce, ack.serverNonce);
+
+        initPathManager(auth, viaInitialTcpFallback, udpSocketBound && !udpUnavailableDeterministic);
+        if (viaInitialTcpFallback && udpUnavailableDeterministic && pathManager != null) {
+            pathManager.onDeterministicUdpUnavailable("local-udp-unavailable");
+        }
+        if (upstreamSupport != null && !upstreamSupport.isClosed()) {
+            upstreamSupport.recordSuccess(viaInitialTcpFallback
+                    ? UpstreamSupport.Capability.TCP : UpstreamSupport.Capability.ADAPTIVE_UDP);
+        }
+
+        logicalChannel.markActive();
+        startTickTimer();
+
+        if (datagramOnly) {
+            if (onHandshakeConnected != null) {
+                onHandshakeConnected.accept(logicalChannel);
+            }
+            if (connectPromise != null) {
+                connectPromise.trySuccess();
+            }
+            return;
+        }
+
+        // Install optional business zlib inside the authenticated logical channel.
+        if (ack.compressionLevel > 0) {
+            int maxInflate = config.getMaxBusinessInflateBytes() > 0
+                    ? config.getMaxBusinessInflateBytes() : SocksConfig.DEFAULT_MAX_BUSINESS_INFLATE_BYTES;
+            logicalChannel.pipeline().addLast(Sockets.ZIP_DECODER, newBoundedZlibDecoder(maxInflate));
+            logicalChannel.pipeline().addLast(Sockets.ZIP_ENCODER,
+                    ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, ack.compressionLevel));
+        }
+
+        // Perform 1-step SOCKS5 CONNECT inside the authenticated UDP-first channel (0 greeting/auth RTT!).
+        logicalChannel.pipeline().addLast(SOCKS_ENC, Socks5ClientEncoder.DEFAULT);
+        logicalChannel.pipeline().addLast(SOCKS_DEC, new Socks5CommandResponseDecoder());
+        logicalChannel.pipeline().addLast(SOCKS_CONNECT, new OneStepSocksConnectHandler());
+
+        String dstHost = targetDestination.getHostString();
+        logicalChannel.writeAndFlush(new DefaultSocks5CommandRequest(
+                Socks5CommandType.CONNECT, socksAddressType(dstHost), dstHost, targetDestination.getPort()));
+    }
+
+    private static Socks5AddressType socksAddressType(String host) {
+        if (NetUtil.isValidIpV4Address(host)) {
+            return Socks5AddressType.IPv4;
+        }
+        if (NetUtil.isValidIpV6Address(host)) {
+            return Socks5AddressType.IPv6;
+        }
+        return Socks5AddressType.DOMAIN;
+    }
+
+    // ---- PathManager initialization ----
+
+    private void initPathManager(UdpFirstProtocol.PacketAuth auth, boolean startOnTcpFallback, boolean udpAttached) {
+        ByteBufAllocator alloc = logicalChannel.alloc();
+        FecEngine streamFec = datagramOnly
+                ? new NoopFecEngine(alloc)
+                : AdaptiveTcpStream.createStreamFec(profile, alloc, clockMillis, false, memoryBudget);
+        FecEngine datagramFec = datagramOnly
+                ? AdaptiveTcpStream.createDatagramFec(profile, alloc, clockMillis, false, memoryBudget)
+                : new NoopFecEngine(alloc);
+        KcpProfileParams kcpParams = KcpProfileParams.forProfile(profile);
+        PathHealthMonitor health = AdaptiveTcpStream.defaultHealthMonitor();
+
+        UdpPath udpPath = new SessionUdpPath();
+        TcpPath tcpPath = new SessionTcpPath();
+
+        TransportPathManager.Listener listener = new TransportPathManager.Listener() {
+            @Override
+            public void onStreamData(ByteBuf data) {
+                logicalChannel.deliverInbound(data);
+            }
+
+            @Override
+            public void onStreamRemoteFin() {
+                logicalChannel.onStreamRemoteFin();
+            }
+
+            @Override
+            public void onStreamReset(int reasonCode) {
+                logicalChannel.onStreamReset(reasonCode);
+            }
+
+            @Override
+            public void onNativeDatagram(ByteBuf datagram) {
+                Consumer<ByteBuf> dg = nativeDatagramListener;
+                if (dg != null && !closed) {
+                    dg.accept(datagram);
+                } else {
+                    datagram.release();
+                }
+            }
+
+            @Override
+            public void onStateChanged(PathState previous, PathState current, int epoch, String reason) {
+                if (upstreamSupport != null && !upstreamSupport.isClosed()) {
+                    if (current == PathState.UDP_ACTIVE) {
+                        upstreamSupport.recordSuccess(UpstreamSupport.Capability.ADAPTIVE_UDP);
+                    } else if (current == PathState.TCP_ACTIVE) {
+                        upstreamSupport.recordFailure(UpstreamSupport.Capability.ADAPTIVE_UDP);
+                    }
+                }
+            }
+
+            @Override
+            public void onWritabilityChanged(boolean writable) {
+                logicalChannel.onSessionWritabilityChanged(writable);
+            }
+
+            @Override
+            public void onFatalError(Throwable cause) {
+                logicalChannel.onFatalError(cause);
+            }
+        };
+
+        int conv = (int) (sessionId ^ (sessionId >>> 32));
+        if (conv == 0) {
+            conv = 1;
+        }
+        this.pathManager = new TransportPathManager(
+                serverRole,
+                profile.adaptiveId,
+                profile.configName,
+                carrierMode,
+                sessionId,
+                conv,
+                kcpParams,
+                auth,
+                streamFec,
+                datagramFec,
+                udpPath,
+                tcpPath,
+                health,
+                listener,
+                alloc,
+                memoryBudget,
+                clockMillis,
+                new Random()
+        );
+        this.pathManager.setBudgetWakeup(() -> {
+            if (!closed && sessionLoop != null) {
+                sessionLoop.execute(() -> {
+                    if (!closed && pathManager != null) {
+                        pathManager.onBudgetAvailable();
+                        logicalChannel.onSessionWritabilityChanged(pathManager.isWritable());
+                    }
+                });
+            }
+        });
+        if (startOnTcpFallback) {
+            this.pathManager.startInTcpFallbackMode(udpAttached);
+        }
+    }
+
+    private void startTickTimer() {
+        if (tickTimer != null || closed) {
+            return;
+        }
+        tickTimer = sessionLoop.scheduleAtFixedRate(() -> {
+            if (closed) {
+                cancelTickTimer();
+                return;
+            }
+            if (pathManager != null) {
+                pathManager.tick(clockMillis.getAsLong());
+                logicalChannel.checkFlushBarriersAndCloseDrain();
+            }
+        }, TICK_INTERVAL_MILLIS, TICK_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelTickTimer() {
+        ScheduledFuture<?> t = tickTimer;
+        if (t != null) {
+            tickTimer = null;
+            t.cancel(false);
+        }
+    }
+
+    private void scheduleUdpRebuild() {
+        if (serverRole || closed || udpUnavailableDeterministic || udpRebuildTimer != null) {
+            return;
+        }
+        long delay = udpRebuildBackoffMillis;
+        udpRebuildBackoffMillis = Math.min(UDP_REBUILD_MAX_BACKOFF_MILLIS, udpRebuildBackoffMillis * 2L);
+        udpRebuildTimer = sessionLoop.schedule(() -> {
+            udpRebuildTimer = null;
+            if (!closed && !udpUnavailableDeterministic) {
+                bindClientUdpSockets(handshakeCompleted);
+            }
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelUdpRebuildTimer() {
+        ScheduledFuture<?> t = udpRebuildTimer;
+        if (t != null) {
+            udpRebuildTimer = null;
+            t.cancel(false);
+        }
+    }
+
+    private void dialRawTcpChannel(Consumer<Channel> onConnected, Consumer<Throwable> onFailed) {
+        if (closed || serverEndpoint == null) {
+            onFailed.accept(new ClosedChannelException());
+            return;
+        }
+        InetSocketAddress dst = serverEndpoint.requireEndpoint();
+        Bootstrap b = Sockets.bootstrap(sessionLoop, config, dst, ch -> {
+            EgressCodec.installClient(ch.pipeline(), config.effectiveClientEgressConfig());
+            if (config.getSocksCarrierProxy() != null) {
+                RssSocksCarrier.installTcp(ch, config.getSocksCarrierProxy(), dst,
+                        config.getConnectTimeoutMillis(), config.getSocksCarrierOuterMtu());
+            }
+        });
+        b.connect(dst).addListener((ChannelFutureListener) f -> {
+            if (!f.isSuccess()) {
+                onFailed.accept(f.cause() != null ? f.cause() : new IOException("Fallback TCP connect failed"));
+                return;
+            }
+            Channel ch = f.channel();
+            if (closed) {
+                ch.close();
+                onFailed.accept(new ClosedChannelException());
+                return;
+            }
+            onConnected.accept(ch);
+        });
+    }
+
+    private void failConnect(Throwable cause) {
+        Throwable err = cause != null ? cause : new IOException("UDP-first connect failed");
+        if (connectPromise != null && !connectPromise.isDone()) {
+            connectPromise.tryFailure(err);
+        }
+        closeInternal();
+    }
+
+    private void closeClientUdpSockets() {
+        udpSocketBound = false;
+        RssSocksCarrier pc = udpPrimaryCarrier;
+        udpPrimaryCarrier = null;
+        if (pc != null) {
+            pc.close();
+        }
+        RssSocksCarrier ac = udpAliasCarrier;
+        udpAliasCarrier = null;
+        if (ac != null) {
+            ac.close();
+        }
+        Channel p = udpPrimaryChannel;
+        udpPrimaryChannel = null;
+        if (p != null && p.isOpen()) {
+            p.close();
+        }
+        Channel a = udpAliasChannel;
+        udpAliasChannel = null;
+        if (a != null && a.isOpen()) {
+            a.close();
+        }
+    }
+
+    public void close() {
+        if (sessionLoop.inEventLoop()) {
+            closeInternal();
+        } else {
+            try {
+                sessionLoop.execute(this::closeInternal);
+            } catch (RuntimeException ignored) {
+                closeInternal();
+            }
+        }
+    }
+
+    /** Closes this session and waits briefly if invoked from outside {@code sessionLoop}. */
+    public void closeAndWait(long timeoutMillis) {
+        if (sessionLoop.inEventLoop()) {
+            closeInternal();
+            return;
+        }
+        try {
+            sessionLoop.submit(this::closeInternal).await(Math.max(50L, timeoutMillis), TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            closeInternal();
+        }
+    }
+
+    private void closeInternal() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        cancelHelloTimer();
+        cancelTickTimer();
+        cancelUdpRebuildTimer();
+
+        if (connectPromise != null && !connectPromise.isDone()) {
+            connectPromise.tryFailure(new ClosedChannelException());
+        }
+        if (pathManager != null) {
+            try {
+                pathManager.close();
+            } catch (Exception ignored) {
+            }
+        }
+        if (!serverRole) {
+            closeClientUdpSockets();
+        }
+        Channel tcp = fallbackTcpChannel;
+        fallbackTcpChannel = null;
+        if (tcp != null && tcp.isOpen()) {
+            tcp.close();
+        }
+        if (logicalChannel.isOpen()) {
+            logicalChannel.close();
+        }
+        Arrays.fill(authSecret, (byte) 0);
+        Runnable cb = onClosedCallback;
+        onClosedCallback = null;
+        if (cb != null) {
+            cb.run();
+        }
+    }
+
+    // ---- Inner Path adapters ----
+
+    private final class SessionUdpPath implements UdpPath {
+        @Override
+        public UdpCarrierMode carrierMode() {
+            return carrierMode;
+        }
+
+        @Override
+        public int wireMtu() {
+            return negotiatedMtu;
+        }
+
+        @Override
+        public boolean sendUdp(ByteBuf packet) {
+            if (closed) {
+                packet.release();
+                return false;
+            }
+            if (packet.readableBytes() > negotiatedMtu) {
+                DiagnosticMetrics.record("rss.udpfirst.finalMtuDrop", 1D, "profile=" + profile.configName);
+                packet.release();
+                return false;
+            }
+            Channel out;
+            InetSocketAddress dst;
+            if (serverRole) {
+                out = serverUdpReturnChannel;
+                dst = udpPeerPrimary;
+            } else {
+                boolean useAlias = carrierMode == UdpCarrierMode.UDP_HOP && !fixedUdpTarget
+                        && udpAliasChannel != null && udpAliasChannel.isActive()
+                        && udpPeerAlias != null && !udpPeerAlias.equals(udpPeerPrimary)
+                        && (((System.nanoTime() - hopEpochStartNanos) / HOP_INTERVAL_NANOS) & 1L) != 0L;
+                out = useAlias ? udpAliasChannel : udpPrimaryChannel;
+                dst = useAlias ? udpPeerAlias : udpPeerPrimary;
+            }
+            if (out == null || !out.isActive() || dst == null) {
+                packet.release();
+                return false;
+            }
+            out.writeAndFlush(new DatagramPacket(packet, dst));
+            return true;
+        }
+
+        @Override
+        public void updateVerifiedPeer(InetSocketAddress newPeer) {
+            if (newPeer != null) {
+                udpPeerPrimary = newPeer;
+                logicalChannel.updateAddresses(null, newPeer);
+            }
+        }
+
+        @Override
+        public void close() {
+            // Owned by RssUdpFirstSession.
+        }
+    }
+
+    private final class SessionTcpPath implements TcpPath {
+        @Override
+        public boolean isConnected() {
+            Channel ch = fallbackTcpChannel;
+            return ch != null && ch.isActive();
+        }
+
+        @Override
+        public boolean isWritable() {
+            Channel ch = fallbackTcpChannel;
+            return ch != null && ch.isActive() && ch.isWritable();
+        }
+
+        @Override
+        public void setAutoRead(boolean autoRead) {
+            Channel ch = fallbackTcpChannel;
+            if (ch != null && ch.isOpen()) {
+                ch.config().setAutoRead(autoRead);
+            }
+        }
+
+        @Override
+        public void connect(ConnectCallback callback) {
+            if (closed) {
+                callback.onFailed(new ClosedChannelException());
+                return;
+            }
+            Channel existing = fallbackTcpChannel;
+            if (existing != null && existing.isActive()) {
+                callback.onConnected();
+                return;
+            }
+            if (serverRole) {
+                callback.onFailed(new IllegalStateException("Server awaits client-initiated fallback TCP"));
+                return;
+            }
+            if (tcpDialInFlight) {
+                callback.onFailed(new IllegalStateException("Fallback TCP dial already in progress"));
+                return;
+            }
+            tcpDialInFlight = true;
+            tcpFallbackDialCount++;
+            dialRawTcpChannel(ch -> {
+                tcpDialInFlight = false;
+                if (closed) {
+                    ch.close();
+                    callback.onFailed(new ClosedChannelException());
+                    return;
+                }
+                fallbackTcpChannel = ch;
+                ch.pipeline().addLast(TCP_LEN_DEC, new LengthFieldBasedFrameDecoder(AdaptiveTcpStream.MAX_TCP_FRAME + 2, 0, 2, 0, 2));
+                ch.pipeline().addLast(TCP_IN_HANDLER, new TcpFallbackInboundHandler(RssUdpFirstSession.this, ch));
+                int bindEpoch = Math.max(1, pathManager != null ? pathManager.activeEpoch() + 1 : 2);
+                UdpFirstProtocol.TcpBind bind = new UdpFirstProtocol.TcpBind(sessionId, bindEpoch, clientNonce, peerId);
+                ByteBuf preface = UdpFirstProtocol.encodeTcpBind(ch.alloc(), bind, authSecret);
+                ch.writeAndFlush(preface).addListener((ChannelFutureListener) wf -> {
+                    if (!wf.isSuccess()) {
+                        ch.close();
+                        callback.onFailed(wf.cause());
+                        return;
+                    }
+                    callback.onConnected();
+                });
+            }, err -> {
+                tcpDialInFlight = false;
+                callback.onFailed(err);
+            });
+        }
+
+        @Override
+        public boolean sendTcpFrame(ByteBuf frame) {
+            Channel ch = fallbackTcpChannel;
+            if (closed || ch == null || !ch.isActive()) {
+                frame.release();
+                return false;
+            }
+            int len = frame.readableBytes();
+            if (len > AdaptiveTcpStream.MAX_TCP_FRAME) {
+                frame.release();
+                return false;
+            }
+            ByteBuf framed = ch.alloc().ioBuffer(2 + len, 2 + len);
+            framed.writeShort(len);
+            framed.writeBytes(frame);
+            frame.release();
+            ch.writeAndFlush(framed);
+            return true;
+        }
+
+        @Override
+        public void disconnect() {
+            Channel ch = fallbackTcpChannel;
+            fallbackTcpChannel = null;
+            if (ch != null && ch.isOpen()) {
+                tcpFallbackCloseCount++;
+                ch.close();
+            }
+        }
+
+        @Override
+        public void close() {
+            disconnect();
+        }
+    }
+
+    // ---- Inner Netty Handlers ----
+
+    private final class ClientUdpInboundHandler extends SimpleChannelInboundHandler<DatagramPacket> {
+        private final RssSocksCarrier carrier;
+        private final boolean alias;
+        private final boolean rebuilding;
+
+        ClientUdpInboundHandler(RssSocksCarrier carrier, boolean alias, boolean rebuilding) {
+            this.carrier = carrier;
+            this.alias = alias;
+            this.rebuilding = rebuilding;
+        }
+
+        @Override
+        public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            if (carrier != null) {
+                if (alias) {
+                    udpAliasCarrier = carrier;
+                } else {
+                    udpPrimaryCarrier = carrier;
+                }
+                carrier.open(ctx.channel(), config.getSocksCarrierProxy()).whenCompleteAsync((v, err) -> {
+                    if (closed) {
+                        return;
+                    }
+                    if (err != null) {
+                        ctx.close();
+                        if (!alias && !handshakeCompleted) {
+                            onInitialUdpBindFailure(err);
+                        }
+                        return;
+                    }
+                    if (!alias) {
+                        if (rebuilding) {
+                            if (pathManager != null) {
+                                pathManager.notifyUdpPathAttached();
+                            }
+                        } else {
+                            sendClientHelloAndArmTimer();
+                        }
+                    }
+                }, sessionLoop);
+            }
+            super.channelActive(ctx);
+        }
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
+            if (closed) {
+                return;
+            }
+            ByteBuf content = packet.content();
+            if (!handshakeCompleted) {
+                UdpFirstProtocol.HelloAck ack = UdpFirstProtocol.decodeAndVerifyHelloAck(content, clientNonce, authSecret);
+                if (ack != null && ack.sessionId == sessionId && ack.epoch == 1) {
+                    completeClientHandshake(ack, false);
+                }
+                return;
+            }
+            if (pathManager != null) {
+                pathManager.onUdpPacket(content, packet.sender());
+                logicalChannel.checkFlushBarriersAndCloseDrain();
+            }
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            log.debug("rss-udp-first[{}] client UDP channel error: {}", sessionId, cause.toString());
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            if (!closed && !alias && ctx.channel() == udpPrimaryChannel) {
+                udpPrimaryChannel = null;
+                udpSocketBound = false;
+                if (handshakeCompleted && pathManager != null) {
+                    pathManager.onTransientUdpCarrierFailure("udp-socket-closed");
+                    scheduleUdpRebuild();
+                }
+            } else if (alias && ctx.channel() == udpAliasChannel) {
+                udpAliasChannel = null;
+            }
+            super.channelInactive(ctx);
+        }
+    }
+
+    private static final class TcpFallbackInboundHandler extends SimpleChannelInboundHandler<ByteBuf> {
+        private final RssUdpFirstSession session;
+        private final Channel tcpChannel;
+
+        TcpFallbackInboundHandler(RssUdpFirstSession session, Channel tcpChannel) {
+            this.session = session;
+            this.tcpChannel = tcpChannel;
+        }
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) {
+            session.onFallbackTcpFrame(tcpChannel, msg.retain());
+        }
+
+        @Override
+        public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+            Runnable task = () -> {
+                if (!session.closed && tcpChannel == session.fallbackTcpChannel && session.pathManager != null) {
+                    session.pathManager.onTcpWritabilityChanged();
+                }
+            };
+            if (session.sessionLoop.inEventLoop()) {
+                task.run();
+            } else {
+                session.sessionLoop.execute(task);
+            }
+            super.channelWritabilityChanged(ctx);
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            Runnable task = () -> {
+                if (session.closed) {
+                    return;
+                }
+                if (tcpChannel != session.fallbackTcpChannel) {
+                    // Stale/intentionally disconnected fallback TCP: MUST NOT disturb active UDP session!
+                    return;
+                }
+                session.fallbackTcpChannel = null;
+                if (!session.serverRole && !session.handshakeCompleted) {
+                    session.failConnect(new IOException("Initial fallback TCP closed before HELLO_ACK"));
+                    return;
+                }
+                if (session.pathManager != null) {
+                    session.pathManager.onTcpDisconnected(new IOException("Fallback TCP closed"));
+                }
+            };
+            if (session.sessionLoop.inEventLoop()) {
+                task.run();
+            } else {
+                session.sessionLoop.execute(task);
+            }
+            super.channelInactive(ctx);
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            log.debug("rss-udp-first[{}] fallback TCP error: {}", session.sessionId, cause.toString());
+            ctx.close();
+        }
+    }
+
+    private final class OneStepSocksConnectHandler extends SimpleChannelInboundHandler<Socks5CommandResponse> {
+        private boolean completed;
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, Socks5CommandResponse res) {
+            completed = true;
+            ChannelPipeline p = ctx.pipeline();
+            if (p.context(SOCKS_ENC) != null) {
+                p.remove(SOCKS_ENC);
+            }
+            if (p.context(SOCKS_DEC) != null) {
+                p.remove(SOCKS_DEC);
+            }
+            if (p.context(this) != null) {
+                p.remove(this);
+            }
+            if (res.status() != Socks5CommandStatus.SUCCESS) {
+                if (res.status() == Socks5CommandStatus.FAILURE && upstreamSupport != null && !upstreamSupport.isClosed()) {
+                    upstreamSupport.recordFailure(UpstreamSupport.Capability.TCP);
+                }
+                failConnect(new ProxyConnectException("RSS UDP-first SOCKS5 CONNECT failed: " + res.status()));
+                return;
+            }
+            if (upstreamSupport != null && !upstreamSupport.isClosed()) {
+                upstreamSupport.recordSuccess(UpstreamSupport.Capability.TCP);
+            }
+            if (onHandshakeConnected != null) {
+                onHandshakeConnected.accept(logicalChannel);
+            }
+            if (connectPromise != null) {
+                connectPromise.trySuccess();
+            }
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            if (!completed) {
+                failConnect(new ClosedChannelException());
+            }
+            super.channelInactive(ctx);
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            if (!completed) {
+                failConnect(cause);
+            } else {
+                ctx.fireExceptionCaught(cause);
+            }
+        }
+    }
+
+    private static ChannelHandler newBoundedZlibDecoder(int maxInflateBytes) {
+        return new JdkZlibDecoder(ZlibWrapper.ZLIB, Math.max(4096, maxInflateBytes)) {
+            @Override
+            protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+                try {
+                    super.decode(ctx, in, out);
+                } catch (Exception malformed) {
+                    in.skipBytes(in.readableBytes());
+                    ctx.close();
+                    throw malformed;
+                }
+            }
+        };
+    }
+}

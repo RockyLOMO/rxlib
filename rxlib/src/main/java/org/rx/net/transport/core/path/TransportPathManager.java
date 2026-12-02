@@ -15,6 +15,7 @@ import org.rx.net.transport.core.stream.SendBudget;
 import org.rx.net.transport.core.stream.StreamFrameCodec;
 import org.rx.net.transport.core.stream.StreamResumeBuffer;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
@@ -66,9 +67,14 @@ public final class TransportPathManager implements AutoCloseable {
 
     private static final long SWITCH_RETRY_MILLIS = 400L;
     private static final int MAX_SWITCH_ATTEMPTS = 12;
+    private static final long SERVER_PREPARE_TIMEOUT_MILLIS = SWITCH_RETRY_MILLIS * (MAX_SWITCH_ATTEMPTS + 2L);
     private static final long TCP_CONNECT_RETRY_BACKOFF_MILLIS = 3_000L;
     private static final int MAX_NATIVE_UDP_QUEUE = 256;
     private static final int DEFAULT_DATAGRAM_TTL_MILLIS = 500;
+
+    private static final int SWITCH_PHASE_NONE = 0;
+    private static final int SWITCH_PHASE_PREPARE = 1;
+    private static final int SWITCH_PHASE_COMMITTING = 2;
 
     private static final class QueuedDatagram {
         final ByteBuf payload;
@@ -119,16 +125,26 @@ public final class TransportPathManager implements AutoCloseable {
     private boolean tcpLastAckedFin;
 
     // Epoch switch coordination state
+    private int switchPhase = SWITCH_PHASE_NONE;
     private int pendingEpoch;
     private int pendingTargetPath;
     private long pendingSwitchChallenge;
     private long pendingServerChallenge;
+    private long lastCommittedServerChallenge;
     private long lastRemoteDeliveredOffset;
     private int switchAttempts;
     private long nextSwitchRetryMillis = -1L;
-    private boolean waitingCommitAck;
+    private long serverPrepareDeadlineMillis = -1L;
+    private boolean resyncAttemptedForSwitch;
     private boolean tcpConnecting;
     private long nextTcpDialAllowedMillis;
+    private long tcpDisconnectGraceDeadlineMillis = -1L;
+
+    // Bidirectional activity & unidirectional blackhole state
+    private boolean awaitingPeerActivity;
+    private long lastBusinessActivityMillis = -1L;
+    private long lastActiveProbeSentAtMillis = -1L;
+    private long lastHealthAdvisorySentMillis = -1L;
 
     // Authenticated NAT rebinding challenge state
     private InetSocketAddress pendingRebindPeer;
@@ -145,6 +161,8 @@ public final class TransportPathManager implements AutoCloseable {
     private long fallbackCount;
     private long recoveryCount;
     private long switchFailures;
+    private long switchRetries;
+    private long fatalErrors;
     private long nativeUdpTxCount;
     private long nativeUdpRxCount;
     private long nativeUdpExpiredDrops;
@@ -370,6 +388,23 @@ public final class TransportPathManager implements AutoCloseable {
     }
 
     /**
+     * Starts this session in {@code TCP_ACTIVE} after initial UDP handshake timed out or failed locally.
+     * Arms the standard 5s..30s TCP recovery probe schedule so the session automatically promotes back to
+     * {@code UDP_ACTIVE} once 2 consecutive authenticated UDP probes succeed.
+     */
+    public void startInTcpFallbackMode(boolean udpAttached) {
+        if (closed) {
+            return;
+        }
+        this.udpPathAttached = udpAttached;
+        this.tcpNeedExplicitOffset = true;
+        this.state = PathState.TCP_ACTIVE;
+        long now = clockMillis.getAsLong();
+        this.tcpActiveEnteredMillis = now;
+        this.health.enterTcpActive(now);
+    }
+
+    /**
      * Notifies the path manager that a verified UDP path is now attached; if currently in
      * {@code TCP_ACTIVE} on the client side, schedules immediate 2-challenge authenticated promotion to UDP.
      */
@@ -378,9 +413,65 @@ public final class TransportPathManager implements AutoCloseable {
             return;
         }
         this.udpPathAttached = true;
+        this.tcpDisconnectGraceDeadlineMillis = -1L;
+        health.clearDeterministicLocalUdpFailure();
         long now = clockMillis.getAsLong();
         if (!serverRole && state == PathState.TCP_ACTIVE) {
             health.scheduleImmediateRecoveryProbe(now);
+        }
+    }
+
+    /**
+     * Signals a recoverable/transient local UDP carrier failure (e.g., DNS timeout, transient bind error,
+     * interface flap). Unlike {@link #onDeterministicUdpUnavailable(String)}, this does NOT permanently
+     * disable UDP recovery probes once the UDP carrier is rebuilt and re-attached via {@link #notifyUdpPathAttached()}.
+     */
+    public void onTransientUdpCarrierFailure(String reason) {
+        if (closed) {
+            return;
+        }
+        this.udpPathAttached = false;
+        if (!serverRole && state.isUdpDataPath()) {
+            initiateSwitch(UdpFirstProtocol.PATH_TCP, clockMillis.getAsLong(),
+                    reason == null ? "transient-udp-failure" : reason);
+        }
+    }
+
+    /**
+     * Notifies the path manager that the currently attached fallback TCP connection closed unexpectedly.
+     * Closing an old TCP channel while already in {@code UDP_ACTIVE} or {@code UDP_SUSPECT} is a safe no-op.
+     */
+    public void onTcpDisconnected(Throwable cause) {
+        if (closed) {
+            return;
+        }
+        if (state.isUdpDataPath()) {
+            // Active UDP session must NEVER be closed by an old/stale TCP socket closing.
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        Throwable err = cause != null ? cause : new IOException("Fallback TCP path disconnected");
+        if (state == PathState.TCP_PREPARE) {
+            if (!tcpConnecting) {
+                switchFailures++;
+                failFatal(err);
+            }
+            return;
+        }
+        if (state == PathState.TCP_ACTIVE) {
+            if (!serverRole && udpPathAttached && !health.isDeterministicLocalUdpFailure()) {
+                health.scheduleImmediateRecoveryProbe(now);
+                if (tcpDisconnectGraceDeadlineMillis < 0L) {
+                    tcpDisconnectGraceDeadlineMillis = now + health.udpDeadTimeoutMillis();
+                }
+            } else if (serverRole && udpPathAttached) {
+                if (tcpDisconnectGraceDeadlineMillis < 0L) {
+                    tcpDisconnectGraceDeadlineMillis = now + health.udpDeadTimeoutMillis();
+                }
+            } else {
+                failFatal(err);
+            }
+            listener.onWritabilityChanged(isWritable());
         }
     }
 
@@ -529,6 +620,30 @@ public final class TransportPathManager implements AutoCloseable {
         return switchFailures;
     }
 
+    public long switchRetries() {
+        return switchRetries;
+    }
+
+    public long fatalErrors() {
+        return fatalErrors;
+    }
+
+    private void markBusinessActivity(long now) {
+        lastBusinessActivityMillis = now;
+        awaitingPeerActivity = true;
+        health.updateActivity(now, true);
+    }
+
+    private boolean hasLocalPendingWork() {
+        return kcpEngine.resumeBuffer().hasUnconfirmedData()
+                || kcpEngine.kcp().hasPendingWork()
+                || kcpEngine.hasPendingReplay();
+    }
+
+    private boolean hasActiveSessionActivity() {
+        return hasLocalPendingWork() || awaitingPeerActivity;
+    }
+
     public long nativeUdpTxCount() {
         return nativeUdpTxCount;
     }
@@ -566,7 +681,7 @@ public final class TransportPathManager implements AutoCloseable {
         }
         long now = clockMillis.getAsLong();
         if (state.isUdpDataPath()) {
-            health.updateActivity(now, true);
+            markBusinessActivity(now);
             return payloadPreReserved ? kcpEngine.writePreReserved(data) : kcpEngine.write(data);
         }
         if (state == PathState.TCP_ACTIVE) {
@@ -678,7 +793,7 @@ public final class TransportPathManager implements AutoCloseable {
         }
         long now = clockMillis.getAsLong();
         if (state.isUdpDataPath()) {
-            health.updateActivity(now, true);
+            markBusinessActivity(now);
             nativeUdpTxCount++;
             datagramFec.encode(datagram, false, datagramFecWireOut);
             return true;
@@ -980,6 +1095,10 @@ public final class TransportPathManager implements AutoCloseable {
                 }
                 return true;
             }
+            if (pktType == UdpFirstProtocol.PKT_HEALTH_ADVISORY) {
+                handleHealthAdvisory(payload, now);
+                return true;
+            }
             if (isSwitchControlType(pktType)) {
                 handleSwitchControl(pktType, pktEpoch, payload, false, now);
                 return true;
@@ -997,10 +1116,12 @@ public final class TransportPathManager implements AutoCloseable {
             }
 
             if (pktType == UdpFirstProtocol.PKT_KCP_DATA) {
+                markBusinessActivity(now);
                 streamFec.decode(payload, streamFecAppOut, streamFecCtrlOut);
             } else if (pktType == UdpFirstProtocol.PKT_KCP_CTRL) {
                 kcpEngine.inputWire(payload);
             } else if (pktType == UdpFirstProtocol.PKT_NATIVE_UDP) {
+                markBusinessActivity(now);
                 datagramFec.decode(payload, datagramFecAppOut, datagramFecCtrlOut);
             } else if (pktType == UdpFirstProtocol.PKT_FEC_CTRL) {
                 if (payload.readableBytes() > 1) {
@@ -1121,6 +1242,33 @@ public final class TransportPathManager implements AutoCloseable {
         }
     }
 
+    private void handleHealthAdvisory(ByteBuf payload, long now) {
+        if (payload.readableBytes() < 5) {
+            return;
+        }
+        int ridx = payload.readerIndex();
+        int flags = payload.getUnsignedByte(ridx);
+        long peerSilenceMs = payload.getUnsignedInt(ridx + 1);
+        if (!serverRole && state.isUdpDataPath()
+                && (flags & UdpFirstProtocol.HEALTH_ADVISORY_PEER_RX_DEAD) != 0
+                && peerSilenceMs >= health.udpDeadTimeoutMillis()
+                && hasActiveSessionActivity()) {
+            // Unidirectional C->S blackhole confirmed by authenticated peer advisory -> client coordinates fallback.
+            initiateSwitch(UdpFirstProtocol.PATH_TCP, now, "peer-rx-dead-advisory");
+        }
+    }
+
+    private void sendHealthAdvisory(int flags, long silenceMs) {
+        ByteBuf body = alloc.ioBuffer(5);
+        try {
+            body.writeByte(flags);
+            body.writeInt((int) Math.min(0x7FFFFFFFL, Math.max(0L, silenceMs)));
+            sendSealedUdpControl(UdpFirstProtocol.PKT_HEALTH_ADVISORY, activeEpoch, body);
+        } finally {
+            body.release();
+        }
+    }
+
     private void handleProbeAck(ByteBuf payload, long now) {
         if (payload.readableBytes() < 8) {
             return;
@@ -1129,6 +1277,12 @@ public final class TransportPathManager implements AutoCloseable {
         boolean matched = health.onAuthenticatedProbeAck(now, challenge, state);
         if (!matched && state.isUdpDataPath()) {
             health.onAuthenticatedUdpRx(now);
+        }
+        if (matched && state.isUdpDataPath() && !hasLocalPendingWork()
+                && lastActiveProbeSentAtMillis >= 0L
+                && lastBusinessActivityMillis <= lastActiveProbeSentAtMillis) {
+            // Peer confirmed alive and no new business activity occurred since probe was sent -> settle to true idle.
+            awaitingPeerActivity = false;
         }
         if (state == PathState.UDP_SUSPECT) {
             transitionTo(PathState.UDP_ACTIVE, "probe-ack");
@@ -1147,7 +1301,7 @@ public final class TransportPathManager implements AutoCloseable {
 
     private void handleSwitchControl(int pktType, int pktEpoch, ByteBuf payload, boolean fromTcp, long now) {
         if (pktType == UdpFirstProtocol.PKT_SWITCH_PREPARE) {
-            if (payload.readableBytes() < 21) {
+            if (!serverRole || payload.readableBytes() < 21) {
                 return;
             }
             int ridx = payload.readerIndex();
@@ -1159,10 +1313,8 @@ public final class TransportPathManager implements AutoCloseable {
             if (targetPath != UdpFirstProtocol.PATH_TCP && targetPath != UdpFirstProtocol.PATH_UDP) {
                 return;
             }
-            if (targetPath == UdpFirstProtocol.PATH_TCP && !fromTcp) {
-                return;
-            }
-            if (targetPath == UdpFirstProtocol.PATH_UDP && fromTcp) {
+            if (fromTcp != (targetPath == UdpFirstProtocol.PATH_TCP)) {
+                staleEpochDrops++;
                 return;
             }
             if (newEpoch < activeEpoch) {
@@ -1170,8 +1322,13 @@ public final class TransportPathManager implements AutoCloseable {
                 return;
             }
             if (newEpoch == activeEpoch && !state.isSwitching()) {
-                // Already committed this epoch -> idempotently reply COMMIT_ACK
-                sendSwitchCommitAck(newEpoch, targetPath, fromTcp);
+                int curPath = state == PathState.TCP_ACTIVE ? UdpFirstProtocol.PATH_TCP : UdpFirstProtocol.PATH_UDP;
+                if (targetPath == curPath) {
+                    // Already committed this epoch -> idempotently reply COMMIT_ACK
+                    sendSwitchCommitAck(newEpoch, targetPath, fromTcp);
+                } else {
+                    staleEpochDrops++;
+                }
                 return;
             }
 
@@ -1181,8 +1338,18 @@ public final class TransportPathManager implements AutoCloseable {
                 pendingSwitchChallenge = clientChallenge;
                 pendingServerChallenge = nextNonZeroRandom();
                 lastRemoteDeliveredOffset = peerDelivered;
+                serverPrepareDeadlineMillis = now + SERVER_PREPARE_TIMEOUT_MILLIS;
                 transitionTo(targetPath == UdpFirstProtocol.PATH_TCP ? PathState.TCP_PREPARE : PathState.UDP_PREPARE,
                         "peer-switch-prepare");
+            } else if (newEpoch == pendingEpoch) {
+                if (targetPath != pendingTargetPath || clientChallenge != pendingSwitchChallenge) {
+                    staleEpochDrops++;
+                    return;
+                }
+                serverPrepareDeadlineMillis = now + SERVER_PREPARE_TIMEOUT_MILLIS;
+            } else {
+                staleEpochDrops++;
+                return;
             }
             sendSwitchReady(pendingEpoch, pendingTargetPath, pendingSwitchChallenge, pendingServerChallenge, fromTcp);
         } else if (pktType == UdpFirstProtocol.PKT_SWITCH_READY) {
@@ -1196,19 +1363,27 @@ public final class TransportPathManager implements AutoCloseable {
             long challengeEcho = payload.getLong(ridx + 13);
             long serverChallenge = payload.getLong(ridx + 21);
 
-            if (newEpoch != pendingEpoch || targetPath != pendingTargetPath || challengeEcho != pendingSwitchChallenge) {
+            if (fromTcp != (targetPath == UdpFirstProtocol.PATH_TCP)) {
+                staleEpochDrops++;
                 return;
             }
-            pendingServerChallenge = serverChallenge;
-            lastRemoteDeliveredOffset = remoteDelivered;
-
-            // Send SWITCH_COMMIT BEFORE replaying epoch data so FIFO TCP peer commits first!
-            auth.advanceTxEpoch(newEpoch);
-            sendSwitchCommit(newEpoch, targetPath, serverChallenge, targetPath == UdpFirstProtocol.PATH_TCP);
-            commitSwitch(newEpoch, targetPath, remoteDelivered, now);
-            waitingCommitAck = true;
-            switchAttempts = 1;
-            nextSwitchRetryMillis = now + SWITCH_RETRY_MILLIS;
+            if (newEpoch != pendingEpoch || targetPath != pendingTargetPath || challengeEcho != pendingSwitchChallenge) {
+                staleEpochDrops++;
+                return;
+            }
+            if (switchPhase == SWITCH_PHASE_PREPARE) {
+                pendingServerChallenge = serverChallenge;
+                lastRemoteDeliveredOffset = remoteDelivered;
+                switchPhase = SWITCH_PHASE_COMMITTING;
+                switchAttempts = 1;
+                nextSwitchRetryMillis = now + SWITCH_RETRY_MILLIS;
+                // Strictly hold business traffic in *_PREPARE until peer confirms via SWITCH_COMMIT_ACK!
+                auth.advanceTxEpoch(newEpoch);
+                sendSwitchCommit(newEpoch, targetPath, serverChallenge, fromTcp);
+            } else if (switchPhase == SWITCH_PHASE_COMMITTING && serverChallenge == pendingServerChallenge) {
+                // Duplicate READY while awaiting COMMIT_ACK -> idempotently re-send COMMIT
+                sendSwitchCommit(newEpoch, targetPath, serverChallenge, fromTcp);
+            }
         } else if (pktType == UdpFirstProtocol.PKT_SWITCH_COMMIT) {
             if (!serverRole || payload.readableBytes() < 21) {
                 return;
@@ -1219,15 +1394,27 @@ public final class TransportPathManager implements AutoCloseable {
             long peerDelivered = payload.getLong(ridx + 5);
             long serverChallengeEcho = payload.getLong(ridx + 13);
 
+            if (fromTcp != (targetPath == UdpFirstProtocol.PATH_TCP)) {
+                staleEpochDrops++;
+                return;
+            }
             if (newEpoch == activeEpoch && !state.isSwitching()) {
-                // Idempotent retry of SWITCH_COMMIT after lost COMMIT_ACK
-                sendSwitchCommitAck(newEpoch, targetPath, fromTcp);
+                int curPath = state == PathState.TCP_ACTIVE ? UdpFirstProtocol.PATH_TCP : UdpFirstProtocol.PATH_UDP;
+                if (targetPath == curPath && serverChallengeEcho == lastCommittedServerChallenge) {
+                    // Idempotent retry of SWITCH_COMMIT after lost COMMIT_ACK
+                    sendSwitchCommitAck(newEpoch, targetPath, fromTcp);
+                } else {
+                    staleEpochDrops++;
+                }
                 return;
             }
-            if (newEpoch != pendingEpoch || targetPath != pendingTargetPath
+            if (!state.isSwitching() || newEpoch != pendingEpoch || targetPath != pendingTargetPath
                     || serverChallengeEcho != pendingServerChallenge) {
+                staleEpochDrops++;
                 return;
             }
+            lastCommittedServerChallenge = pendingServerChallenge;
+            serverPrepareDeadlineMillis = -1L;
             sendSwitchCommitAck(newEpoch, targetPath, fromTcp);
             commitSwitch(newEpoch, targetPath, peerDelivered, now);
         } else if (pktType == UdpFirstProtocol.PKT_SWITCH_COMMIT_ACK) {
@@ -1236,11 +1423,29 @@ public final class TransportPathManager implements AutoCloseable {
             }
             int ridx = payload.readerIndex();
             int newEpoch = payload.getInt(ridx);
+            int targetPath = payload.getUnsignedByte(ridx + 4);
             long remoteDelivered = payload.getLong(ridx + 5);
-            if (newEpoch == activeEpoch) {
-                waitingCommitAck = false;
+
+            if (fromTcp != (targetPath == UdpFirstProtocol.PATH_TCP)) {
+                staleEpochDrops++;
+                return;
+            }
+            if (state.isSwitching() && switchPhase == SWITCH_PHASE_COMMITTING
+                    && newEpoch == pendingEpoch && targetPath == pendingTargetPath) {
+                switchPhase = SWITCH_PHASE_NONE;
+                resyncAttemptedForSwitch = false;
                 nextSwitchRetryMillis = -1L;
-                kcpEngine.confirmDelivered(remoteDelivered);
+                long confirmedOffset = Math.max(lastRemoteDeliveredOffset, remoteDelivered);
+                commitSwitch(newEpoch, targetPath, confirmedOffset, now);
+            } else if (!state.isSwitching() && newEpoch == activeEpoch) {
+                int curPath = state == PathState.TCP_ACTIVE ? UdpFirstProtocol.PATH_TCP : UdpFirstProtocol.PATH_UDP;
+                if (targetPath == curPath) {
+                    kcpEngine.confirmDelivered(remoteDelivered);
+                } else {
+                    staleEpochDrops++;
+                }
+            } else {
+                staleEpochDrops++;
             }
         }
     }
@@ -1248,6 +1453,9 @@ public final class TransportPathManager implements AutoCloseable {
     private void commitSwitch(int newEpoch, int targetPath, long remoteDeliveredOffset, long now) {
         activeEpoch = newEpoch;
         pendingEpoch = 0;
+        switchPhase = SWITCH_PHASE_NONE;
+        serverPrepareDeadlineMillis = -1L;
+        tcpDisconnectGraceDeadlineMillis = -1L;
         auth.advanceTxEpoch(newEpoch);
         auth.advanceRxEpoch(newEpoch);
 
@@ -1406,8 +1614,9 @@ public final class TransportPathManager implements AutoCloseable {
         pendingEpoch = activeEpoch + 1;
         pendingTargetPath = targetPath;
         pendingSwitchChallenge = nextNonZeroRandom();
+        switchPhase = SWITCH_PHASE_PREPARE;
+        resyncAttemptedForSwitch = false;
         switchAttempts = 0;
-        waitingCommitAck = false;
 
         transitionTo(targetPath == UdpFirstProtocol.PATH_TCP ? PathState.TCP_PREPARE : PathState.UDP_PREPARE, reason);
 
@@ -1421,6 +1630,7 @@ public final class TransportPathManager implements AutoCloseable {
                         return;
                     }
                     long t = clockMillis.getAsLong();
+                    switchPhase = SWITCH_PHASE_PREPARE;
                     switchAttempts = 1;
                     nextSwitchRetryMillis = t + SWITCH_RETRY_MILLIS;
                     sendSwitchPrepare(pendingEpoch, pendingTargetPath, pendingSwitchChallenge, true);
@@ -1433,10 +1643,11 @@ public final class TransportPathManager implements AutoCloseable {
                     if (closed || state != PathState.TCP_PREPARE) {
                         return;
                     }
-                    // TCP fallback unavailable -> return to UDP_SUSPECT and back off TCP dial attempts (§5)
+                    // TCP dial failed before any SWITCH_PREPARE was transmitted (server still on activeEpoch).
                     long t = clockMillis.getAsLong();
                     nextTcpDialAllowedMillis = t + TCP_CONNECT_RETRY_BACKOFF_MILLIS;
                     pendingEpoch = 0;
+                    switchPhase = SWITCH_PHASE_NONE;
                     nextSwitchRetryMillis = -1L;
                     transitionTo(PathState.UDP_SUSPECT, "tcp-dial-failed");
                 }
@@ -1447,6 +1658,16 @@ public final class TransportPathManager implements AutoCloseable {
         switchAttempts = 1;
         nextSwitchRetryMillis = now + SWITCH_RETRY_MILLIS;
         sendSwitchPrepare(pendingEpoch, pendingTargetPath, pendingSwitchChallenge, targetPath == UdpFirstProtocol.PATH_TCP);
+    }
+
+    private void failFatal(Throwable cause) {
+        if (closed) {
+            return;
+        }
+        fatalErrors++;
+        Throwable err = cause != null ? cause : new IOException("Fatal transport path error");
+        listener.onFatalError(err);
+        close();
     }
 
     /**
@@ -1464,7 +1685,7 @@ public final class TransportPathManager implements AutoCloseable {
     }
 
     /**
-     * Advances KCP, FEC deadlines, path health probes, and epoch switch retries.
+     * Advances KCP, FEC deadlines, bidirectional path health probes, and epoch switch retries.
      */
     public void tick(long nowMillis) {
         if (closed) {
@@ -1477,9 +1698,10 @@ public final class TransportPathManager implements AutoCloseable {
             streamFec.tick(nowMillis, streamFecWireOut);
             datagramFec.tick(nowMillis, datagramFecWireOut);
 
-            boolean active = kcpEngine.resumeBuffer().hasUnconfirmedData() || kcpEngine.kcp().hasPendingWork();
+            boolean active = hasActiveSessionActivity();
             if (!serverRole) {
                 if (health.shouldSendActiveProbe(nowMillis, active)) {
+                    lastActiveProbeSentAtMillis = nowMillis;
                     long challenge = health.recordActiveProbeSent(nowMillis);
                     sendProbe(challenge);
                 }
@@ -1490,59 +1712,88 @@ public final class TransportPathManager implements AutoCloseable {
                     initiateSwitch(UdpFirstProtocol.PATH_TCP, nowMillis,
                             health.isDeterministicLocalUdpFailure() ? health.deterministicFailureReason() : "udp-dead-timeout");
                 }
+            } else {
+                // Bidirectional health monitoring on server: probe client when downlink or UDP is active;
+                // never unilaterally force fallback — send authenticated advisory so client coordinates.
+                if (health.shouldSendActiveProbe(nowMillis, active)) {
+                    lastActiveProbeSentAtMillis = nowMillis;
+                    long challenge = health.recordActiveProbeSent(nowMillis);
+                    sendProbe(challenge);
+                }
+                if (state == PathState.UDP_ACTIVE && health.shouldEnterSuspect(nowMillis, active)) {
+                    transitionTo(PathState.UDP_SUSPECT, "server-udp-silence");
+                }
+                if (health.shouldFallbackToTcp(nowMillis, active)
+                        && (lastHealthAdvisorySentMillis < 0L
+                        || (nowMillis - lastHealthAdvisorySentMillis) >= health.activeProbeIntervalMillis())) {
+                    lastHealthAdvisorySentMillis = nowMillis;
+                    long silence = health.lastAuthUdpRxAgeMillis(nowMillis);
+                    sendHealthAdvisory(UdpFirstProtocol.HEALTH_ADVISORY_PEER_RX_DEAD,
+                            Math.max(health.udpDeadTimeoutMillis(), silence));
+                }
             }
         } else if (state == PathState.TCP_ACTIVE) {
-            if (!serverRole && waitingCommitAck && nextSwitchRetryMillis >= 0 && nowMillis >= nextSwitchRetryMillis) {
-                if (switchAttempts >= MAX_SWITCH_ATTEMPTS) {
-                    waitingCommitAck = false;
-                    nextSwitchRetryMillis = -1L;
-                } else {
-                    switchAttempts++;
-                    nextSwitchRetryMillis = nowMillis + SWITCH_RETRY_MILLIS;
-                    sendSwitchCommit(activeEpoch, UdpFirstProtocol.PATH_TCP, pendingServerChallenge, true);
-                }
+            if (tcpDisconnectGraceDeadlineMillis >= 0L && nowMillis >= tcpDisconnectGraceDeadlineMillis) {
+                failFatal(new IOException("Fallback TCP lost and UDP recovery timed out"));
+                return;
             }
             if (!serverRole && udpPathAttached && health.shouldSendTcpRecoveryProbe(nowMillis)) {
                 long challenge = health.recordTcpRecoveryProbeSent(nowMillis);
                 sendProbe(challenge);
             }
-        } else if (state.isSwitching() && !serverRole && !tcpConnecting) {
-            if (nextSwitchRetryMillis >= 0 && nowMillis >= nextSwitchRetryMillis) {
-                if (switchAttempts >= MAX_SWITCH_ATTEMPTS) {
-                    switchFailures++;
-                    PathState prevTarget = state;
-                    pendingEpoch = 0;
-                    nextSwitchRetryMillis = -1L;
-                    if (prevTarget == PathState.TCP_PREPARE) {
-                        if (tcpPath != null && tcpPath.isConnected()) {
-                            tcpPath.disconnect();
-                        }
-                        nextTcpDialAllowedMillis = nowMillis + TCP_CONNECT_RETRY_BACKOFF_MILLIS;
-                        transitionTo(PathState.UDP_SUSPECT, "tcp-switch-timeout");
+        } else if (state.isSwitching()) {
+            if (!serverRole && !tcpConnecting) {
+                if (nextSwitchRetryMillis >= 0 && nowMillis >= nextSwitchRetryMillis) {
+                    if (switchAttempts >= MAX_SWITCH_ATTEMPTS) {
+                        switchFailures++;
+                        handleClientSwitchExhausted(nowMillis);
                     } else {
-                        transitionTo(PathState.TCP_ACTIVE, "udp-switch-timeout");
-                        health.enterTcpActive(nowMillis);
+                        switchAttempts++;
+                        switchRetries++;
+                        nextSwitchRetryMillis = nowMillis + SWITCH_RETRY_MILLIS;
+                        boolean overTcp = pendingTargetPath == UdpFirstProtocol.PATH_TCP;
+                        if (switchPhase == SWITCH_PHASE_COMMITTING) {
+                            sendSwitchCommit(pendingEpoch, pendingTargetPath, pendingServerChallenge, overTcp);
+                        } else {
+                            sendSwitchPrepare(pendingEpoch, pendingTargetPath, pendingSwitchChallenge, overTcp);
+                        }
                     }
-                } else {
-                    switchAttempts++;
-                    nextSwitchRetryMillis = nowMillis + SWITCH_RETRY_MILLIS;
-                    sendSwitchPrepare(pendingEpoch, pendingTargetPath, pendingSwitchChallenge,
-                            pendingTargetPath == UdpFirstProtocol.PATH_TCP);
+                }
+            } else if (serverRole) {
+                if (serverPrepareDeadlineMillis >= 0L && nowMillis >= serverPrepareDeadlineMillis) {
+                    switchFailures++;
+                    failFatal(new IOException("Server switch prepare timeout at epoch=" + pendingEpoch));
                 }
             }
         }
+    }
 
-        if (!serverRole && state == PathState.UDP_ACTIVE && waitingCommitAck
-                && nextSwitchRetryMillis >= 0 && nowMillis >= nextSwitchRetryMillis) {
-            if (switchAttempts >= MAX_SWITCH_ATTEMPTS) {
-                waitingCommitAck = false;
-                nextSwitchRetryMillis = -1L;
-            } else {
-                switchAttempts++;
-                nextSwitchRetryMillis = nowMillis + SWITCH_RETRY_MILLIS;
-                sendSwitchCommit(activeEpoch, UdpFirstProtocol.PATH_UDP, pendingServerChallenge, false);
+    private void handleClientSwitchExhausted(long nowMillis) {
+        PathState failedState = state;
+        int failedEpoch = pendingEpoch;
+        nextSwitchRetryMillis = -1L;
+        if (failedState == PathState.TCP_PREPARE) {
+            if (tcpPath != null && tcpPath.isConnected()) {
+                tcpPath.disconnect();
             }
+            failFatal(new IOException("TCP fallback switch exhausted retries at epoch=" + failedEpoch));
+            return;
         }
+        // UDP_PREPARE failed (either in PREPARE or COMMITTING). Never silently revert to stale activeEpoch!
+        // Attempt one deterministic monotonic resync back to TCP at epoch = failedEpoch + 1 if TCP is open.
+        if (!resyncAttemptedForSwitch && tcpPath != null && tcpPath.isConnected()) {
+            resyncAttemptedForSwitch = true;
+            pendingEpoch = failedEpoch + 1;
+            pendingTargetPath = UdpFirstProtocol.PATH_TCP;
+            pendingSwitchChallenge = nextNonZeroRandom();
+            switchPhase = SWITCH_PHASE_PREPARE;
+            switchAttempts = 1;
+            nextSwitchRetryMillis = nowMillis + SWITCH_RETRY_MILLIS;
+            transitionTo(PathState.TCP_PREPARE, "udp-switch-resync-tcp");
+            sendSwitchPrepare(pendingEpoch, UdpFirstProtocol.PATH_TCP, pendingSwitchChallenge, true);
+            return;
+        }
+        failFatal(new IOException("UDP switch exhausted retries without consensus at epoch=" + failedEpoch));
     }
 
     private void sendProbe(long challenge) {
@@ -1576,12 +1827,15 @@ public final class TransportPathManager implements AutoCloseable {
             if (dfDelay >= 0) {
                 min = Math.min(min, dfDelay);
             }
-            boolean active = kcpEngine.resumeBuffer().hasUnconfirmedData() || kcpEngine.kcp().hasPendingWork();
+            boolean active = hasActiveSessionActivity();
             long hDelay = health.nextDeadlineMillis(nowMillis, state, active);
             if (hDelay >= 0) {
                 min = Math.min(min, hDelay);
             }
         } else if (state == PathState.TCP_ACTIVE) {
+            if (tcpDisconnectGraceDeadlineMillis >= 0L) {
+                min = Math.min(min, Math.max(0L, tcpDisconnectGraceDeadlineMillis - nowMillis));
+            }
             if (!serverRole && udpPathAttached) {
                 long hDelay = health.nextDeadlineMillis(nowMillis, state, true);
                 if (hDelay >= 0) {
@@ -1589,8 +1843,12 @@ public final class TransportPathManager implements AutoCloseable {
                 }
             }
         }
-        if ((state.isSwitching() || waitingCommitAck) && nextSwitchRetryMillis >= 0) {
-            min = Math.min(min, Math.max(0L, nextSwitchRetryMillis - nowMillis));
+        if (state.isSwitching()) {
+            if (!serverRole && nextSwitchRetryMillis >= 0) {
+                min = Math.min(min, Math.max(0L, nextSwitchRetryMillis - nowMillis));
+            } else if (serverRole && serverPrepareDeadlineMillis >= 0) {
+                min = Math.min(min, Math.max(0L, serverPrepareDeadlineMillis - nowMillis));
+            }
         }
         return min == Long.MAX_VALUE ? -1L : min;
     }

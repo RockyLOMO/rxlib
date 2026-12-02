@@ -53,6 +53,7 @@ public class UpstreamSupport {
     private AuthenticEndpoint tcpClient;
     private InetSocketAddress udpClient;
     private InetSocketAddress adaptiveUdpClient;
+    private int udpPort;
     private boolean udp2raw;
     private int configuredWeight;
     private volatile boolean healthy = true;

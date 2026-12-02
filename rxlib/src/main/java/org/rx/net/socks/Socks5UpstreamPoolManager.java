@@ -736,7 +736,7 @@ public final class Socks5UpstreamPoolManager extends Disposable {
             return null;
         }
         SocksConfig config = (SocksConfig) upstream.getConfig();
-        if (config == null || !config.isTcpWarmPoolEnabled()) {
+        if (config == null || !config.isTcpWarmPoolEnabled() || config.isAdaptiveTcp()) {
             return null;
         }
         TcpWarmPoolKey key = upstream.warmPoolKey();

@@ -17,8 +17,8 @@ public final class RssSocksCarrier extends ChannelDuplexHandler {
     public static final AttributeKey<AuthenticEndpoint> OUTER_PROXY = AttributeKey.valueOf("rssOuterProxy");
     public static final AttributeKey<InetSocketAddress> INNER_PEER = AttributeKey.valueOf("rssCarrierPeer");
 
-    private final InetSocketAddress primary, alias;
-    private final UdpManager.HeaderTemplate firstHeader, secondHeader;
+    private volatile InetSocketAddress primary, alias;
+    private volatile UdpManager.HeaderTemplate firstHeader, secondHeader;
     public static final AttributeKey<Integer> OUTER_MTU = AttributeKey.valueOf("rssCarrierOuterMtu");
     private final boolean dedicated;
     private final int outerMtu;
@@ -32,6 +32,18 @@ public final class RssSocksCarrier extends ChannelDuplexHandler {
         firstHeader = UdpManager.socks5HeaderTemplate(primary);
         secondHeader = primary.equals(alias) ? firstHeader : UdpManager.socks5HeaderTemplate(alias);
         this.dedicated = dedicated;
+    }
+
+    /** Updates allowed negotiated peer endpoints (e.g. after UDP-first HELLO_ACK returns hop primary/alias ports). */
+    public void updatePeers(InetSocketAddress primary, InetSocketAddress alias) {
+        if (primary == null) {
+            return;
+        }
+        InetSocketAddress effAlias = alias == null ? primary : alias;
+        this.primary = primary;
+        this.alias = effAlias;
+        this.firstHeader = UdpManager.socks5HeaderTemplate(primary);
+        this.secondHeader = primary.equals(effAlias) ? this.firstHeader : UdpManager.socks5HeaderTemplate(effAlias);
     }
 
     public CompletableFuture<Void> open(Channel channel, AuthenticEndpoint proxy) {
