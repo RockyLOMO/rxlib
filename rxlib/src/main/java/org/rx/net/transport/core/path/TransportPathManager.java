@@ -108,8 +108,8 @@ public final class TransportPathManager implements AutoCloseable {
     private final StreamFrameCodec.Decoder tcpStreamDecoder;
     private final SendBudget sendBudget;
     private final BdpPacingCongestionControl pacingCc;
-    private long lastAccountedStreamParityBytes;
-    private long lastAccountedDgParityBytes;
+    private final UdpPacingScheduler pacingScheduler;
+    private int activeDatagramTtlMillis = DEFAULT_DATAGRAM_TTL_MILLIS;
 
     private final UdpFirstProtocol.PacketAuth.DecodedPacket decodedScratch = new UdpFirstProtocol.PacketAuth.DecodedPacket();
     private final Deque<QueuedDatagram> pendingDatagrams = new ArrayDeque<>();
@@ -297,12 +297,20 @@ public final class TransportPathManager implements AutoCloseable {
             int mss = Math.max(1, kcpMtu - KcpCore.IKCP_OVERHEAD);
             int maxCwnd = Math.max(8, Math.min(kcpParams.sndWnd, kcpParams.maxInflightBytes / mss));
             boolean lowLatency = profileId == 3 || profileId == 4;
-            this.pacingCc = new BdpPacingCongestionControl(this.sendBudget, kcpParams.bdpGain, 8, maxCwnd, lowLatency);
+            this.pacingCc = new BdpPacingCongestionControl(
+                    this.sendBudget, kcpParams.bdpGain, 8, maxCwnd, lowLatency, this.clockMillis);
+            this.pacingCc.setExternalWireAccounting(true);
             this.kcpEngine.setCongestionControl(this.pacingCc);
         } else {
-            this.sendBudget = null;
+            // Lightweight carrier smoothing + Control > Interactive > Bulk priority for daily/non-BDP-CC profiles.
+            this.sendBudget = new SendBudget(
+                    8L * 1024L * 1024L,
+                    SendBudget.MIN_RATE_BYTES_PER_SEC,
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC,
+                    30);
             this.pacingCc = null;
         }
+        this.pacingScheduler = new UdpPacingScheduler(this.udpPath, this.sendBudget);
 
         long now = this.clockMillis.getAsLong();
         this.health.initAt(now);
@@ -368,6 +376,10 @@ public final class TransportPathManager implements AutoCloseable {
 
     public BdpPacingCongestionControl pacingCc() {
         return pacingCc;
+    }
+
+    public UdpPacingScheduler pacingScheduler() {
+        return pacingScheduler;
     }
 
     public void setDefaultDatagramTtlMillis(int ttlMillis) {
@@ -578,7 +590,7 @@ public final class TransportPathManager implements AutoCloseable {
             return false;
         }
         if (state.isUdpDataPath()) {
-            return kcpEngine.isWritable();
+            return kcpEngine.isWritable() && !pacingScheduler.isBulkBackpressured();
         }
         return state == PathState.TCP_ACTIVE
                 && tcpPath != null && tcpPath.isConnected() && tcpPath.isWritable()
@@ -802,7 +814,13 @@ public final class TransportPathManager implements AutoCloseable {
         if (state.isUdpDataPath()) {
             markBusinessActivity(now);
             nativeUdpTxCount++;
-            datagramFec.encode(datagram, false, datagramFecWireOut);
+            int prevTtl = this.activeDatagramTtlMillis;
+            this.activeDatagramTtlMillis = Math.max(20, ttlMillis);
+            try {
+                datagramFec.encode(datagram, false, datagramFecWireOut);
+            } finally {
+                this.activeDatagramTtlMillis = prevTtl;
+            }
             return true;
         }
         if (state == PathState.TCP_ACTIVE) {
@@ -865,7 +883,13 @@ public final class TransportPathManager implements AutoCloseable {
                 }
                 if (state.isUdpDataPath()) {
                     nativeUdpTxCount++;
-                    datagramFec.encode(q.payload, false, datagramFecWireOut);
+                    int prevTtl = this.activeDatagramTtlMillis;
+                    this.activeDatagramTtlMillis = (int) Math.max(20L, q.ttlMillis - (now - q.enqueuedMillis));
+                    try {
+                        datagramFec.encode(q.payload, false, datagramFecWireOut);
+                    } finally {
+                        this.activeDatagramTtlMillis = prevTtl;
+                    }
                 } else if (state == PathState.TCP_ACTIVE) {
                     sendTcpDatagramFrame(q.payload, (int) Math.max(1L, q.ttlMillis - (now - q.enqueuedMillis)));
                 } else {
@@ -906,8 +930,9 @@ public final class TransportPathManager implements AutoCloseable {
             }
             boolean ackOrProbeOnly = isKcpControlOnly(kcpPacket);
             if (ackOrProbeOnly) {
-                // Control / ACK-only frames bypass FEC group wait (§6 & §7.4)
-                sendSealedUdpPacket(UdpFirstProtocol.PKT_KCP_CTRL, kcpPacket, false);
+                // Control / ACK-only frames bypass FEC group wait and enter CONTROL lane (§6 & Item 07)
+                sendSealedUdpPacket(UdpFirstProtocol.PKT_KCP_CTRL, kcpPacket, false,
+                        UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0);
             } else {
                 streamFec.encode(kcpPacket, false, streamFecWireOut);
             }
@@ -940,7 +965,13 @@ public final class TransportPathManager implements AutoCloseable {
                 overlapSendViolations++;
                 return;
             }
-            sendSealedUdpPacket(UdpFirstProtocol.PKT_KCP_DATA, fecPayload, true);
+            boolean parityOrCopy = streamFec.isParityOrExtraCopy(fecPayload);
+            UdpPacingScheduler.WireKind kind = parityOrCopy
+                    ? UdpPacingScheduler.WireKind.PARITY_OR_COPY
+                    : UdpPacingScheduler.WireKind.BULK_DATA;
+            // All reliable KCP stream frames (data + stream parity) stay in BULK so interactive UDP never queues behind TCP.
+            sendSealedUdpPacket(UdpFirstProtocol.PKT_KCP_DATA, fecPayload, true,
+                    UdpPacingScheduler.Lane.BULK, kind, 0);
         } finally {
             fecPayload.release();
         }
@@ -952,7 +983,17 @@ public final class TransportPathManager implements AutoCloseable {
                 overlapSendViolations++;
                 return;
             }
-            sendSealedUdpPacket(UdpFirstProtocol.PKT_NATIVE_UDP, fecPayload, true);
+            boolean parityOrCopy = datagramFec.isParityOrExtraCopy(fecPayload);
+            boolean gameProfile = profileId == 3 || profileId == 4;
+            UdpPacingScheduler.WireKind kind = parityOrCopy
+                    ? UdpPacingScheduler.WireKind.PARITY_OR_COPY
+                    : UdpPacingScheduler.WireKind.INTERACTIVE;
+            // For game-fec / game-replication, keep datagram parity/copies in INTERACTIVE (short TTL)
+            // so lost game packets recover immediately instead of queueing behind bulk KCP streams!
+            UdpPacingScheduler.Lane lane = (!parityOrCopy || gameProfile)
+                    ? UdpPacingScheduler.Lane.INTERACTIVE
+                    : UdpPacingScheduler.Lane.BULK;
+            sendSealedUdpPacket(UdpFirstProtocol.PKT_NATIVE_UDP, fecPayload, true, lane, kind, activeDatagramTtlMillis);
         } finally {
             fecPayload.release();
         }
@@ -968,7 +1009,8 @@ public final class TransportPathManager implements AutoCloseable {
             try {
                 tagged.writeByte(lane);
                 tagged.writeBytes(ctrlPayload, ctrlPayload.readerIndex(), len);
-                sendSealedUdpPacket(UdpFirstProtocol.PKT_FEC_CTRL, tagged, false);
+                sendSealedUdpPacket(UdpFirstProtocol.PKT_FEC_CTRL, tagged, false,
+                        UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0);
             } finally {
                 tagged.release();
             }
@@ -977,7 +1019,9 @@ public final class TransportPathManager implements AutoCloseable {
         }
     }
 
-    private void sendSealedUdpPacket(int pktType, ByteBuf payload, boolean business) {
+    private void sendSealedUdpPacket(int pktType, ByteBuf payload, boolean business,
+                                     UdpPacingScheduler.Lane lane, UdpPacingScheduler.WireKind kind,
+                                     int ttlMillis) {
         if (closed) {
             return;
         }
@@ -989,26 +1033,10 @@ public final class TransportPathManager implements AutoCloseable {
         int wireBytes = sealed.readableBytes();
         if (business) {
             udpBusinessBytes += wireBytes;
-            if (sendBudget != null) {
-                long now = clockMillis.getAsLong();
-                long curStreamParity = streamFec.stats().parityBytes;
-                if (curStreamParity > lastAccountedStreamParityBytes) {
-                    sendBudget.chargeParityOrCopy((int) Math.min(Integer.MAX_VALUE, curStreamParity - lastAccountedStreamParityBytes), now);
-                    lastAccountedStreamParityBytes = curStreamParity;
-                }
-                long curDgParity = datagramFec.stats().parityBytes;
-                if (curDgParity > lastAccountedDgParityBytes) {
-                    sendBudget.chargeParityOrCopy((int) Math.min(Integer.MAX_VALUE, curDgParity - lastAccountedDgParityBytes), now);
-                    lastAccountedDgParityBytes = curDgParity;
-                }
-            }
         } else {
             udpControlBytes += wireBytes;
-            if (sendBudget != null) {
-                sendBudget.chargeControl(wireBytes, clockMillis.getAsLong());
-            }
         }
-        udpPath.sendUdp(sealed);
+        pacingScheduler.submit(lane, kind, sealed, ttlMillis, clockMillis.getAsLong());
     }
 
     private void sendSealedUdpControl(int pktType, int epoch, ByteBuf payload) {
@@ -1017,7 +1045,8 @@ public final class TransportPathManager implements AutoCloseable {
         }
         ByteBuf sealed = auth.seal(alloc, pktType, epoch, payload);
         udpControlBytes += sealed.readableBytes();
-        udpPath.sendUdp(sealed);
+        pacingScheduler.submit(UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL,
+                sealed, 0, clockMillis.getAsLong());
     }
 
     private void sendTcpBusinessFrame(int pktType, ByteBuf payload) {
@@ -1282,6 +1311,9 @@ public final class TransportPathManager implements AutoCloseable {
         }
         long challenge = payload.getLong(payload.readerIndex());
         boolean matched = health.onAuthenticatedProbeAck(now, challenge, state);
+        if (matched && health.lastProbeRttMillis() > 0L) {
+            kcpEngine.kcp().seedInitialRtt((int) Math.min(Integer.MAX_VALUE, health.lastProbeRttMillis()));
+        }
         if (!matched && state.isUdpDataPath()) {
             health.onAuthenticatedUdpRx(now);
         }
@@ -1463,6 +1495,7 @@ public final class TransportPathManager implements AutoCloseable {
         switchPhase = SWITCH_PHASE_NONE;
         serverPrepareDeadlineMillis = -1L;
         tcpDisconnectGraceDeadlineMillis = -1L;
+        pacingScheduler.clear();
         auth.advanceTxEpoch(newEpoch);
         auth.advanceRxEpoch(newEpoch);
 
@@ -1701,9 +1734,16 @@ public final class TransportPathManager implements AutoCloseable {
         pruneExpiredDatagrams(nowMillis);
 
         if (state.isUdpDataPath()) {
+            pacingScheduler.drain(nowMillis);
             kcpEngine.tick(nowMillis);
             streamFec.tick(nowMillis, streamFecWireOut, streamFecCtrlOut);
             datagramFec.tick(nowMillis, datagramFecWireOut, datagramFecCtrlOut);
+            pacingScheduler.drain(nowMillis);
+            if (pacingCc != null) {
+                kcpEngine.coordinateBdpWindow(pacingCc.deliveryRateBytesPerSec(), pacingCc.effectiveSrttMillis(), nowMillis);
+            } else {
+                kcpEngine.coordinateBdpWindow(0.0, kcpEngine.kcp().srtt(), nowMillis);
+            }
 
             boolean active = hasActiveSessionActivity();
             if (!serverRole) {
@@ -1773,6 +1813,7 @@ public final class TransportPathManager implements AutoCloseable {
                 }
             }
         }
+        pacingScheduler.drain(nowMillis);
     }
 
     private void handleClientSwitchExhausted(long nowMillis) {
@@ -1834,6 +1875,10 @@ public final class TransportPathManager implements AutoCloseable {
             if (dfDelay >= 0) {
                 min = Math.min(min, dfDelay);
             }
+            long paceDelay = pacingScheduler.nextDelayMillis(nowMillis);
+            if (paceDelay >= 0) {
+                min = Math.min(min, paceDelay);
+            }
             boolean active = hasActiveSessionActivity();
             long hDelay = health.nextDeadlineMillis(nowMillis, state, active);
             if (hDelay >= 0) {
@@ -1866,6 +1911,9 @@ public final class TransportPathManager implements AutoCloseable {
             return;
         }
         this.state = next;
+        if (prev != null && prev.isUdpDataPath() && !next.isUdpDataPath()) {
+            pacingScheduler.clear();
+        }
         recordTransitionMetric(next, reason);
         listener.onStateChanged(prev, next, activeEpoch, reason);
         listener.onWritabilityChanged(isWritable());
@@ -1926,6 +1974,7 @@ public final class TransportPathManager implements AutoCloseable {
             kcpEngine.memorySlice().release(len);
         }
         pendingDatagramsBytes = 0L;
+        pacingScheduler.close();
         kcpEngine.close();
         streamFec.close();
         datagramFec.close();

@@ -1,32 +1,50 @@
 package org.rx.net.transport.core.stream;
 
 /**
- * Shared line-rate pacing budget per session accounting for ALL actual wire bytes
- * (KCP data, retransmits, FEC parity, replication copies, and control/ACK frames).
+ * Shared line-rate pacing budget per session accounting for ALL actual sealed outer wire bytes
+ * (KCP data, retransmits, FEC parity, replication copies, interactive datagrams, and control/ACK frames).
  *
- * <p>Control/ACK frames always debit the budget (preventing ACK starvation while forcing bulk data
- * to yield cleanly when line rate is saturated, §6).</p>
+ * <p>Features (Item 07):
+ * <ul>
+ *   <li>Matched dual-bucket rolling window for {@link #wireOverheadMultiplier()} so FEC parity and
+ *       replication overhead never trigger an EMA collapse / pacing death spiral.</li>
+ *   <li>Dedicated rate-bounded control allowance so ACK / probe / switch control frames are never
+ *       starved behind bulk data while still debiting bulk tokens cleanly.</li>
+ *   <li>Exact {@link #millisUntilBytesAvailable(int, long)} calculation so KCP and the carrier pacing
+ *       scheduler never spin at {@code 0ms} when tokens are exhausted.</li>
+ * </ul>
+ * </p>
  */
 public final class SendBudget {
-    public static final long MIN_RATE_BYTES_PER_SEC = 64L * 1024L;          // 64 KiB/s floor
-    public static final long DEFAULT_INITIAL_RATE_BYTES_PER_SEC = 512L * 1024L; // 512 KiB/s start
+    public static final long MIN_RATE_BYTES_PER_SEC = 64L * 1024L;                // 64 KiB/s floor
+    public static final long DEFAULT_INITIAL_RATE_BYTES_PER_SEC = 512L * 1024L;   // 512 KiB/s start
     public static final long DEFAULT_MAX_RATE_BYTES_PER_SEC = 50L * 1024L * 1024L; // 50 MiB/s hard cap
 
+    private static final long BUCKET_ROTATE_MILLIS = 500L;
+    private static final long BUCKET_ROTATE_WIRE_BYTES = 64L * 1024L;
+    private static final long MIN_CONTROL_RATE_BYTES_PER_SEC = 32L * 1024L;
+
     private final long minRateBytesPerSec;
-    private final long maxRateBytesPerSec;
+    private long maxRateBytesPerSec;
     private final int maxBurstMillis;
 
     private long rateBytesPerSec;
     private double tokensBytes;
+    private double controlTokensBytes;
     private long lastRefillMillis = -1L;
 
     private long totalBulkChargedBytes;
     private long totalControlChargedBytes;
     private long totalParityChargedBytes;
+    private long totalInteractiveChargedBytes;
     private long pacingThrottledEvents;
-    // Rolling EMA for actual wire-to-bulk multiplier so FEC parity / replication never causes a pacing death spiral.
-    private double ewmaBulkBytes = 4096.0;
-    private double ewmaWireBytes = 4096.0;
+
+    // Matched dual-bucket rolling window for wire-to-bulk multiplier (zero asymmetric decay).
+    private long bucketStartMillis = -1L;
+    private long prevBulkWindowBytes;
+    private long prevWireWindowBytes;
+    private long curBulkWindowBytes;
+    private long curWireWindowBytes;
 
     public SendBudget(long initialRateBytesPerSec, long minRateBytesPerSec, long maxRateBytesPerSec, int maxBurstMillis) {
         this.minRateBytesPerSec = Math.max(8192L, minRateBytesPerSec);
@@ -34,6 +52,7 @@ public final class SendBudget {
         this.maxBurstMillis = Math.max(5, Math.min(100, maxBurstMillis));
         this.rateBytesPerSec = clampRate(initialRateBytesPerSec);
         this.tokensBytes = maxBurstBytes();
+        this.controlTokensBytes = maxControlBurstBytes();
     }
 
     public SendBudget() {
@@ -44,12 +63,32 @@ public final class SendBudget {
         return Math.max(minRateBytesPerSec, Math.min(maxRateBytesPerSec, rate));
     }
 
-    private double maxBurstBytes() {
+    public double maxBurstBytes() {
         return Math.max(8192.0, (rateBytesPerSec * (double) maxBurstMillis) / 1000.0);
+    }
+
+    private long controlRateBytesPerSec() {
+        return Math.max(MIN_CONTROL_RATE_BYTES_PER_SEC, rateBytesPerSec / 4L);
+    }
+
+    private double maxControlBurstBytes() {
+        return Math.max(8192.0, (controlRateBytesPerSec() * 50.0) / 1000.0);
     }
 
     public long rateBytesPerSec() {
         return rateBytesPerSec;
+    }
+
+    public long maxRateBytesPerSec() {
+        return maxRateBytesPerSec;
+    }
+
+    /**
+     * Dynamically updates the upper rate cap (e.g., operator bandwidth cap or test shaping limit).
+     */
+    public void setMaxRateCapBytesPerSec(long capBytesPerSec) {
+        this.maxRateBytesPerSec = Math.max(this.minRateBytesPerSec, capBytesPerSec);
+        setRateBytesPerSec(this.rateBytesPerSec);
     }
 
     public void setRateBytesPerSec(long newRateBytesPerSec) {
@@ -58,12 +97,18 @@ public final class SendBudget {
         if (tokensBytes > cap) {
             tokensBytes = cap;
         }
+        double ctrlCap = maxControlBurstBytes();
+        if (controlTokensBytes > ctrlCap) {
+            controlTokensBytes = ctrlCap;
+        }
     }
 
     public void refill(long nowMillis) {
         if (lastRefillMillis < 0) {
             lastRefillMillis = nowMillis;
+            bucketStartMillis = nowMillis;
             tokensBytes = maxBurstBytes();
+            controlTokensBytes = maxControlBurstBytes();
             return;
         }
         long dt = nowMillis - lastRefillMillis;
@@ -71,13 +116,35 @@ public final class SendBudget {
             return;
         }
         lastRefillMillis = nowMillis;
-        double added = (rateBytesPerSec * (double) Math.min(dt, 1000L)) / 1000.0;
-        double cap = maxBurstBytes();
-        tokensBytes = Math.min(cap, tokensBytes + added);
+        long clampedDt = Math.min(dt, 1000L);
+        double added = (rateBytesPerSec * (double) clampedDt) / 1000.0;
+        tokensBytes = Math.min(maxBurstBytes(), tokensBytes + added);
+
+        double ctrlAdded = (controlRateBytesPerSec() * (double) clampedDt) / 1000.0;
+        controlTokensBytes = Math.min(maxControlBurstBytes(), controlTokensBytes + ctrlAdded);
+
+        maybeRotateWindow(nowMillis);
+    }
+
+    private void maybeRotateWindow(long nowMillis) {
+        if (bucketStartMillis < 0) {
+            bucketStartMillis = nowMillis;
+            return;
+        }
+        if (curWireWindowBytes >= BUCKET_ROTATE_WIRE_BYTES
+                || (nowMillis - bucketStartMillis) >= BUCKET_ROTATE_MILLIS) {
+            if (curWireWindowBytes > 0L) {
+                prevBulkWindowBytes = curBulkWindowBytes;
+                prevWireWindowBytes = curWireWindowBytes;
+                curBulkWindowBytes = 0L;
+                curWireWindowBytes = 0L;
+            }
+            bucketStartMillis = nowMillis;
+        }
     }
 
     /**
-     * Returns available byte budget for bulk KCP segments during the current flush.
+     * Returns available byte budget for bulk segments/packets during the current flush.
      */
     public int availableBulkBytes(long nowMillis) {
         refill(nowMillis);
@@ -89,8 +156,42 @@ public final class SendBudget {
     }
 
     /**
-     * Debits control / ACK wire bytes. Always permitted (zero ACK starvation) and may push
-     * tokens slightly negative so bulk traffic yields cleanly on the next tick.
+     * Returns whether the separate rate-bounded control allowance can transmit {@code wireBytes} immediately.
+     */
+    public boolean canSendControl(int wireBytes, long nowMillis) {
+        refill(nowMillis);
+        return controlTokensBytes >= Math.min(wireBytes, 1500) || controlTokensBytes > 0.0;
+    }
+
+    /**
+     * Computes exact milliseconds until at least {@code requiredBytes} of bulk token budget will be available.
+     * Returns {@code 0} if already available now.
+     */
+    public long millisUntilBytesAvailable(int requiredBytes, long nowMillis) {
+        refill(nowMillis);
+        double need = Math.max(1.0, requiredBytes);
+        if (tokensBytes >= need) {
+            return 0L;
+        }
+        double deficit = need - tokensBytes;
+        return Math.max(1L, (long) Math.ceil((deficit * 1000.0) / Math.max(1L, rateBytesPerSec)));
+    }
+
+    /**
+     * Computes milliseconds until control allowance can accept {@code wireBytes}.
+     */
+    public long millisUntilControlAvailable(int wireBytes, long nowMillis) {
+        refill(nowMillis);
+        if (controlTokensBytes > 0.0) {
+            return 0L;
+        }
+        double deficit = Math.max(1.0, -controlTokensBytes + Math.min(wireBytes, 256));
+        return Math.max(1L, (long) Math.ceil((deficit * 1000.0) / Math.max(1L, controlRateBytesPerSec())));
+    }
+
+    /**
+     * Debits control / ACK wire bytes. Always permitted up to control allowance (zero ACK starvation)
+     * and debits bulk tokens so bulk traffic yields cleanly on the next tick.
      */
     public void chargeControl(int wireBytes, long nowMillis) {
         if (wireBytes <= 0) {
@@ -98,9 +199,27 @@ public final class SendBudget {
         }
         refill(nowMillis);
         totalControlChargedBytes += wireBytes;
-        ewmaWireBytes = ewmaWireBytes * 0.995 + wireBytes;
+        curWireWindowBytes += wireBytes;
         double floor = -maxBurstBytes();
         tokensBytes = Math.max(floor, tokensBytes - wireBytes);
+        controlTokensBytes = Math.max(-maxControlBurstBytes(), controlTokensBytes - wireBytes);
+        maybeRotateWindow(nowMillis);
+    }
+
+    /**
+     * Debits interactive / game first-copy wire bytes. Permitted ahead of bulk (with bounded overdraft)
+     * so interactive traffic does not queue behind bulk bursts while bulk smoothly yields.
+     */
+    public void chargeInteractive(int wireBytes, long nowMillis) {
+        if (wireBytes <= 0) {
+            return;
+        }
+        refill(nowMillis);
+        totalInteractiveChargedBytes += wireBytes;
+        curWireWindowBytes += wireBytes;
+        double floor = -maxBurstBytes();
+        tokensBytes = Math.max(floor, tokensBytes - wireBytes);
+        maybeRotateWindow(nowMillis);
     }
 
     /**
@@ -112,9 +231,10 @@ public final class SendBudget {
         }
         refill(nowMillis);
         totalParityChargedBytes += wireBytes;
-        ewmaWireBytes = ewmaWireBytes * 0.995 + wireBytes;
+        curWireWindowBytes += wireBytes;
         double floor = -maxBurstBytes();
         tokensBytes = Math.max(floor, tokensBytes - wireBytes);
+        maybeRotateWindow(nowMillis);
     }
 
     /**
@@ -126,22 +246,26 @@ public final class SendBudget {
         }
         refill(nowMillis);
         totalBulkChargedBytes += wireBytes;
-        ewmaBulkBytes = ewmaBulkBytes * 0.995 + wireBytes;
-        ewmaWireBytes = ewmaWireBytes * 0.995 + wireBytes;
+        curBulkWindowBytes += wireBytes;
+        curWireWindowBytes += wireBytes;
         double floor = -maxBurstBytes();
         tokensBytes = Math.max(floor, tokensBytes - wireBytes);
+        maybeRotateWindow(nowMillis);
     }
 
     /**
-     * Rolling ratio of total wire bytes (bulk + FEC parity/copies + control) to KCP bulk bytes.
+     * Rolling ratio of total outer wire bytes (bulk + FEC parity/copies + interactive + control)
+     * to KCP bulk bytes across matched dual buckets.
      * Ensures {@link BdpPacingCongestionControl} translates delivered goodput rate to wire pacing rate
-     * without feedback collapse when FEC parity or replication overhead is active.
+     * accurately without EMA collapse under RS FEC or replication overhead.
      */
     public double wireOverheadMultiplier() {
-        if (ewmaBulkBytes <= 1.0) {
+        long bulk = prevBulkWindowBytes + curBulkWindowBytes;
+        long wire = prevWireWindowBytes + curWireWindowBytes;
+        if (bulk <= 0L || wire <= 0L) {
             return 1.1;
         }
-        double ratio = ewmaWireBytes / ewmaBulkBytes;
+        double ratio = (double) wire / (double) bulk;
         return Math.max(1.05, Math.min(4.0, ratio));
     }
 
@@ -155,6 +279,14 @@ public final class SendBudget {
 
     public long totalParityChargedBytes() {
         return totalParityChargedBytes;
+    }
+
+    public long totalInteractiveChargedBytes() {
+        return totalInteractiveChargedBytes;
+    }
+
+    public long totalWireChargedBytes() {
+        return totalBulkChargedBytes + totalParityChargedBytes + totalInteractiveChargedBytes + totalControlChargedBytes;
     }
 
     public long pacingThrottledEvents() {

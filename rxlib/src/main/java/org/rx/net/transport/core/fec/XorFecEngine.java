@@ -38,6 +38,12 @@ public final class XorFecEngine implements FecEngine {
     }
 
     @Override
+    public boolean isParityOrExtraCopy(ByteBuf wirePayload) {
+        return wirePayload != null && wirePayload.isReadable()
+                && wirePayload.getUnsignedByte(wirePayload.readerIndex()) == 2;
+    }
+
+    @Override
     public void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut) {
         if (closed || payload == null) {
             return;

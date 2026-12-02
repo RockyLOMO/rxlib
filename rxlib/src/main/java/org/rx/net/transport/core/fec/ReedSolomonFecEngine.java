@@ -63,6 +63,12 @@ public final class ReedSolomonFecEngine implements FecEngine {
     }
 
     @Override
+    public boolean isParityOrExtraCopy(ByteBuf wirePayload) {
+        return wirePayload != null && wirePayload.isReadable()
+                && (wirePayload.getUnsignedByte(wirePayload.readerIndex()) & FecGroupEncoder.FLAG_PARITY) != 0;
+    }
+
+    @Override
     public void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut) {
         if (closed) {
             return;

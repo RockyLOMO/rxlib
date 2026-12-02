@@ -124,6 +124,19 @@ public final class KcpEngine implements AutoCloseable {
     private long writeBlockedCount;
     private long budgetRejectedWrites;
 
+    // Dynamic BDP window coordination state (Item 08: lazy grow + hysteretic shrink)
+    private static final long WINDOW_GROW_COOLDOWN_MILLIS = 200L;
+    private static final long WINDOW_SHRINK_HYSTERESIS_MILLIS = 2_000L;
+    private long lastWindowGrowMillis = -1L;
+    private long shrinkCandidateSinceMillis = -1L;
+    private int peakSndWnd;
+    private int peakRcvWnd;
+    private long windowGrowCount;
+    private long windowShrinkCount;
+    private long rxRateWindowStartMillis = -1L;
+    private long rxRateWindowBytes;
+    private double rxRateBytesPerSec;
+
     public KcpEngine(int conv, int mtu, KcpProfileParams params,
                      KcpOutput wireOutput, Listener listener,
                      ByteBufAllocator alloc, RecoveryMemoryBudget globalBudget,
@@ -160,10 +173,17 @@ public final class KcpEngine implements AutoCloseable {
         core.nodelay(params.nodelay, params.intervalMillis, params.fastResend, 0);
         core.setMinRto(params.minRtoMillis);
         core.wndSize(params.sndWnd, params.rcvWnd);
+        if (params.sndWnd > peakSndWnd) {
+            peakSndWnd = params.sndWnd;
+        }
+        if (params.rcvWnd > peakRcvWnd) {
+            peakRcvWnd = params.rcvWnd;
+        }
         int initSegs = Math.max(4, Math.min(params.sndWnd, params.initialInflightBytes / Math.max(1, core.mss())));
         core.setCwnd(initSegs);
         core.setIncr(initSegs * core.mss());
         if (customCc != null) {
+            customCc.setMaxCwnd(core.sndWnd());
             core.setCongestionControl(customCc);
         }
         core.update((int) nowMillis);
@@ -247,6 +267,140 @@ public final class KcpEngine implements AutoCloseable {
         return budgetRejectedWrites;
     }
 
+    public int peakSndWnd() {
+        return peakSndWnd;
+    }
+
+    public int peakRcvWnd() {
+        return peakRcvWnd;
+    }
+
+    public long windowGrowCount() {
+        return windowGrowCount;
+    }
+
+    public long windowShrinkCount() {
+        return windowShrinkCount;
+    }
+
+    /**
+     * Dynamically coordinates KCP {@code sndWnd} and {@code rcvWnd} from measured delivery rate and SRTT
+     * (Item 08: lazy grow, hysteretic shrink, bounded by session/global {@link RecoveryMemoryBudget},
+     * {@code maxInflightBytes}, and KCP 16-bit wire window limit).
+     */
+    public void coordinateBdpWindow(double deliveryRateBytesPerSec, int srttMillis, long nowMillis) {
+        if (closed || kcp == null) {
+            return;
+        }
+        if (params.maxSndWnd <= params.minSndWnd && params.maxRcvWnd <= params.minRcvWnd) {
+            return;
+        }
+        int mss = Math.max(1, kcp.mss());
+        int curSnd = kcp.sndWnd();
+        int curRcv = kcp.rcvWnd();
+
+        // Hard safety ceilings from session inflight cap, per-session slice, global memory pressure, and wire limit.
+        int inflightCapSegs = Math.max(params.minSndWnd, params.maxInflightBytes / mss);
+        int sliceCapSegs = (int) Math.max(params.minSndWnd, Math.min(KcpProfileParams.MAX_WIRE_WINDOW,
+                memorySlice.maxBytes() / (2L * mss)));
+        int hardSndCap = Math.min(params.maxSndWnd, Math.min(inflightCapSegs, Math.min(sliceCapSegs, KcpProfileParams.MAX_WIRE_WINDOW)));
+        int hardRcvCap = Math.min(params.maxRcvWnd, Math.min(Math.max(params.minRcvWnd, (int) (maxSessionRecvBytes / mss)),
+                Math.min(sliceCapSegs, KcpProfileParams.MAX_WIRE_WINDOW)));
+
+        RecoveryMemoryBudget root = memorySlice.root();
+        double globalUtil = root.dataLimitBytes() > 0L
+                ? (double) root.dataUsedBytes() / (double) root.dataLimitBytes() : 0.0;
+        boolean memoryPressured = globalUtil >= 0.75;
+        if (memoryPressured) {
+            // Smoothly tighten ceiling under high global recovery memory pressure.
+            double scale = Math.max(0.25, 1.0 - (globalUtil - 0.75) * 3.0);
+            hardSndCap = Math.max(params.minSndWnd, (int) Math.round(hardSndCap * scale));
+            hardRcvCap = Math.max(params.minRcvWnd, (int) Math.round(hardRcvCap * scale));
+        }
+
+        double effectiveRate = Math.max(deliveryRateBytesPerSec, rxRateBytesPerSec);
+        int desiredSnd = curSnd;
+        int desiredRcv = curRcv;
+        int effectiveRtt = srttMillis > 0 ? srttMillis : (kcp.srtt() > 0 ? kcp.srtt() : 150);
+        if (effectiveRate > 0.0 && effectiveRtt > 0) {
+            double bdpBytes = (effectiveRate * (double) effectiveRtt) / 1000.0;
+            int bdpSegs = (int) Math.ceil((bdpBytes * params.bdpGain) / mss) + 16;
+            desiredSnd = deliveryRateBytesPerSec > 0.0
+                    ? Math.max(params.minSndWnd, Math.min(hardSndCap, bdpSegs))
+                    : Math.min(curSnd, hardSndCap);
+            desiredRcv = Math.max(params.minRcvWnd, Math.min(hardRcvCap, Math.max(desiredSnd, (bdpSegs * 3) / 2)));
+        } else {
+            desiredSnd = Math.min(curSnd, hardSndCap);
+            desiredRcv = Math.min(curRcv, hardRcvCap);
+        }
+
+        // Lazy grow (when BDP demand exceeds curSnd/curRcv OR active sender is window-saturated, with cooldown)
+        boolean windowSaturated = curSnd < hardSndCap && kcp.waitSnd() >= (curSnd * 3) / 4
+                && (deliveryRateBytesPerSec > 0.0 || effectiveRtt >= 100);
+        if (windowSaturated && desiredSnd <= curSnd) {
+            desiredSnd = Math.min(hardSndCap, Math.max(curSnd + 128, (curSnd * 3) / 2));
+            desiredRcv = Math.min(hardRcvCap, Math.max(desiredRcv, desiredSnd));
+        }
+        boolean wantGrowSnd = desiredSnd > curSnd && (kcp.waitSnd() >= curSnd / 3 || deliveryRateBytesPerSec > 0.0);
+        int rxBufferedSegs = (kcp.rcvBufBytes() + kcp.rcvQueueBytes()) / mss;
+        boolean wantGrowRcv = desiredRcv > curRcv && (rxBufferedSegs >= curRcv / 4 || rxRateBytesPerSec > 0.0 || wantGrowSnd);
+        if ((wantGrowSnd || wantGrowRcv) && !memoryPressured) {
+            shrinkCandidateSinceMillis = -1L;
+            if (lastWindowGrowMillis < 0L || (nowMillis - lastWindowGrowMillis) >= WINDOW_GROW_COOLDOWN_MILLIS) {
+                int nextSnd = wantGrowSnd
+                        ? Math.min(hardSndCap, Math.min(desiredSnd, Math.max(curSnd + 128, (curSnd * 3) / 2)))
+                        : curSnd;
+                int nextRcv = wantGrowRcv
+                        ? Math.min(hardRcvCap, Math.min(desiredRcv, Math.max(curRcv + 128, (curRcv * 3) / 2)))
+                        : curRcv;
+                if (nextSnd != curSnd || nextRcv != curRcv) {
+                    applyDynamicWindow(nextSnd, nextRcv, true);
+                    lastWindowGrowMillis = nowMillis;
+                }
+            }
+            return;
+        }
+
+        // Hysteretic shrink (requires sustained lower target or global memory pressure)
+        boolean wantShrink = desiredSnd < curSnd - 64 || desiredRcv < curRcv - 64
+                || curSnd > hardSndCap || curRcv > hardRcvCap;
+        if (wantShrink) {
+            if (shrinkCandidateSinceMillis < 0L) {
+                shrinkCandidateSinceMillis = nowMillis;
+            }
+            long requiredHold = memoryPressured ? 250L : WINDOW_SHRINK_HYSTERESIS_MILLIS;
+            if ((nowMillis - shrinkCandidateSinceMillis) >= requiredHold) {
+                int nextSnd = Math.min(hardSndCap, Math.max(params.minSndWnd, (curSnd + desiredSnd) / 2));
+                int nextRcv = Math.min(hardRcvCap, Math.max(params.minRcvWnd, (curRcv + desiredRcv) / 2));
+                if (nextSnd < curSnd || nextRcv < curRcv) {
+                    applyDynamicWindow(Math.min(curSnd, nextSnd), Math.min(curRcv, nextRcv), false);
+                    shrinkCandidateSinceMillis = nowMillis;
+                }
+            }
+        } else {
+            shrinkCandidateSinceMillis = -1L;
+        }
+    }
+
+    private void applyDynamicWindow(int nextSnd, int nextRcv, boolean growing) {
+        kcp.wndSize(nextSnd, nextRcv);
+        if (nextSnd > peakSndWnd) {
+            peakSndWnd = nextSnd;
+        }
+        if (nextRcv > peakRcvWnd) {
+            peakRcvWnd = nextRcv;
+        }
+        if (growing) {
+            windowGrowCount++;
+        } else {
+            windowShrinkCount++;
+        }
+        if (customCc != null) {
+            customCc.setMaxCwnd(nextSnd);
+        }
+        refreshAdvertisedRecvWindow();
+    }
+
     public boolean isInboundPaused() {
         return inboundPaused;
     }
@@ -292,7 +446,7 @@ public final class KcpEngine implements AutoCloseable {
         if (kcpQueued + bytes > params.maxInflightBytes) {
             return false;
         }
-        if (kcp.waitSnd() >= params.sndWnd * 2) {
+        if (kcp.waitSnd() >= kcp.sndWnd() * 2) {
             return false;
         }
         int hdr = needExplicitOffset ? 11 : 3;
@@ -337,7 +491,7 @@ public final class KcpEngine implements AutoCloseable {
             int hdr = needExplicitOffset ? 11 : 3;
             int remainingKcp = params.maxInflightBytes - (kcp.sndQueueBytes() + kcp.sndBufBytes()) - hdr;
             int allowed = Math.min(src.readableBytes(), Math.min(remainingResume, remainingKcp));
-            if (allowed <= 0 || kcp.waitSnd() >= params.sndWnd * 2) {
+            if (allowed <= 0 || kcp.waitSnd() >= kcp.sndWnd() * 2) {
                 writeBlockedCount++;
                 if (kcp.rmtWnd() == 0) {
                     zeroWindowBackpressureCount++;
@@ -530,6 +684,9 @@ public final class KcpEngine implements AutoCloseable {
             return;
         }
         frameDecoder.resetEpoch(resumeBuffer.rxDeliveredOffset());
+        if (customCc != null) {
+            customCc.resetForNewEpoch();
+        }
         initKcpInstance(nowMillis);
         long freed = resumeBuffer.confirmDelivered(peerDeliveredOffset);
         if (freed > 0L) {
@@ -558,7 +715,7 @@ public final class KcpEngine implements AutoCloseable {
                 int hdr = needExplicitOffset ? 11 : 3;
                 int kcpFrameLen = hdr + length;
                 if (kcp.sndQueueBytes() + kcp.sndBufBytes() + kcpFrameLen > params.maxInflightBytes
-                        || kcp.waitSnd() >= params.sndWnd * 2) {
+                        || kcp.waitSnd() >= kcp.sndWnd() * 2) {
                     blocked[0] = true;
                     return;
                 }
@@ -648,11 +805,26 @@ public final class KcpEngine implements AutoCloseable {
             frameDecoder.drainBuffered(frameListener, canDeliverInbound);
         }
         ByteBuf seg;
+        int drainedBytes = 0;
         while (!closed && !inboundPaused && (seg = kcp.pollRecvBuf()) != null) {
+            drainedBytes += seg.readableBytes();
             try {
                 frameDecoder.feed(seg, frameListener, canDeliverInbound);
             } finally {
                 seg.release();
+            }
+        }
+        if (drainedBytes > 0) {
+            if (rxRateWindowStartMillis < 0L) {
+                rxRateWindowStartMillis = now;
+            }
+            rxRateWindowBytes += drainedBytes;
+            long dt = now - rxRateWindowStartMillis;
+            if (dt >= 250L) {
+                double sample = (rxRateWindowBytes * 1000.0) / dt;
+                rxRateBytesPerSec = rxRateBytesPerSec <= 0.0 ? sample : (rxRateBytesPerSec * 0.5 + sample * 0.5);
+                rxRateWindowStartMillis = now;
+                rxRateWindowBytes = 0L;
             }
         }
     }
@@ -668,7 +840,7 @@ public final class KcpEngine implements AutoCloseable {
         long localRecvRem = Math.max(0L, maxSessionRecvBytes - kcp.rcvBufBytes() - kcp.rcvQueueBytes());
         long availBytes = Math.min(memorySlice.remainingBytes(), localRecvRem);
         int mss = Math.max(1, kcp.mss());
-        int segCap = (int) Math.min(params.rcvWnd, availBytes / mss);
+        int segCap = (int) Math.min(kcp.rcvWnd(), Math.min(KcpProfileParams.MAX_WIRE_WINDOW, availBytes / mss));
         kcp.setAdvertisedWndCap(segCap);
     }
 
@@ -761,7 +933,7 @@ public final class KcpEngine implements AutoCloseable {
                 && !hasPendingReplay()
                 && resumeBuffer.remainingCapacity() > (resumeBuffer.maxBufferedBytes() / 4L)
                 && (kcp.sndQueueBytes() + kcp.sndBufBytes()) < (params.maxInflightBytes * 3 / 4)
-                && kcp.waitSnd() < params.sndWnd * 2
+                && kcp.waitSnd() < kcp.sndWnd() * 2
                 && memorySlice.remainingBytes() >= Math.max(4096L, (long) kcp.mss() * 2L);
         if (nowWritable != writable) {
             writable = nowWritable;

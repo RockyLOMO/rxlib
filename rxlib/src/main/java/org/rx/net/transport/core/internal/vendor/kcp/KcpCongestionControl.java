@@ -52,4 +52,24 @@ public interface KcpCongestionControl {
     default int pacingBudget(KcpCore kcp) {
         return -1;
     }
+
+    /**
+     * Returns milliseconds until pacing budget will allow the next segment when {@link #pacingBudget(KcpCore)}
+     * throttled a flush, preventing {@code 0ms} EventLoop busy-spin in {@link KcpCore#check(int)}.
+     */
+    default int nextPacingDelayMillis(KcpCore kcp) {
+        return 0;
+    }
+
+    /**
+     * Updates dynamic maximum congestion window when the BDP window coordinator resizes {@code sndWnd}.
+     */
+    default void setMaxCwnd(int newMaxCwnd) {
+    }
+
+    /**
+     * Resets transient per-epoch accounting when KCP restarts on a new UDP epoch.
+     */
+    default void resetForNewEpoch() {
+    }
 }

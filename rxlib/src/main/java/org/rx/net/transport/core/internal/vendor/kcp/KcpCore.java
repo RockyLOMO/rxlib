@@ -115,6 +115,7 @@ public final class KcpCore {
     private boolean stream;
     private boolean fastAckConserve = true;
     private boolean strictRttSampling;
+    private boolean pacedOut;
     private int wireHeadroom;
 
     private KcpCongestionControl cc;
@@ -235,6 +236,13 @@ public final class KcpCore {
 
     public int srtt() {
         return rxSrtt;
+    }
+
+    /** Seeds initial SRTT/RTO from an authenticated UDP probe before first KCP flight (avoids spurious >200ms RTO). */
+    public void seedInitialRtt(int rttMillis) {
+        if (!released && rxSrtt == 0 && rttMillis > 0) {
+            updateAck(rttMillis);
+        }
     }
 
     public int rttVar() {
@@ -790,14 +798,15 @@ public final class KcpCore {
         }
     }
 
-    private boolean parseAck(int sn) {
+    private int parseAck(int sn) {
         if (itimediff(sn, sndUna) < 0 || itimediff(sn, sndNxt) >= 0) {
-            return false;
+            return 0;
         }
         for (KcpSegment p = sndBuf.next; p != sndBuf; ) {
             KcpSegment next = p.next;
             if (sn == p.sn) {
                 int segLen = p.dataLength();
+                int segXmit = Math.max(1, p.xmit);
                 ackedlen += segLen;
                 if (cc != null) {
                     int pktRtt = -1;
@@ -813,22 +822,24 @@ public final class KcpCore {
                 if (memoryHook != null && segLen > 0) {
                     memoryHook.releaseBytes(segLen);
                 }
-                return true;
+                return segXmit;
             }
             if (itimediff(sn, p.sn) < 0) {
                 break;
             }
             p = next;
         }
-        return false;
+        return 0;
     }
 
-    private void parseUna(int una) {
+    private int parseUna(int una) {
+        int removed = 0;
         for (KcpSegment p = sndBuf.next; p != sndBuf; ) {
             KcpSegment next = p.next;
             if (itimediff(una, p.sn) > 0) {
                 int segLen = p.dataLength();
                 ackedlen += segLen;
+                removed++;
                 if (cc != null) {
                     cc.onPacketAcked(this, p.sn, p.ts, segLen, -1, p.xmit);
                 }
@@ -844,6 +855,7 @@ public final class KcpCore {
             }
             p = next;
         }
+        return removed;
     }
 
     private void parseFastack(int sn, int ts) {
@@ -950,6 +962,7 @@ public final class KcpCore {
 
         int prevUna = sndUna;
         int prevNsndBuf = nsndBuf;
+        int newlyAckedSegs = 0;
         int maxack = 0;
         int latestTs = 0;
         boolean flag = false;
@@ -980,13 +993,18 @@ public final class KcpCore {
             }
 
             rmtWnd = wnd;
-            parseUna(una);
+            newlyAckedSegs += parseUna(una);
             shrinkBuf();
 
             if (cmd == IKCP_CMD_ACK) {
-                boolean newlyAcked = parseAck(sn);
+                int ackedXmit = parseAck(sn);
+                if (ackedXmit > 0) {
+                    newlyAckedSegs++;
+                }
                 shrinkBuf();
-                if ((!strictRttSampling || newlyAcked) && itimediff(current, ts) >= 0) {
+                // Karn's algorithm when strictRttSampling is enabled: sample only first-transmission ACKs (xmit==1),
+                // except when rxSrtt==0 (first RTT bootstrap on links where RTT > initial 200ms RTO, since KCP echoes exact ts).
+                if ((!strictRttSampling || ackedXmit == 1 || (ackedXmit > 0 && rxSrtt == 0)) && itimediff(current, ts) >= 0) {
                     updateAck(itimediff(current, ts));
                 }
                 if (!flag) {
@@ -994,7 +1012,7 @@ public final class KcpCore {
                     maxack = sn;
                     latestTs = ts;
                 } else if (itimediff(sn, maxack) > 0) {
-                    if (!fastAckConserve || itimediff(ts, latestTs) > 0) {
+                    if (!fastAckConserve || itimediff(ts, latestTs) >= 0) {
                         maxack = sn;
                         latestTs = ts;
                     }
@@ -1044,28 +1062,30 @@ public final class KcpCore {
             parseFastack(maxack, latestTs);
         }
 
-        if (itimediff(sndUna, prevUna) > 0) {
-            int ackedSegs = sndUna - prevUna;
-            if (cc != null) {
+        int unaAdvance = itimediff(sndUna, prevUna);
+        if (cc != null) {
+            // Deliver SACKed byte/segment progress immediately even when 1 lost packet temporarily holds sndUna!
+            if (ackedlen > 0 || unaAdvance > 0) {
+                int ackedSegs = Math.max(newlyAckedSegs, Math.max(0, unaAdvance));
                 cc.onAck(this, ackedSegs, ackedlen, prevNsndBuf);
-            } else if (cwnd < rmtWnd) {
-                int localMss = mss;
-                if (cwnd < ssthresh) {
-                    cwnd++;
-                    incr += localMss;
-                } else {
-                    if (incr < localMss) {
-                        incr = localMss;
-                    }
-                    incr += (localMss * localMss) / incr + (localMss / 16);
-                    if ((cwnd + 1) * localMss <= incr) {
-                        cwnd = (incr + localMss - 1) / (localMss > 0 ? localMss : 1);
-                    }
+            }
+        } else if (unaAdvance > 0 && cwnd < rmtWnd) {
+            int localMss = mss;
+            if (cwnd < ssthresh) {
+                cwnd++;
+                incr += localMss;
+            } else {
+                if (incr < localMss) {
+                    incr = localMss;
                 }
-                if (cwnd > rmtWnd) {
-                    cwnd = rmtWnd;
-                    incr = rmtWnd * localMss;
+                incr += (localMss * localMss) / incr + (localMss / 16);
+                if ((cwnd + 1) * localMss <= incr) {
+                    cwnd = (incr + localMss - 1) / (localMss > 0 ? localMss : 1);
                 }
+            }
+            if (cwnd > rmtWnd) {
+                cwnd = rmtWnd;
+                incr = rmtWnd * localMss;
             }
         }
 
@@ -1172,6 +1192,7 @@ public final class KcpCore {
             cc.onTick(this);
         }
 
+        pacedOut = false;
         int pacingBudget = cc != null ? cc.pacingBudget(this) : -1;
         int priorCwnd = cwnd;
         int wnd = wndUnused();
@@ -1297,6 +1318,7 @@ public final class KcpCore {
 
                 if (sendKind != 0) {
                     if (pacingBudget >= 0 && pacingBudget < segLen) {
+                        pacedOut = true;
                         break;
                     }
 
@@ -1313,6 +1335,9 @@ public final class KcpCore {
                         } else {
                             int step = nodelay < 2 ? segment.rto : rxRto;
                             segment.rto += step / 2;
+                        }
+                        if (segment.rto > IKCP_RTO_MAX) {
+                            segment.rto = IKCP_RTO_MAX;
                         }
                         segment.resendts = now + segment.rto;
                         lost = true;
@@ -1442,8 +1467,13 @@ public final class KcpCore {
         flush();
     }
 
+    public boolean isPacedOut() {
+        return pacedOut;
+    }
+
     /**
-     * Returns the timestamp (ms) when {@link #update(int)} should next be called (matches {@code ikcp_check}).
+     * Returns the timestamp (ms) when {@link #update(int)} should next be called (matches {@code ikcp_check}),
+     * honoring pacing refill delay when throttled so EventLoop timers never busy-spin at {@code 0ms}.
      */
     public int check(int current) {
         if (!updated) {
@@ -1453,14 +1483,24 @@ public final class KcpCore {
         if (itimediff(current, localTsFlush) >= 10000 || itimediff(current, localTsFlush) < -10000) {
             localTsFlush = current;
         }
+        int paceMinDelay = 0;
+        if (pacedOut && cc != null) {
+            paceMinDelay = Math.max(1, cc.nextPacingDelayMillis(this));
+        }
         if (itimediff(current, localTsFlush) >= 0) {
-            return current;
+            return paceMinDelay > 0 ? current + Math.min(interval, paceMinDelay) : current;
         }
         int tmFlush = itimediff(localTsFlush, current);
         int tmPacket = Integer.MAX_VALUE;
         for (KcpSegment seg = sndBuf.next; seg != sndBuf; seg = seg.next) {
             int diff = itimediff(seg.resendts, current);
             if (diff <= 0) {
+                if (paceMinDelay > 0) {
+                    if (paceMinDelay < tmPacket) {
+                        tmPacket = paceMinDelay;
+                    }
+                    continue;
+                }
                 return current;
             }
             if (diff < tmPacket) {
@@ -1470,6 +1510,9 @@ public final class KcpCore {
         int minimal = Math.min(tmPacket, tmFlush);
         if (minimal >= interval) {
             minimal = interval;
+        }
+        if (paceMinDelay > 0 && minimal < paceMinDelay && paceMinDelay <= interval) {
+            minimal = paceMinDelay;
         }
         return current + minimal;
     }

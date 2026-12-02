@@ -96,6 +96,15 @@ public final class ReplicationFecEngine implements FecEngine {
     }
 
     @Override
+    public boolean isParityOrExtraCopy(ByteBuf wirePayload) {
+        if (wirePayload == null || !wirePayload.isReadable()) {
+            return false;
+        }
+        int copyIdx = wirePayload.getUnsignedByte(wirePayload.readerIndex());
+        return copyIdx > 0 && copyIdx < BYPASS_COPY_TAG;
+    }
+
+    @Override
     public void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut) {
         if (closed || payload == null) {
             return;

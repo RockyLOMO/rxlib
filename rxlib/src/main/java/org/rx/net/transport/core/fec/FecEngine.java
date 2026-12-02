@@ -58,6 +58,14 @@ public interface FecEngine extends AutoCloseable {
     }
 
     /**
+     * Returns {@code true} if an emitted FEC wire payload is a parity shard or redundant extra copy
+     * (used by carrier pacing for exact outer-wire accounting and priority lanes).
+     */
+    default boolean isParityOrExtraCopy(ByteBuf wirePayload) {
+        return false;
+    }
+
+    /**
      * Returns milliseconds until next required {@link #tick(long, Consumer)}, or {@code -1} when idle.
      */
     long nextDelayMillis(long nowMillis);
