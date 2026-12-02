@@ -4,11 +4,8 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import org.rx.net.rss.profile.RssProfile;
 import org.rx.net.transport.core.fec.FecEngine;
+import org.rx.net.transport.core.fec.FecEngineFactory;
 import org.rx.net.transport.core.fec.NoopFecEngine;
-import org.rx.net.transport.core.fec.ReedSolomonFecEngine;
-import org.rx.net.transport.core.fec.ReplicationFecEngine;
-import org.rx.net.transport.core.fec.RsFecProfile;
-import org.rx.net.transport.core.fec.XorFecEngine;
 import org.rx.net.transport.core.path.PathHealthMonitor;
 import org.rx.net.transport.core.path.PathState;
 import org.rx.net.transport.core.path.TcpPath;
@@ -346,25 +343,13 @@ public final class AdaptiveTcpStream implements AutoCloseable {
     static FecEngine createStreamFec(RssProfile profile, ByteBufAllocator alloc,
                                      LongSupplier msClock, boolean customClock,
                                      RecoveryMemoryBudget budget) {
-        switch (profile) {
-            case DAILY:
-                return new XorFecEngine(alloc, msClock, UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES);
-            case WEAK:
-                return new ReedSolomonFecEngine(alloc, RsFecProfile.weakAdaptive(), msClock, budget);
-            case GAME_FEC:
-                return new ReedSolomonFecEngine(alloc, RsFecProfile.gameFec2x4(), msClock, budget);
-            case GAME_REPLICATION:
-                return new ReplicationFecEngine(alloc, customClock ? msClock : null,
-                        UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES, 1, null);
-            default:
-                return new NoopFecEngine(alloc);
-        }
+        return FecEngineFactory.forStream(profile, alloc, msClock, customClock, budget);
     }
 
     static FecEngine createDatagramFec(RssProfile profile, ByteBufAllocator alloc,
                                        LongSupplier msClock, boolean customClock,
                                        RecoveryMemoryBudget budget) {
-        return createStreamFec(profile, alloc, msClock, customClock, budget);
+        return FecEngineFactory.forDatagram(profile, alloc, msClock, customClock, budget);
     }
 
     public RssProfile profile() {

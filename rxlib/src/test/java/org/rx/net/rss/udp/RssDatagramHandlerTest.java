@@ -853,4 +853,36 @@ class RssDatagramHandlerTest {
             }
         }
     }
+
+    @Test
+    void gameFecUses512PacketReplayWindow() {
+        byte[] psk = new byte[32];
+        java.util.Arrays.fill(psk, (byte) 0x5A);
+        UUID token = UUID.randomUUID();
+        UUID salt = UUID.randomUUID();
+        RssDatagramCipher enc = new RssDatagramCipher(psk, token, salt, false,
+                RssDatagramHandler.GAME_FEC | RssDatagramHandler.AES);
+        RssDatagramCipher dec = new RssDatagramCipher(psk, token, salt, true,
+                RssDatagramHandler.GAME_FEC | RssDatagramHandler.AES);
+
+        java.util.List<ByteBuf> sealedPackets = new java.util.ArrayList<>();
+        for (int i = 0; i < 250; i++) {
+            ByteBuf plain = io.netty.buffer.ByteBufAllocator.DEFAULT.ioBuffer(RssDatagramHandler.HEADER_BYTES + 16);
+            plain.writeZero(RssDatagramHandler.HEADER_BYTES);
+            plain.writeInt(i);
+            sealedPackets.add(enc.seal(plain));
+            plain.release();
+        }
+        try {
+            ByteBuf latest = dec.open(sealedPackets.get(249).duplicate());
+            assertNotNull(latest);
+            latest.release();
+            ByteBuf delayed = dec.open(sealedPackets.get(50).duplicate());
+            assertNotNull(delayed, "GAME_FEC must use 512-packet replay window (distance 199 must be accepted)");
+            assertEquals(50, delayed.readInt());
+            delayed.release();
+        } finally {
+            sealedPackets.forEach(ByteBuf::release);
+        }
+    }
 }

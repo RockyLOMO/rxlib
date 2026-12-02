@@ -45,6 +45,19 @@ public interface FecEngine extends AutoCloseable {
     void tick(long nowMillis, Consumer<ByteBuf> wireOut);
 
     /**
+     * Advances group flush deadlines and receiver expiry timers, emitting receiver-side feedback on {@code controlOut}.
+     */
+    default void tick(long nowMillis, Consumer<ByteBuf> wireOut, Consumer<ByteBuf> controlOut) {
+        tick(nowMillis, wireOut);
+    }
+
+    /**
+     * Updates carrier writability hint (used by replication/adaptive FEC to suppress extra copies under backpressure).
+     */
+    default void setWritable(boolean writable) {
+    }
+
+    /**
      * Returns milliseconds until next required {@link #tick(long, Consumer)}, or {@code -1} when idle.
      */
     long nextDelayMillis(long nowMillis);

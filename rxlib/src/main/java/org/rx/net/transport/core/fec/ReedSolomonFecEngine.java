@@ -103,24 +103,53 @@ public final class ReedSolomonFecEngine implements FecEngine {
             return;
         }
         double lossRate = (double) (rawExpected - rawReceived) / (double) rawExpected;
-        adaptWeakRedundancy(lossRate, recovered, maxBurst);
+        adaptWeakRedundancy(lossRate, rawExpected, recovered, maxBurst);
     }
 
     /**
-     * P1-2 adaptive throttling for {@code weak}: scales across 10:2 / 10:3 / 10:5 / 20:4 / 20:6 / 20:10
-     * (and bypasses parity after sustained clean windows) to minimize IP bytes and CPU without hurting P99.
+     * Unified adaptive RS redundancy control for {@code weak} (Item 06):
+     * <ul>
+     *   <li>Stream lane (KCP ARQ underneath): scales across 10:0 (with bypass probe seq tracking so loss
+     *       immediately re-engages parity) / 10:2 / 10:3 / 20:6 / 20:10.</li>
+     *   <li>Normal UDP lane (no KCP ARQ): higher step-down hysteresis and min sample size, scales up to
+     *       20:16 / 20:20 under severe burst or >=25% loss, and steps down cleanly when link recovers.</li>
+     * </ul>
      */
-    private void adaptWeakRedundancy(double lossRate, int recovered, int maxBurst) {
+    private void adaptWeakRedundancy(double lossRate, int rawExpected, int recovered, int maxBurst) {
         if (lossRate <= 0.002 && recovered == 0) {
-            cleanWindows++;
-            if (cleanWindows >= 4) {
-                profile.setTarget(10, 0); // clean link bypass
-            } else if (cleanWindows >= 2) {
-                profile.setTarget(10, 2);
+            if (rawExpected >= profile.minSampleForStepDown()) {
+                cleanWindows++;
+                if (cleanWindows >= profile.cleanWindowsToBypass()) {
+                    profile.setTarget(10, 0); // clean-link bypass (keeps bypass probe seq active!)
+                } else if (profile.isDatagramLane()) {
+                    if (cleanWindows >= 4) {
+                        profile.setTarget(10, 1);
+                    } else if (cleanWindows >= 2) {
+                        profile.setTarget(10, 2);
+                    }
+                } else if (cleanWindows >= 2) {
+                    profile.setTarget(10, 2);
+                }
             }
             return;
         }
         cleanWindows = 0;
+        if (profile.isDatagramLane()) {
+            if (lossRate < 0.02 && maxBurst <= 1) {
+                profile.setTarget(10, 2);
+            } else if (lossRate < 0.06 && maxBurst <= 2) {
+                profile.setTarget(10, 4);
+            } else if (lossRate < 0.12 && maxBurst <= 3) {
+                profile.setTarget(20, 8);
+            } else if (lossRate < 0.20 && maxBurst <= 4) {
+                profile.setTarget(20, 12);
+            } else if (lossRate < 0.28 && maxBurst <= 6) {
+                profile.setTarget(20, 16);
+            } else {
+                profile.setTarget(profile.maxK(), profile.maxM());
+            }
+            return;
+        }
         if (lossRate < 0.03 && maxBurst <= 2) {
             profile.setTarget(10, 2);
         } else if (lossRate < 0.08 && maxBurst <= 3) {
@@ -136,11 +165,16 @@ public final class ReedSolomonFecEngine implements FecEngine {
 
     @Override
     public void tick(long nowMillis, Consumer<ByteBuf> wireOut) {
+        tick(nowMillis, wireOut, null);
+    }
+
+    @Override
+    public void tick(long nowMillis, Consumer<ByteBuf> wireOut, Consumer<ByteBuf> controlOut) {
         if (closed) {
             return;
         }
         encoder.tick(nowMillis, wireOut);
-        decoder.tick(nowMillis, null);
+        decoder.tick(nowMillis, controlOut);
     }
 
     @Override
@@ -164,6 +198,9 @@ public final class ReedSolomonFecEngine implements FecEngine {
 
     @Override
     public void resetEpoch() {
+        cleanWindows = 0;
+        lastFeedbackSeq = 0;
+        profile.resetTarget();
         encoder.resetEpoch();
         decoder.resetEpoch();
     }

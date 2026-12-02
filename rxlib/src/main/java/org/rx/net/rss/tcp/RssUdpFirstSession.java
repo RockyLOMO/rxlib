@@ -345,7 +345,10 @@ public final class RssUdpFirstSession {
         SECURE_RANDOM.nextBytes(this.clientNonce);
         this.serverNonce = null;
 
-        InetSocketAddress explicitUdp = upstreamSupport != null ? upstreamSupport.getAdaptiveUdpClient() : null;
+        InetSocketAddress explicitUdp = upstreamSupport == null ? null
+                : datagramOnly
+                ? (upstreamSupport.getUdpClient() != null ? upstreamSupport.getUdpClient() : upstreamSupport.getAdaptiveUdpClient())
+                : (upstreamSupport.getAdaptiveUdpClient() != null ? upstreamSupport.getAdaptiveUdpClient() : upstreamSupport.getUdpClient());
         this.fixedUdpTarget = (carrierMode == UdpCarrierMode.UDP2RAW || (!config.isUdpHop() && explicitUdp != null))
                 && explicitUdp != null;
         if (this.fixedUdpTarget) {
@@ -481,6 +484,32 @@ public final class RssUdpFirstSession {
         return datagramOnly;
     }
 
+    public RssProfile profile() {
+        return profile;
+    }
+
+    public int securityFlags() {
+        return securityFlags;
+    }
+
+    public InetSocketAddress primaryUdpPeer() {
+        return udpPeerPrimary;
+    }
+
+    public int negotiatedMtu() {
+        return negotiatedMtu;
+    }
+
+    public static int defaultDatagramTtlMillis(RssProfile profile) {
+        if (profile == RssProfile.GAME_FEC || profile == RssProfile.GAME_REPLICATION) {
+            return 150;
+        }
+        if (profile == RssProfile.WEAK) {
+            return 1000;
+        }
+        return 500;
+    }
+
     public boolean matchesClientNonce(byte[] candidate) {
         return candidate != null && MessageDigest.isEqual(this.clientNonce, candidate);
     }
@@ -529,12 +558,32 @@ public final class RssUdpFirstSession {
         this.nativeDatagramListener = listener;
     }
 
+    /**
+     * Sends an unreliable native UDP business datagram (borrows {@code payload}; caller retains ownership).
+     */
     public boolean sendNativeDatagram(ByteBuf payload, int ttlMillis) {
-        if (closed || pathManager == null) {
-            payload.release();
+        if (closed || pathManager == null || payload == null || !payload.isReadable()) {
             return false;
         }
-        return pathManager.sendNativeDatagram(payload, ttlMillis);
+        if (sessionLoop.inEventLoop()) {
+            return pathManager.sendNativeDatagram(payload, ttlMillis);
+        }
+        ByteBuf copy = payload.retainedSlice();
+        try {
+            sessionLoop.execute(() -> {
+                try {
+                    if (!closed && pathManager != null) {
+                        pathManager.sendNativeDatagram(copy, ttlMillis);
+                    }
+                } finally {
+                    copy.release();
+                }
+            });
+            return true;
+        } catch (RuntimeException rejected) {
+            copy.release();
+            return false;
+        }
     }
 
     // ---- Package-private bridge called by RssUdpFirstChannel on sessionLoop ----
@@ -631,13 +680,27 @@ public final class RssUdpFirstSession {
             if (closed || pathManager == null) {
                 return;
             }
+            Channel prevReturn = this.serverUdpReturnChannel;
+            InetSocketAddress prevPrimary = this.udpPeerPrimary;
+            InetSocketAddress prevAlias = this.udpPeerAlias;
+            boolean tentativePeer = prevPrimary == null && sender != null;
             this.serverUdpReturnChannel = ingressChannel;
-            if (udpPeerPrimary == null && sender != null) {
+            if (tentativePeer) {
                 udpPeerPrimary = sender;
                 udpPeerAlias = sender;
+            }
+            boolean accepted = pathManager.onUdpPacket(packetBytes, sender);
+            if (!accepted) {
+                this.serverUdpReturnChannel = prevReturn;
+                if (tentativePeer) {
+                    udpPeerPrimary = null;
+                    udpPeerAlias = prevAlias;
+                }
+                return;
+            }
+            if (tentativePeer) {
                 logicalChannel.updateAddresses(null, sender);
             }
-            pathManager.onUdpPacket(packetBytes, sender);
             logicalChannel.checkFlushBarriersAndCloseDrain();
         } finally {
             packetBytes.release();
@@ -1139,6 +1202,7 @@ public final class RssUdpFirstSession {
                 clockMillis,
                 new Random()
         );
+        this.pathManager.setDefaultDatagramTtlMillis(defaultDatagramTtlMillis(profile));
         this.pathManager.setBudgetWakeup(() -> {
             if (!closed && sessionLoop != null) {
                 sessionLoop.execute(() -> {
@@ -1549,6 +1613,14 @@ public final class RssUdpFirstSession {
                 pathManager.onUdpPacket(content, packet.sender());
                 logicalChannel.checkFlushBarriersAndCloseDrain();
             }
+        }
+
+        @Override
+        public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+            if (!closed && !alias && ctx.channel() == udpPrimaryChannel && pathManager != null) {
+                pathManager.onUdpWritabilityChanged(ctx.channel().isWritable());
+            }
+            super.channelWritabilityChanged(ctx);
         }
 
         @Override

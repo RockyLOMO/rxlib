@@ -302,6 +302,8 @@ final class RssUdpFirstHub implements AutoCloseable {
             Consumer<RssUdpFirstSession> dgHandler = datagramSessionHandler;
             if (dgHandler != null) {
                 dgHandler.accept(session);
+            } else {
+                new RssUdpFirstDatagramRelay(server, session);
             }
         }
         return session;

@@ -78,8 +78,25 @@ public final class XorFecEngine implements FecEngine {
             return;
         }
         long start = System.nanoTime();
-        fec.read(wirePacket, appOut, controlOut);
+        long[] prevRecovered = {fec.recoveredDataCount()};
+        fec.read(wirePacket, buf -> {
+            long cur = fec.recoveredDataCount();
+            if (cur > prevRecovered[0]) {
+                stats.recoveredPackets += (cur - prevRecovered[0]);
+                stats.recoveredBytes += buf.readableBytes();
+                prevRecovered[0] = cur;
+            }
+            appOut.accept(buf);
+        }, controlOut);
         stats.decodeNanos += Math.max(0L, System.nanoTime() - start);
+    }
+
+    @Override
+    public void onControl(ByteBuf controlPacket, Consumer<ByteBuf> wireOut) {
+        if (closed || controlPacket == null || !controlPacket.isReadable()) {
+            return;
+        }
+        fec.read(controlPacket, ByteBuf::release, wireOut);
     }
 
     @Override
@@ -117,6 +134,11 @@ public final class XorFecEngine implements FecEngine {
         }
         fec.close();
         fec = new AdaptiveUdpFec(alloc, clockNanos, false, wireOverheadBytes);
+    }
+
+    @Override
+    public long bufferedBytes() {
+        return closed || fec == null ? 0L : fec.cachedCapacityBytes();
     }
 
     @Override

@@ -18,9 +18,11 @@ import io.netty.util.AttributeKey;
 import io.netty.util.internal.ThrowableUtil;
 import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.Sockets;
+import org.rx.net.rss.profile.RssProfile;
+import org.rx.net.transport.core.fec.FecEngineFactory;
 import org.rx.net.transport.core.fec.FecGroupEncoder;
+import org.rx.net.transport.core.fec.FecStats;
 import org.rx.net.transport.core.fec.ReedSolomonFecEngine;
-import org.rx.net.transport.core.fec.RsFecProfile;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
 import java.lang.management.ManagementFactory;
@@ -222,9 +224,10 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
         sizeReceiveBuffer(ctx);
         fec = useXorFec ? new AdaptiveUdpFec(ctx.alloc(), clock, false, wireOverhead()) : null;
         if (useRsFec) {
-            RsFecProfile rsProfile = gameFec ? RsFecProfile.gameFec2x4() : RsFecProfile.weak20x10();
-            rsFec = new ReedSolomonFecEngine(ctx.alloc(), rsProfile,
-                    () -> TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()), RecoveryMemoryBudget.GLOBAL);
+            RssProfile profile = gameFec ? RssProfile.GAME_FEC : RssProfile.WEAK;
+            rsFec = (ReedSolomonFecEngine) FecEngineFactory.create(profile, true, ctx.alloc(),
+                    () -> TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()), true,
+                    RecoveryMemoryBudget.GLOBAL, wireOverhead(), null);
             rsFec.setWireHeadroom(HEADER_BYTES);
             rsFec.updateMaxPayloadBytes(Math.min(AdaptiveUdpFec.MAX_SHARD_BYTES, budget.payloadLimit));
         } else {
@@ -742,6 +745,18 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
                 DiagnosticMetrics.record("rss.udp.daily.rx.evictedGroups", fec.evictedGroups, side);
                 DiagnosticMetrics.record("rss.udp.daily.rx.unprotectedGroups", fec.unprotectedRxGroups, side);
             }
+            if (rsFec != null) {
+                FecStats s = rsFec.stats();
+                DiagnosticMetrics.record("rss.udp.rs.tx.rawPackets", s.rawPackets, side);
+                DiagnosticMetrics.record("rss.udp.rs.tx.parityPackets", s.parityPackets, side);
+                DiagnosticMetrics.record("rss.udp.rs.tx.parityBytes", s.parityBytes, side);
+                DiagnosticMetrics.record("rss.udp.rs.rx.recoveredPackets", s.recoveredPackets, side);
+                DiagnosticMetrics.record("rss.udp.rs.rx.recoveredBytes", s.recoveredBytes, side);
+                DiagnosticMetrics.record("rss.udp.rs.rx.unrecoverableGroups", s.unrecoverableGroups, side);
+                DiagnosticMetrics.record("rss.udp.rs.targetK", rsFec.profile().targetK(), side);
+                DiagnosticMetrics.record("rss.udp.rs.targetM", rsFec.profile().targetM(), side);
+                DiagnosticMetrics.record("rss.udp.rs.bufferedBytes", rsFec.bufferedBytes(), side);
+            }
             DiagnosticMetrics.record("rss.udp.daily.tx.payloadBytes", payloadBytes, side);
             DiagnosticMetrics.record("rss.udp.daily.tx.encodedBytes", encodedBytes, side);
             DiagnosticMetrics.record("rss.udp.daily.tx.mtuDrops", mtuDrops, side);
@@ -821,7 +836,7 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
                 fragmenter.expire(clock.getAsLong());
             }
             if (rsFec != null) {
-                rsFec.tick(TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()), emit);
+                rsFec.tick(TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()), emit, emitRsControl);
             } else if (fec != null) {
                 fec.tick(emit);
             }

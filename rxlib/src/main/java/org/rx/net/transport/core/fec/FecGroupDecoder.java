@@ -84,6 +84,13 @@ public final class FecGroupDecoder implements AutoCloseable {
     private int obsMaxBurstLoss;
     private int reportSeq;
 
+    // Bypass-mode probe sequence tracker (so adaptive RS FEC immediately re-engages when loss returns)
+    private boolean hasBypassSeq;
+    private int lastBypassSeq;
+    private int bypassReceived;
+    private int bypassExpected;
+    private int bypassMaxBurst;
+
     public FecGroupDecoder(ByteBufAllocator alloc, RsFecProfile profile, LongSupplier clockMillis,
                            FecStats stats, RecoveryMemoryBudget.Slice memorySlice) {
         this.alloc = alloc == null ? ByteBufAllocator.DEFAULT : alloc;
@@ -131,7 +138,7 @@ public final class FecGroupDecoder implements AutoCloseable {
             return false;
         }
 
-        // Bypass packet (control or ungrouped)
+        // Bypass packet (control or clean-link adaptive bypass)
         if (flags == FecGroupEncoder.FLAG_BYPASS) {
             if (len > maxPayloadBytes) {
                 return false;
@@ -141,6 +148,9 @@ public final class FecGroupDecoder implements AutoCloseable {
                 out.writeBytes(wirePacket, pos + FecGroupEncoder.HEADER_BYTES, len);
             }
             appOut.accept(out);
+            if (groupId != 0) {
+                recordBypassProbe(groupId, controlOut);
+            }
             return true;
         }
 
@@ -163,8 +173,8 @@ public final class FecGroupDecoder implements AutoCloseable {
             return false;
         }
 
-        // Drop packets for already-completed or too-old groups with zero allocation.
-        if (completedGroups.isDuplicate(Integer.toUnsignedLong(groupId))) {
+        // Drop packets for already-completed or too-old groups with zero allocation (32-bit rollover safe).
+        if (completedGroups.isDuplicateSerial(groupId)) {
             stats.lateOrDuplicateShards++;
             return true;
         }
@@ -173,7 +183,7 @@ public final class FecGroupDecoder implements AutoCloseable {
         DecodeGroup group = activeGroups.get(groupId);
         boolean newlyCreated = false;
         if (group == null) {
-            evictIfAtCapacity(now);
+            evictIfAtCapacity(now, controlOut);
             group = new DecodeGroup(groupId, now);
             activeGroups.put(groupId, group);
             newlyCreated = true;
@@ -344,6 +354,59 @@ public final class FecGroupDecoder implements AutoCloseable {
         finishGroup(g);
     }
 
+    private void recordBypassProbe(int probeSeq, Consumer<ByteBuf> controlOut) {
+        if (!hasBypassSeq) {
+            hasBypassSeq = true;
+            lastBypassSeq = probeSeq;
+            bypassReceived = 1;
+            bypassExpected = 1;
+            bypassMaxBurst = 0;
+            return;
+        }
+        int delta = probeSeq - lastBypassSeq;
+        if (delta > 0 && delta <= 1024) {
+            lastBypassSeq = probeSeq;
+            bypassReceived++;
+            bypassExpected += delta;
+            if (delta > 1) {
+                int missing = delta - 1;
+                if (missing > bypassMaxBurst) {
+                    bypassMaxBurst = missing;
+                }
+            }
+        } else if (delta < 0 && delta >= -64) {
+            if (bypassReceived < bypassExpected) {
+                bypassReceived++;
+            }
+        } else if (delta > 1024) {
+            // Large jump (e.g. after long pause/re-sync): reset baseline without bogus overflow
+            lastBypassSeq = probeSeq;
+            bypassReceived = 1;
+            bypassExpected = 1;
+            bypassMaxBurst = 0;
+            return;
+        }
+        boolean hasLoss = bypassExpected > bypassReceived;
+        if (controlOut != null && ((hasLoss && bypassExpected >= 16) || bypassExpected >= 160)) {
+            emitFeedback(bypassReceived, bypassExpected, 0, bypassMaxBurst, controlOut);
+            bypassReceived = 0;
+            bypassExpected = 0;
+            bypassMaxBurst = 0;
+        }
+    }
+
+    private void emitFeedback(int rawReceived, int rawExpected, int recovered, int maxBurstLoss,
+                              Consumer<ByteBuf> controlOut) {
+        ByteBuf fb = alloc.ioBuffer(12);
+        fb.writeByte(FecGroupEncoder.VER_FEEDBACK);
+        fb.writeInt(++reportSeq);
+        fb.writeShort(Math.min(65535, rawReceived));
+        fb.writeShort(Math.min(65535, rawExpected));
+        fb.writeShort(Math.min(65535, recovered));
+        fb.writeByte(Math.min(255, maxBurstLoss));
+        controlOut.accept(fb);
+    }
+
     private void recordGroupObservation(int rawReceived, int expected, int recovered, int burstLoss,
                                         Consumer<ByteBuf> controlOut) {
         obsGroups++;
@@ -354,14 +417,7 @@ public final class FecGroupDecoder implements AutoCloseable {
             obsMaxBurstLoss = burstLoss;
         }
         if (obsGroups >= FEEDBACK_GROUP_WINDOW && controlOut != null) {
-            ByteBuf fb = alloc.ioBuffer(12);
-            fb.writeByte(FecGroupEncoder.VER_FEEDBACK);
-            fb.writeInt(++reportSeq);
-            fb.writeShort(Math.min(65535, obsRawReceived));
-            fb.writeShort(Math.min(65535, obsRawExpected));
-            fb.writeShort(Math.min(65535, obsRecovered));
-            fb.writeByte(Math.min(255, obsMaxBurstLoss));
-            controlOut.accept(fb);
+            emitFeedback(obsRawReceived, obsRawExpected, obsRecovered, obsMaxBurstLoss, controlOut);
             obsGroups = 0;
             obsRawReceived = 0;
             obsRawExpected = 0;
@@ -402,7 +458,7 @@ public final class FecGroupDecoder implements AutoCloseable {
         return Math.max(0L, due - nowMillis);
     }
 
-    private void evictIfAtCapacity(long nowMillis) {
+    private void evictIfAtCapacity(long nowMillis, Consumer<ByteBuf> controlOut) {
         if (activeGroups.size() < profile.maxDecodeGroups()) {
             return;
         }
@@ -413,6 +469,7 @@ public final class FecGroupDecoder implements AutoCloseable {
             releaseGroupBytes(oldest);
             if (oldest.k > 0 && oldest.receivedData < oldest.k) {
                 stats.unrecoverableGroups++;
+                recordGroupObservation(oldest.receivedData, oldest.k, 0, oldest.k - oldest.receivedData, controlOut);
             }
             stats.evictedGroups++;
         }
@@ -452,6 +509,11 @@ public final class FecGroupDecoder implements AutoCloseable {
         obsRawExpected = 0;
         obsRecovered = 0;
         obsMaxBurstLoss = 0;
+        hasBypassSeq = false;
+        lastBypassSeq = 0;
+        bypassReceived = 0;
+        bypassExpected = 0;
+        bypassMaxBurst = 0;
     }
 
     @Override

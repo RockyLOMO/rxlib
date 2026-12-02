@@ -20,12 +20,17 @@ public final class RsFecProfile {
     private final String name;
     private final int maxK;
     private final int maxM;
+    private final int initialK;
+    private final int initialM;
     private final int timeoutMillis;
     private final int groupTtlMillis;
     private final int maxDecodeGroups;
     private final boolean paddingGuard;
     private final int singlePacketParity;
     private final boolean adaptiveThrottling;
+    private final boolean datagramLane;
+    private final int cleanWindowsToBypass;
+    private final int minSampleForStepDown;
 
     private int targetK;
     private int targetM;
@@ -33,26 +38,40 @@ public final class RsFecProfile {
     public RsFecProfile(String name, int dataShards, int parityShards, int timeoutMillis,
                         int groupTtlMillis, int maxDecodeGroups,
                         boolean paddingGuard, int singlePacketParity, boolean adaptiveThrottling) {
-        if (dataShards < 1 || dataShards > MAX_DATA_SHARDS) {
-            throw new IllegalArgumentException("dataShards out of range: " + dataShards);
+        this(name, dataShards, parityShards, dataShards, parityShards, timeoutMillis,
+                groupTtlMillis, maxDecodeGroups, paddingGuard, singlePacketParity,
+                adaptiveThrottling, false, 4, 16);
+    }
+
+    public RsFecProfile(String name, int maxK, int maxM, int initialK, int initialM, int timeoutMillis,
+                        int groupTtlMillis, int maxDecodeGroups,
+                        boolean paddingGuard, int singlePacketParity, boolean adaptiveThrottling,
+                        boolean datagramLane, int cleanWindowsToBypass, int minSampleForStepDown) {
+        if (maxK < 1 || maxK > MAX_DATA_SHARDS) {
+            throw new IllegalArgumentException("dataShards out of range: " + maxK);
         }
-        if (parityShards < 0 || parityShards > MAX_PARITY_SHARDS || dataShards + parityShards > 128) {
-            throw new IllegalArgumentException("parityShards out of range: " + parityShards);
+        if (maxM < 0 || maxM > MAX_PARITY_SHARDS || maxK + maxM > 128) {
+            throw new IllegalArgumentException("parityShards out of range: " + maxM);
         }
         if (timeoutMillis < 0) {
             throw new IllegalArgumentException("timeoutMillis < 0");
         }
         this.name = name;
-        this.maxK = dataShards;
-        this.maxM = parityShards;
-        this.targetK = dataShards;
-        this.targetM = parityShards;
+        this.maxK = maxK;
+        this.maxM = maxM;
+        this.initialK = Math.max(1, Math.min(maxK, initialK));
+        this.initialM = Math.max(0, Math.min(maxM, initialM));
+        this.targetK = this.initialK;
+        this.targetM = this.initialM;
         this.timeoutMillis = timeoutMillis;
         this.groupTtlMillis = Math.max(50, groupTtlMillis);
         this.maxDecodeGroups = Math.max(8, Math.min(256, maxDecodeGroups));
         this.paddingGuard = paddingGuard;
-        this.singlePacketParity = Math.max(0, Math.min(parityShards, singlePacketParity));
+        this.singlePacketParity = Math.max(0, Math.min(maxM, singlePacketParity));
         this.adaptiveThrottling = adaptiveThrottling;
+        this.datagramLane = datagramLane;
+        this.cleanWindowsToBypass = Math.max(2, cleanWindowsToBypass);
+        this.minSampleForStepDown = Math.max(1, minSampleForStepDown);
     }
 
     /** Weak correctness baseline: RS 20:10 / 8ms (§7.2). */
@@ -70,9 +89,17 @@ public final class RsFecProfile {
         return new RsFecProfile("weak-20x20", 20, 20, 8, 500, 64, true, 1, false);
     }
 
-    /** Weak adaptive P1-2 profile (scales across 10:2 / 10:3 / 10:5 / 20:4 / 20:6 / 20:10 up to max). */
+    /** Weak adaptive profile for reliable TCP/KCP streams (scales across 10:0..20:10 with loss re-engagement). */
     public static RsFecProfile weakAdaptive() {
-        return new RsFecProfile("weak-adaptive", 20, 10, 8, 500, 64, true, 1, true);
+        return new RsFecProfile("weak-adaptive", 20, 10, 20, 10, 8, 500, 64, true, 1, true, false, 4, 16);
+    }
+
+    /**
+     * Weak adaptive profile for normal UDP datagrams (Item 06: no KCP ARQ underneath, so uses higher
+     * step-down hysteresis and scales up to 20:20 under severe burst/high loss before stepping back down).
+     */
+    public static RsFecProfile weakDatagramAdaptive() {
+        return new RsFecProfile("weak-udp-adaptive", 20, 20, 20, 10, 8, 500, 64, true, 1, true, true, 8, 80);
     }
 
     /** Game-FEC baseline: RS 2:4 / 1ms (§7.3). */
@@ -123,6 +150,31 @@ public final class RsFecProfile {
 
     public boolean isAdaptiveThrottling() {
         return adaptiveThrottling;
+    }
+
+    public boolean isDatagramLane() {
+        return datagramLane;
+    }
+
+    public int cleanWindowsToBypass() {
+        return cleanWindowsToBypass;
+    }
+
+    public int minSampleForStepDown() {
+        return minSampleForStepDown;
+    }
+
+    public int initialK() {
+        return initialK;
+    }
+
+    public int initialM() {
+        return initialM;
+    }
+
+    public void resetTarget() {
+        this.targetK = this.initialK;
+        this.targetM = this.initialM;
     }
 
     public void setTarget(int newK, int newM) {

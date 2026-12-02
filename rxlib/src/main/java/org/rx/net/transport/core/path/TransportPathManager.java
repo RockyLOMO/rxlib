@@ -522,6 +522,13 @@ public final class TransportPathManager implements AutoCloseable {
         }
     }
 
+    public void onUdpWritabilityChanged(boolean writable) {
+        if (!closed) {
+            streamFec.setWritable(writable);
+            datagramFec.setWritable(writable);
+        }
+    }
+
     public void sendInitialUdpProbe() {
         if (closed || serverRole || !udpPathAttached || !state.isUdpDataPath()) {
             return;
@@ -1695,8 +1702,8 @@ public final class TransportPathManager implements AutoCloseable {
 
         if (state.isUdpDataPath()) {
             kcpEngine.tick(nowMillis);
-            streamFec.tick(nowMillis, streamFecWireOut);
-            datagramFec.tick(nowMillis, datagramFecWireOut);
+            streamFec.tick(nowMillis, streamFecWireOut, streamFecCtrlOut);
+            datagramFec.tick(nowMillis, datagramFecWireOut, datagramFecCtrlOut);
 
             boolean active = hasActiveSessionActivity();
             if (!serverRole) {

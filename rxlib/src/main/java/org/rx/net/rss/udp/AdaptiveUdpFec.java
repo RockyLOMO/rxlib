@@ -118,12 +118,16 @@ public final class AdaptiveUdpFec implements AutoCloseable {
         return count;
     }
 
-    int cachedCapacityBytes() {
+    public int cachedCapacityBytes() {
         int bytes = sending.trackedCapacity;
         for (Group g : receiving) {
             if (g != null) bytes += g.trackedCapacity;
         }
         return bytes;
+    }
+
+    public long recoveredDataCount() {
+        return recoveredData;
     }
 
     int currentTarget() {

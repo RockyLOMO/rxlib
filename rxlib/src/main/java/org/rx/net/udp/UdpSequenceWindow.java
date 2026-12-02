@@ -30,6 +30,15 @@ public final class UdpSequenceWindow {
         return true;
     }
 
+    /** Side-effect-free uint32 serial duplicate check matching {@link #acceptSerial(int)} wraparound semantics. */
+    public boolean isDuplicateSerial(int seq) {
+        if (highest < 0) {
+            return false;
+        }
+        long extended = highest + (seq - (int) highest);
+        return isDuplicate(extended);
+    }
+
     public boolean isDuplicate(long seq) {
         if (seq > highest) return false;
         return highest - seq > mask || (bits[((int) seq & mask) >>> 6] & (1L << seq)) != 0;

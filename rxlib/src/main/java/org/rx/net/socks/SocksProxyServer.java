@@ -195,7 +195,9 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
             }
         }
 
-        if (config.isAdaptiveTcp() && isAuthEnabled() && !enableMemoryChannel
+        boolean hasUdpFirstAuth = isAuthEnabled()
+                || (config.getRssCoreAuthSecret() != null && !config.getRssCoreAuthSecret().isEmpty());
+        if (config.isAdaptiveTcp() && hasUdpFirstAuth && !enableMemoryChannel
                 && tcpChannels.get(0).localAddress() instanceof InetSocketAddress) {
             try {
                 InetSocketAddress listen = (InetSocketAddress) tcpChannels.get(0).localAddress();

@@ -58,6 +58,7 @@ public final class FecGroupEncoder {
     private long chargedSlotBytes;
 
     private int groupId = 1;
+    private int bypassProbeSeq = 1;
     private int count;
     private int maxShardLen;
     private int minShardLen = Integer.MAX_VALUE;
@@ -118,8 +119,21 @@ public final class FecGroupEncoder {
         stats.rawPackets++;
         stats.rawBytes += origLen;
 
-        if (bypassFec || origLen == 0 || origLen > maxPayloadBytes || profile.targetM() == 0) {
-            emitBypass(payload, origLen, wireOut);
+        if (bypassFec || origLen == 0 || origLen > maxPayloadBytes) {
+            emitBypass(payload, origLen, 0, wireOut);
+            return;
+        }
+        if (profile.targetM() == 0) {
+            // Clean-link parity bypass: stamp monotonic non-zero probe seq into VER_BYPASS groupId field
+            // so decoder still detects loss gaps and emits VER_FEEDBACK to re-enable RS parity immediately.
+            int seq = 0;
+            if (profile.isAdaptiveThrottling()) {
+                seq = bypassProbeSeq++;
+                if (bypassProbeSeq == 0) {
+                    bypassProbeSeq = 1;
+                }
+            }
+            emitBypass(payload, origLen, seq, wireOut);
             return;
         }
 
@@ -291,10 +305,10 @@ public final class FecGroupEncoder {
         }
     }
 
-    private void emitBypass(ByteBuf payload, int origLen, Consumer<ByteBuf> wireOut) {
+    private void emitBypass(ByteBuf payload, int origLen, int probeSeq, Consumer<ByteBuf> wireOut) {
         ByteBuf wire = allocWire(HEADER_BYTES + origLen);
         wire.writeByte(VER_BYPASS);
-        wire.writeInt(0);
+        wire.writeInt(probeSeq);
         wire.writeByte(0);
         wire.writeByte(0);
         wire.writeByte(0);
@@ -311,6 +325,7 @@ public final class FecGroupEncoder {
         maxShardLen = 0;
         minShardLen = Integer.MAX_VALUE;
         groupId = 1;
+        bypassProbeSeq = 1;
     }
 
     public void close() {

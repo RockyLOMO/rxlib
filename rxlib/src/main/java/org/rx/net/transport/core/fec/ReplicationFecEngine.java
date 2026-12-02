@@ -4,8 +4,8 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import org.rx.net.rss.udp.AdaptiveUdpReplication;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
+import java.util.Comparator;
+import java.util.PriorityQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -22,13 +22,20 @@ public final class ReplicationFecEngine implements FecEngine {
 
     private static final class DelayedCopy {
         final long dueMillis;
+        final long order;
         final ByteBuf packet;
 
-        DelayedCopy(long dueMillis, ByteBuf packet) {
+        DelayedCopy(long dueMillis, long order, ByteBuf packet) {
             this.dueMillis = dueMillis;
+            this.order = order;
             this.packet = packet;
         }
     }
+
+    private static final Comparator<DelayedCopy> DELAYED_COPY_ORDER = (a, b) -> {
+        int cmp = Long.compare(a.dueMillis, b.dueMillis);
+        return cmp != 0 ? cmp : Long.compare(a.order, b.order);
+    };
 
     private final ByteBufAllocator alloc;
     private final LongSupplier clockMillis;
@@ -37,7 +44,8 @@ public final class ReplicationFecEngine implements FecEngine {
     private final int copySpacingMillis;
     private final AtomicLong globalBudget;
     private final FecStats stats = new FecStats();
-    private final Deque<DelayedCopy> delayedCopies = new ArrayDeque<>();
+    private final PriorityQueue<DelayedCopy> delayedCopies = new PriorityQueue<>(16, DELAYED_COPY_ORDER);
+    private long delayedOrderSeq;
 
     private AdaptiveUdpReplication replication;
     private boolean writable = true;
@@ -122,7 +130,7 @@ public final class ReplicationFecEngine implements FecEngine {
             if (copySpacingMillis <= 0 || delayedCopies.size() >= MAX_DELAYED_COPIES) {
                 wireOut.accept(dup);
             } else {
-                delayedCopies.addLast(new DelayedCopy(nowMillis + (long) copy * copySpacingMillis, dup));
+                delayedCopies.offer(new DelayedCopy(nowMillis + (long) copy * copySpacingMillis, ++delayedOrderSeq, dup));
             }
         }
     }
@@ -156,11 +164,13 @@ public final class ReplicationFecEngine implements FecEngine {
 
         long prevUnique = replication.receivedUnique;
         long nowNanos = clockNanos.getAsLong();
+        int payloadLen = Math.max(0, wirePacket.readableBytes() - AdaptiveUdpReplication.DATA_HEADER);
         replication.read(wirePacket, alloc, nowNanos, writable, appOut, controlOut);
         if (first > 0 && first < AdaptiveUdpReplication.REPORT && replication.receivedUnique > prevUnique) {
             // A redundant copy won the race (original copy 0 was lost or late)!
             stats.replicationHits++;
             stats.recoveredPackets++;
+            stats.recoveredBytes += payloadLen;
         }
     }
 
@@ -169,8 +179,8 @@ public final class ReplicationFecEngine implements FecEngine {
         if (closed) {
             return;
         }
-        while (!delayedCopies.isEmpty() && delayedCopies.peekFirst().dueMillis <= nowMillis) {
-            DelayedCopy dc = delayedCopies.pollFirst();
+        while (!delayedCopies.isEmpty() && delayedCopies.peek().dueMillis <= nowMillis) {
+            DelayedCopy dc = delayedCopies.poll();
             wireOut.accept(dc.packet);
         }
     }
@@ -180,7 +190,7 @@ public final class ReplicationFecEngine implements FecEngine {
         if (closed || delayedCopies.isEmpty()) {
             return -1L;
         }
-        return Math.max(0L, delayedCopies.peekFirst().dueMillis - nowMillis);
+        return Math.max(0L, delayedCopies.peek().dueMillis - nowMillis);
     }
 
     @Override
@@ -192,7 +202,7 @@ public final class ReplicationFecEngine implements FecEngine {
 
     private void clearDelayedCopies() {
         while (!delayedCopies.isEmpty()) {
-            delayedCopies.pollFirst().packet.release();
+            delayedCopies.poll().packet.release();
         }
     }
 

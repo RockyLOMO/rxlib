@@ -30,8 +30,9 @@ final class RssTransportPolicy {
         udpPorts = new PortPolicy(conf.udpCipherPorts, conf.udpCodecBypassPorts);
         SocksConfig base = RssClient.createOutboundConfig(conf, inbound);
         Map<TcpProfileKey, SocksConfig> tcpCache = new LinkedHashMap<>();
-        Map<Long, SocksConfig> udpCache = new LinkedHashMap<>();
-        udpCache.put(udpCacheKey(0, false, false, base.getUdpMtu(), base.getDailyUdpMtu()), base);
+        Map<TcpProfileKey, SocksConfig> udpCache = new LinkedHashMap<>();
+        udpCache.put(new TcpProfileKey(udpCacheBits(0, false, 0, false, false,
+                base.getUdpMtu(), base.getDailyUdpMtu(), base.effectiveSecurityMode()), base.effectiveClientEgressConfig()), base);
         defaults = new Routes(RssTransport.DEFAULT, conf.udpMtu, base, tcpCache, udpCache);
         if (conf.shadowUsers != null) {
             for (ShadowUser u : conf.shadowUsers) {
@@ -70,12 +71,16 @@ final class RssTransportPolicy {
         }
     }
 
-    private static long udpCacheKey(int features, boolean hop, boolean udp2raw, int udpMtu, int dailyUdpMtu) {
+    private static long udpCacheBits(int features, boolean adaptive, int profile, boolean hop, boolean udp2raw,
+                                     int udpMtu, int dailyUdpMtu, SecurityMode sec) {
         return (features & 63L)
                 | (hop ? (1L << 6) : 0L)
                 | (udp2raw ? (1L << 7) : 0L)
                 | ((udpMtu & 0xFFFFL) << 8)
-                | ((dailyUdpMtu & 0xFFFFL) << 24);
+                | ((dailyUdpMtu & 0xFFFFL) << 24)
+                | (adaptive ? (1L << 40) : 0L)
+                | ((profile & 0xFL) << 41)
+                | (((long) (sec == null ? 0 : sec.ordinal()) & 0x7L) << 45);
     }
 
     /** Immutable, protocol-specific codec selection. Port lookups run only while resolving a route. */
@@ -159,7 +164,7 @@ final class RssTransportPolicy {
         final SocksConfig tcp, protectedTcp, passthrough, udp, protectedUdp, udpPassthrough;
 
         Routes(RssTransport policy, Integer globalUdpMtu, SocksConfig base,
-               Map<TcpProfileKey, SocksConfig> tcpCache, Map<Long, SocksConfig> udpCache) {
+               Map<TcpProfileKey, SocksConfig> tcpCache, Map<TcpProfileKey, SocksConfig> udpCache) {
             if (!policy.valid()) {
                 throw new IllegalArgumentException("Invalid RSS user transport");
             }
@@ -175,28 +180,47 @@ final class RssTransportPolicy {
             protectedTcp = tcpConfig(base, tcpCache, protectedMask, adaptive, policy, tcpUdpMtu);
             passthrough = tcpConfig(base, tcpCache, 0, adaptive, policy, tcpUdpMtu);
             int features = policy.udpFeatures();
-            udp = udpConfig(base, udpCache, features, hop, udp2raw, explicitMtu);
-            protectedUdp = udpConfig(base, udpCache, features | RssDatagramHandler.AES, hop, udp2raw, explicitMtu);
+            udp = udpConfig(base, udpCache, features, adaptive, policy, explicitMtu, false);
+            protectedUdp = udpConfig(base, udpCache, features | RssDatagramHandler.AES, adaptive, policy, explicitMtu, true);
             udpPassthrough = udpConfig(base, udpCache,
-                    features & ~(RssDatagramHandler.LZ4 | RssDatagramHandler.AES), hop, udp2raw, explicitMtu);
+                    features & ~(RssDatagramHandler.LZ4 | RssDatagramHandler.AES), adaptive, policy, explicitMtu, false);
         }
 
-        private static SocksConfig udpConfig(SocksConfig base, Map<Long, SocksConfig> udpCache,
-                                             int features, boolean hop, boolean udp2raw, Integer explicitMtu) {
+        private static SocksConfig udpConfig(SocksConfig base, Map<TcpProfileKey, SocksConfig> udpCache,
+                                             int features, boolean adaptive, RssTransport policy,
+                                             Integer explicitMtu, boolean forceEncrypted) {
+            boolean hop = policy.udpHop();
+            boolean udp2raw = policy.udp2raw();
+            int profile = adaptive ? policy.adaptiveProfile() : 0;
             int passthroughMtu = features == 0 ? (explicitMtu != null ? Math.max(0, explicitMtu) : 0) : 0;
             int tunnelMtu = features != 0
                     ? (explicitMtu != null ? Math.max(0, explicitMtu) : SocksConfig.DEFAULT_DAILY_UDP_MTU)
                     : base.getDailyUdpMtu();
-            long slot = udpCacheKey(features, hop, udp2raw, passthroughMtu, tunnelMtu);
-            SocksConfig cached = udpCache.get(slot);
+            SecurityMode sec = adaptive ? policy.resolveSecurityMode(base.effectiveSecurityMode()) : base.effectiveSecurityMode();
+            if (adaptive && forceEncrypted && sec == SecurityMode.NONE) {
+                sec = SecurityMode.FAST;
+            }
+            EgressConfig egress = adaptive
+                    ? policy.tcpEgressConfig(base.effectiveClientEgressConfig())
+                    : base.effectiveClientEgressConfig();
+            TcpProfileKey key = new TcpProfileKey(
+                    udpCacheBits(features, adaptive, profile, hop, udp2raw, passthroughMtu, tunnelMtu, sec),
+                    egress);
+            SocksConfig cached = udpCache.get(key);
             if (cached == null) {
                 SocksConfig c = Sys.deepClone(base);
                 c.setDailyUdpFeatures(features);
+                c.setAdaptiveTcp(adaptive);
+                c.setAdaptiveProfile(profile);
                 c.setUdpHop(hop);
                 c.setUdp2raw(udp2raw);
                 c.setUdpMtu(passthroughMtu);
                 c.setDailyUdpMtu(tunnelMtu);
-                udpCache.put(slot, cached = c);
+                if (adaptive) {
+                    c.setSecurityMode(sec);
+                    c.setEgressConfig(egress);
+                }
+                udpCache.put(key, cached = c);
             }
             return cached;
         }
