@@ -1272,11 +1272,17 @@ public final class KcpCore {
             out = flushControlCommands(out, now, wnd, una);
 
             // 4-5. Calculate effective window & move segments from sndQueue -> sndBuf
-            int effCwnd = Math.min(sndWnd, rmtWnd);
-            if (cc != null || nocwnd == 0) {
-                effCwnd = Math.min(cwnd, effCwnd);
+            // R4.10: When a pacing/BDP CC is installed (cc != null), separate receiver flow-control window
+            // (sndNxt - sndUna < min(sndWnd, rmtWnd)) from SACK-aware in-flight congestion window (nsndBuf < cwnd),
+            // matching RFC 6675 / QUIC so a single lost sndUna never stalls the entire pipe while subsequent segments are SACKed.
+            int flowWnd = Math.min(sndWnd, rmtWnd);
+            if (cc != null) {
+                int flightLimit = Math.min(cwnd, flowWnd);
+                moveSendQueueToBuf(now, wnd, flowWnd, flightLimit, true);
+            } else {
+                int effCwnd = nocwnd == 0 ? Math.min(cwnd, flowWnd) : flowWnd;
+                moveSendQueueToBuf(now, wnd, effCwnd, effCwnd, false);
             }
-            moveSendQueueToBuf(now, wnd, effCwnd);
 
             // 6. Notify app-limited
             if (cc != null && KcpSegment.isEmpty(sndQueue)) {
@@ -1462,8 +1468,8 @@ public final class KcpCore {
         return out;
     }
 
-    private void moveSendQueueToBuf(int now, int wnd, int effCwnd) {
-        while (itimediff(sndNxt, sndUna + effCwnd) < 0) {
+    private void moveSendQueueToBuf(int now, int wnd, int flowWnd, int flightLimit, boolean sackFlight) {
+        while (itimediff(sndNxt, sndUna + flowWnd) < 0 && (!sackFlight || nsndBuf < flightLimit)) {
             if (KcpSegment.isEmpty(sndQueue)) {
                 break;
             }

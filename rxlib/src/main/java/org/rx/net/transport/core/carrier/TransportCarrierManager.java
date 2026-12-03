@@ -111,9 +111,15 @@ public final class TransportCarrierManager implements AutoCloseable {
      * Secrets are NEVER placed in argv; they are read exclusively from the {@code 0600} temp config file.
      */
     public static final ProcessLauncher SHELL_LAUNCHER = spec -> {
+        String label = "udp2raw-" + (spec.serverRole ? "server" : "client") + "-" + spec.listenPort;
         ShellCommand cmd = new ShellCommand(spec.argv, null, true)
-                .withRedactedLog("udp2raw-" + (spec.serverRole ? "server" : "client") + "-" + spec.listenPort)
+                .withRedactedLog(label)
                 .withParentDeathSupervisor();
+        cmd.onPrintOut.add((s, e) -> {
+            if (log.isDebugEnabled() && e.getLine() != null) {
+                log.debug("[{}] {}", label, e.getLine());
+            }
+        });
         cmd.start();
         return new ManagedProcess() {
             @Override

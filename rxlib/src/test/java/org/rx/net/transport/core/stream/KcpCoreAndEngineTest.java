@@ -650,4 +650,83 @@ public class KcpCoreAndEngineTest {
             server.close();
         }
     }
+
+    @Test
+    public void kcpSackAwareFlightControl_continuesSendingPastLostSndUnaWhileHonoringFlowWindow() {
+        List<ByteBuf> wireA = new ArrayList<>();
+        List<ByteBuf> wireB = new ArrayList<>();
+        KcpCore a = new KcpCore(88, (buf, k) -> wireA.add(buf), ByteBufAllocator.DEFAULT);
+        KcpCore b = new KcpCore(88, (buf, k) -> wireB.add(buf), ByteBufAllocator.DEFAULT);
+        try {
+            a.nodelay(1, 10, 4, 0);
+            b.nodelay(1, 10, 4, 0);
+            a.wndSize(64, 64);
+            b.wndSize(64, 64);
+            a.setMtu(1200);
+            b.setMtu(1200);
+            a.setCongestionControl(new KcpCongestionControl() {
+                @Override
+                public String name() {
+                    return "fixed-16-cwnd";
+                }
+
+                @Override
+                public boolean init(KcpCore kcp) {
+                    kcp.setCwnd(16);
+                    return true;
+                }
+
+                @Override
+                public void onAck(KcpCore kcp, int ackedSegs, int ackedBytes, int priorInFlight) {
+                    kcp.setCwnd(16);
+                }
+            });
+            a.setCwnd(16);
+
+            // Queue 40 full segments (sn=0..39)
+            byte[] payload = new byte[1000];
+            for (int i = 0; i < 40; i++) {
+                payload[0] = (byte) i;
+                assertEquals(payload.length, a.send(payload, 0, payload.length));
+            }
+            a.update(10);
+            assertEquals(16, wireA.size(), "Initial flight must be bounded by cwnd=16");
+            assertEquals(16, a.nsndBuf());
+
+            // Drop sn=0; deliver sn=1..15 to receiver B so B SACKs 1..15 while una stays at 0
+            wireA.get(0).release();
+            b.update(20);
+            for (int i = 1; i < wireA.size(); i++) {
+                assertEquals(0, b.input(wireA.get(i)));
+                wireA.get(i).release();
+            }
+            wireA.clear();
+            b.update(30);
+            assertFalse(wireB.isEmpty(), "B must send SACKs for sn=1..15");
+
+            // Feed B's SACKs back to A -> nsndBuf drops to 1 (sn=0 only), sndUna still 0, sndNxt=16
+            a.update(40);
+            for (ByteBuf ack : wireB) {
+                assertEquals(0, a.input(ack));
+                ack.release();
+            }
+            wireB.clear();
+            assertEquals(1, a.nsndBuf(), "Only lost sn=0 should remain in-flight after sn=1..15 SACKed");
+
+            // R4.10: SACK-aware flight control must emit sn=16..30 (15 new segments -> nsndBuf=16=cwnd)
+            // instead of stalling behind lost sndUna=0!
+            a.update(50);
+            assertEquals(15, wireA.size(), "SACK-aware flight control must keep pipe full (15 new segs up to nsndBuf=16)");
+            assertEquals(16, a.nsndBuf(), "In-flight count must strictly respect cwnd=16");
+        } finally {
+            for (ByteBuf buf : wireA) {
+                buf.release();
+            }
+            for (ByteBuf buf : wireB) {
+                buf.release();
+            }
+            a.release();
+            b.release();
+        }
+    }
 }
