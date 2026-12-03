@@ -25,7 +25,8 @@ import java.util.function.LongSupplier;
 public final class SharedSessionCongestionControl {
     private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
     private static final int RATE_WINDOW_SLOTS = 8;
-    private static final double[] PROBE_GAINS = {1.35, 0.85, 1.0, 1.0, 1.0, 1.0};
+    private static final double[] PROBE_GAINS = {1.50, 0.90, 1.0, 1.0, 1.0, 1.0};
+    private static final long SHARED_PACING_FLOOR_BYTES_PER_SEC = 256L * 1024L;
 
     private final SendBudget sendBudget;
     private final double bdpGain;
@@ -51,6 +52,7 @@ public final class SharedSessionCongestionControl {
 
     private int probeCycleIndex;
     private long lastCycleAdvanceMillis = -1L;
+    private long lastTimeoutBackoffMillis = -1L;
     private boolean inStartup = true;
     private int startupStallRounds;
     private double startupBestRate;
@@ -106,7 +108,7 @@ public final class SharedSessionCongestionControl {
 
     private boolean isQueueCongested() {
         int rtt = effectiveMinRtt();
-        int threshold = lowLatencyMode ? Math.max(12, rtt / 5) : Math.max(25, rtt / 3);
+        int threshold = lowLatencyMode ? Math.max(15, rtt / 4) : Math.max(40, rtt / 2);
         return latestQueueDelayMillis > threshold;
     }
 
@@ -115,7 +117,13 @@ public final class SharedSessionCongestionControl {
             return;
         }
         long now = clockMillis.getAsLong();
-        latestSrttMillis = srtt > 0 ? srtt : rtt;
+        if (latestSrttMillis <= 0) {
+            latestSrttMillis = srtt > 0 ? srtt : rtt;
+        } else {
+            // Shared EWMA across sibling streams so one stream's lossy/RS-recovered sample
+            // does not falsely overwrite session SRTT and trigger false queue-congestion collapse.
+            latestSrttMillis = (latestSrttMillis * 7 + rtt) / 8;
+        }
         boolean expired = minRttObservedMillis < 0L || (now - minRttObservedMillis) >= MIN_RTT_WINDOW_MILLIS;
         if (expired || rtt <= minRttMillis) {
             minRttMillis = rtt;
@@ -199,7 +207,7 @@ public final class SharedSessionCongestionControl {
         if (inStartup && !isQueueCongested()) {
             targetRate = Math.max(targetRate, sendBudget.rateBytesPerSec());
         }
-        sendBudget.setRateBytesPerSec(targetRate);
+        sendBudget.setRateBytesPerSec(Math.max(SHARED_PACING_FLOOR_BYTES_PER_SEC, targetRate));
     }
 
     private int computeFairStreamCwnd(KcpCore kcp, int streamMaxCap) {
@@ -303,18 +311,25 @@ public final class SharedSessionCongestionControl {
 
         @Override
         public void onTimeout(KcpCore kcp, int priorCwnd) {
+            long now = clockMillis.getAsLong();
+            long cooldown = Math.max(200L, effectiveMinRtt());
             if (isQueueCongested()) {
-                inStartup = false;
-                probeCycleIndex = 1;
-                int backedOff = Math.max(minStreamCwnd, priorCwnd / 2);
+                int backedOff = Math.max(minStreamCwnd, (priorCwnd * 3) / 4);
                 kcp.setCwnd(backedOff);
                 kcp.setIncr(backedOff * Math.max(1, kcp.mss()));
-                if (maxDeliveryRateBytesPerSec > 0.0) {
-                    sendBudget.setRateBytesPerSec(
-                            Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * 0.72));
+                // Rate-limit shared SendBudget backoff to at most ONCE per RTT across all sibling streams
+                // so 4-32 concurrent streams on a lossy WAN never stack 0.72^N collapse in one RTT!
+                if (lastTimeoutBackoffMillis < 0L || (now - lastTimeoutBackoffMillis) >= cooldown) {
+                    lastTimeoutBackoffMillis = now;
+                    inStartup = false;
+                    probeCycleIndex = 1;
+                    if (maxDeliveryRateBytesPerSec > 0.0) {
+                        long trimmed = Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * 0.85);
+                        sendBudget.setRateBytesPerSec(Math.max(SHARED_PACING_FLOOR_BYTES_PER_SEC, trimmed));
+                    }
                 }
             } else {
-                int gentle = Math.max(minStreamCwnd, (priorCwnd * 3) / 4);
+                int gentle = Math.max(minStreamCwnd, (priorCwnd * 7) / 8);
                 kcp.setCwnd(gentle);
                 kcp.setIncr(gentle * Math.max(1, kcp.mss()));
             }

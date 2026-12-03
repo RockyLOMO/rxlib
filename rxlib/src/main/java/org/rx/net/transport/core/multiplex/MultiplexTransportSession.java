@@ -402,6 +402,17 @@ public final class MultiplexTransportSession {
             }
             this.kcpEngine.setSendGate(kcpBytes ->
                     pacingScheduler.canAcceptReliable(kcpBytes + outerOverhead, clockMillis.getAsLong()));
+            this.kcpEngine.setBudgetWakeup(() -> {
+                if (!MultiplexTransportSession.this.closed && !this.closed && sessionLoop != null) {
+                    sessionLoop.execute(() -> {
+                        if (!MultiplexTransportSession.this.closed && !this.closed) {
+                            this.kcpEngine.onBudgetAvailable(clockMillis.getAsLong());
+                            this.channel.onStreamWritabilityChanged(isStreamWritableInternal(StreamEntry.this));
+                            rescheduleTick();
+                        }
+                    });
+                }
+            });
             this.tcpStreamDecoder = new StreamFrameCodec.Decoder(alloc, this.kcpEngine.memorySlice());
             this.canDeliverTcpInbound = () -> !MultiplexTransportSession.this.closed && !this.closed && !this.inboundPaused;
             this.tcpStreamListener = new StreamFrameCodec.FrameListener() {
@@ -1634,10 +1645,28 @@ public final class MultiplexTransportSession {
         entry.channel.deliverInbound(buf);
     }
 
+    private KcpProfileParams streamKcpParams() {
+        KcpProfileParams base = KcpProfileParams.forProfile(profile);
+        if (profile != RssProfile.WEAK) {
+            return base;
+        }
+        // Bound per-stream resume/inflight cap to 2 MiB on multiplexed sessions so 4-16 concurrent streams
+        // never saturate the 32 MiB global RecoveryMemoryBudget while still supporting >10 MiB/s per stream.
+        int cap = 2 * 1024 * 1024;
+        return new KcpProfileParams(
+                base.name, base.nodelay, base.intervalMillis, base.fastResend, base.minRtoMillis,
+                base.ackCoalesceMillis, base.immediateAckOnFirstOrGap, base.immediateFlushOnWrite,
+                Math.min(base.initialInflightBytes, 128 * 1024),
+                Math.min(base.maxInflightBytes, cap),
+                Math.min(base.maxResumeBufferBytes, cap),
+                base.sndWnd, base.rcvWnd, base.minSndWnd, base.maxSndWnd, base.minRcvWnd, base.maxRcvWnd,
+                base.usePacingCc, base.bdpGain);
+    }
+
     private StreamEntry registerClientStreamEntry(MultiplexStreamChannel ch,
                                                   NativeProtocol.OpenRequest req,
                                                   ChannelPromise promise) {
-        KcpProfileParams kcpParams = KcpProfileParams.forProfile(profile);
+        KcpProfileParams kcpParams = streamKcpParams();
         StreamEntry entry = new StreamEntry(req.targetId, req.openId, req, ch, kcpParams, negotiatedMtu, ch.alloc());
         entry.openPromise = promise;
         streams.put(req.targetId, entry);
@@ -1646,7 +1675,7 @@ public final class MultiplexTransportSession {
     }
 
     private StreamEntry registerServerStreamEntry(MultiplexStreamChannel ch, NativeProtocol.OpenRequest req) {
-        KcpProfileParams kcpParams = KcpProfileParams.forProfile(profile);
+        KcpProfileParams kcpParams = streamKcpParams();
         StreamEntry entry = new StreamEntry(req.targetId, req.openId, req, ch, kcpParams, negotiatedMtu, ch.alloc());
         streams.put(req.targetId, entry);
         totalStreamsOpened++;
@@ -2782,8 +2811,8 @@ public final class MultiplexTransportSession {
             }
             if (switchPhase == SWITCH_PHASE_PREPARE && targetEpoch == pendingEpoch
                     && targetPath == pendingTargetPath && serverCh == pendingServerChallenge) {
-                commitEpochTransition(targetEpoch, targetPath, serverCh, now);
-                sendSwitchCommitAck(targetEpoch, targetPath, serverCh);
+                commitEpochTransition(targetEpoch, targetPath, serverCh, now,
+                        () -> sendSwitchCommitAck(targetEpoch, targetPath, serverCh));
             }
             return;
         }
@@ -2793,7 +2822,7 @@ public final class MultiplexTransportSession {
             long serverCh = payload.readLong();
             if (switchPhase == SWITCH_PHASE_COMMITTING && targetEpoch == pendingEpoch
                     && serverCh == pendingServerChallenge) {
-                commitEpochTransition(targetEpoch, pendingTargetPath, serverCh, now);
+                commitEpochTransition(targetEpoch, pendingTargetPath, serverCh, now, null);
             }
         }
     }
@@ -2824,7 +2853,7 @@ public final class MultiplexTransportSession {
         }
     }
 
-    private void commitEpochTransition(int newEpoch, int targetPath, long serverCh, long now) {
+    private void commitEpochTransition(int newEpoch, int targetPath, long serverCh, long now, Runnable sendCommitAckBeforeReplay) {
         this.activeEpoch = newEpoch;
         this.lastCommittedServerChallenge = serverCh;
         this.switchPhase = SWITCH_PHASE_NONE;
@@ -2832,6 +2861,11 @@ public final class MultiplexTransportSession {
         packetAuth.advanceTxEpoch(newEpoch);
         packetAuth.advanceRxEpoch(newEpoch);
         pacingScheduler.clear();
+        // CRITICAL: On server, emit PKT_SWITCH_COMMIT_ACK BEFORE replaying any epoch=newEpoch data frames
+        // so the client transitions activeEpoch first and never drops replayed TCP/UDP data!
+        if (sendCommitAckBeforeReplay != null) {
+            sendCommitAckBeforeReplay.run();
+        }
 
         if (targetPath == UdpFirstProtocol.PATH_TCP) {
             this.pathState = PathState.TCP_ACTIVE;
