@@ -373,4 +373,37 @@ public class R4CongestionCopyAndZlibTest {
             receiver.release();
         }
     }
+
+    @Test
+    public void r4_13_seedInitialRttAndInitialRtoPreventSpurious200msTimeout() {
+        java.util.List<ByteBuf> tx = new java.util.ArrayList<>();
+        KcpCore seeded = new KcpCore(23, (buf, core) -> tx.add(buf), ByteBufAllocator.DEFAULT);
+        KcpCore cold = new KcpCore(24, (buf, core) -> tx.add(buf), ByteBufAllocator.DEFAULT);
+        try {
+            seeded.nodelay(1, 10, 2, 1);
+            seeded.setRtoHeadroom(32, 0);
+            seeded.seedInitialRtt(185);
+            assertEquals(185, seeded.srtt());
+            assertTrue(seeded.rto() >= 380, "Seeded 185ms RTT must yield RTO >= 380ms, got=" + seeded.rto());
+
+            cold.nodelay(1, 10, 2, 1);
+            cold.setInitialRto(400);
+            assertEquals(0, cold.srtt(), "setInitialRto must keep rxSrtt=0 for immediate first-ACK bootstrap");
+            assertEquals(400, cold.rto());
+
+            byte[] block = new byte[1000];
+            seeded.send(block, 0, block.length);
+            seeded.update(100);
+            assertEquals(1, tx.size());
+            // Advance 250ms (> old 200ms IKCP_RTO_DEF, < seeded 401ms RTO): must NOT spuriously retransmit!
+            seeded.update(350);
+            assertEquals(0L, seeded.txRetransmitSegments(), "Seeded stream must NOT fire spurious 200ms initial RTO");
+        } finally {
+            for (ByteBuf b : tx) {
+                b.release();
+            }
+            seeded.release();
+            cold.release();
+        }
+    }
 }

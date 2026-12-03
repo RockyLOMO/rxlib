@@ -261,10 +261,27 @@ public final class KcpCore {
         return rxSrtt;
     }
 
-    /** Seeds initial SRTT/RTO from an authenticated UDP probe before first KCP flight (avoids spurious >200ms RTO). */
+    /** Seeds initial SRTT/RTO from an authenticated probe or session RTT before first KCP flight (avoids spurious 200ms initial RTO). */
     public void seedInitialRtt(int rttMillis) {
         if (!released && rxSrtt == 0 && rttMillis > 0) {
-            updateAck(rttMillis);
+            rxSrtt = rttMillis;
+            rxRttval = Math.max(10, rttMillis / 4);
+            if (rttMillis < minRtt) {
+                minRtt = rttMillis;
+            }
+            int baseMargin = Math.max(interval, 4 * rxRttval);
+            int extra = rtoMarginMillis;
+            if (rtoSrttDivisor > 0) {
+                extra = Math.max(extra, rxSrtt / rtoSrttDivisor);
+            }
+            rxRto = ibound(rxMinrto, rxSrtt + baseMargin + extra, IKCP_RTO_MAX);
+        }
+    }
+
+    /** Sets conservative initial RTO while {@code rxSrtt == 0} (before first ACK), keeping first real ACK bootstrap intact. */
+    public void setInitialRto(int rtoMillis) {
+        if (!released && rxSrtt == 0 && rtoMillis > 0) {
+            rxRto = ibound(rxMinrto, rtoMillis, IKCP_RTO_MAX);
         }
     }
 
