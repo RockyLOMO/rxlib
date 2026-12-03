@@ -1112,7 +1112,7 @@ public final class KcpCore {
             remaining -= len;
         }
 
-        if (flag) {
+        if (flag && newlyAckedSegs > 0) {
             parseFastack(maxack, latestTs);
         }
 
