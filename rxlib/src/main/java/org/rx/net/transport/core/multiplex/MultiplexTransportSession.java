@@ -842,10 +842,10 @@ public final class MultiplexTransportSession {
 
     private static SendBudget createSessionSendBudget(RssProfile profile) {
         if (profile == RssProfile.WEAK) {
-            // R4.14: Smooth 6ms / 16 KiB (~13 pkt) micro-burst cap (aligned with QUIC pacer burst limit)
-            // prevents 80-160 pkt burst spikes from overflowing 208 KiB kernel UDP SO_RCVBUF on 1-vCPU peers.
+            // R4.15: 12ms / 44 KiB (~37 pkt, ~85 KiB sk_buff << 208 KiB rmem_max) sustains >3.5 MiB/s wire
+            // across 10ms KCP ticks while preventing >100-pkt burst overflows of constrained Linux SO_RCVBUF.
             return new SendBudget(2L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
-                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 6, 16L * 1024L);
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 12, 44L * 1024L);
         }
         if (profile == RssProfile.DAILY) {
             return new SendBudget(8L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
