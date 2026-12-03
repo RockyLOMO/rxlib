@@ -13,7 +13,8 @@ import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollEventLoopGroup;
-import io.netty.handler.codec.compression.JdkZlibEncoder;
+import io.netty.handler.codec.compression.ZlibEncoder;
+import org.rx.net.transport.core.TransportPipeline;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.DatagramPacket;
 import io.netty.channel.socket.nio.NioSocketChannel;
@@ -564,7 +565,7 @@ public class SocketsTest {
         EmbeddedChannel channel = new EmbeddedChannel();
         Sockets.addTcpClientHandler(channel, config);
 
-        assertTrue(channel.pipeline().get(Sockets.ZIP_ENCODER) instanceof JdkZlibEncoder);
+        assertTrue(channel.pipeline().get(Sockets.ZIP_ENCODER) instanceof ZlibEncoder);
     }
 
     @Test
@@ -579,8 +580,8 @@ public class SocketsTest {
             assertFalse(unconnectedChannel.isActive());
             Sockets.addTcpClientHandler(unconnectedChannel, config);
 
-            assertTrue(unconnectedChannel.pipeline().get(Sockets.ZIP_ENCODER) instanceof Sockets.ActiveTcpCompressionEncoderInstaller);
-            assertFalse(unconnectedChannel.pipeline().get(Sockets.ZIP_ENCODER) instanceof JdkZlibEncoder);
+            assertTrue(TransportPipeline.isLazyStreamZlibEncoder(unconnectedChannel.pipeline().get(Sockets.ZIP_ENCODER)));
+            assertFalse(unconnectedChannel.pipeline().get(Sockets.ZIP_ENCODER) instanceof ZlibEncoder);
             assertTrue(unconnectedChannel.close().syncUninterruptibly().isSuccess());
         } finally {
             if (unconnectedChannel.isOpen()) {
@@ -592,11 +593,11 @@ public class SocketsTest {
         EmbeddedChannel channel = new EmbeddedChannel(false, false);
         Sockets.addTcpClientHandler(channel, config);
 
-        assertTrue(channel.pipeline().get(Sockets.ZIP_ENCODER) instanceof Sockets.ActiveTcpCompressionEncoderInstaller);
-        assertFalse(channel.pipeline().get(Sockets.ZIP_ENCODER) instanceof JdkZlibEncoder);
+        assertTrue(TransportPipeline.isLazyStreamZlibEncoder(channel.pipeline().get(Sockets.ZIP_ENCODER)));
+        assertFalse(channel.pipeline().get(Sockets.ZIP_ENCODER) instanceof ZlibEncoder);
 
         channel.register();
-        assertTrue(channel.pipeline().get(Sockets.ZIP_ENCODER) instanceof JdkZlibEncoder);
+        assertTrue(channel.pipeline().get(Sockets.ZIP_ENCODER) instanceof ZlibEncoder);
         channel.finishAndReleaseAll();
     }
 

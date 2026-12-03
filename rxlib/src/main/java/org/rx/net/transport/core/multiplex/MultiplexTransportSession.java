@@ -296,6 +296,8 @@ public final class MultiplexTransportSession {
     private boolean batchNeedsReschedule;
     private long nettyWriteCount;
     private long nettyFlushCount;
+    // P04: Cached active outbound bulk stream count (updated on state transitions/tick to keep per-ACK O(1))
+    private int cachedActiveBulkStreams = 1;
     private Runnable onClosedCallback;
     private Runnable onGrantRejectedCallback;
     private long lastActivityMillis;
@@ -369,6 +371,7 @@ public final class MultiplexTransportSession {
         int openRetries;
         int drrDeficit;
         int tickEmittedBytes;
+        int tickBulkQuotaBytes;
         byte[] bufferedEarlyData; // N4: held until session confirmed (transparent proxy safe default)
         int bufferedEarlyReservedBytes;
 
@@ -379,8 +382,10 @@ public final class MultiplexTransportSession {
             this.openId = openId;
             this.openRequest = openRequest;
             this.channel = channel;
-            this.streamFec = FecEngineFactory.forStream(profile, alloc, clockMillis, false, memoryBudget);
-            int effectiveKcpMtu = computeStreamKcpMtu(negotiatedMtu, this.streamFec.maxOverheadBytes());
+            int nativeOuterOverhead = NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
+            this.streamFec = FecEngineFactory.create(profile, false, alloc, clockMillis, false, memoryBudget,
+                    nativeOuterOverhead, null);
+            int effectiveKcpMtu = computeStreamKcpMtu(effectiveWireMtu(), this.streamFec.maxOverheadBytes());
             this.streamFec.updateMaxPayloadBytes(effectiveKcpMtu);
             this.fecWireOut = buf -> sendStreamFecPacket(this, buf);
             this.fecAppOut = buf -> deliverStreamKcpInput(this, buf);
@@ -425,6 +430,9 @@ public final class MultiplexTransportSession {
             this.kcpEngine.setSendGate(new org.rx.net.transport.core.internal.vendor.kcp.KcpCore.SendGate() {
                 @Override
                 public boolean canEmit(int kcpBytes) {
+                    if (tickBulkQuotaBytes > 0 && tickEmittedBytes >= tickBulkQuotaBytes) {
+                        return false;
+                    }
                     int estWire = kcpBytes + outerOverhead;
                     if (!antiAmp.canConsumeSend(estWire)) {
                         return false;
@@ -554,8 +562,10 @@ public final class MultiplexTransportSession {
             this.handle = new DatagramFlowHandle(MultiplexTransportSession.this, flowId, this.activeTtlMillis);
             this.wireAdapter = wireAdapter != null ? wireAdapter
                     : new org.rx.net.transport.core.datagram.CoreDatagramWireAdapter(alloc, sessionBudgetSlice, true);
-            this.datagramFec = FecEngineFactory.forDatagram(profile, alloc, clockMillis, false, memoryBudget);
-            this.datagramFec.updateMaxPayloadBytes(computeDatagramPayloadLimit(negotiatedMtu, this.datagramFec.maxOverheadBytes()));
+            int nativeOuterOverhead = NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
+            this.datagramFec = FecEngineFactory.create(profile, true, alloc, clockMillis, false, memoryBudget,
+                    nativeOuterOverhead, null);
+            this.datagramFec.updateMaxPayloadBytes(computeDatagramPayloadLimit(effectiveWireMtu(), this.datagramFec.maxOverheadBytes()));
             this.fecWireOut = buf -> sendFlowFecPacket(this, buf);
             this.fecAppOut = buf -> deliverFlowDatagram(this, buf);
             this.fecCtrlOut = buf -> sendFlowFecCtrl(this, buf);
@@ -831,13 +841,22 @@ public final class MultiplexTransportSession {
     }
 
     private int activeBulkStreamCount() {
+        return cachedActiveBulkStreams;
+    }
+
+    private int recomputeActiveBulkStreamCount() {
         int active = 0;
         for (StreamEntry e : streams.values()) {
-            if (!e.closed && e.kcpEngine.kcp().hasPendingWork()) {
-                active++;
+            if (!e.closed) {
+                KcpCore k = e.kcpEngine.kcp();
+                // P04: Count only streams with outbound data backlog (NOT ACK-only streams with ackcount > 0!).
+                if (k.nsndQue() > 0 || k.nsndBuf() > 0) {
+                    active++;
+                }
             }
         }
-        return Math.max(1, active);
+        cachedActiveBulkStreams = Math.max(1, active);
+        return active;
     }
 
     public SendBudget sendBudget() {
@@ -1898,13 +1917,14 @@ public final class MultiplexTransportSession {
         if (profile != RssProfile.WEAK) {
             return base;
         }
-        // Bound per-stream resume/inflight cap to 2 MiB on multiplexed sessions so 4-16 concurrent streams
-        // never saturate the 32 MiB global RecoveryMemoryBudget while still supporting >10 MiB/s per stream.
-        int cap = 2 * 1024 * 1024;
+        // P04: Align multiplexed weak stream initialInflight (256 KiB) and per-stream cap (4 MiB) with L1
+        // KcpProfileParams.weak(); global RecoveryMemoryBudget (32 MiB) & coordinateBdpWindow pressure shrink
+        // still enforce strict session/whole-machine memory bounds across concurrent streams.
+        int cap = 4 * 1024 * 1024;
         return new KcpProfileParams(
                 base.name, base.nodelay, base.intervalMillis, base.fastResend, base.minRtoMillis,
                 base.ackCoalesceMillis, base.immediateAckOnFirstOrGap, base.immediateFlushOnWrite,
-                Math.min(base.initialInflightBytes, 128 * 1024),
+                Math.min(base.initialInflightBytes, 256 * 1024),
                 Math.min(base.maxInflightBytes, cap),
                 Math.min(base.maxResumeBufferBytes, cap),
                 base.sndWnd, base.rcvWnd, base.minSndWnd, base.maxSndWnd, base.minRcvWnd, base.maxRcvWnd,
@@ -2059,8 +2079,12 @@ public final class MultiplexTransportSession {
             health.updateActivity(now, true);
             beginEventBatch();
             try {
+                boolean wasIdle = e.kcpEngine.kcp().nsndQue() == 0 && e.kcpEngine.kcp().nsndBuf() == 0;
                 int accepted = e.kcpEngine.write(buf);
                 if (accepted > 0) {
+                    if (wasIdle && streams.size() > 1) {
+                        recomputeActiveBulkStreamCount();
+                    }
                     batchNeedsReschedule = true;
                 }
                 return accepted;
@@ -2352,15 +2376,8 @@ public final class MultiplexTransportSession {
                 return;
             }
             if (isKcpControlOnly(kcpPacket)) {
-                ByteBuf tagged = ByteBufAllocator.DEFAULT.ioBuffer(4 + kcpPacket.readableBytes());
-                try {
-                    tagged.writeInt(entry.streamId);
-                    tagged.writeBytes(kcpPacket, kcpPacket.readerIndex(), kcpPacket.readableBytes());
-                    sendSealedUdp(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, tagged,
-                            UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
-                } finally {
-                    tagged.release();
-                }
+                sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
+                        UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
             } else {
                 // P03: Pure KCP retransmissions bypass RS parity (existing FLAG_BYPASS wire format);
                 // first-transmitted and mixed packets retain adaptive RS protection.
@@ -2380,17 +2397,10 @@ public final class MultiplexTransportSession {
             boolean parity = entry.streamFec.isParityOrExtraCopy(fecPayload);
             int wireApprox = 4 + fecPayload.readableBytes() + NativeProtocol.ENVELOPE_OVERHEAD_BYTES;
             entry.tickEmittedBytes += wireApprox;
-            ByteBuf tagged = ByteBufAllocator.DEFAULT.ioBuffer(4 + fecPayload.readableBytes());
-            try {
-                tagged.writeInt(entry.streamId);
-                tagged.writeBytes(fecPayload, fecPayload.readerIndex(), fecPayload.readableBytes());
-                sendSealedUdp(NativeProtocol.PKT_STREAM_KCP_DATA, activeEpoch, tagged,
-                        UdpPacingScheduler.Lane.BULK,
-                        parity ? UdpPacingScheduler.WireKind.PARITY_OR_COPY : UdpPacingScheduler.WireKind.BULK_DATA,
-                        0, false);
-            } finally {
-                tagged.release();
-            }
+            sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_DATA, activeEpoch, entry.streamId, fecPayload,
+                    UdpPacingScheduler.Lane.BULK,
+                    parity ? UdpPacingScheduler.WireKind.PARITY_OR_COPY : UdpPacingScheduler.WireKind.BULK_DATA,
+                    0, false);
         } finally {
             fecPayload.release();
         }
@@ -2401,15 +2411,8 @@ public final class MultiplexTransportSession {
             if (closed || entry.closed || !pathState.isUdpDataPath()) {
                 return;
             }
-            ByteBuf tagged = ByteBufAllocator.DEFAULT.ioBuffer(4 + ctrlPayload.readableBytes());
-            try {
-                tagged.writeInt(entry.streamId);
-                tagged.writeBytes(ctrlPayload, ctrlPayload.readerIndex(), ctrlPayload.readableBytes());
-                sendSealedUdp(NativeProtocol.PKT_STREAM_FEC_CTRL, activeEpoch, tagged,
-                        UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
-            } finally {
-                tagged.release();
-            }
+            sendSealedUdpTagged(NativeProtocol.PKT_STREAM_FEC_CTRL, activeEpoch, entry.streamId, ctrlPayload,
+                    UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
         } finally {
             ctrlPayload.release();
         }
@@ -2436,14 +2439,8 @@ public final class MultiplexTransportSession {
                     ? UdpPacingScheduler.Lane.INTERACTIVE : UdpPacingScheduler.Lane.BULK;
             UdpPacingScheduler.WireKind kind = parity
                     ? UdpPacingScheduler.WireKind.PARITY_OR_COPY : UdpPacingScheduler.WireKind.INTERACTIVE;
-            ByteBuf tagged = ByteBufAllocator.DEFAULT.ioBuffer(4 + fecPayload.readableBytes());
-            try {
-                tagged.writeInt(flow.flowId);
-                tagged.writeBytes(fecPayload, fecPayload.readerIndex(), fecPayload.readableBytes());
-                sendSealedUdp(NativeProtocol.PKT_DATAGRAM_DATA, activeEpoch, tagged, lane, kind, flow.activeTtlMillis, false);
-            } finally {
-                tagged.release();
-            }
+            sendSealedUdpTagged(NativeProtocol.PKT_DATAGRAM_DATA, activeEpoch, flow.flowId, fecPayload,
+                    lane, kind, flow.activeTtlMillis, false);
         } finally {
             fecPayload.release();
         }
@@ -2454,15 +2451,8 @@ public final class MultiplexTransportSession {
             if (closed || flow.closed || !pathState.isUdpDataPath()) {
                 return;
             }
-            ByteBuf tagged = ByteBufAllocator.DEFAULT.ioBuffer(4 + ctrlPayload.readableBytes());
-            try {
-                tagged.writeInt(flow.flowId);
-                tagged.writeBytes(ctrlPayload, ctrlPayload.readerIndex(), ctrlPayload.readableBytes());
-                sendSealedUdp(NativeProtocol.PKT_DATAGRAM_FEC_CTRL, activeEpoch, tagged,
-                        UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
-            } finally {
-                tagged.release();
-            }
+            sendSealedUdpTagged(NativeProtocol.PKT_DATAGRAM_FEC_CTRL, activeEpoch, flow.flowId, ctrlPayload,
+                    UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
         } finally {
             ctrlPayload.release();
         }
@@ -2525,8 +2515,25 @@ public final class MultiplexTransportSession {
         if (closed || packetAuth == null) {
             return false;
         }
-        sendSealedUdpCount++;
         ByteBuf sealed = packetAuth.seal(ByteBufAllocator.DEFAULT, pktType, epoch, payload);
+        return dispatchSealedUdp(sealed, lane, kind, ttlMillis, critical);
+    }
+
+    /** P05a: Zero-copy tagged UDP packet seal &amp; dispatch (eliminates intermediate 4B-prefixed ByteBuf copy). */
+    private boolean sendSealedUdpTagged(int pktType, int epoch, int tag, ByteBuf payload,
+                                        UdpPacingScheduler.Lane lane, UdpPacingScheduler.WireKind kind,
+                                        int ttlMillis, boolean critical) {
+        if (closed || packetAuth == null) {
+            return false;
+        }
+        ByteBuf sealed = packetAuth.sealTagged(ByteBufAllocator.DEFAULT, pktType, epoch, tag, payload);
+        return dispatchSealedUdp(sealed, lane, kind, ttlMillis, critical);
+    }
+
+    private boolean dispatchSealedUdp(ByteBuf sealed,
+                                      UdpPacingScheduler.Lane lane, UdpPacingScheduler.WireKind kind,
+                                      int ttlMillis, boolean critical) {
+        sendSealedUdpCount++;
         if (!antiAmp.tryConsumeSend(sealed.readableBytes())) {
             antiAmpDropCount++;
             sealed.release();
@@ -3471,28 +3478,41 @@ public final class MultiplexTransportSession {
             drainPacingAndNotify(now);
         }
 
-        // 1. Bounded DRR fair tick across active reliable streams (T08: zero-alloc scratch list + shared BDP)
+        // 1. Bounded DRR fair tick across active reliable streams (T08 + P04 pre-emission byte quota & O(1) active bulk count)
         if (pathState.isUdpDataPath() && !streams.isEmpty()) {
             tickStreamsScratch.clear();
+            int bulkActiveCount = 0;
             for (StreamEntry e : streams.values()) {
                 if (!e.closed) {
                     tickStreamsScratch.add(e);
+                    KcpCore k = e.kcpEngine.kcp();
+                    if (k.nsndQue() > 0 || k.nsndBuf() > 0) {
+                        bulkActiveCount++;
+                    }
                 }
             }
+            cachedActiveBulkStreams = Math.max(1, bulkActiveCount);
             int n = tickStreamsScratch.size();
             if (n > 0) {
                 int start = Math.floorMod(drrCursor, n);
                 drrCursor = (start + 1) % n;
                 double deliveryRate = sharedCc != null ? sharedCc.deliveryRateBytesPerSec() : 0.0;
                 int effectiveSrtt = sharedCc != null ? sharedCc.effectiveSrttMillis() : 0;
+                boolean enforcePreQuota = bulkActiveCount > 1;
                 for (int i = 0; i < n; i++) {
                     StreamEntry e = tickStreamsScratch.get((start + i) % n);
                     e.drrDeficit = Math.min(DRR_MAX_DEFICIT_BYTES, e.drrDeficit + DRR_QUANTUM_BYTES);
                     boolean skipBulkEmit = e.drrDeficit <= 0 && pacingScheduler.isBulkBackpressured();
                     if (!skipBulkEmit || e.kcpEngine.kcp().ackCount() > 0) {
                         e.tickEmittedBytes = 0;
-                        e.kcpEngine.tick(now);
-                        e.streamFec.tick(now, e.fecWireOut, e.fecCtrlOut);
+                        e.tickBulkQuotaBytes = enforcePreQuota
+                                ? Math.max(DRR_QUANTUM_BYTES, e.drrDeficit) : 0;
+                        try {
+                            e.kcpEngine.tick(now);
+                            e.streamFec.tick(now, e.fecWireOut, e.fecCtrlOut);
+                        } finally {
+                            e.tickBulkQuotaBytes = 0;
+                        }
                         e.drrDeficit = Math.max(-DRR_QUANTUM_BYTES, e.drrDeficit - e.tickEmittedBytes);
                     } else {
                         e.streamFec.tick(now, e.fecWireOut, e.fecCtrlOut);
@@ -4079,6 +4099,20 @@ public final class MultiplexTransportSession {
     }
 
     // ---- Helpers ----
+
+    /** P06a: Safe outer UDP payload ceiling for udp2raw FakeTCP+HMAC over 1492/1500 IPv4/IPv6 WAN paths. */
+    static final int UDP2RAW_SAFE_WIRE_MTU_CAP = 1360;
+
+    int effectiveWireMtu() {
+        return computeEffectiveWireMtu(negotiatedMtu, carrierMode);
+    }
+
+    static int computeEffectiveWireMtu(int negotiatedMtu, UdpCarrierMode carrierMode) {
+        if (carrierMode == UdpCarrierMode.UDP2RAW && negotiatedMtu > UDP2RAW_SAFE_WIRE_MTU_CAP) {
+            return UDP2RAW_SAFE_WIRE_MTU_CAP;
+        }
+        return negotiatedMtu;
+    }
 
     private static int computeStreamKcpMtu(int wireMtu, int fecOverhead) {
         int available = wireMtu - NativeProtocol.ENVELOPE_OVERHEAD_BYTES - NativeProtocol.STREAM_PREFIX_BYTES - fecOverhead;

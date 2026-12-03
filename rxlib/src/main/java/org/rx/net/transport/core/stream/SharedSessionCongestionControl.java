@@ -48,6 +48,7 @@ public final class SharedSessionCongestionControl {
     private long roundDeliveredBytes;
     private long roundStartMillis = -1L;
     private boolean hasSeenFirstAck;
+    private boolean roundAppLimited;
     private double maxDeliveryRateBytesPerSec;
 
     private int probeCycleIndex;
@@ -142,21 +143,34 @@ public final class SharedSessionCongestionControl {
             roundStartMillis = now;
             lastCycleAdvanceMillis = now;
             roundDeliveredBytes = ackedBytes;
+            roundAppLimited = false;
+            updateSharedPacingRate();
+            return;
+        }
+        int rtt = effectiveMinRtt();
+        int sampleWindow = Math.max(40, Math.min(Math.max(rtt, 50), 500));
+        long elapsed = now - roundStartMillis;
+        // P04: Long idle gap between bursts/tests must re-anchor the sample window rather than dividing
+        // 1 returning ACK across several idle seconds and collapsing maxDeliveryRateBytesPerSec!
+        if (elapsed > Math.max(2_000L, sampleWindow * 4L)) {
+            roundStartMillis = now;
+            roundDeliveredBytes = ackedBytes;
+            roundAppLimited = false;
             updateSharedPacingRate();
             return;
         }
         roundDeliveredBytes += ackedBytes;
-        int rtt = effectiveMinRtt();
-        long elapsed = now - roundStartMillis;
-        int sampleWindow = Math.max(40, Math.min(Math.max(rtt, 50), 500));
         if (elapsed >= sampleWindow) {
             double measuredRate = (roundDeliveredBytes * 1000.0) / Math.max(1L, elapsed);
-            recordRateSample(measuredRate);
+            // P04: Ignore underestimated rate samples collected while app-limited (matching BdpPacingCongestionControl).
+            if (!roundAppLimited || measuredRate >= maxDeliveryRateBytesPerSec) {
+                recordRateSample(measuredRate);
+            }
             if (inStartup) {
                 if (maxDeliveryRateBytesPerSec >= startupBestRate * 1.15) {
                     startupBestRate = maxDeliveryRateBytesPerSec;
                     startupStallRounds = 0;
-                } else if (roundDeliveredBytes >= (long) mss * 4L) {
+                } else if (!roundAppLimited && roundDeliveredBytes >= (long) mss * 4L) {
                     startupStallRounds++;
                     if (startupStallRounds >= 3) {
                         inStartup = false;
@@ -165,6 +179,7 @@ public final class SharedSessionCongestionControl {
             }
             roundDeliveredBytes = 0L;
             roundStartMillis = now;
+            roundAppLimited = false;
         }
         int cycleStep = Math.max(40, rtt);
         if (lastCycleAdvanceMillis < 0L || (now - lastCycleAdvanceMillis) >= cycleStep) {
@@ -259,7 +274,7 @@ public final class SharedSessionCongestionControl {
         @Override
         public boolean init(KcpCore kcp) {
             int active = Math.max(1, activeBulkStreamCountSupplier.getAsInt());
-            int fairInit = Math.max(minStreamCwnd, 96 / active);
+            int fairInit = Math.max(minStreamCwnd, 216 / active);
             int desired = Math.min(kcp.cwnd(), fairInit);
             int initCwnd = Math.max(minStreamCwnd, Math.min(streamMaxCap, Math.min(kcp.sndWnd(), Math.max(16, desired))));
             kcp.setCwnd(initCwnd);
@@ -275,7 +290,11 @@ public final class SharedSessionCongestionControl {
 
         @Override
         public void onAppLimited(KcpCore kcp, int inflight) {
-            // Shared rate estimator uses aggregate delivered bytes across all active streams.
+            // P04: Mark session round app-limited when lone bulk stream (or lightly-loaded session) has no
+            // backlog so idle/ping/slow-source samples do not overwrite rateSamples or stall Startup!
+            if (activeBulkStreamCountSupplier.getAsInt() <= 1 || inflight < Math.max(4, kcp.cwnd() >>> 2)) {
+                roundAppLimited = true;
+            }
         }
 
         @Override
@@ -287,6 +306,10 @@ public final class SharedSessionCongestionControl {
         public void onAck(KcpCore kcp, int ackedSegs, int ackedBytes, int priorInFlight) {
             if (!initialized) {
                 init(kcp);
+            }
+            if (priorInFlight >= Math.max(4, (kcp.cwnd() * 3) / 4)) {
+                // At least one active sibling stream is genuinely cwnd-saturated in this window.
+                roundAppLimited = false;
             }
             recordDeliveredBytes(ackedBytes, Math.max(1, kcp.mss()));
             int cwnd = computeFairStreamCwnd(kcp, streamMaxCap);
