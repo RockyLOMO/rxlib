@@ -442,8 +442,10 @@ public final class SharedSessionCongestionControl {
 
         @Override
         public int nextPacingDelayMillis(KcpCore kcp) {
-            long ms = sendBudget.millisUntilBytesAvailable(kcp.mss() + KcpCore.IKCP_OVERHEAD, clockMillis.getAsLong());
-            return (int) Math.min(Integer.MAX_VALUE, Math.max(1L, ms));
+            int segBytes = kcp.mss() + KcpCore.IKCP_OVERHEAD;
+            int batchBytes = Math.max(segBytes, Math.min(8192, (int) (sendBudget.maxBurstBytes() * 0.5)));
+            long ms = sendBudget.millisUntilBytesAvailable(batchBytes, clockMillis.getAsLong());
+            return (int) Math.min(Integer.MAX_VALUE, Math.max(2L, ms));
         }
     }
 }

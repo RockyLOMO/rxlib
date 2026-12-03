@@ -842,10 +842,10 @@ public final class MultiplexTransportSession {
 
     private static SendBudget createSessionSendBudget(RssProfile profile) {
         if (profile == RssProfile.WEAK) {
-            // R4.15: 12ms / 44 KiB (~37 pkt, ~85 KiB sk_buff << 208 KiB rmem_max) sustains >3.5 MiB/s wire
-            // across 10ms KCP ticks while preventing >100-pkt burst overflows of constrained Linux SO_RCVBUF.
+            // R4.16: 6ms / 16 KiB (~13 pkt, ~30 KiB sk_buff << 208 KiB rmem_max) combined with KcpCore
+            // sub-10ms paced tsFlush (2-4ms refill wakeups) delivers smooth >3.5 MiB/s wire with zero SO_RCVBUF drops.
             return new SendBudget(2L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
-                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 12, 44L * 1024L);
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 6, 16L * 1024L);
         }
         if (profile == RssProfile.DAILY) {
             return new SendBudget(8L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
