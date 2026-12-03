@@ -6,6 +6,18 @@
 
 ---
 
+## Unified Plan V3（Z1–Z6：Native v4 0-RTT / Scheme B / T05 / C1–C5 / 统一 DNS Core / Z5 调优）进展与 Z7 待办（2026-12-03）
+
+- **Z1–Z6 全量代码落地与双 JDK `PARANOID` 回归已通过（`master` `3258d3a8e`..`551701390`，合入 `rss-21@9ccd20f3a`）**：详见 [plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md](plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md) 与 [test-benchmarks.md §11](test-benchmarks.md)。已交付 Native v4（`"RXU4"`）0-RTT 与 Scheme B 多路复用（`MultiplexTransportSession`/`MultiplexStreamChannel`/`MultiplexSessionPool`/`RssNativeHub`）、T05 Core 数据报 LZ4/分片、C1–C5 自动共享 `udp2raw`（强制 `--cipher-mode none`）与 512 端口 `20000-20511` hop 池、统一 DNS Core 缓存（`serveExpiredReplyTtlSeconds=60`、RSS 5s 负缓存上限、1000ms 单在途热 L1 后台刷新）、以及 Z5 EventLoop 动态 deadline、共享 BDP/DRR 与零分配加密；双 JDK 回归全部 **`PARANOID LEAK=0`**。
+- **`rssClient ↔ vps247` 两轮交错公网主对照（C/D + A/B，含精确双向 `nftables` IP 流量与 CPU s/GiB）已完成**（可复用脚本 `d:\projs\rss-env\tools\bench-rss-vps247.py`）：24/24 大流 `sha_ok=True` 且健康路径 `tcp_fallback_bytes=0 B`、4 并发公平无饥饿、4/4 活同会话 24s 双向黑洞无缝恢复（`tcp 0->1->0`）、普通 UDP 256B `96.0%–97.5%` / 8 KiB `96.67%`（Hysteria2 8 KiB 为 `0.0%`）、VPS `VmRSS = 279–312 MiB << 768 MiB`。
+- **尚未达成与延期至 Z7 的核心事项**：
+  - [ ] **关闭 Group C vs Group D 80% 吞吐差距（最高优先级）**：实测 Group C 为 Group D 的 `19.7%`（下载）/ `26.8%`（上传）/ `23.3%`（4 并发），根因为 1 vCPU 下 `weak` 可靠流默认 `RS 20:10` 打满单核（`2901–3161 s/GiB` ≈ `5.9×` Group D）并叠加 KCP RTO 重传导致 `3.06x–4.70x` IP 流量放大；Z7 需推进 KCP-only / 轻量化自适应 `RS 10:2` 与 GF(2^8) 批处理 A/B 调优。
+  - [ ] **高丢包下 UDP 冷启动 `HELLO` 重试加固**：修复 13%+ 丢包下新建会话/UDP 流偶发冷初始化超时（R2 `2/6` UDP 起始丢包）。
+  - [ ] **受管 `udp2raw`（`--managed-udp2raw`）Linux root/CAP_NET_RAW 真机进程管理与 `udpHop` 抓包/周期调优（T9）**。
+  - [ ] **P2 `daily`/`game-fec`/`game-replication` 专项对照**及 **真实 `1 vCPU / 768 MiB` 整机 24h 长稳 + 100 MiB 多随机种子压测**。
+
+---
+
 ## RSS UDP-first（KCP + UDPspeeder RS）重构与第二轮 Review 加固进展（2026-12-01 ~ 2026-12-02）
 
 - **第一轮重构 + 第二轮 Review 16 项加固已全量落地（`master` `06898b92`..`b4939c8c5`）**：详见 [plan/20261201-rss-udp-first-kcp-udpspeeder-plan.md](plan/20261201-rss-udp-first-kcp-udpspeeder-plan.md)、[plan/20261202-rss-udp-first-review-hardening.md](plan/20261202-rss-udp-first-review-hardening.md) 与 [rss-transport.md](rss-transport.md)。核心变更：源码内置 MIT KCP、Backblaze GF(2^8) RS 与 UDPspeeder Mode-1 FEC 分组管理（零新增运行依赖）；R1–R5 补齐原子 `RecoveryMemoryBudget` + KCP 接收背压与 probe RTT 采样修复、真正零预建 TCP 锚点的独立 UDP-first 会话（`RssUdpFirstSession`/`RssUdpFirstHub`/`RssUdpFirstChannel`）、4 阶段切换屏障、双向探测与瞬态 UDP 重建、half-close/FIN/RESET/fatal 生命周期、增强普通 UDP 接入共享路径与 UDP-over-TCP 兜底、统一 `FecEngineFactory`、`UdpPacingScheduler` + 动态 BDP 窗口（`512 -> 2048`）、删除 `TransportFlags.GFW`（`0x4000` 退役拒绝）、统一 `EgressConfig` 及 `FAST` fail-closed RPC 安全（关闭下文 Round 4 P1-01）。

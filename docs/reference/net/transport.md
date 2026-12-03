@@ -26,6 +26,14 @@
 - **`DatagramTransport` / `DatagramTransportConfig`**:
   原始 `ByteBuf` 无连接 UDP 传输组件，默认单端口绑定（`reusePortBindCount = 1`），支持直发/直收原始 datagram，也可通过 `installDatagramHandler(RssDatagramHandler)` 在 EventLoop 上同步挂载认证分片与 FEC 保护。
 
+- **Transport Core v4（Native 0-RTT、Scheme B 多路复用、T05 数据报、C1–C5 自动载体与 Z5 调优）**:
+  - **`TransportPipeline`**：统一收口有效 `TransportConfig`、认证 AEAD、业务压缩与 `EgressCodec` 的单一 pipeline 组装工厂（T04）。
+  - **`NativeProtocol`（`"RXU4"`）与 `OpenClaimTable`**：支持冷 1-RTT、Warm Grant 0-RTT 与活会话热 `OPEN` 的统一多路复用线协议与安全原语；`SessionPacketAuth` / `UdpFirstProtocol.PacketAuth` 使用零分配 scratch buffer 执行 AEAD/HMAC；`OpenClaimTable` 保证 0-RTT/重试 `OPEN` 的目标连接原子去重。
+  - **`MultiplexTransportSession` / `MultiplexStreamChannel` / `MultiplexSessionPool` / `MultiplexSessionConfig`**：Scheme B 共享 UDP-first 多路复用会话（独立 KCP 流 + 无 ARQ 原生 UDP 数据报流、同会话 4 阶段 `UDP -> TCP -> UDP` 切换屏障且先发 `PKT_SWITCH_COMMIT_ACK` 再经 TCP 回放、EventLoop 动态 one-shot deadline 调度零空闲唤醒、进展感知半关闭排空与 `awaitingPeerActivity` 下载黑洞探测）。
+  - **`SharedSessionCongestionControl` & `UdpPacingScheduler`**：会话级共享 BDP delivery-rate pacing（含每 RTT 退避冷却、共享 EWMA SRTT、`256 KiB/s` 下限、单流 `2 MiB` inflight 预算唤醒、pacing 队列驻留上限 `<=40ms`）与有界 DRR 多流公平调度。
+  - **`CoreDatagramCodec` / `CoreDatagramFragmenter` / `CoreDatagramWireAdapter`（T05）**：Core 层按收益 LZ4 压缩、预算受限认证分片/重组与统一 datagram 适配。
+  - **`TransportCarrierManager` / `ManagedUdp2rawConfig` / `CarrierLease`（C1–C5）**：受管共享外部 `wangyu-/udp2raw` 载体管理器，硬编码强制 `--cipher-mode none`，经安全 `ShellCommand` argv + stdin-EOF 守护与 4 个载体租约 RPC 协同 512 端口（`20000-20511`）全局 hop 端口池。
+
 ## 基础 I/O 组件 (org.rx.net.transport)
 
 - **`AbstractTcpReconnectClient` / `ClientDisconnectedException`**:
