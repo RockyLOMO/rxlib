@@ -263,6 +263,53 @@ class R5StabilitySecurityAndCarrierTest {
         u2.setTransport(raw);
         managed.shadowUsers = Collections.singletonList(u2);
         assertTrue(RssClient.validateForRuntime(managed), "Managed udp2raw RSS upstream must pass runtime validation");
+
+        // 6. Verify real YAML (YamlConfigSource/fastjson2) deserializes managedUdp2raw & validates cleanly
+        Path yamlPath = Files.createTempFile("rx-managed-u2r-conf-", ".yml");
+        try {
+            String yml = "socksBindPort: true\n"
+                    + "socksPwd: BenchSocksPwd2026!\n"
+                    + "tcpCipherPorts: []\n"
+                    + "udpCipherPorts: []\n"
+                    + "managedUdp2raw:\n"
+                    + "  enabled: true\n"
+                    + "  binaryPath: /home/udp2raw/udp2raw\n"
+                    + "  rawMode: faketcp\n"
+                    + "  authMode: hmac_sha1\n"
+                    + "  idleGraceSeconds: 10\n"
+                    + "socksServers:\n"
+                    + "  - id: vps-managed\n"
+                    + "    weight: 1\n"
+                    + "    endpoint: benchU:BenchPass2026@127.0.0.1:19900\n"
+                    + "    rpcEndpoint: 127.0.0.1:19901\n"
+                    + "    managedUdp2raw: true\n"
+                    + "shadowUsers:\n"
+                    + "  - username: u-managed\n"
+                    + "    socksUser: u-managed\n"
+                    + "    ssPort: 19953\n"
+                    + "    ssPwd: BenchSsPwd_19953\n"
+                    + "    ssCipher: aes-256-gcm\n"
+                    + "    socksServers:\n"
+                    + "      - vps-managed\n"
+                    + "    transport:\n"
+                    + "      profile: weak\n"
+                    + "      protocol: native\n"
+                    + "      zeroRtt: true\n"
+                    + "      udpHop: false\n"
+                    + "      udp2raw: true\n"
+                    + "      udpMtu: 1180\n";
+            Files.write(yamlPath, yml.getBytes(StandardCharsets.UTF_8));
+            org.rx.core.YamlConfiguration yc = new org.rx.core.YamlConfiguration(yamlPath.toAbsolutePath().toString());
+            RssClientConf parsed = yc.readAs(null, RssClientConf.class);
+            assertNotNull(parsed);
+            assertNotNull(parsed.managedUdp2raw);
+            assertTrue(parsed.managedUdp2raw.isEnabled(), "YAML managedUdp2raw.enabled must deserialize to true");
+            assertEquals("/home/udp2raw/udp2raw", parsed.managedUdp2raw.getBinaryPath());
+            assertEquals(10, parsed.managedUdp2raw.getIdleGraceSeconds());
+            assertTrue(RssClient.validateForRuntime(parsed), "YAML managedUdp2raw config must pass validateForRuntime");
+        } finally {
+            Files.deleteIfExists(yamlPath);
+        }
     }
 
     @Test

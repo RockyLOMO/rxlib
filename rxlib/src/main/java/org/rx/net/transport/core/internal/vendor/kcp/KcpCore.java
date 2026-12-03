@@ -830,14 +830,14 @@ public final class KcpCore {
             }
         }
         int baseMargin = Math.max(interval, 4 * rxRttval);
+        int extra = 0;
         if (rtoMarginMillis > 0 || rtoSrttDivisor > 0) {
-            int extra = rtoMarginMillis;
+            extra = rtoMarginMillis;
             if (rtoSrttDivisor > 0) {
                 extra = Math.max(extra, rxSrtt / rtoSrttDivisor);
             }
-            baseMargin = Math.max(baseMargin, extra);
         }
-        int rto = rxSrtt + baseMargin;
+        int rto = rxSrtt + baseMargin + extra;
         rxRto = ibound(rxMinrto, rto, IKCP_RTO_MAX);
         if (cc != null) {
             cc.onRtt(this, rtt);

@@ -297,8 +297,9 @@ public final class TransportPathManager implements AutoCloseable {
 
         if (kcpParams.usePacingCc) {
             long initRate = profileId == 2 ? (2L * 1024L * 1024L) : SendBudget.DEFAULT_INITIAL_RATE_BYTES_PER_SEC;
+            int burstMs = profileId == 2 ? 12 : 25;
             this.sendBudget = new SendBudget(initRate, SendBudget.MIN_RATE_BYTES_PER_SEC,
-                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 25);
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, burstMs);
             int mss = Math.max(1, kcpMtu - KcpCore.IKCP_OVERHEAD);
             int maxCwnd = Math.max(8, Math.min(kcpParams.sndWnd, kcpParams.maxInflightBytes / mss));
             boolean lowLatency = profileId == 3 || profileId == 4;

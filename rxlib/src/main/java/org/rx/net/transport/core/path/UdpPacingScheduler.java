@@ -116,7 +116,9 @@ public final class UdpPacingScheduler implements AutoCloseable {
     }
 
     private long computeDwellCapBytes() {
-        return Math.max(4L * 1024L, Math.min(256L * 1024L, (sendBudget.rateBytesPerSec() * 40L) / 1000L));
+        // R4.9: Cap local pacing queue dwell to <=18ms (20 KiB floor at 512 KiB/s, 96 KiB cap, strictly <=40ms)
+        // so queued packets do not lose 40ms out of KCP's RTO budget and trigger spurious full-flight RTOs.
+        return Math.max(20L * 1024L, Math.min(96L * 1024L, (sendBudget.rateBytesPerSec() * 18L) / 1000L));
     }
 
     /**

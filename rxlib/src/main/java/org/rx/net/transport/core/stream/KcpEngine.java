@@ -174,9 +174,9 @@ public final class KcpEngine implements AutoCloseable {
         core.nodelay(params.nodelay, params.intervalMillis, params.fastResend, 0);
         core.setMinRto(params.minRtoMillis);
         if (!params.immediateAckOnFirstOrGap && params.usePacingCc) {
-            // P03/P04: Give ACK coalescing + RS FEC recovery + pacing dwell bounded headroom above SRTT
-            // (analogous to QUIC RFC 9002 max_ack_delay=25ms) without inflating high-RTT tail recovery.
-            core.setRtoHeadroom(Math.max(25, params.ackCoalesceMillis * 3), 0);
+            // R4.9: Additive RFC 9002-style max_ack_delay + pacing dwell + 1-vCPU jitter headroom (32ms for weak)
+            // eliminates spurious full-flight KCP RTO storms while keeping genuine loss recovery at 1 RTT via fastResend.
+            core.setRtoHeadroom(Math.max(30, params.ackCoalesceMillis * 4), 0);
         }
         core.wndSize(params.sndWnd, params.rcvWnd);
         if (params.sndWnd > peakSndWnd) {
