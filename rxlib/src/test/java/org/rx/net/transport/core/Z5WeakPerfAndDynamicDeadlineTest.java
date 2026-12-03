@@ -180,7 +180,9 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
             assertTrue(echoDone.await(5, TimeUnit.SECONDS), "Echo reply must arrive");
             assertArrayEquals(sha256(ping), sha256(rx.toByteArray()));
 
-            // Wait briefly for trailing ACKs/FEC window to settle, then verify ZERO idle wakeups over 300ms!
+            // Close completed stream so pooled MultiplexTransportSession sits idle (matching 1000 pooled idle sessions),
+            // wait briefly for trailing ACKs to settle, then verify ZERO idle wakeups over 300ms!
+            ch.close().sync();
             Thread.sleep(150);
             AtomicLong delayAtIdle = new AtomicLong(999L);
             AtomicBoolean armedAtIdle = new AtomicBoolean(true);
@@ -200,8 +202,6 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
             loop.submit(() -> afterIdleTicks.set(session.dynamicTickCount())).sync();
             assertEquals(baselineTicks.get(), afterIdleTicks.get(),
                     "Idle session must execute ZERO dynamic ticks over 300ms (1000 idle sessions = 0 wakeups/s)");
-
-            ch.close().sync();
         } finally {
             pool.close();
             echo.close().syncUninterruptibly();

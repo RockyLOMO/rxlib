@@ -288,10 +288,6 @@ final class RssUdpFirstHub implements AutoCloseable {
             log.debug("rss-udp-first rejecting non-AEAD HELLO under FAST/protected server policy peer={}", hello.peerId);
             return false;
         }
-        if ((hello.securityFlags & UdpFirstProtocol.FLAG_DATAGRAM_ONLY) != 0
-                && (hello.securityFlags & UdpFirstProtocol.FLAG_COMPRESS) != 0) {
-            return false;
-        }
         return true;
     }
 

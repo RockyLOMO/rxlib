@@ -219,9 +219,9 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
                 InetSocketAddress listen = (InetSocketAddress) tcpChannels.get(0).localAddress();
                 int first = config.getDailyPortFirst();
                 boolean hop = config.isUdpHop();
-                adaptivePort = first == 0 ? org.rx.net.rss.tcp.AdaptiveUdpPort.listen(listen, 0, false, hop)
+                adaptivePort = (!hop || first == 0) ? org.rx.net.rss.tcp.AdaptiveUdpPort.listen(listen, 0, false, false)
                         : org.rx.net.rss.tcp.AdaptiveUdpPort.listen(new InetSocketAddress(listen.getAddress(), first),
-                        hop ? first + 1 : 0, hop && config.isRedirectUdpHops(), hop);
+                        first + 1, config.isRedirectUdpHops(), true);
             } catch (Exception e) {
                 log.warn("Adaptive UDP listener unavailable, continuing over TCP", e);
             }

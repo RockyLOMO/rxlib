@@ -35,7 +35,9 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
     private static final ChannelMetadata METADATA = new ChannelMetadata(false);
     private static final int USER_WRITABILITY_INDEX = 1;
     private static final int MAX_PAUSED_INBOUND_BYTES = 256 * 1024;
-    private static final long GRACEFUL_CLOSE_DRAIN_MILLIS = 3_000L;
+    private static final long CLOSE_DRAIN_CHECK_MILLIS = 5_000L;
+    private static final long CLOSE_DRAIN_STALL_MILLIS = 20_000L;
+    private static final long CLOSE_DRAIN_HARD_CAP_MILLIS = 120_000L;
 
     private final MultiplexTransportSession session;
     private final int streamId;
@@ -47,6 +49,7 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
     private volatile boolean closed;
     private volatile boolean inputShutdown;
     private volatile boolean outputShutdown;
+    private boolean pendingOutputShutdown;
     private boolean closingGracefully;
     private boolean pendingRemoteFinEvent;
     private boolean streamWritable = true;
@@ -56,6 +59,9 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
     private int pausedInboundChargedBytes;
     private ChannelPromise gracefulClosePromise;
     private ScheduledFuture<?> closeDrainTimer;
+    private long drainStartMillis;
+    private long lastDrainProgressMillis;
+    private long lastDrainConfirmedOffset;
 
     MultiplexStreamChannel(MultiplexTransportSession session, int streamId,
                            SocketAddress localAddress, SocketAddress remoteAddress) {
@@ -160,6 +166,14 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
             pipeline().fireExceptionCaught(err);
         }
         forceCloseNow(newPromise());
+    }
+
+    boolean isStreamWritableFlag() {
+        return streamWritable;
+    }
+
+    boolean isClosingGracefully() {
+        return closingGracefully;
     }
 
     void onStreamWritabilityChanged(boolean writable) {
@@ -342,8 +356,14 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
         }
         if (wroteAny) {
             session.flushStreamNow(streamId);
-            updateWritabilityFlag(session.isStreamWritable(streamId));
         }
+        if ((closingGracefully || pendingOutputShutdown) && in.isEmpty() && !outputShutdown) {
+            pendingOutputShutdown = false;
+            outputShutdown = true;
+            session.shutdownStreamOutput(streamId);
+        }
+        updateWritabilityFlag(session.isStreamWritable(streamId));
+        checkCloseDrain();
     }
 
     @Override
@@ -404,12 +424,24 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
     @Override
     public ChannelFuture shutdownOutput(ChannelPromise promise) {
         Runnable task = () -> {
-            if (!outputShutdown) {
-                outputShutdown = true;
+            if (closed) {
+                promise.tryFailure(new ClosedChannelException());
+                return;
+            }
+            if (!outputShutdown && !pendingOutputShutdown) {
+                pendingOutputShutdown = true;
                 updateWritabilityFlag(false);
-                session.shutdownStreamOutput(streamId);
+                unsafe().flush();
+                if (isOutboundQueueEmpty() && !outputShutdown) {
+                    pendingOutputShutdown = false;
+                    outputShutdown = true;
+                    session.shutdownStreamOutput(streamId);
+                }
             }
             promise.trySuccess();
+            if (inputShutdown && isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
+                forceCloseNow(newPromise());
+            }
         };
         if (eventLoop().inEventLoop()) {
             task.run();
@@ -443,14 +475,10 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
 
         @Override
         public void close(ChannelPromise promise) {
-            if (closed || !active || !session.hasStreamPendingOutbound(streamId)) {
+            boolean hasPending = !isOutboundQueueEmpty() || session.hasStreamPendingOutbound(streamId);
+            if (closed || !active || !hasPending) {
                 closeImmediate(promise);
                 return;
-            }
-            if (!outputShutdown) {
-                outputShutdown = true;
-                updateWritabilityFlag(false);
-                session.shutdownStreamOutput(streamId);
             }
             if (closingGracefully) {
                 if (gracefulClosePromise != null && gracefulClosePromise != promise) {
@@ -462,11 +490,48 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
             }
             closingGracefully = true;
             gracefulClosePromise = promise;
-            closeDrainTimer = eventLoop().schedule(() -> {
-                ChannelPromise p = gracefulClosePromise;
+            updateWritabilityFlag(false);
+            // Drain any Netty outbound buffer into KCP first; FIN is emitted once outboundBuffer empties.
+            flush();
+            if (isOutboundQueueEmpty() && !outputShutdown) {
+                pendingOutputShutdown = false;
+                outputShutdown = true;
+                session.shutdownStreamOutput(streamId);
+            }
+            if (isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
                 gracefulClosePromise = null;
-                forceCloseNow(p != null ? p : newPromise());
-            }, GRACEFUL_CLOSE_DRAIN_MILLIS, TimeUnit.MILLISECONDS);
+                closeImmediate(promise);
+                return;
+            }
+            long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+            drainStartMillis = now;
+            lastDrainProgressMillis = now;
+            lastDrainConfirmedOffset = session.streamTxConfirmedOffset(streamId);
+            long stallMs = Math.max(2_000L, Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis", CLOSE_DRAIN_STALL_MILLIS));
+            long checkMs = Math.min(CLOSE_DRAIN_CHECK_MILLIS, Math.max(500L, stallMs / 3L));
+            closeDrainTimer = eventLoop().scheduleAtFixedRate(() -> {
+                if (closed || !closingGracefully) {
+                    cancelCloseDrainTimer();
+                    return;
+                }
+                if (isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
+                    ChannelPromise p = gracefulClosePromise;
+                    gracefulClosePromise = null;
+                    forceCloseNow(p != null ? p : newPromise());
+                    return;
+                }
+                long t = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+                long curOff = session.streamTxConfirmedOffset(streamId);
+                if (curOff > lastDrainConfirmedOffset) {
+                    lastDrainConfirmedOffset = curOff;
+                    lastDrainProgressMillis = t;
+                }
+                if ((t - lastDrainProgressMillis) >= stallMs || (t - drainStartMillis) >= CLOSE_DRAIN_HARD_CAP_MILLIS) {
+                    ChannelPromise p = gracefulClosePromise;
+                    gracefulClosePromise = null;
+                    forceCloseNow(p != null ? p : newPromise());
+                }
+            }, checkMs, checkMs, TimeUnit.MILLISECONDS);
             checkCloseDrain();
         }
 

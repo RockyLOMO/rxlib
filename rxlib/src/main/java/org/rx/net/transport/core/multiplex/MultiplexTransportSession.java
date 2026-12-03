@@ -292,6 +292,10 @@ public final class MultiplexTransportSession {
     private static final int DRR_MAX_DEFICIT_BYTES = 64 * 1024;
     private int drrCursor;
     private long lastDatagramTxMillis = -1L;
+    private boolean lastNotifiedBulkBackpressured;
+    private boolean awaitingPeerActivity;
+    private long lastBusinessActivityMillis = -1L;
+    private long lastActiveProbeSentAtMillis = -1L;
 
     // Path switch state (session-level 4-phase barrier)
     private int switchPhase = SWITCH_PHASE_NONE;
@@ -1850,9 +1854,14 @@ public final class MultiplexTransportSession {
         if (!closed && e != null && !e.closed && pathState.isUdpDataPath()) {
             long now = clockMillis.getAsLong();
             e.kcpEngine.tick(now);
-            pacingScheduler.drain(now);
+            drainPacingAndNotify(now);
             rescheduleTick();
         }
+    }
+
+    long streamTxConfirmedOffset(int streamId) {
+        StreamEntry e = streams.get(streamId);
+        return (e == null || e.closed) ? 0L : e.kcpEngine.resumeBuffer().txConfirmedOffset();
     }
 
     void shutdownStreamOutput(int streamId) {
@@ -1916,6 +1925,9 @@ public final class MultiplexTransportSession {
             }
         }
         e.closeResources();
+        if (streams.isEmpty() && flows.isEmpty()) {
+            awaitingPeerActivity = false;
+        }
         if (lifecycleState == LifecycleState.DRAINING && streams.isEmpty() && flows.isEmpty()) {
             closeInternal();
         } else {
@@ -1976,7 +1988,7 @@ public final class MultiplexTransportSession {
             } finally {
                 flow.activeTtlMillis = prevTtl;
             }
-            pacingScheduler.drain(now);
+            drainPacingAndNotify(now);
             rescheduleTick();
             return true;
         }
@@ -2228,10 +2240,19 @@ public final class MultiplexTransportSession {
         }
         long now = clockMillis.getAsLong();
         pacingScheduler.submit(lane, kind, sealed, ttlMillis, now, critical);
-        if (lane == UdpPacingScheduler.Lane.CONTROL) {
-            pacingScheduler.drain(now);
-        }
+        drainPacingAndNotify(now);
         rescheduleTick();
+    }
+
+    private void drainPacingAndNotify(long now) {
+        pacingScheduler.drain(now);
+        boolean nowBp = pacingScheduler.isBulkBackpressured();
+        if (lastNotifiedBulkBackpressured && !nowBp) {
+            lastNotifiedBulkBackpressured = false;
+            notifyAllStreamsWritability();
+        } else {
+            lastNotifiedBulkBackpressured = nowBp;
+        }
     }
 
     private boolean sendTcpBusinessFrame(int pktType, ByteBuf payload) {
@@ -2400,6 +2421,11 @@ public final class MultiplexTransportSession {
                     if (payload.readableBytes() >= 8) {
                         long ch = payload.getLong(payload.readerIndex());
                         boolean matched = health.onAuthenticatedProbeAck(now, ch, pathState);
+                        if (matched && pathState.isUdpDataPath() && !hasLocalPendingWork(now)
+                                && lastActiveProbeSentAtMillis >= 0L
+                                && lastBusinessActivityMillis <= lastActiveProbeSentAtMillis) {
+                            awaitingPeerActivity = false;
+                        }
                         if (matched && pathState == PathState.UDP_SUSPECT) {
                             pathState = PathState.UDP_ACTIVE;
                         } else if (matched && !serverRole && pathState == PathState.TCP_ACTIVE && health.isUdpRecovered()) {
@@ -2489,6 +2515,11 @@ public final class MultiplexTransportSession {
                 if (pktType == NativeProtocol.PKT_STREAM_KCP_DATA) {
                     StreamEntry e = streams.get(id);
                     if (e != null && !e.closed) {
+                        if (!serverRole) {
+                            lastBusinessActivityMillis = now;
+                            awaitingPeerActivity = true;
+                            health.updateActivity(now, true);
+                        }
                         e.streamFec.decode(payload, e.fecAppOut, e.fecCtrlOut);
                     }
                 } else if (pktType == NativeProtocol.PKT_STREAM_KCP_CTRL) {
@@ -2505,6 +2536,11 @@ public final class MultiplexTransportSession {
                 } else if (pktType == NativeProtocol.PKT_DATAGRAM_DATA) {
                     DatagramFlowEntry f = flows.get(id);
                     if (f != null && !f.closed) {
+                        if (!serverRole) {
+                            lastBusinessActivityMillis = now;
+                            awaitingPeerActivity = true;
+                            health.updateActivity(now, true);
+                        }
                         f.datagramFec.decode(payload, f.fecAppOut, f.fecCtrlOut);
                     }
                 } else if (pktType == NativeProtocol.PKT_DATAGRAM_FEC_CTRL) {
@@ -3022,7 +3058,7 @@ public final class MultiplexTransportSession {
         return min == Long.MAX_VALUE ? -1L : min;
     }
 
-    private boolean hasActiveTrafficOrUnacked(long now) {
+    private boolean hasLocalPendingWork(long now) {
         for (StreamEntry e : streams.values()) {
             if (e.closed) {
                 continue;
@@ -3039,6 +3075,10 @@ public final class MultiplexTransportSession {
             }
         }
         return lastDatagramTxMillis > 0L && (now - lastDatagramTxMillis) <= (health.udpDeadTimeoutMillis() + 2_000L);
+    }
+
+    private boolean hasActiveTrafficOrUnacked(long now) {
+        return hasLocalPendingWork(now) || (awaitingPeerActivity && (!streams.isEmpty() || !flows.isEmpty()));
     }
 
     /**
@@ -3087,10 +3127,9 @@ public final class MultiplexTransportSession {
     }
 
     private void tickOnLoop(long now) {
-        boolean wasBackpressured = pacingScheduler.isBulkBackpressured();
         // 0. Drain shared UDP pacing scheduler first to reclaim budget before pushing new segments
         if (pathState.isUdpDataPath()) {
-            pacingScheduler.drain(now);
+            drainPacingAndNotify(now);
         }
 
         // 1. Bounded DRR fair tick across active reliable streams (T08: zero-alloc scratch list + shared BDP)
@@ -3123,6 +3162,11 @@ public final class MultiplexTransportSession {
                         e.kcpEngine.coordinateBdpWindow(deliveryRate, effectiveSrtt, now);
                     } else {
                         e.kcpEngine.coordinateBdpWindow(0.0, e.kcpEngine.kcp().srtt(), now);
+                    }
+                    boolean shouldBeWritable = isStreamWritableInternal(e);
+                    if (e.channel.isStreamWritableFlag() != shouldBeWritable
+                            || (e.channel.isClosingGracefully() && shouldBeWritable)) {
+                        e.channel.onStreamWritabilityChanged(shouldBeWritable);
                     }
                     e.channel.checkCloseDrain();
                 }
@@ -3162,10 +3206,7 @@ public final class MultiplexTransportSession {
             }
         }
         // 4. Drain shared UDP pacing scheduler & wake streams if bulk backpressure cleared
-        pacingScheduler.drain(now);
-        if (wasBackpressured && !pacingScheduler.isBulkBackpressured()) {
-            notifyAllStreamsWritability();
-        }
+        drainPacingAndNotify(now);
 
         // 5. Switch retry & path health monitoring
         if (switchPhase != SWITCH_PHASE_NONE && !serverRole && nextSwitchRetryMillis > 0L && now >= nextSwitchRetryMillis) {
@@ -3184,6 +3225,7 @@ public final class MultiplexTransportSession {
                     initiatePathSwitch(UdpFirstProtocol.PATH_TCP, now, "udp-dead-timeout");
                 } else {
                     if (health.shouldSendActiveProbe(now, true)) {
+                        lastActiveProbeSentAtMillis = now;
                         sendProbe(health.recordActiveProbeSent(now));
                     }
                     if (health.shouldEnterSuspect(now, true)) {
@@ -3565,7 +3607,7 @@ public final class MultiplexTransportSession {
         public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
             if (!closed && ctx.channel() == udpPrimaryChannel) {
                 if (ctx.channel().isWritable()) {
-                    pacingScheduler.drain(clockMillis.getAsLong());
+                    drainPacingAndNotify(clockMillis.getAsLong());
                 }
                 notifyAllStreamsWritability();
                 rescheduleTick();
