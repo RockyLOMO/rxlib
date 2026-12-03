@@ -25,9 +25,8 @@ import java.util.function.LongSupplier;
 public final class SharedSessionCongestionControl {
     private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
     private static final int RATE_WINDOW_SLOTS = 8;
-    // R4.14: Smooth BBR 1.25x probe / 0.90x drain cycle prevents back-to-back +50%/+25% micro-bursts
-    // from overflowing constrained 208 KiB Linux kernel UDP SO_RCVBUF on 1-vCPU receivers.
-    private static final double[] PROBE_GAINS = {1.25, 0.90, 1.0, 1.0, 1.0, 1.0};
+    // R4.15: Smooth BBR 1.25x probe / 0.95x drain cycle sustains >2 MiB/s growth without +50%/+25% micro-bursts.
+    private static final double[] PROBE_GAINS = {1.25, 1.0, 0.95, 1.0, 1.0, 1.0};
     private static final double MAX_EFFECTIVE_WIRE_OVERHEAD = 1.85;
     private static final long SHARED_PACING_FLOOR_BYTES_PER_SEC = 256L * 1024L;
     private static final double IDLE_REENTER_STARTUP_THRESHOLD_BPS = 2.0 * 1024.0 * 1024.0;
