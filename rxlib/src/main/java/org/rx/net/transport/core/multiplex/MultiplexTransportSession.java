@@ -290,6 +290,12 @@ public final class MultiplexTransportSession {
     private long mtuDropCount;
     private long reliablePacingRejectCount;
     private long parityShedCount;
+    // P02: EventLoop batch scope & coalesced Netty UDP write/flush
+    private int eventBatchDepth;
+    private boolean batchNeedsDrain;
+    private boolean batchNeedsReschedule;
+    private long nettyWriteCount;
+    private long nettyFlushCount;
     private Runnable onClosedCallback;
     private Runnable onGrantRejectedCallback;
     private long lastActivityMillis;
@@ -880,6 +886,44 @@ public final class MultiplexTransportSession {
 
     public long parityShedCount() {
         return parityShedCount;
+    }
+
+    public long nettyWriteCount() {
+        return nettyWriteCount;
+    }
+
+    public long nettyFlushCount() {
+        return nettyFlushCount;
+    }
+
+    /** P02: Opens a reentrant EventLoop batch so per-packet submits defer drain/flush/reschedule to batch exit. */
+    void beginEventBatch() {
+        eventBatchDepth++;
+    }
+
+    void endEventBatch() {
+        endEventBatch(clockMillis.getAsLong());
+    }
+
+    void endEventBatch(long now) {
+        if (eventBatchDepth <= 0) {
+            return;
+        }
+        eventBatchDepth--;
+        if (eventBatchDepth > 0) {
+            return;
+        }
+        boolean doDrain = batchNeedsDrain;
+        boolean doReschedule = batchNeedsReschedule;
+        batchNeedsDrain = false;
+        batchNeedsReschedule = false;
+        if (doDrain && !closed && pathState.isUdpDataPath()) {
+            drainPacingAndNotify(now);
+        }
+        udpPath.flushUdp();
+        if (doReschedule) {
+            rescheduleTick();
+        }
     }
 
     public NativeProtocol.OpenResult initialOpenResult() {
@@ -2013,11 +2057,16 @@ public final class MultiplexTransportSession {
         lastActivityMillis = now;
         if (pathState.isUdpDataPath()) {
             health.updateActivity(now, true);
-            int accepted = e.kcpEngine.write(buf);
-            if (accepted > 0) {
-                rescheduleTick();
+            beginEventBatch();
+            try {
+                int accepted = e.kcpEngine.write(buf);
+                if (accepted > 0) {
+                    batchNeedsReschedule = true;
+                }
+                return accepted;
+            } finally {
+                endEventBatch(now);
             }
-            return accepted;
         }
         if (pathState == PathState.TCP_ACTIVE) {
             return writeStreamOverTcp(e, buf);
@@ -2086,9 +2135,14 @@ public final class MultiplexTransportSession {
         StreamEntry e = streams.get(streamId);
         if (!closed && e != null && !e.closed && pathState.isUdpDataPath()) {
             long now = clockMillis.getAsLong();
-            e.kcpEngine.tick(now);
-            drainPacingAndNotify(now);
-            rescheduleTick();
+            beginEventBatch();
+            try {
+                e.kcpEngine.tick(now);
+                batchNeedsDrain = true;
+                batchNeedsReschedule = true;
+            } finally {
+                endEventBatch(now);
+            }
         }
     }
 
@@ -2205,6 +2259,7 @@ public final class MultiplexTransportSession {
             health.updateActivity(now, true);
             int prevTtl = flow.activeTtlMillis;
             flow.activeTtlMillis = Math.max(20, ttlMillis);
+            beginEventBatch();
             try {
                 if (flow.wireAdapter != null) {
                     int maxUnit = computeDatagramPayloadLimit(negotiatedMtu, flow.datagramFec.maxOverheadBytes());
@@ -2218,11 +2273,12 @@ public final class MultiplexTransportSession {
                 } else {
                     flow.datagramFec.encode(payload, false, flow.fecWireOut);
                 }
+                batchNeedsDrain = true;
+                batchNeedsReschedule = true;
             } finally {
                 flow.activeTtlMillis = prevTtl;
+                endEventBatch(now);
             }
-            drainPacingAndNotify(now);
-            rescheduleTick();
             return true;
         }
         if (pathState == PathState.TCP_ACTIVE && tcpPath.isConnected() && tcpPath.isWritable()) {
@@ -2482,12 +2538,19 @@ public final class MultiplexTransportSession {
                 reliablePacingRejectCount++;
             }
         }
-        drainPacingAndNotify(now);
-        rescheduleTick();
+        if (eventBatchDepth > 0) {
+            batchNeedsDrain = true;
+            batchNeedsReschedule = true;
+        } else {
+            drainPacingAndNotify(now);
+            udpPath.flushUdp();
+            rescheduleTick();
+        }
         return accepted;
     }
 
     private void drainPacingAndNotify(long now) {
+        batchNeedsDrain = false;
         drainCallCount++;
         pacingScheduler.drain(now);
         boolean nowBp = pacingScheduler.isBulkBackpressured();
@@ -2573,8 +2636,13 @@ public final class MultiplexTransportSession {
                     }
                 }
             }
-            dispatchAuthenticatedPacket(false, sender);
-            rescheduleTick();
+            beginEventBatch();
+            try {
+                dispatchAuthenticatedPacket(false, sender);
+                batchNeedsReschedule = true;
+            } finally {
+                endEventBatch();
+            }
         } finally {
             packetBytes.release();
         }
@@ -3349,6 +3417,10 @@ public final class MultiplexTransportSession {
             return;
         }
         long now = clockMillis.getAsLong();
+        // P02 O(1) fast path: an already-armed timer firing at or before now+1ms cannot be beaten by any stream/flow!
+        if (tickTimer != null && !tickTimer.isDone() && armedTickDeadlineMillis <= now + 1L) {
+            return;
+        }
         long delay = nextDelayMillis(now);
         if (delay < 0L) {
             cancelTickTimer();
@@ -3371,8 +3443,14 @@ public final class MultiplexTransportSession {
             return;
         }
         dynamicTickCount++;
-        tickOnLoop(clockMillis.getAsLong());
-        rescheduleTick();
+        long now = clockMillis.getAsLong();
+        beginEventBatch();
+        try {
+            tickOnLoop(now);
+            batchNeedsReschedule = true;
+        } finally {
+            endEventBatch(now);
+        }
     }
 
     private void cancelTickTimer() {
@@ -3709,6 +3787,8 @@ public final class MultiplexTransportSession {
     // ---- Inner Path Adapters & Netty Handlers ----
 
     private final class SessionUdpPath implements UdpPath {
+        private Channel pendingFlushChannel;
+
         @Override
         public UdpCarrierMode carrierMode() {
             return carrierMode;
@@ -3754,8 +3834,39 @@ public final class MultiplexTransportSession {
                 packet.release();
                 return false;
             }
-            out.writeAndFlush(new DatagramPacket(packet, dst));
+            nettyWriteCount++;
+            if (eventBatchDepth > 0 || pacingScheduler.isDraining()) {
+                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
+                    pendingFlushChannel.flush();
+                    nettyFlushCount++;
+                }
+                out.write(new DatagramPacket(packet, dst), out.voidPromise());
+                pendingFlushChannel = out;
+            } else {
+                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
+                    pendingFlushChannel.flush();
+                    nettyFlushCount++;
+                    pendingFlushChannel = null;
+                }
+                out.writeAndFlush(new DatagramPacket(packet, dst), out.voidPromise());
+                nettyFlushCount++;
+                if (pendingFlushChannel == out) {
+                    pendingFlushChannel = null;
+                }
+            }
             return true;
+        }
+
+        @Override
+        public void flushUdp() {
+            Channel ch = pendingFlushChannel;
+            if (ch != null) {
+                pendingFlushChannel = null;
+                if (ch.isActive()) {
+                    ch.flush();
+                    nettyFlushCount++;
+                }
+            }
         }
     }
 

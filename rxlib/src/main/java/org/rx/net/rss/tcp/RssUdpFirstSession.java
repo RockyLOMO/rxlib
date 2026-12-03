@@ -1703,6 +1703,8 @@ public final class RssUdpFirstSession {
     // ---- Inner Path adapters ----
 
     private final class SessionUdpPath implements UdpPath {
+        private Channel pendingFlushChannel;
+
         @Override
         public UdpCarrierMode carrierMode() {
             return carrierMode;
@@ -1759,8 +1761,34 @@ public final class RssUdpFirstSession {
                 packet.release();
                 return false;
             }
-            out.writeAndFlush(new DatagramPacket(packet, dst));
+            if (pathManager != null && pathManager.pacingScheduler().isDraining()) {
+                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
+                    pendingFlushChannel.flush();
+                }
+                out.write(new DatagramPacket(packet, dst), out.voidPromise());
+                pendingFlushChannel = out;
+            } else {
+                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
+                    pendingFlushChannel.flush();
+                    pendingFlushChannel = null;
+                }
+                out.writeAndFlush(new DatagramPacket(packet, dst), out.voidPromise());
+                if (pendingFlushChannel == out) {
+                    pendingFlushChannel = null;
+                }
+            }
             return true;
+        }
+
+        @Override
+        public void flushUdp() {
+            Channel ch = pendingFlushChannel;
+            if (ch != null) {
+                pendingFlushChannel = null;
+                if (ch.isActive()) {
+                    ch.flush();
+                }
+            }
         }
 
         @Override

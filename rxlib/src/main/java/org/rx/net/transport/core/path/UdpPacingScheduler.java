@@ -98,6 +98,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
     private long bulkQueueDwellSamples;
     private long bulkQueueDwellSumMillis;
     private long maxBulkQueueDwellMillis;
+    private boolean draining;
     private boolean closed;
 
     public UdpPacingScheduler(UdpPath udpPath, SendBudget sendBudget) {
@@ -400,6 +401,10 @@ public final class UdpPacingScheduler implements AutoCloseable {
         return true;
     }
 
+    public boolean isDraining() {
+        return draining;
+    }
+
     /**
      * Drains due packets strictly in priority order: {@code CONTROL} -> {@code INTERACTIVE} -> {@code BULK}.
      * Pauses cleanly when {@link UdpPath#isWritable()} is false (resumed on writability callback).
@@ -418,91 +423,97 @@ public final class UdpPacingScheduler implements AutoCloseable {
         }
 
         boolean anySent = false;
-        // 1. Drain CONTROL first
-        while (!controlQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
-            QueuedPacket head = controlQueue.peekFirst();
-            int len = head.sealed.readableBytes();
-            if (!sendBudget.canSendControl(len, nowMillis)) {
-                break;
-            }
-            controlQueue.pollFirst();
-            controlQueuedBytes -= len;
-            releaseReservationOnly(head);
-            if (sendNow(Lane.CONTROL, head.kind, head.sealed, len, nowMillis)) {
-                anySent = true;
-            } else {
-                sendNowRejectedDrops++;
-                if (!udpPath.isActive()) {
+        boolean prevDraining = draining;
+        draining = true;
+        try {
+            // 1. Drain CONTROL first
+            while (!controlQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
+                QueuedPacket head = controlQueue.peekFirst();
+                int len = head.sealed.readableBytes();
+                if (!sendBudget.canSendControl(len, nowMillis)) {
                     break;
                 }
+                controlQueue.pollFirst();
+                controlQueuedBytes -= len;
+                releaseReservationOnly(head);
+                if (sendNow(Lane.CONTROL, head.kind, head.sealed, len, nowMillis)) {
+                    anySent = true;
+                } else {
+                    sendNowRejectedDrops++;
+                    if (!udpPath.isActive()) {
+                        break;
+                    }
+                }
             }
-        }
 
-        // 2. Drain INTERACTIVE second (ahead of bulk, respecting hard rate floor & TTL expiry)
-        while (!interactiveQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
-            QueuedPacket head = interactiveQueue.peekFirst();
-            if (head.ttlMillis > 0 && (nowMillis - head.enqueuedMillis) > head.ttlMillis) {
+            // 2. Drain INTERACTIVE second (ahead of bulk, respecting hard rate floor & TTL expiry)
+            while (!interactiveQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
+                QueuedPacket head = interactiveQueue.peekFirst();
+                if (head.ttlMillis > 0 && (nowMillis - head.enqueuedMillis) > head.ttlMillis) {
+                    interactiveQueue.pollFirst();
+                    interactiveQueuedBytes -= head.sealed.readableBytes();
+                    releaseQueuedPacket(head);
+                    expiredInteractiveDrops++;
+                    continue;
+                }
+                int len = head.sealed.readableBytes();
+                if (!canSendInteractiveNow(len, nowMillis)) {
+                    break;
+                }
                 interactiveQueue.pollFirst();
-                interactiveQueuedBytes -= head.sealed.readableBytes();
-                releaseQueuedPacket(head);
-                expiredInteractiveDrops++;
-                continue;
-            }
-            int len = head.sealed.readableBytes();
-            if (!canSendInteractiveNow(len, nowMillis)) {
-                break;
-            }
-            interactiveQueue.pollFirst();
-            interactiveQueuedBytes -= len;
-            releaseReservationOnly(head);
-            if (sendNow(Lane.INTERACTIVE, head.kind, head.sealed, len, nowMillis)) {
-                anySent = true;
-            } else {
-                sendNowRejectedDrops++;
-                if (!udpPath.isActive()) {
-                    break;
+                interactiveQueuedBytes -= len;
+                releaseReservationOnly(head);
+                if (sendNow(Lane.INTERACTIVE, head.kind, head.sealed, len, nowMillis)) {
+                    anySent = true;
+                } else {
+                    sendNowRejectedDrops++;
+                    if (!udpPath.isActive()) {
+                        break;
+                    }
                 }
             }
-        }
 
-        // 3. Drain BULK smoothly within SendBudget line-rate tokens (pruning expired optional/TTL packets inline)
-        while (!bulkQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
-            QueuedPacket head = bulkQueue.peekFirst();
-            if (head.ttlMillis > 0 && (nowMillis - head.enqueuedMillis) > head.ttlMillis) {
-                bulkQueue.pollFirst();
-                bulkQueuedBytes -= head.sealed.readableBytes();
-                releaseQueuedPacket(head);
-                expiredInteractiveDrops++;
-                continue;
-            }
-            int len = head.sealed.readableBytes();
-            int avail = sendBudget.availableBulkBytes(nowMillis);
-            if (avail < len) {
-                break;
-            }
-            bulkQueue.pollFirst();
-            bulkQueuedBytes -= len;
-            releaseReservationOnly(head);
-            long dwell = Math.max(0L, nowMillis - head.enqueuedMillis);
-            bulkQueueDwellSamples++;
-            bulkQueueDwellSumMillis += dwell;
-            if (dwell > maxBulkQueueDwellMillis) {
-                maxBulkQueueDwellMillis = dwell;
-            }
-            if (sendNow(Lane.BULK, head.kind, head.sealed, len, nowMillis)) {
-                anySent = true;
-            } else {
-                sendNowRejectedDrops++;
-                if (head.kind == WireKind.BULK_DATA) {
-                    reliableRejectedDrops++;
+            // 3. Drain BULK smoothly within SendBudget line-rate tokens (pruning expired optional/TTL packets inline)
+            while (!bulkQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
+                QueuedPacket head = bulkQueue.peekFirst();
+                if (head.ttlMillis > 0 && (nowMillis - head.enqueuedMillis) > head.ttlMillis) {
+                    bulkQueue.pollFirst();
+                    bulkQueuedBytes -= head.sealed.readableBytes();
+                    releaseQueuedPacket(head);
+                    expiredInteractiveDrops++;
+                    continue;
                 }
-                if (!udpPath.isActive()) {
+                int len = head.sealed.readableBytes();
+                int avail = sendBudget.availableBulkBytes(nowMillis);
+                if (avail < len) {
                     break;
                 }
+                bulkQueue.pollFirst();
+                bulkQueuedBytes -= len;
+                releaseReservationOnly(head);
+                long dwell = Math.max(0L, nowMillis - head.enqueuedMillis);
+                bulkQueueDwellSamples++;
+                bulkQueueDwellSumMillis += dwell;
+                if (dwell > maxBulkQueueDwellMillis) {
+                    maxBulkQueueDwellMillis = dwell;
+                }
+                if (sendNow(Lane.BULK, head.kind, head.sealed, len, nowMillis)) {
+                    anySent = true;
+                } else {
+                    sendNowRejectedDrops++;
+                    if (head.kind == WireKind.BULK_DATA) {
+                        reliableRejectedDrops++;
+                    }
+                    if (!udpPath.isActive()) {
+                        break;
+                    }
+                }
             }
-        }
-        if (anySent) {
-            udpPath.flushUdp();
+        } finally {
+            draining = prevDraining;
+            if (anySent && !draining) {
+                udpPath.flushUdp();
+            }
         }
     }
 
