@@ -360,8 +360,17 @@ public class ResourceWatchman implements ResourcePressure {
             return usage;
         }
 
+        private static final File PROC_MEMINFO_FILE = new File("/proc/meminfo");
+
         @Override
         public long physicalFreeBytes() {
+            // On Linux, OperatingSystemMXBean.getFreePhysicalMemorySize() reports raw MemFree (excluding reclaimable
+            // page cache), which routinely falls below 10% on healthy hosts and falsely triggers CRITICAL pressure!
+            // Prefer /proc/meminfo MemAvailable (free + reclaimable page cache) whenever available.
+            long memAvailable = readMemAvailableBytes(PROC_MEMINFO_FILE);
+            if (memAvailable >= 0L) {
+                return memAvailable;
+            }
             return osMx == null ? -1L : osMx.getFreePhysicalMemorySize();
         }
 
@@ -434,6 +443,28 @@ public class ResourceWatchman implements ResourcePressure {
                 while ((line = br.readLine()) != null) {
                     if (line.startsWith(prefix)) {
                         return Long.parseLong(line.substring(prefix.length()).trim());
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return -1L;
+        }
+
+        static long readMemAvailableBytes(File meminfoFile) {
+            if (meminfoFile == null || !meminfoFile.isFile()) {
+                return -1L;
+            }
+            final String prefix = "MemAvailable:";
+            try (BufferedReader br = new BufferedReader(new FileReader(meminfoFile), 512)) {
+                String line;
+                int linesRead = 0;
+                while ((line = br.readLine()) != null && linesRead++ < 32) {
+                    if (line.startsWith(prefix)) {
+                        String rest = line.substring(prefix.length()).trim();
+                        int sp = rest.indexOf(' ');
+                        String num = sp > 0 ? rest.substring(0, sp) : rest;
+                        long kb = Long.parseLong(num);
+                        return kb >= 0L ? kb * 1024L : -1L;
                     }
                 }
             } catch (Throwable ignored) {

@@ -104,8 +104,10 @@ public class GlobalChannelHandler extends ChannelDuplexHandler {
         }
         if (actualCause instanceof Errors.NativeIoException) {
             Errors.NativeIoException nativeIoException = (Errors.NativeIoException) actualCause;
+            String msg = nativeIoException.getMessage();
             return nativeIoException.expectedErr() == Errors.ERRNO_EPIPE_NEGATIVE
-                    || nativeIoException.expectedErr() == Errors.ERRNO_ECONNRESET_NEGATIVE;
+                    || nativeIoException.expectedErr() == Errors.ERRNO_ECONNRESET_NEGATIVE
+                    || (msg != null && (msg.contains("epoll_ctl") || msg.contains("No such file or directory")));
         }
         if (actualCause instanceof IOException) {
             String message = actualCause.getMessage();
