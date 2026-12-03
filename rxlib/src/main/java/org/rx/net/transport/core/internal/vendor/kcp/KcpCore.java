@@ -74,6 +74,9 @@ public final class KcpCore {
     private int rxSrtt;
     private int rxRto = IKCP_RTO_DEF;
     private int rxMinrto = IKCP_RTO_MIN;
+    /** Optional extra RTO headroom (analogous to QUIC max_ack_delay) to prevent spurious timeouts under ACK coalescing + RS FEC. */
+    private int rtoMarginMillis;
+    private int rtoSrttDivisor;
 
     private int sndWnd = IKCP_WND_SND;
     private int rcvWnd = IKCP_WND_RCV;
@@ -556,6 +559,16 @@ public final class KcpCore {
         return cc;
     }
 
+    /**
+     * Configures additional RTO headroom above {@code rxSrtt} ({@code max(minMarginMillis, rxSrtt / srttDivisor)})
+     * to prevent spurious timeouts when ACK coalescing, pacing dwell, and RS FEC recovery add bounded jitter on
+     * low-variance WAN links (analogous to QUIC RFC 9002 {@code max_ack_delay}). Default (0, 0) preserves strict C-KCP parity.
+     */
+    public void setRtoHeadroom(int minMarginMillis, int srttDivisor) {
+        this.rtoMarginMillis = Math.max(0, minMarginMillis);
+        this.rtoSrttDivisor = Math.max(0, srttDivisor);
+    }
+
     public int peekSize() {
         if (KcpSegment.isEmpty(rcvQueue)) {
             return -1;
@@ -816,7 +829,15 @@ public final class KcpCore {
                 rxSrtt = 1;
             }
         }
-        int rto = rxSrtt + Math.max(interval, 4 * rxRttval);
+        int baseMargin = Math.max(interval, 4 * rxRttval);
+        if (rtoMarginMillis > 0 || rtoSrttDivisor > 0) {
+            int extra = rtoMarginMillis;
+            if (rtoSrttDivisor > 0) {
+                extra = Math.max(extra, rxSrtt / rtoSrttDivisor);
+            }
+            baseMargin = Math.max(baseMargin, extra);
+        }
+        int rto = rxSrtt + baseMargin;
         rxRto = ibound(rxMinrto, rto, IKCP_RTO_MAX);
         if (cc != null) {
             cc.onRtt(this, rtt);
