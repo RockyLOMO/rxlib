@@ -106,7 +106,8 @@ public final class MultiplexSessionConfig {
         return new SessionPoolKey(
                 tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, credentialHash,
                 routeId, configGeneration, profileId, carrierMode, requestedMtu,
-                securityMode, aead, compressionLevel, egressConfig, wireVersion);
+                securityMode, aead, compressionLevel, maxBusinessInflateBytes, egressConfig, wireVersion,
+                maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled);
     }
 
     private static byte[] sha256(byte[] in) {
@@ -117,7 +118,7 @@ public final class MultiplexSessionConfig {
         }
     }
 
-    /** Strictly isolated pool key for Scheme B session reuse (N6.1). */
+    /** Strictly isolated pool key for Scheme B session reuse (N6.1 / S05). */
     public static final class SessionPoolKey {
         private final InetSocketAddress tcpServerEndpoint;
         private final InetSocketAddress udpTargetEndpoint;
@@ -132,8 +133,14 @@ public final class MultiplexSessionConfig {
         private final SecurityMode securityMode;
         private final boolean aead;
         private final int compressionLevel;
+        private final int maxBusinessInflateBytes;
         private final EgressConfig egressConfig;
         private final int wireVersion;
+        private final int maxStreamsPerSession;
+        private final int maxFlowsPerSession;
+        private final long idleTimeoutMillis;
+        private final int connectTimeoutMillis;
+        private final boolean zeroRttEnabled;
         private final int hash;
 
         SessionPoolKey(InetSocketAddress tcpServerEndpoint, InetSocketAddress udpTargetEndpoint,
@@ -141,7 +148,9 @@ public final class MultiplexSessionConfig {
                        String routeId, long configGeneration, int profileId,
                        UdpCarrierMode carrierMode, int requestedMtu,
                        SecurityMode securityMode, boolean aead, int compressionLevel,
-                       EgressConfig egressConfig, int wireVersion) {
+                       int maxBusinessInflateBytes, EgressConfig egressConfig, int wireVersion,
+                       int maxStreamsPerSession, int maxFlowsPerSession,
+                       long idleTimeoutMillis, int connectTimeoutMillis, boolean zeroRttEnabled) {
             this.tcpServerEndpoint = tcpServerEndpoint;
             this.udpTargetEndpoint = udpTargetEndpoint;
             this.fixedUdpTarget = fixedUdpTarget;
@@ -155,11 +164,18 @@ public final class MultiplexSessionConfig {
             this.securityMode = securityMode;
             this.aead = aead;
             this.compressionLevel = compressionLevel;
+            this.maxBusinessInflateBytes = maxBusinessInflateBytes;
             this.egressConfig = egressConfig;
             this.wireVersion = wireVersion;
+            this.maxStreamsPerSession = maxStreamsPerSession;
+            this.maxFlowsPerSession = maxFlowsPerSession;
+            this.idleTimeoutMillis = idleTimeoutMillis;
+            this.connectTimeoutMillis = connectTimeoutMillis;
+            this.zeroRttEnabled = zeroRttEnabled;
             int h = Objects.hash(tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, routeId,
                     configGeneration, profileId, carrierMode, requestedMtu, securityMode, aead,
-                    compressionLevel, egressConfig, wireVersion);
+                    compressionLevel, maxBusinessInflateBytes, egressConfig, wireVersion,
+                    maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled);
             this.hash = 31 * h + Arrays.hashCode(credentialHash);
         }
 
@@ -183,7 +199,13 @@ public final class MultiplexSessionConfig {
                     && requestedMtu == k.requestedMtu
                     && aead == k.aead
                     && compressionLevel == k.compressionLevel
+                    && maxBusinessInflateBytes == k.maxBusinessInflateBytes
                     && wireVersion == k.wireVersion
+                    && maxStreamsPerSession == k.maxStreamsPerSession
+                    && maxFlowsPerSession == k.maxFlowsPerSession
+                    && idleTimeoutMillis == k.idleTimeoutMillis
+                    && connectTimeoutMillis == k.connectTimeoutMillis
+                    && zeroRttEnabled == k.zeroRttEnabled
                     && Objects.equals(tcpServerEndpoint, k.tcpServerEndpoint)
                     && Objects.equals(udpTargetEndpoint, k.udpTargetEndpoint)
                     && Objects.equals(peerId, k.peerId)

@@ -540,6 +540,17 @@ public final class RssNativeHub implements AutoCloseable {
                                        NativeProtocol.OpenRequest request,
                                        OpenClaimTable.ClaimRecord claimRecord,
                                        Consumer<NativeProtocol.OpenResult> resultCallback) {
+            AuthLookupResult auth = sessionAuths.get(session.sessionId());
+            final TrafficUser trafficUser = auth != null && auth.authResult != null
+                    && auth.authResult.user instanceof TrafficUser ? (TrafficUser) auth.authResult.user : null;
+            final InetSocketAddress flowSrcAddr = session.udpPeerPrimary() != null
+                    ? session.udpPeerPrimary() : new InetSocketAddress("127.0.0.1", 0);
+            final SocksContext flowTrafficCtx = trafficUser != null
+                    ? SocksContext.getCtx(flowSrcAddr, flowSrcAddr) : null;
+            if (flowTrafficCtx != null) {
+                SocksUserTraffic.attach(flowTrafficCtx, trafficUser, null);
+            }
+
             // Bind dedicated outbound UDP socket on session.eventLoop() for this independent DatagramFlow
             Bootstrap b = new Bootstrap()
                     .group(session.eventLoop())
@@ -557,9 +568,12 @@ public final class RssNativeHub implements AutoCloseable {
                                     // Wrap outbound response with RFC1928 SOCKS5 UDP header so client proxy sees exact sender!
                                     InetSocketAddress sender = msg.sender();
                                     ByteBuf content = msg.content();
+                                    int payloadBytes = content.readableBytes();
                                     ByteBuf wrapped = encodeRfc1928UdpHeader(ctx.alloc(), sender, content);
                                     try {
-                                        flowHandle.sendDatagram(wrapped);
+                                        if (flowHandle.sendDatagram(wrapped) && flowTrafficCtx != null && payloadBytes > 0) {
+                                            SocksUserTraffic.recordRead(ctx.channel(), flowTrafficCtx, payloadBytes, 1L);
+                                        }
                                     } finally {
                                         wrapped.release();
                                     }
@@ -575,14 +589,52 @@ public final class RssNativeHub implements AutoCloseable {
                     return;
                 }
                 Channel outUdp = f.channel();
+                // S05: Always close dedicated outUdp socket when flow or session closes (fixes UDP FD leak!).
+                flowHandle.setCloseListener(() -> {
+                    if (outUdp.isOpen()) {
+                        outUdp.close();
+                    }
+                });
+                if (flowHandle.isClosed()) {
+                    outUdp.close();
+                    return;
+                }
                 flowHandle.setInboundListener(buf -> {
                     try {
                         if (!outUdp.isActive()) {
                             return;
                         }
                         DecodedRfc1928 decoded = decodeRfc1928UdpPacket(buf);
-                        if (decoded != null && decoded.dst != null && decoded.payload.isReadable()) {
-                            outUdp.writeAndFlush(new DatagramPacket(decoded.payload.retain(), decoded.dst));
+                        if (decoded == null || decoded.dst == null || !decoded.payload.isReadable()) {
+                            return;
+                        }
+                        // S05: Enforce protected UDP port encryption and server.onUdpRoute (including raw UDP 53 DNS policy!).
+                        if (config.requiresUdpCipher(decoded.dst.getPort()) && !session.isAead()) {
+                            return;
+                        }
+                        InetSocketAddress targetDst = decoded.dst;
+                        if (!server.onUdpRoute.isEmpty()) {
+                            SocksContext e = SocksContext.getCtx(flowSrcAddr, decoded.dst);
+                            e.setUpstream(new Upstream(decoded.dst, config));
+                            if (trafficUser != null) {
+                                SocksUserTraffic.attach(e, trafficUser, null);
+                            }
+                            try {
+                                server.publishEvent(server.onUdpRoute, e);
+                            } catch (Throwable denied) {
+                                log.debug("Native v4 datagram flow {} denied target {} by onUdpRoute: {}",
+                                        flowHandle.flowId(), decoded.dst, denied.getMessage());
+                                return;
+                            }
+                            if (e.isCancel() || e.getUpstream() == null || e.getUpstream().getDestination() == null) {
+                                return;
+                            }
+                            targetDst = e.getUpstream().getDestination();
+                        }
+                        int bytes = decoded.payload.readableBytes();
+                        outUdp.writeAndFlush(new DatagramPacket(decoded.payload.retain(), targetDst));
+                        if (flowTrafficCtx != null && bytes > 0) {
+                            SocksUserTraffic.recordWrite(outUdp, flowTrafficCtx, bytes, 1L);
                         }
                     } finally {
                         buf.release();

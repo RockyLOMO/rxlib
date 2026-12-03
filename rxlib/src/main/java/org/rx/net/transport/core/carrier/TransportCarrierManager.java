@@ -10,8 +10,11 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -95,6 +98,15 @@ public final class TransportCarrierManager implements AutoCloseable {
     }
 
     /**
+     * S04: Pluggable controller for on-demand Linux 512-port UDP hop redirect firewall lifecycle
+     * (starts on 0 -> 1 hop owner/lease, stops after idle grace on 1 -> 0).
+     */
+    @FunctionalInterface
+    public interface HopFirewallController {
+        AutoCloseable activate(int firstPort, int lastPort, String ownerTag) throws IOException;
+    }
+
+    /**
      * Default production launcher using {@link ShellCommand} safe argv + POSIX stdin-EOF parent-death supervisor.
      * Secrets are NEVER placed in argv; they are read exclusively from the {@code 0600} temp config file.
      */
@@ -148,10 +160,19 @@ public final class TransportCarrierManager implements AutoCloseable {
     private volatile String lastServerError;
     private final ConcurrentHashMap<String, LeaseEntry> serverLeases = new ConcurrentHashMap<>();
 
+    // Server-side on-demand 512-port hop firewall lifecycle (S04)
+    private volatile HopFirewallController hopFirewallController;
+    private AutoCloseable hopFirewallHandle;
+    private final AtomicInteger staticHopCompatRefs = new AtomicInteger();
+    private final AtomicInteger hopFirewallStarts = new AtomicInteger();
+    private long hopZeroLeaseSinceMillis = -1L;
+    private volatile CarrierLifecycleState serverHopState = CarrierLifecycleState.DISABLED;
+
     // Client-side shared per-remote external udp2raw carriers
     private final ConcurrentHashMap<ClientCarrierKey, ClientCarrierSlot> clientCarriers = new ConcurrentHashMap<>();
 
     private final ScheduledFuture<?> reaperFuture;
+    private final Thread shutdownHook;
     private volatile boolean closed;
 
     private static final class LeaseEntry {
@@ -176,13 +197,24 @@ public final class TransportCarrierManager implements AutoCloseable {
         public final String rawMode;
         public final String authMode;
         public final String cipherMode;
+        public final long serverInstanceId;
+        public final int serverGeneration;
+        public final String secretFingerprint;
 
         public ClientCarrierKey(String remoteHost, int remotePort, String rawMode, String authMode) {
+            this(remoteHost, remotePort, rawMode, authMode, 0L, 0, "");
+        }
+
+        public ClientCarrierKey(String remoteHost, int remotePort, String rawMode, String authMode,
+                                long serverInstanceId, int serverGeneration, String secretFingerprint) {
             this.remoteHost = remoteHost == null ? "" : remoteHost;
             this.remotePort = remotePort;
             this.rawMode = rawMode == null ? "faketcp" : rawMode;
             this.authMode = authMode == null ? "hmac_sha1" : authMode;
             this.cipherMode = CarrierLease.FORCED_CIPHER_MODE;
+            this.serverInstanceId = serverInstanceId;
+            this.serverGeneration = serverGeneration;
+            this.secretFingerprint = secretFingerprint == null ? "" : secretFingerprint;
         }
 
         @Override
@@ -191,31 +223,37 @@ public final class TransportCarrierManager implements AutoCloseable {
             if (!(o instanceof ClientCarrierKey)) return false;
             ClientCarrierKey that = (ClientCarrierKey) o;
             return remotePort == that.remotePort
+                    && serverInstanceId == that.serverInstanceId
+                    && serverGeneration == that.serverGeneration
                     && Objects.equals(remoteHost, that.remoteHost)
                     && Objects.equals(rawMode, that.rawMode)
                     && Objects.equals(authMode, that.authMode)
-                    && Objects.equals(cipherMode, that.cipherMode);
+                    && Objects.equals(cipherMode, that.cipherMode)
+                    && Objects.equals(secretFingerprint, that.secretFingerprint);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(remoteHost, remotePort, rawMode, authMode, cipherMode);
+            return Objects.hash(remoteHost, remotePort, rawMode, authMode, cipherMode,
+                    serverInstanceId, serverGeneration, secretFingerprint);
         }
     }
 
     public static final class ClientCarrierHandle implements AutoCloseable {
         private final TransportCarrierManager owner;
-        private final ClientCarrierKey key;
+        private final ClientCarrierSlot slot;
         private final InetSocketAddress localUdpEndpoint;
         private final String leaseId;
+        private final boolean reusedExisting;
         private volatile boolean released;
 
-        ClientCarrierHandle(TransportCarrierManager owner, ClientCarrierKey key,
-                            InetSocketAddress localUdpEndpoint, String leaseId) {
+        ClientCarrierHandle(TransportCarrierManager owner, ClientCarrierSlot slot,
+                            InetSocketAddress localUdpEndpoint, String leaseId, boolean reusedExisting) {
             this.owner = owner;
-            this.key = key;
+            this.slot = slot;
             this.localUdpEndpoint = localUdpEndpoint;
             this.leaseId = leaseId;
+            this.reusedExisting = reusedExisting;
         }
 
         public InetSocketAddress localUdpEndpoint() {
@@ -226,11 +264,20 @@ public final class TransportCarrierManager implements AutoCloseable {
             return leaseId;
         }
 
+        /** True when this handle attached to an already-running client carrier slot rather than launching a new one. */
+        public boolean isReusedExisting() {
+            return reusedExisting;
+        }
+
+        public CarrierLifecycleState state() {
+            return slot == null ? CarrierLifecycleState.CLOSED : slot.state;
+        }
+
         @Override
         public void close() {
             if (!released) {
                 released = true;
-                owner.releaseClientCarrier(key);
+                owner.releaseClientCarrier(slot);
             }
         }
     }
@@ -238,31 +285,43 @@ public final class TransportCarrierManager implements AutoCloseable {
     private static final class ClientCarrierSlot {
         final ClientCarrierKey key;
         final String leaseId;
-        final ManagedProcess process;
-        final Path secretFile;
+        volatile ManagedProcess process;
+        volatile Path secretFile;
+        volatile String carrierSecret;
         final InetSocketAddress localEndpoint;
         final AtomicInteger refCount = new AtomicInteger(0);
         volatile long zeroRefSinceMillis = -1L;
         volatile CarrierLifecycleState state = CarrierLifecycleState.READY;
+        volatile int consecutiveRecoveryAttempts;
+        volatile long nextRecoveryAllowedMillis;
+        volatile String lastError;
+        volatile boolean destroyed;
 
         ClientCarrierSlot(ClientCarrierKey key, String leaseId, ManagedProcess process,
-                          Path secretFile, InetSocketAddress localEndpoint) {
+                          Path secretFile, String carrierSecret, InetSocketAddress localEndpoint) {
             this.key = key;
             this.leaseId = leaseId;
             this.process = process;
             this.secretFile = secretFile;
+            this.carrierSecret = carrierSecret;
             this.localEndpoint = localEndpoint;
         }
 
         void destroy() {
+            destroyed = true;
             state = CarrierLifecycleState.CLOSED;
+            carrierSecret = null;
+            ManagedProcess p = process;
+            process = null;
+            Path sf = secretFile;
+            secretFile = null;
             try {
-                if (process != null) {
-                    process.close();
+                if (p != null) {
+                    p.close();
                 }
             } catch (Throwable ignored) {
             }
-            deleteQuietly(secretFile);
+            deleteQuietly(sf);
         }
     }
 
@@ -313,6 +372,68 @@ public final class TransportCarrierManager implements AutoCloseable {
         this.processLauncher = processLauncher == null ? SHELL_LAUNCHER : processLauncher;
         this.clockMillis = clockMillis == null ? System::currentTimeMillis : clockMillis;
         this.reaperFuture = Tasks.schedulePeriod(this::reapExpiredAndIdle, REAPER_INTERVAL_MILLIS);
+        this.shutdownHook = new Thread(this::closeFromShutdownHook,
+                "rx-carrier-shutdown-" + (serverRole ? "svr" : "cli") + "-" + Long.toUnsignedString(serverInstanceId));
+        try {
+            Runtime.getRuntime().addShutdownHook(this.shutdownHook);
+        } catch (IllegalStateException | SecurityException ignored) {
+        }
+    }
+
+    public void setHopFirewallController(HopFirewallController controller) {
+        this.hopFirewallController = controller;
+    }
+
+    /** S04: Retains explicit compatibility owner ref so legacy static hop peers keep hop redirect active. */
+    public boolean retainStaticHopCompatibility() {
+        if (closed || !serverRole || hopPortFirst <= 0 || hopPortLast <= hopPortFirst) {
+            return false;
+        }
+        synchronized (serverCarrierLock) {
+            if (closed) {
+                return false;
+            }
+            try {
+                ensureServerHopFirewallRunningLocked();
+                staticHopCompatRefs.incrementAndGet();
+                hopZeroLeaseSinceMillis = -1L;
+                return true;
+            } catch (Exception e) {
+                lastServerError = e.toString();
+                log.warn("Failed to activate static hop compatibility firewall {}-{}", hopPortFirst, hopPortLast, e);
+                return false;
+            }
+        }
+    }
+
+    /** S04: Releases one legacy static-hop compatibility owner ref; teardown happens after idle grace if 0 owners remain. */
+    public void releaseStaticHopCompatibility() {
+        synchronized (serverCarrierLock) {
+            int rem = staticHopCompatRefs.updateAndGet(v -> v > 0 ? v - 1 : 0);
+            if (rem == 0 && !hasActiveServerHopLease()) {
+                hopZeroLeaseSinceMillis = clockMillis.getAsLong();
+            }
+        }
+    }
+
+    public boolean isHopFirewallActive() {
+        synchronized (serverCarrierLock) {
+            return hopFirewallHandle != null && serverHopState == CarrierLifecycleState.READY;
+        }
+    }
+
+    public int hopFirewallStartCount() {
+        return hopFirewallStarts.get();
+    }
+
+    public int activeHopLeaseCount() {
+        int count = 0;
+        for (LeaseEntry e : serverLeases.values()) {
+            if (e.type == CarrierType.PORT_HOPPING) {
+                count++;
+            }
+        }
+        return count;
     }
 
     public boolean isExternalUdp2rawEnabled() {
@@ -350,12 +471,19 @@ public final class TransportCarrierManager implements AutoCloseable {
             if (hopPortFirst <= 0 || hopPortLast <= hopPortFirst) {
                 throw new IllegalStateException("Server UDP port hopping pool is not configured");
             }
-            String leaseId = randomToken(16);
-            int gen = generation.get();
-            serverLeases.put(leaseId, new LeaseEntry(leaseId, peerId, type, expSec, gen));
-            return new CarrierLease(leaseId, type.wireName, null, hopPortFirst,
-                    hopPortFirst, hopPortLast, "udp", CarrierLease.FORCED_CIPHER_MODE, "none",
-                    nowSec, expSec, gen, serverInstanceId, null);
+            synchronized (serverCarrierLock) {
+                if (closed) {
+                    throw new IllegalStateException("Carrier manager closed");
+                }
+                ensureServerHopFirewallRunningLocked();
+                String leaseId = randomToken(16);
+                int gen = generation.get();
+                serverLeases.put(leaseId, new LeaseEntry(leaseId, peerId, type, expSec, gen));
+                hopZeroLeaseSinceMillis = -1L;
+                return new CarrierLease(leaseId, type.wireName, null, hopPortFirst,
+                        hopPortFirst, hopPortLast, "udp", CarrierLease.FORCED_CIPHER_MODE, "none",
+                        nowSec, expSec, gen, serverInstanceId, null);
+            }
         }
 
         if (type == CarrierType.EXTERNAL_UDP2RAW) {
@@ -400,6 +528,11 @@ public final class TransportCarrierManager implements AutoCloseable {
     }
 
     public CarrierLease renewLease(String leaseId) {
+        return renewLease(leaseId, null);
+    }
+
+    /** S03: Renews lease with owner/peerId verification when caller peer identity is supplied. */
+    public CarrierLease renewLease(String leaseId, String expectedPeerId) {
         if (closed || !serverRole || leaseId == null) {
             return null;
         }
@@ -407,9 +540,13 @@ public final class TransportCarrierManager implements AutoCloseable {
         if (entry == null) {
             return null;
         }
+        if (!matchesLeaseOwner(entry.peerId, expectedPeerId)) {
+            return null;
+        }
         long nowSec = clockMillis.getAsLong() / 1000L;
         if (nowSec >= entry.expiresAtEpochSec) {
             serverLeases.remove(leaseId, entry);
+            markZeroLeaseIfIdle(entry.type, clockMillis.getAsLong());
             return null;
         }
         long nextExp = nowSec + udp2rawConfig.getLeaseTtlSeconds();
@@ -426,6 +563,12 @@ public final class TransportCarrierManager implements AutoCloseable {
                         serverInstanceId, serverCarrierSecret);
             }
         }
+        if (entry.type == CarrierType.PORT_HOPPING) {
+            synchronized (serverCarrierLock) {
+                ensureServerHopFirewallRunningLocked();
+                hopZeroLeaseSinceMillis = -1L;
+            }
+        }
         return new CarrierLease(leaseId, entry.type.wireName, null,
                 entry.type == CarrierType.PORT_HOPPING ? hopPortFirst : serverTargetUdpPort,
                 hopPortFirst, hopPortLast, "udp", CarrierLease.FORCED_CIPHER_MODE, "none",
@@ -433,18 +576,47 @@ public final class TransportCarrierManager implements AutoCloseable {
     }
 
     public boolean releaseLease(String leaseId) {
+        return releaseLease(leaseId, null);
+    }
+
+    /** S03: Releases lease with owner/peerId verification when caller peer identity is supplied. */
+    public boolean releaseLease(String leaseId, String expectedPeerId) {
         if (leaseId == null) {
             return false;
         }
-        LeaseEntry removed = serverLeases.remove(leaseId);
-        if (removed != null && removed.type == CarrierType.EXTERNAL_UDP2RAW) {
+        LeaseEntry existing = serverLeases.get(leaseId);
+        if (existing == null || !matchesLeaseOwner(existing.peerId, expectedPeerId)) {
+            return false;
+        }
+        boolean removed = serverLeases.remove(leaseId, existing);
+        if (removed) {
+            markZeroLeaseIfIdle(existing.type, clockMillis.getAsLong());
+        }
+        return removed;
+    }
+
+    private static boolean matchesLeaseOwner(String leasePeerId, String expectedPeerId) {
+        if (expectedPeerId == null || expectedPeerId.isEmpty()
+                || leasePeerId == null || leasePeerId.isEmpty()) {
+            return true;
+        }
+        return leasePeerId.equals(expectedPeerId);
+    }
+
+    private void markZeroLeaseIfIdle(CarrierType type, long nowMillis) {
+        if (type == CarrierType.EXTERNAL_UDP2RAW) {
             synchronized (serverCarrierLock) {
                 if (!hasActiveServerUdp2rawLease()) {
-                    serverZeroLeaseSinceMillis = clockMillis.getAsLong();
+                    serverZeroLeaseSinceMillis = nowMillis;
+                }
+            }
+        } else if (type == CarrierType.PORT_HOPPING) {
+            synchronized (serverCarrierLock) {
+                if (!hasActiveServerHopLease() && staticHopCompatRefs.get() <= 0) {
+                    hopZeroLeaseSinceMillis = nowMillis;
                 }
             }
         }
-        return removed != null;
     }
 
     public CarrierStatusSnapshot statusSnapshot() {
@@ -479,27 +651,31 @@ public final class TransportCarrierManager implements AutoCloseable {
         if (lease == null || lease.getRemotePort() <= 0) {
             throw new IllegalArgumentException("Valid CarrierLease with remotePort required");
         }
+        String secret = lease.getCarrierKey();
+        if (secret == null || secret.trim().isEmpty()) {
+            throw new IllegalArgumentException("CarrierLease missing carrierKey (fail-closed)");
+        }
         String host = (remoteHost != null && !remoteHost.trim().isEmpty())
                 ? remoteHost.trim() : lease.getRemoteHost();
         if (host == null || host.isEmpty()) {
             throw new IllegalArgumentException("remoteHost required for client udp2raw carrier");
         }
-        ClientCarrierKey key = new ClientCarrierKey(host, lease.getRemotePort(), lease.getRawMode(), lease.getAuthMode());
+        String secretFp = sha256Hex(secret);
+        ClientCarrierKey key = new ClientCarrierKey(host, lease.getRemotePort(), lease.getRawMode(), lease.getAuthMode(),
+                lease.getServerInstanceId(), lease.getGeneration(), secretFp);
         synchronized (clientCarriers) {
             ClientCarrierSlot existing = clientCarriers.get(key);
-            if (existing != null && existing.process != null && existing.process.isAlive()
+            if (existing != null && !existing.destroyed && existing.process != null && existing.process.isAlive()
                     && existing.state == CarrierLifecycleState.READY) {
                 existing.refCount.incrementAndGet();
                 existing.zeroRefSinceMillis = -1L;
-                return new ClientCarrierHandle(this, key, existing.localEndpoint, existing.leaseId);
+                return new ClientCarrierHandle(this, existing, existing.localEndpoint, existing.leaseId, true);
             }
             if (existing != null) {
                 existing.destroy();
                 clientCarriers.remove(key, existing);
             }
             int localPort = allocateFreeLocalUdpPort();
-            String secret = lease.getCarrierKey() != null && !lease.getCarrierKey().isEmpty()
-                    ? lease.getCarrierKey() : randomToken(24);
             Path secretFile = writeUdp2rawSecretConf(secret);
             List<String> argv = buildUdp2rawArgv(
                     false, udp2rawConfig.getBinaryPath(),
@@ -518,10 +694,10 @@ public final class TransportCarrierManager implements AutoCloseable {
                 proc = processLauncher.launch(spec);
                 int bound = proc.localBindPort() > 0 ? proc.localBindPort() : localPort;
                 InetSocketAddress localEp = new InetSocketAddress("127.0.0.1", bound);
-                ClientCarrierSlot slot = new ClientCarrierSlot(key, lease.getLeaseId(), proc, secretFile, localEp);
+                ClientCarrierSlot slot = new ClientCarrierSlot(key, lease.getLeaseId(), proc, secretFile, secret, localEp);
                 slot.refCount.set(1);
                 clientCarriers.put(key, slot);
-                return new ClientCarrierHandle(this, key, localEp, lease.getLeaseId());
+                return new ClientCarrierHandle(this, slot, localEp, lease.getLeaseId(), false);
             } catch (IOException | RuntimeException e) {
                 // Atomic rollback: clean up process & secret file on failure!
                 if (proc != null) {
@@ -536,10 +712,12 @@ public final class TransportCarrierManager implements AutoCloseable {
         }
     }
 
-    private void releaseClientCarrier(ClientCarrierKey key) {
+    private void releaseClientCarrier(ClientCarrierSlot slot) {
+        if (slot == null) {
+            return;
+        }
         synchronized (clientCarriers) {
-            ClientCarrierSlot slot = clientCarriers.get(key);
-            if (slot == null) {
+            if (slot.destroyed) {
                 return;
             }
             if (slot.refCount.decrementAndGet() <= 0) {
@@ -621,9 +799,64 @@ public final class TransportCarrierManager implements AutoCloseable {
         }
     }
 
+    private void ensureServerHopFirewallRunningLocked() {
+        HopFirewallController controller = this.hopFirewallController;
+        if (controller == null) {
+            return;
+        }
+        if (hopFirewallHandle != null && serverHopState == CarrierLifecycleState.READY) {
+            return;
+        }
+        stopServerHopFirewallLocked();
+        serverHopState = CarrierLifecycleState.STARTING;
+        int gen = generation.get();
+        String ownerTag = "inst" + Long.toHexString(serverInstanceId & 0xFFFF_FFFFL) + "_g" + gen;
+        try {
+            AutoCloseable handle = controller.activate(hopPortFirst, hopPortLast, ownerTag);
+            if (handle == null) {
+                serverHopState = CarrierLifecycleState.DISABLED;
+                throw new IllegalStateException("Hop firewall controller returned null for " + hopPortFirst + "-" + hopPortLast);
+            }
+            this.hopFirewallHandle = handle;
+            this.serverHopState = CarrierLifecycleState.READY;
+            this.hopFirewallStarts.incrementAndGet();
+            this.lastServerError = null;
+            log.info("Activated on-demand 512-port UDP hop redirect {}-{} owner={}", hopPortFirst, hopPortLast, ownerTag);
+        } catch (Throwable err) {
+            this.lastServerError = err.toString();
+            this.serverHopState = CarrierLifecycleState.RECOVERING;
+            throw new IllegalStateException("Failed to activate UDP hop firewall " + hopPortFirst + "-" + hopPortLast
+                    + ": " + err.getMessage(), err);
+        }
+    }
+
+    private void stopServerHopFirewallLocked() {
+        AutoCloseable handle = this.hopFirewallHandle;
+        this.hopFirewallHandle = null;
+        this.hopZeroLeaseSinceMillis = -1L;
+        if (handle != null) {
+            try {
+                handle.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!closed) {
+            this.serverHopState = CarrierLifecycleState.DISABLED;
+        }
+    }
+
     private boolean hasActiveServerUdp2rawLease() {
         for (LeaseEntry e : serverLeases.values()) {
             if (e.type == CarrierType.EXTERNAL_UDP2RAW) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasActiveServerHopLease() {
+        for (LeaseEntry e : serverLeases.values()) {
+            if (e.type == CarrierType.PORT_HOPPING) {
                 return true;
             }
         }
@@ -639,14 +872,19 @@ public final class TransportCarrierManager implements AutoCloseable {
         long nowSec = nowMillis / 1000L;
         long graceMillis = udp2rawConfig.getIdleGraceSeconds() * 1000L;
 
-        // 1. Server leases + idle grace teardown
+        // 1. Server leases + idle grace teardown (udp2raw + on-demand 512-port hop firewall)
         if (serverRole) {
             boolean removedAnyU2r = false;
+            boolean removedAnyHop = false;
             for (Map.Entry<String, LeaseEntry> kv : serverLeases.entrySet()) {
                 LeaseEntry entry = kv.getValue();
                 if (nowSec >= entry.expiresAtEpochSec) {
-                    if (serverLeases.remove(kv.getKey(), entry) && entry.type == CarrierType.EXTERNAL_UDP2RAW) {
-                        removedAnyU2r = true;
+                    if (serverLeases.remove(kv.getKey(), entry)) {
+                        if (entry.type == CarrierType.EXTERNAL_UDP2RAW) {
+                            removedAnyU2r = true;
+                        } else if (entry.type == CarrierType.PORT_HOPPING) {
+                            removedAnyHop = true;
+                        }
                     }
                 }
             }
@@ -666,23 +904,112 @@ public final class TransportCarrierManager implements AutoCloseable {
                         serverZeroLeaseSinceMillis = -1L;
                     }
                 }
+                if (hopFirewallHandle != null) {
+                    if (!hasActiveServerHopLease() && staticHopCompatRefs.get() <= 0) {
+                        if (hopZeroLeaseSinceMillis < 0L || removedAnyHop) {
+                            if (hopZeroLeaseSinceMillis < 0L) {
+                                hopZeroLeaseSinceMillis = nowMillis;
+                            }
+                        }
+                        if ((nowMillis - hopZeroLeaseSinceMillis) >= graceMillis) {
+                            log.info("Stopping idle server UDP hop redirect {}-{} after {}s grace",
+                                    hopPortFirst, hopPortLast, udp2rawConfig.getIdleGraceSeconds());
+                            stopServerHopFirewallLocked();
+                        }
+                    } else {
+                        hopZeroLeaseSinceMillis = -1L;
+                    }
+                }
             }
         }
 
-        // 2. Client shared carriers idle grace teardown
+        // 2. Client shared carriers: idle grace teardown + active bounded-backoff recovery on dead process (S03)
         synchronized (clientCarriers) {
             List<ClientCarrierKey> toRemove = new ArrayList<>();
             for (Map.Entry<ClientCarrierKey, ClientCarrierSlot> kv : clientCarriers.entrySet()) {
                 ClientCarrierSlot slot = kv.getValue();
-                if (slot.refCount.get() <= 0 && slot.zeroRefSinceMillis >= 0L
-                        && (nowMillis - slot.zeroRefSinceMillis) >= graceMillis) {
-                    slot.destroy();
-                    toRemove.add(kv.getKey());
+                if (slot.refCount.get() <= 0) {
+                    if (slot.zeroRefSinceMillis >= 0L && (nowMillis - slot.zeroRefSinceMillis) >= graceMillis) {
+                        slot.destroy();
+                        toRemove.add(kv.getKey());
+                    }
+                    continue;
+                }
+                if (slot.process == null || !slot.process.isAlive()) {
+                    recoverDeadClientSlotLocked(slot, nowMillis);
                 }
             }
             for (ClientCarrierKey k : toRemove) {
                 clientCarriers.remove(k);
             }
+        }
+    }
+
+    private void recoverDeadClientSlotLocked(ClientCarrierSlot slot, long nowMillis) {
+        if (slot.destroyed || slot.carrierSecret == null || slot.carrierSecret.isEmpty()) {
+            return;
+        }
+        slot.state = CarrierLifecycleState.RECOVERING;
+        if (nowMillis < slot.nextRecoveryAllowedMillis) {
+            return;
+        }
+        int attempt = slot.consecutiveRecoveryAttempts;
+        if (attempt >= 5) {
+            slot.lastError = "Exceeded max client udp2raw recovery attempts";
+            return;
+        }
+        ManagedProcess oldProc = slot.process;
+        Path oldSecret = slot.secretFile;
+        slot.process = null;
+        slot.secretFile = null;
+        if (oldProc != null) {
+            try {
+                oldProc.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        deleteQuietly(oldSecret);
+
+        Path newSecretFile = null;
+        ManagedProcess newProc = null;
+        try {
+            newSecretFile = writeUdp2rawSecretConf(slot.carrierSecret);
+            int localPort = slot.localEndpoint.getPort();
+            List<String> argv = buildUdp2rawArgv(
+                    false, udp2rawConfig.getBinaryPath(),
+                    "127.0.0.1", localPort,
+                    slot.key.remoteHost, slot.key.remotePort,
+                    slot.key.rawMode, slot.key.authMode,
+                    udp2rawConfig.isAutoRule(), newSecretFile);
+            LaunchSpec spec = new LaunchSpec(
+                    false, udp2rawConfig.getBinaryPath(),
+                    "127.0.0.1", localPort,
+                    slot.key.remoteHost, slot.key.remotePort,
+                    slot.key.rawMode, CarrierLease.FORCED_CIPHER_MODE, slot.key.authMode,
+                    udp2rawConfig.isAutoRule(), newSecretFile, argv);
+            newProc = processLauncher.launch(spec);
+            slot.process = newProc;
+            slot.secretFile = newSecretFile;
+            slot.state = CarrierLifecycleState.READY;
+            slot.consecutiveRecoveryAttempts = 0;
+            slot.nextRecoveryAllowedMillis = 0L;
+            slot.lastError = null;
+            log.info("Recovered dead client udp2raw carrier localPort={} remote={}:{}",
+                    localPort, slot.key.remoteHost, slot.key.remotePort);
+        } catch (Throwable err) {
+            if (newProc != null) {
+                try {
+                    newProc.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            deleteQuietly(newSecretFile);
+            slot.consecutiveRecoveryAttempts = attempt + 1;
+            long backoff = Math.min(30_000L, 1_000L << Math.min(attempt, 4));
+            slot.nextRecoveryAllowedMillis = nowMillis + backoff;
+            slot.lastError = err.toString();
+            log.warn("Client udp2raw recovery attempt {} failed for {}:{}, next backoff={}ms",
+                    attempt + 1, slot.key.remoteHost, slot.key.remotePort, backoff, err);
         }
     }
 
@@ -776,6 +1103,20 @@ public final class TransportCarrierManager implements AutoCloseable {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(b);
     }
 
+    private static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >>> 4) & 0x0F, 16));
+                sb.append(Character.forDigit(b & 0x0F, 16));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
     private static void deleteQuietly(Path path) {
         if (path != null) {
             try {
@@ -785,19 +1126,36 @@ public final class TransportCarrierManager implements AutoCloseable {
         }
     }
 
+    private void closeFromShutdownHook() {
+        closeInternal(true);
+    }
+
     @Override
     public void close() {
+        closeInternal(false);
+    }
+
+    private void closeInternal(boolean fromShutdownHook) {
         if (closed) {
             return;
         }
         closed = true;
+        if (!fromShutdownHook && shutdownHook != null) {
+            try {
+                Runtime.getRuntime().removeShutdownHook(shutdownHook);
+            } catch (IllegalStateException | SecurityException ignored) {
+            }
+        }
         if (reaperFuture != null) {
             reaperFuture.cancel(false);
         }
         serverLeases.clear();
+        staticHopCompatRefs.set(0);
         synchronized (serverCarrierLock) {
             serverUdp2rawState = CarrierLifecycleState.CLOSED;
+            serverHopState = CarrierLifecycleState.CLOSED;
             stopServerUdp2rawLocked();
+            stopServerHopFirewallLocked();
         }
         synchronized (clientCarriers) {
             for (ClientCarrierSlot slot : clientCarriers.values()) {

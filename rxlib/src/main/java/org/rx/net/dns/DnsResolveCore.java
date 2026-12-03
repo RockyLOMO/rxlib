@@ -433,13 +433,14 @@ public final class DnsResolveCore {
         DefaultDnsQuestion question = query.recordAt(DnsSection.QUESTION);
         String domain = normalizeDomain(question.name());
         RxConfig.DnsCacheConfig config = server.effectiveCacheConfig();
+        String singleFlightKey = server.responseCacheKey(domain, question.type(), question.dnsClass());
         if (server.responseCache == null) {
-            queryUpstream0(server, upstream, query, isTcp, promise, copyQuestion(question), null, domain,
+            queryUpstream0(server, upstream, query, isTcp, promise, copyQuestion(question), null, singleFlightKey, domain,
                     null, config);
             return;
         }
 
-        String cacheKey = server.responseCacheKey(domain, question.type(), question.dnsClass());
+        String cacheKey = singleFlightKey;
         Cache<String, DnsResponseCacheEntry> cache = server.responseCache;
         if (cache instanceof H2StoreCache) {
             DnsResponseCacheEntry hit = ((H2StoreCache<String, DnsResponseCacheEntry>) cache).getIfInMemory(cacheKey);
@@ -498,7 +499,7 @@ public final class DnsResolveCore {
         }
 
         server.responseCacheMisses.incrementAndGet();
-        queryUpstream0(server, upstream, query, isTcp, promise, copyQuestion(question), cacheKey, domain,
+        queryUpstream0(server, upstream, query, isTcp, promise, copyQuestion(question), cacheKey, cacheKey, domain,
                 staleUsable ? cached : null, config);
     }
 
@@ -516,10 +517,70 @@ public final class DnsResolveCore {
         }
     }
 
+    /** Immutable result shared across single-flight coalesced foreground upstream waiters (S05, no second cache). */
+    static final class UpstreamQueryOutcome {
+        final DnsResponseCacheEntry entry;
+        final DnsResponseCode errorCode;
+        final boolean failed;
+
+        UpstreamQueryOutcome(DnsResponseCacheEntry entry, DnsResponseCode errorCode, boolean failed) {
+            this.entry = entry;
+            this.errorCode = errorCode;
+            this.failed = failed;
+        }
+    }
+
     private static void queryUpstream0(DnsServer server, DnsClient upstream, DefaultDnsQuery query, boolean isTcp,
                                        Promise<DefaultDnsResponse> promise, DefaultDnsQuestion question,
-                                       String cacheKey, String domain, DnsResponseCacheEntry stale,
+                                       String cacheKey, String singleFlightKey, String domain, DnsResponseCacheEntry stale,
                                        RxConfig.DnsCacheConfig config) {
+        if (singleFlightKey != null) {
+            java.util.concurrent.CompletableFuture<UpstreamQueryOutcome> created = new java.util.concurrent.CompletableFuture<>();
+            java.util.concurrent.CompletableFuture<UpstreamQueryOutcome> existing =
+                    server.foregroundUpstreamInFlight.putIfAbsent(singleFlightKey, created);
+            if (existing != null) {
+                attachUpstreamSingleFlightWaiter(server, upstream, query, isTcp, promise, domain, stale, config, existing);
+                return;
+            }
+            attachUpstreamSingleFlightWaiter(server, upstream, query, isTcp, promise, domain, stale, config, created);
+            upstream.query(question).addListener(f -> {
+                UpstreamQueryOutcome outcome = null;
+                try {
+                    AddressedEnvelope<DnsResponse, InetSocketAddress> envelope =
+                            (AddressedEnvelope<DnsResponse, InetSocketAddress>) f.getNow();
+                    if (!f.isSuccess()) {
+                        log.error("dns query fail {} -> {}", question, envelope != null ? envelope.content() : null, f.cause());
+                        if (envelope != null) {
+                            envelope.release();
+                        }
+                        outcome = new UpstreamQueryOutcome(null, DnsResponseCode.SERVFAIL, true);
+                        return;
+                    }
+                    try {
+                        DnsResponse response = envelope.content();
+                        DnsResponseCacheEntry entry = cacheKey != null
+                                ? cacheUpstreamResponse(server, cacheKey, response, config,
+                                domain, question.type().intValue(), question.dnsClass(), null, stale, false)
+                                : null;
+                        if (entry == null) {
+                            // Uncacheable or cache-disabled response: snapshot into detached entry for safe fan-out.
+                            entry = DnsResponseCacheEntry.tryCreate(response, server.negativeTtl, config.getNegativeTtlCapSeconds());
+                        }
+                        outcome = new UpstreamQueryOutcome(entry, response.code(), false);
+                    } finally {
+                        envelope.release();
+                    }
+                } catch (Throwable e) {
+                    log.error("dns query {} unexpected fail", question, e);
+                    outcome = new UpstreamQueryOutcome(null, DnsResponseCode.SERVFAIL, true);
+                } finally {
+                    server.foregroundUpstreamInFlight.remove(singleFlightKey, created);
+                    created.complete(outcome != null ? outcome : new UpstreamQueryOutcome(null, DnsResponseCode.SERVFAIL, true));
+                }
+            });
+            return;
+        }
+
         AtomicBoolean completed = new AtomicBoolean();
         ScheduledFuture<?> timeoutFuture = null;
         if (stale != null && config.getServeExpiredClientTimeoutMillis() > 0) {
@@ -587,6 +648,65 @@ public final class DnsResolveCore {
                 if (finalTimeoutFuture != null) {
                     finalTimeoutFuture.cancel(false);
                 }
+                query.release();
+            }
+        });
+    }
+
+    private static void attachUpstreamSingleFlightWaiter(DnsServer server, DnsClient upstream,
+                                                         DefaultDnsQuery query, boolean isTcp,
+                                                         Promise<DefaultDnsResponse> promise, String domain,
+                                                         DnsResponseCacheEntry stale, RxConfig.DnsCacheConfig config,
+                                                         java.util.concurrent.CompletableFuture<UpstreamQueryOutcome> inFlight) {
+        AtomicBoolean completed = new AtomicBoolean();
+        ScheduledFuture<?> timeoutFuture = null;
+        if (stale != null && config.getServeExpiredClientTimeoutMillis() > 0) {
+            timeoutFuture = upstream.executor.schedule(() -> {
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                server.responseCacheStaleHits.incrementAndGet();
+                server.responseCacheUpstreamFailServedExpired.incrementAndGet();
+                promise.trySuccess(stale.newResponse(query, isTcp, true, stale.staleReplyTtl(config, now), now));
+                logQuery(null, domain, Integer.valueOf(stale.answers.size()), "STALE_TIMEOUT");
+            }, config.getServeExpiredClientTimeoutMillis(), TimeUnit.MILLISECONDS);
+        }
+        final ScheduledFuture<?> finalTimeoutFuture = timeoutFuture;
+        inFlight.whenComplete((outcome, err) -> {
+            try {
+                if (finalTimeoutFuture != null) {
+                    finalTimeoutFuture.cancel(false);
+                }
+                boolean fail = err != null || outcome == null || outcome.failed;
+                if (fail) {
+                    if (stale != null && completed.compareAndSet(false, true)) {
+                        server.responseCacheStaleHits.incrementAndGet();
+                        server.responseCacheUpstreamFailServedExpired.incrementAndGet();
+                        long now = System.currentTimeMillis();
+                        promise.trySuccess(stale.newResponse(query, isTcp, true, stale.staleReplyTtl(config, now), now));
+                        logQuery(null, domain, Integer.valueOf(stale.answers.size()), "STALE_FAIL");
+                    } else if (completed.compareAndSet(false, true)) {
+                        DnsResponseCode code = outcome != null && outcome.errorCode != null
+                                ? outcome.errorCode : DnsResponseCode.SERVFAIL;
+                        promise.trySuccess(DnsMessageUtil.newErrorResponse(query, code));
+                    }
+                    return;
+                }
+                if (completed.compareAndSet(false, true)) {
+                    long now = System.currentTimeMillis();
+                    if (outcome.entry != null) {
+                        promise.trySuccess(outcome.entry.newResponse(query, isTcp, false,
+                                outcome.entry.staleReplyTtl(config, now), now));
+                        logQuery(null, domain, Integer.valueOf(outcome.entry.answers.size()), "ANSWER");
+                    } else {
+                        DnsResponseCode code = outcome.errorCode != null ? outcome.errorCode : DnsResponseCode.SERVFAIL;
+                        promise.trySuccess(DnsMessageUtil.newErrorResponse(query, code));
+                    }
+                } else if (outcome.entry != null) {
+                    logQuery(null, domain, Integer.valueOf(outcome.entry.answers.size()), "REFRESH");
+                }
+            } finally {
                 query.release();
             }
         });

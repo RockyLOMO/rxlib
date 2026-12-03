@@ -79,6 +79,20 @@ public class R4CongestionCopyAndZlibTest {
             adapter.onAck(kcp, 1, 1200, 1);
             assertEquals(peakRate, shared.deliveryRateBytesPerSec(), 1.0,
                     "Idle gap between bursts must re-anchor window without collapsing delivery rate");
+
+            // 4. R4.8 regression: Simulate 30 consecutive 10-byte reverse-direction DELIVERY_ACK segments
+            //    sent every 300ms during a long download WITHOUT calling onAppLimited() between ACKs!
+            //    MUST NOT overwrite rateSamples[] or collapse sendBudget down to 256 KiB/s!
+            long pacingBeforeTrickle = shared.pacingRateBytesPerSec();
+            for (int r = 0; r < 30; r++) {
+                now.addAndGet(300L);
+                adapter.onAck(kcp, 1, 10, 1);
+            }
+            assertEquals(peakRate, shared.deliveryRateBytesPerSec(), 1.0,
+                    "Reverse-direction 10B DELIVERY_ACK trickle must NEVER poison rateSamples");
+            assertTrue(shared.pacingRateBytesPerSec() >= pacingBeforeTrickle / 2L,
+                    "Reverse-direction DELIVERY_ACK trickle must NEVER collapse pacingRate to floor, got="
+                            + shared.pacingRateBytesPerSec());
         } finally {
             kcp.release();
         }

@@ -142,8 +142,8 @@ public final class RssServer {
                 return eq(u, ssUser.getUsername()) ? ssUser.getPassword() : null;
             }
         };
-        configureHopRedirect(outConf);
         SocksProxyServer outSvr = new SocksProxyServer(outConf, defAuth);
+        attachOnDemandHopFirewall(outSvr);
         enforceServerDnsPolicy(outSvr);
         int actualRpcPort = rpcPort == null ? port + 1 : rpcPort;
         RpcServerConfig rpcConf = configureRssRpcServerConfig(
@@ -178,21 +178,48 @@ public final class RssServer {
         return rpcConf;
     }
 
-    private static void configureHopRedirect(SocksConfig config) {
-        if (!config.isUdpHop() || !System.getProperty("os.name", "").startsWith("Linux")) {
+    /**
+     * S04: Attaches on-demand 512-port hop firewall controller to {@link SocksProxyServer#getCarrierManager()}.
+     * Never activates nft rules unconditionally at boot unless explicit static-hop compatibility is requested,
+     * and failure NEVER disables {@code adaptiveTcp} or non-hop UDP carriers!
+     */
+    static void attachOnDemandHopFirewall(SocksProxyServer server) {
+        if (server == null || server.getConfig() == null) {
             return;
         }
-        try {
-            if (RssUdpFirewall.start(config.getDailyPortFirst(), config.getDailyPortLast())) {
-                config.setRedirectUdpHops(true);
-                return;
-            }
-        } catch (Exception e) {
-            log.warn("Cannot install RSS UDP hop rules", e);
+        SocksConfig config = server.getConfig();
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = server.getCarrierManager();
+        if (!config.isUdpHop() || cm == null || !System.getProperty("os.name", "").startsWith("Linux")) {
+            return;
         }
-        config.setDailyUdpFeatures(0);
-        config.setAdaptiveTcp(false);
-        log.warn("RSS UDP hop extensions unavailable: check nft, CAP_NET_ADMIN and dedicated port range");
+        int first = config.getDailyPortFirst();
+        String selfPorts = config.isRedirectUdpHops() ? Integer.toString(first) : (first + "," + (first + 1));
+        cm.setHopFirewallController((f, l, ownerTag) -> {
+            RssUdpFirewall.Handle handle = RssUdpFirewall.startHandle(f, l, RssUdpFirewall.buildOwnerTag(ownerTag), selfPorts);
+            if (handle == null) {
+                throw new java.io.IOException("RSS UDP hop firewall did not report ready for " + f + "-" + l);
+            }
+            config.setRedirectUdpHops(true);
+            return () -> {
+                config.setRedirectUdpHops(false);
+                handle.close();
+            };
+        });
+        if (Boolean.getBoolean("app.rss.hop.eagerStaticCompat")) {
+            if (!cm.retainStaticHopCompatibility()) {
+                disableHopOnlyKeepingAdaptiveUdp(config);
+            }
+        }
+    }
+
+    /** S04: Isolated failure handler — disables ONLY hop redirect while preserving non-hop adaptive UDP & udp2raw. */
+    static void disableHopOnlyKeepingAdaptiveUdp(SocksConfig config) {
+        if (config == null) {
+            return;
+        }
+        config.setUdpHop(false);
+        config.setRedirectUdpHops(false);
+        log.warn("RSS UDP hop redirect unavailable: disabled udpHop only (non-hop adaptive UDP remains enabled)");
     }
 
     static void enforceServerDnsPolicy(SocksProxyServer server) {

@@ -156,6 +156,7 @@ public final class RssRpcApp implements SocksRpcContract {
 
     @Override
     public boolean claimUdpRelay(int relayPort, InetSocketAddress clientAddr, String token) {
+        requireAuthenticatedRpcSession("claimUdpRelay");
         RemotingContext ctx = RemotingContext.context();
         org.rx.net.transport.core.TransportSession session = ctx == null ? null : ctx.getClient();
         InetSocketAddress rpcPeer = session == null ? null : session.remoteEndpoint();
@@ -206,26 +207,31 @@ public final class RssRpcApp implements SocksRpcContract {
 
     @Override
     public UdpRelayGroupOpenResult openUdpRelayGroup(UdpRelayGroupOpenRequest request, String token) {
+        requireAuthenticatedRpcSession("openUdpRelayGroup");
         return svrSide.get().openUdpRelayGroup(request, token);
     }
 
     @Override
     public UdpRelayGroupUpdateResult addUdpRelays(String groupId, int count, String token) {
+        requireAuthenticatedRpcSession("addUdpRelays");
         return svrSide.get().addUdpRelays(groupId, count, token);
     }
 
     @Override
     public boolean removeUdpRelay(String groupId, int relayPort, String token) {
+        requireAuthenticatedRpcSession("removeUdpRelay");
         return svrSide.get().removeUdpRelay(groupId, relayPort, token);
     }
 
     @Override
     public boolean heartbeatUdpRelayGroup(String groupId, String token) {
+        requireAuthenticatedRpcSession("heartbeatUdpRelayGroup");
         return svrSide.get().heartbeatUdpRelayGroup(groupId, token);
     }
 
     @Override
     public boolean closeUdpRelayGroup(String groupId, String token) {
+        requireAuthenticatedRpcSession("closeUdpRelayGroup");
         return svrSide.get().closeUdpRelayGroup(groupId, token);
     }
 

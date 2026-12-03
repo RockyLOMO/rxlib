@@ -48,8 +48,10 @@ public final class SharedSessionCongestionControl {
 
     private long roundDeliveredBytes;
     private long roundStartMillis = -1L;
+    private long lastBulkAckMillis = -1L;
     private boolean hasSeenFirstAck;
     private boolean roundAppLimited;
+    private boolean roundHadFullFlight;
     private double maxDeliveryRateBytesPerSec;
 
     private int probeCycleIndex;
@@ -134,7 +136,7 @@ public final class SharedSessionCongestionControl {
         latestQueueDelayMillis = Math.max(0, latestSrttMillis - minRttMillis);
     }
 
-    private void recordDeliveredBytes(int ackedBytes, int mss) {
+    private void recordDeliveredBytes(int ackedBytes, int mss, boolean bulkFlight) {
         if (ackedBytes <= 0) {
             return;
         }
@@ -144,19 +146,31 @@ public final class SharedSessionCongestionControl {
             roundStartMillis = now;
             lastCycleAdvanceMillis = now;
             roundDeliveredBytes = ackedBytes;
-            roundAppLimited = false;
+            roundAppLimited = !bulkFlight;
+            roundHadFullFlight = bulkFlight;
+            if (bulkFlight) {
+                lastBulkAckMillis = now;
+            }
             updateSharedPacingRate();
             return;
         }
         int rtt = effectiveMinRtt();
         int sampleWindow = Math.max(40, Math.min(Math.max(rtt, 50), 500));
         long elapsed = now - roundStartMillis;
-        // P04: Long idle gap between bursts/tests must re-anchor the sample window rather than dividing
-        // 1 returning ACK across several idle seconds and collapsing maxDeliveryRateBytesPerSec!
-        if (elapsed > Math.max(2_000L, sampleWindow * 4L)) {
+        long idleGapThreshold = Math.max(2_000L, sampleWindow * 4L);
+        boolean bulkResumedAfterTrickle = bulkFlight && lastBulkAckMillis > 0L
+                && (now - lastBulkAckMillis) > idleGapThreshold;
+        if (bulkFlight) {
+            lastBulkAckMillis = now;
+            roundHadFullFlight = true;
+        }
+        // P04/R4.8: Long idle gap OR transition from reverse-direction DELIVERY_ACK trickle back to bulk upload
+        // must re-anchor the sample window cleanly without poisoning rateSamples or leaving sendBudget starved!
+        if (elapsed > idleGapThreshold || bulkResumedAfterTrickle) {
             roundStartMillis = now;
             roundDeliveredBytes = ackedBytes;
-            roundAppLimited = false;
+            roundAppLimited = !bulkFlight;
+            roundHadFullFlight = bulkFlight;
             if (!isQueueCongested()) {
                 probeCycleIndex = 0;
                 if (maxDeliveryRateBytesPerSec < IDLE_REENTER_STARTUP_THRESHOLD_BPS) {
@@ -172,15 +186,18 @@ public final class SharedSessionCongestionControl {
         roundDeliveredBytes += ackedBytes;
         if (elapsed >= sampleWindow) {
             double measuredRate = (roundDeliveredBytes * 1000.0) / Math.max(1L, elapsed);
-            // P04: Ignore underestimated rate samples collected while app-limited (matching BdpPacingCongestionControl).
-            if (!roundAppLimited || measuredRate >= maxDeliveryRateBytesPerSec) {
+            // R4.8: Reverse-direction 10B DELIVERY_ACK / tiny control trickle segments (< 4*MSS or never full-flight)
+            // are strictly app-limited and MUST NEVER overwrite rateSamples[] or collapse sendBudget to the 256 KiB/s floor!
+            boolean effectiveAppLimited = roundAppLimited || !roundHadFullFlight
+                    || roundDeliveredBytes < (long) mss * 4L;
+            if (!effectiveAppLimited || measuredRate >= maxDeliveryRateBytesPerSec) {
                 recordRateSample(measuredRate);
             }
             if (inStartup) {
                 if (maxDeliveryRateBytesPerSec >= startupBestRate * 1.15) {
                     startupBestRate = maxDeliveryRateBytesPerSec;
                     startupStallRounds = 0;
-                } else if (!roundAppLimited && roundDeliveredBytes >= (long) mss * 4L) {
+                } else if (!effectiveAppLimited) {
                     startupStallRounds++;
                     if (startupStallRounds >= 3) {
                         inStartup = false;
@@ -190,6 +207,7 @@ public final class SharedSessionCongestionControl {
             roundDeliveredBytes = 0L;
             roundStartMillis = now;
             roundAppLimited = false;
+            roundHadFullFlight = false;
         }
         int cycleStep = Math.max(40, rtt);
         if (lastCycleAdvanceMillis < 0L || (now - lastCycleAdvanceMillis) >= cycleStep) {
@@ -324,14 +342,17 @@ public final class SharedSessionCongestionControl {
             if (!initialized) {
                 init(kcp);
             }
+            int mss = Math.max(1, kcp.mss());
+            boolean bulkFlight = priorInFlight >= Math.max(4, kcp.cwnd() >>> 1)
+                    || ackedBytes >= mss * 4;
             if (priorInFlight >= Math.max(4, (kcp.cwnd() * 3) / 4)) {
                 // At least one active sibling stream is genuinely cwnd-saturated in this window.
                 roundAppLimited = false;
             }
-            recordDeliveredBytes(ackedBytes, Math.max(1, kcp.mss()));
+            recordDeliveredBytes(ackedBytes, mss, bulkFlight);
             int cwnd = computeFairStreamCwnd(kcp, streamMaxCap, ackedSegs);
             kcp.setCwnd(cwnd);
-            kcp.setIncr(cwnd * Math.max(1, kcp.mss()));
+            kcp.setIncr(cwnd * mss);
         }
 
         @Override

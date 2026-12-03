@@ -47,6 +47,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     private int roundStartMillis;
     private boolean hasSeenFirstAck;
     private boolean roundAppLimited;
+    private boolean roundHadFullFlight;
     private boolean initialized;
 
     private double maxDeliveryRateBytesPerSec;
@@ -141,6 +142,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         this.roundDeliveredBytes = 0L;
         this.hasSeenFirstAck = false;
         this.roundAppLimited = false;
+        this.roundHadFullFlight = false;
         this.consecutiveCongestedTimeouts = 0;
         this.startupStallRounds = 0;
         this.initialized = false;
@@ -197,15 +199,21 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             return;
         }
         int now = kcp.current();
+        int mss = Math.max(1, kcp.mss());
+        boolean bulkFlight = priorInFlight >= Math.max(4, kcp.cwnd() >>> 1) || ackedBytes >= mss * 4;
         if (!hasSeenFirstAck) {
             // Anchor delivery-rate measurement on the first returning ACK so initial 1-RTT propagation wait
             // never collapses measured delivery rate to 1 segment / RTT!
             hasSeenFirstAck = true;
             roundStartMillis = now;
             roundDeliveredBytes = ackedBytes;
-            roundAppLimited = false;
+            roundAppLimited = !bulkFlight;
+            roundHadFullFlight = bulkFlight;
             updateWindowAndPacing(kcp, ackedSegs);
             return;
+        }
+        if (bulkFlight) {
+            roundHadFullFlight = true;
         }
         roundDeliveredBytes += ackedBytes;
 
@@ -215,15 +223,17 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
 
         if (elapsed >= sampleWindow) {
             double measuredRate = (roundDeliveredBytes * 1000.0) / Math.max(1, elapsed);
-            // Ignore underestimated rates collected during app-limited periods.
-            if (!roundAppLimited || measuredRate >= maxDeliveryRateBytesPerSec) {
+            // R4.8: Ignore underestimated rates collected during app-limited / reverse-direction DELIVERY_ACK trickle.
+            boolean effectiveAppLimited = roundAppLimited || !roundHadFullFlight
+                    || roundDeliveredBytes < (long) mss * 4L;
+            if (!effectiveAppLimited || measuredRate >= maxDeliveryRateBytesPerSec) {
                 recordRateSample(measuredRate);
             }
             if (inStartup) {
                 if (maxDeliveryRateBytesPerSec >= startupBestRate * 1.15) {
                     startupBestRate = maxDeliveryRateBytesPerSec;
                     startupStallRounds = 0;
-                } else if (!roundAppLimited && roundDeliveredBytes >= (long) kcp.mss() * 4L) {
+                } else if (!effectiveAppLimited) {
                     startupStallRounds++;
                     if (startupStallRounds >= 3) {
                         inStartup = false;
@@ -233,6 +243,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             roundDeliveredBytes = 0;
             roundStartMillis = now;
             roundAppLimited = false;
+            roundHadFullFlight = false;
             consecutiveCongestedTimeouts = 0;
         }
 
