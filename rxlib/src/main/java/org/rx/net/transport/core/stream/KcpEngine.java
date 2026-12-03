@@ -794,10 +794,10 @@ public final class KcpEngine implements AutoCloseable {
         refreshAdvertisedRecvWindow();
 
         if (kcp.ackCount() > 0) {
-            // T09: Flush batched ACKs every 8 packets for accurate delivery-rate/rmtWnd feedback;
-            // only flush immediately on out-of-order gaps when immediateAckOnFirstOrGap is enabled
-            // (avoids triggering spurious fast-retransmits on weak links while RS 20:10 FEC is recovering a shard).
-            boolean burstOrGap = kcp.ackCount() >= 8
+            // T09 + P03: On weak/daily (!immediateAckOnFirstOrGap), batch up to 16 ACKs (or ackCoalesceMillis=8ms)
+            // so 20-packet RS groups finish parity recovery before premature KCP fast-retransmit ACKs fire!
+            int ackBatchThreshold = params.immediateAckOnFirstOrGap ? 8 : 16;
+            boolean burstOrGap = kcp.ackCount() >= ackBatchThreshold
                     || (params.immediateAckOnFirstOrGap && (firstPacket || kcp.hasOutOfOrderGap()));
             if (burstOrGap) {
                 kcp.flushAcksNow();

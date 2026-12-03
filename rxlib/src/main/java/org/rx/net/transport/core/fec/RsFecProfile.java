@@ -99,12 +99,12 @@ public final class RsFecProfile {
     }
 
     /**
-     * Weak adaptive profile for reliable TCP/KCP streams (P03): light-start at 20:4 (20% parity) / 8ms
+     * Weak adaptive profile for reliable TCP/KCP streams (P03): light-start at 20:3 (15% parity) / 8ms
      * with singlePacketParity=0 (KCP ARQ handles 1–2 packet tails without 100% parity amplification),
      * scaling across 10:0 (clean bypass) .. 20:1 / 20:2 / 20:3 / 20:4 / 20:6 / 20:8 .. 20:10 (extreme burst).
      */
     public static RsFecProfile weakAdaptive() {
-        return new RsFecProfile("weak-adaptive", 20, 10, 20, 4, resolveWeakStreamTimeoutMs(8), 500, 64, true, 0, true, false, 4, 16);
+        return new RsFecProfile("weak-adaptive", 20, 10, 20, 3, resolveWeakStreamTimeoutMs(8), 500, 64, true, 0, true, false, 4, 16);
     }
 
     /**

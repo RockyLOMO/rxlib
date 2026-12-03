@@ -157,15 +157,15 @@ public final class ReedSolomonFecEngine implements FecEngine {
             }
             return;
         }
-        if (lossRate < 0.03 && maxBurst <= 2) {
+        if (lossRate < 0.04 && maxBurst <= 2) {
             profile.setTarget(20, 2);
-        } else if (lossRate < 0.08 && maxBurst <= 3) {
+        } else if (lossRate < 0.11 && maxBurst <= 3) {
             profile.setTarget(20, 3);
-        } else if (lossRate < 0.13 && maxBurst <= 4) {
+        } else if (lossRate < 0.17 && maxBurst <= 4) {
             profile.setTarget(20, 4);
-        } else if (lossRate < 0.18 && maxBurst <= 5) {
+        } else if (lossRate < 0.22 && maxBurst <= 5) {
             profile.setTarget(20, 6);
-        } else if (lossRate < 0.24 && maxBurst <= 6) {
+        } else if (lossRate < 0.28 && maxBurst <= 6) {
             profile.setTarget(20, 8);
         } else {
             profile.setTarget(profile.maxK(), profile.maxM());

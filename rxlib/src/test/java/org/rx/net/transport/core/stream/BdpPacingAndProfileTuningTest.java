@@ -200,7 +200,7 @@ public class BdpPacingAndProfileTuningTest {
             assertEquals(20, profile.targetK());
             assertEquals(3, profile.targetM());
 
-            // Feed 19% loss window -> P03 scales to 20:8 (binomial recovery at ~20% loss)
+            // Feed 19% loss window -> P03 scales to 20:6
             ByteBuf fb19 = makeFeedback(6, 259, 320, 50, 4);
             try {
                 engine.onControl(fb19, ByteBuf::release);
@@ -208,7 +208,7 @@ public class BdpPacingAndProfileTuningTest {
                 fb19.release();
             }
             assertEquals(20, profile.targetK());
-            assertEquals(8, profile.targetM());
+            assertEquals(6, profile.targetM());
 
             // Feed 32% severe burst loss window -> scales up to max 20:10
             ByteBuf fb32 = makeFeedback(7, 218, 320, 90, 7);
