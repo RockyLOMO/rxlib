@@ -153,8 +153,12 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
         }
         pipeline().fireUserEventTriggered(ChannelInputShutdownEvent.INSTANCE);
         pipeline().fireUserEventTriggered(ChannelInputShutdownReadComplete.INSTANCE);
-        if (outputShutdown && session.isStreamOutputDrained(streamId)) {
-            forceCloseNow(newPromise());
+        if (!closed && (outputShutdown || pendingOutputShutdown)) {
+            if (outputShutdown && isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
+                forceCloseNow(newPromise());
+            } else {
+                armCloseDrainTimerIfNeeded();
+            }
         }
     }
 
@@ -178,6 +182,10 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
         return closingGracefully;
     }
 
+    private boolean isClosingOrBothShutdown() {
+        return closingGracefully || (inputShutdown && outputShutdown);
+    }
+
     void onStreamWritabilityChanged(boolean writable) {
         updateWritabilityFlag(writable);
         if (writable && active && !closed) {
@@ -187,7 +195,7 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
     }
 
     void checkCloseDrain() {
-        if (closingGracefully && !closed && session.isStreamOutputDrained(streamId) && isOutboundQueueEmpty()) {
+        if (isClosingOrBothShutdown() && !closed && session.isStreamOutputDrained(streamId) && isOutboundQueueEmpty()) {
             ChannelPromise p = gracefulClosePromise;
             gracefulClosePromise = null;
             forceCloseNow(p != null ? p : newPromise());
@@ -365,6 +373,9 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
                 pendingOutputShutdown = false;
                 outputShutdown = true;
                 session.shutdownStreamOutput(streamId);
+                if (inputShutdown && !closed) {
+                    armCloseDrainTimerIfNeeded();
+                }
             }
         } finally {
             session.endEventBatch();
@@ -446,8 +457,12 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
                 }
             }
             promise.trySuccess();
-            if (inputShutdown && isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
-                forceCloseNow(newPromise());
+            if (inputShutdown && !closed) {
+                if (outputShutdown && isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
+                    forceCloseNow(newPromise());
+                } else {
+                    armCloseDrainTimerIfNeeded();
+                }
             }
         };
         if (eventLoop().inEventLoop()) {
@@ -510,40 +525,47 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
                 closeImmediate(promise);
                 return;
             }
-            long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
-            drainStartMillis = now;
-            lastDrainProgressMillis = now;
-            lastDrainConfirmedOffset = session.streamTxConfirmedOffset(streamId);
-            long stallMs = Math.max(2_000L, Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis", CLOSE_DRAIN_STALL_MILLIS));
-            long checkMs = Math.min(CLOSE_DRAIN_CHECK_MILLIS, Math.max(500L, stallMs / 3L));
-            closeDrainTimer = eventLoop().scheduleAtFixedRate(() -> {
-                if (closed || !closingGracefully) {
-                    cancelCloseDrainTimer();
-                    return;
-                }
-                if (isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
-                    ChannelPromise p = gracefulClosePromise;
-                    gracefulClosePromise = null;
-                    forceCloseNow(p != null ? p : newPromise());
-                    return;
-                }
-                long t = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
-                long curOff = session.streamTxConfirmedOffset(streamId);
-                if (curOff > lastDrainConfirmedOffset) {
-                    lastDrainConfirmedOffset = curOff;
-                    lastDrainProgressMillis = t;
-                }
-                if ((t - lastDrainProgressMillis) >= stallMs || (t - drainStartMillis) >= CLOSE_DRAIN_HARD_CAP_MILLIS) {
-                    ChannelPromise p = gracefulClosePromise;
-                    gracefulClosePromise = null;
-                    forceCloseNow(p != null ? p : newPromise());
-                }
-            }, checkMs, checkMs, TimeUnit.MILLISECONDS);
+            armCloseDrainTimerIfNeeded();
             checkCloseDrain();
         }
 
         void closeImmediate(ChannelPromise promise) {
             super.close(promise);
         }
+    }
+
+    private void armCloseDrainTimerIfNeeded() {
+        if (closed || closeDrainTimer != null || !isRegistered()) {
+            return;
+        }
+        long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+        drainStartMillis = now;
+        lastDrainProgressMillis = now;
+        lastDrainConfirmedOffset = session.streamTxConfirmedOffset(streamId);
+        long stallMs = Math.max(2_000L, Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis", CLOSE_DRAIN_STALL_MILLIS));
+        long checkMs = Math.min(CLOSE_DRAIN_CHECK_MILLIS, Math.max(500L, stallMs / 3L));
+        closeDrainTimer = eventLoop().scheduleAtFixedRate(() -> {
+            if (closed || !isClosingOrBothShutdown()) {
+                cancelCloseDrainTimer();
+                return;
+            }
+            if (isOutboundQueueEmpty() && session.isStreamOutputDrained(streamId)) {
+                ChannelPromise p = gracefulClosePromise;
+                gracefulClosePromise = null;
+                forceCloseNow(p != null ? p : newPromise());
+                return;
+            }
+            long t = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+            long curOff = session.streamTxConfirmedOffset(streamId);
+            if (curOff > lastDrainConfirmedOffset) {
+                lastDrainConfirmedOffset = curOff;
+                lastDrainProgressMillis = t;
+            }
+            if ((t - lastDrainProgressMillis) >= stallMs || (t - drainStartMillis) >= CLOSE_DRAIN_HARD_CAP_MILLIS) {
+                ChannelPromise p = gracefulClosePromise;
+                gracefulClosePromise = null;
+                forceCloseNow(p != null ? p : newPromise());
+            }
+        }, checkMs, checkMs, TimeUnit.MILLISECONDS);
     }
 }

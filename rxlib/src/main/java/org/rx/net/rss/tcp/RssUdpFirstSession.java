@@ -133,6 +133,7 @@ public final class RssUdpFirstSession {
     private boolean handshakeCompleted;
     private volatile boolean clientConfirmed;
     private long unconfirmedRxBytes;
+    private boolean closedByPeer;
     private long unconfirmedTxBytes;
     private long connectStartMillis;
     private int helloAttempts;
@@ -1438,6 +1439,14 @@ public final class RssUdpFirstSession {
             public void onFatalError(Throwable cause) {
                 logicalChannel.onFatalError(cause);
             }
+
+            @Override
+            public void onPeerSessionClose() {
+                if (datagramOnly && !closed) {
+                    closedByPeer = true;
+                    closeInternal();
+                }
+            }
         };
 
         int conv = (int) (sessionId ^ (sessionId >>> 32));
@@ -1649,6 +1658,9 @@ public final class RssUdpFirstSession {
     private void closeInternal() {
         if (closed) {
             return;
+        }
+        if (datagramOnly && !closedByPeer && pathManager != null) {
+            pathManager.sendSessionCloseBestEffort();
         }
         closed = true;
         cancelHelloTimer();

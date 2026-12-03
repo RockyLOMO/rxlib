@@ -63,6 +63,9 @@ public final class TransportPathManager implements AutoCloseable {
 
         default void onFatalError(Throwable cause) {
         }
+
+        default void onPeerSessionClose() {
+        }
     }
 
     private static final long SWITCH_RETRY_MILLIS = 400L;
@@ -1120,6 +1123,33 @@ public final class TransportPathManager implements AutoCloseable {
         tcpPath.sendTcpFrame(sealed);
     }
 
+    /**
+     * Best-effort immediate authenticated session close notification (S2b) flushed directly without pacing delay
+     * so non-ARQ datagram-only peers release outbound UDP sockets immediately instead of waiting for idle expiry.
+     */
+    public void sendSessionCloseBestEffort() {
+        if (closed || auth == null) {
+            return;
+        }
+        ByteBuf empty = alloc.ioBuffer(0, 0);
+        try {
+            if (state == PathState.TCP_ACTIVE && tcpPath != null && tcpPath.isConnected()) {
+                ByteBuf sealed = auth.seal(alloc, UdpFirstProtocol.PKT_SESSION_CLOSE, activeEpoch, empty);
+                tcpControlBytes += sealed.readableBytes();
+                tcpPath.sendTcpFrame(sealed);
+            } else if (udpPath != null && udpPath.isActive()) {
+                ByteBuf sealed = auth.seal(alloc, UdpFirstProtocol.PKT_SESSION_CLOSE, activeEpoch, empty);
+                udpControlBytes += sealed.readableBytes();
+                if (udpPath.sendUdp(sealed)) {
+                    udpPath.flushUdp();
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            empty.release();
+        }
+    }
+
     // ---- Inbound wire handlers ----
 
     /**
@@ -1182,6 +1212,10 @@ public final class TransportPathManager implements AutoCloseable {
             }
             if (pktType == UdpFirstProtocol.PKT_HEALTH_ADVISORY) {
                 handleHealthAdvisory(payload, now);
+                return true;
+            }
+            if (pktType == UdpFirstProtocol.PKT_SESSION_CLOSE) {
+                listener.onPeerSessionClose();
                 return true;
             }
             if (isSwitchControlType(pktType)) {
@@ -1264,6 +1298,10 @@ public final class TransportPathManager implements AutoCloseable {
         int pktType = decodedScratch.pktType;
         int pktEpoch = decodedScratch.epoch;
         try {
+            if (pktType == UdpFirstProtocol.PKT_SESSION_CLOSE) {
+                listener.onPeerSessionClose();
+                return true;
+            }
             if (isSwitchControlType(pktType)) {
                 handleSwitchControl(pktType, pktEpoch, payload, true, now);
                 return true;

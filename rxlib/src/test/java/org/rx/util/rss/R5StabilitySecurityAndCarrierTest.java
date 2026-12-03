@@ -563,6 +563,491 @@ class R5StabilitySecurityAndCarrierTest {
         }
     }
 
+    @Test
+    @Timeout(35)
+    void s1_realRpcManagedUdp2rawLeaseRenewal_survivesPastTtlAndGrace() throws Exception {
+        int socksPort = freeTcpUdpPort();
+        int rpcPort = freeTcpUdpPort();
+        ManagedUdp2rawConfig svrU2r = new ManagedUdp2rawConfig()
+                .setEnabled(true)
+                .setLeaseTtlSeconds(15)
+                .setIdleGraceSeconds(3)
+                .setListenPort(0);
+        SocksConfig svrCfg = new SocksConfig(socksPort);
+        svrCfg.setAdaptiveTcp(true);
+        svrCfg.setAdaptiveProfile(2);
+        svrCfg.setUdpHop(false);
+        svrCfg.setSecurityMode(SecurityMode.FAST);
+        svrCfg.setManagedUdp2raw(svrU2r);
+        svrCfg.setWhiteList(Collections.emptySet());
+        SocksUser user = new SocksUser("benchU");
+        user.setPassword("BenchPass2026");
+        org.rx.net.socks.Authenticator auth = new org.rx.net.socks.Authenticator() {
+            @Override public SocksUser login(String u, String p) {
+                return "benchU".equals(u) && "BenchPass2026".equals(p) ? user : null;
+            }
+            @Override public String lookupSecret(String u) {
+                return "benchU".equals(u) ? "BenchPass2026" : null;
+            }
+        };
+        SocksProxyServer svr = new SocksProxyServer(svrCfg, auth);
+        TransportCarrierManager.ProcessLauncher mockLauncher = spec -> {
+            AtomicBoolean alive = new AtomicBoolean(true);
+            return new TransportCarrierManager.ManagedProcess() {
+                @Override public boolean isAlive() { return alive.get(); }
+                @Override public int localBindPort() { return spec.listenPort > 0 ? spec.listenPort : 42000; }
+                @Override public void close() { alive.set(false); }
+            };
+        };
+        TransportCarrierManager mockSvrCm = TransportCarrierManager.createServer(
+                svrU2r, socksPort, 0, 0, svr.getNativeHub().serverInstanceId(), mockLauncher, System::currentTimeMillis);
+        java.lang.reflect.Field cmField = SocksProxyServer.class.getDeclaredField("carrierManager");
+        cmField.setAccessible(true);
+        TransportCarrierManager origCm = (TransportCarrierManager) cmField.get(svr);
+        if (origCm != null) origCm.close();
+        cmField.set(svr, mockSvrCm);
+
+        org.rx.net.rpc.RpcServerConfig rpcConf = RssServer.configureRssRpcServerConfig(
+                rpcPort, null, "benchU", "BenchPass2026", org.rx.net.EgressConfig.none());
+        RssRpcApp rpcApp = new RssRpcApp(svr, null);
+        org.rx.net.transport.core.TransportServer rpcServer = org.rx.net.rpc.Remoting.register(rpcApp, rpcConf);
+
+        RssClientConf cliConf = new RssClientConf();
+        cliConf.socksPwd = "pwd";
+        cliConf.upstreamHealthCheckSeconds = 1;
+        cliConf.rpcMinSize = 1;
+        cliConf.rpcMaxSize = 2;
+        cliConf.rpcRequestTimeoutMillis = 4000;
+        cliConf.tcpCipherPorts = new int[0];
+        cliConf.udpCipherPorts = new int[0];
+        cliConf.managedUdp2raw = new ManagedUdp2rawConfig().setEnabled(true).setIdleGraceSeconds(3);
+        RssClientConf.SocksServer spec = new RssClientConf.SocksServer(
+                "vps-u2r", 1, AuthenticEndpoint.valueOf("benchU:BenchPass2026@127.0.0.1:" + socksPort));
+        spec.rpcEndpoint = new InetSocketAddress("127.0.0.1", rpcPort);
+        spec.managedUdp2raw = Boolean.TRUE;
+        cliConf.socksServers = Collections.singletonList(spec);
+
+        RssUpstreamManager mgr = RssUpstreamManager.build(cliConf);
+        TransportCarrierManager mockCliCm = TransportCarrierManager.createClient(
+                cliConf.managedUdp2raw, mockLauncher, System::currentTimeMillis);
+        if (mgr.clientCarrierManager != null) mgr.clientCarrierManager.close();
+        mgr.clientCarrierManager = mockCliCm;
+
+        RssClientConf oldConf = RssClient.rssConf;
+        RssClient.rssConf = cliConf;
+        try {
+            mgr.startHealthCheck(cliConf);
+            // Wait 21s (> 15s TTL + 3s idle grace = 18s!)
+            Thread.sleep(21_000L);
+            System.out.println("S1_TEST state=" + mockSvrCm.serverUdp2rawState()
+                    + " starts=" + mockSvrCm.serverProcessStartCount()
+                    + " activeLeases=" + mockSvrCm.activeServerLeaseCount()
+                    + " cliCarriers=" + mockCliCm.activeClientCarrierCount());
+            assertEquals(CarrierLifecycleState.READY, mockSvrCm.serverUdp2rawState(),
+                    "Server managed udp2raw must stay READY past TTL+grace via periodic RPC lease renewal");
+            assertEquals(1, mockSvrCm.serverProcessStartCount(),
+                    "Server managed udp2raw must NOT restart during steady renewal");
+            assertEquals(1, mockSvrCm.activeServerLeaseCount());
+        } finally {
+            RssClient.rssConf = oldConf;
+            mgr.closeQuietly();
+            rpcServer.close();
+            svr.close();
+            mockSvrCm.close();
+            mockCliCm.close();
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void s1_expiredLeaseReacquire_adoptsFreshLeaseIdOnReusedClientSlot() throws Exception {
+        ManagedUdp2rawConfig svrU2r = new ManagedUdp2rawConfig()
+                .setEnabled(true)
+                .setLeaseTtlSeconds(180)
+                .setIdleGraceSeconds(60)
+                .setListenPort(0);
+        TransportCarrierManager.ProcessLauncher mockLauncher = spec -> {
+            AtomicBoolean alive = new AtomicBoolean(true);
+            return new TransportCarrierManager.ManagedProcess() {
+                @Override public boolean isAlive() { return alive.get(); }
+                @Override public int localBindPort() { return spec.listenPort > 0 ? spec.listenPort : 43100; }
+                @Override public void close() { alive.set(false); }
+            };
+        };
+        TransportCarrierManager svrCm = TransportCarrierManager.createServer(
+                svrU2r, 43101, 0, 0, 991234L, mockLauncher, System::currentTimeMillis);
+        TransportCarrierManager cliCm = TransportCarrierManager.createClient(
+                new ManagedUdp2rawConfig().setEnabled(true).setIdleGraceSeconds(30), mockLauncher, System::currentTimeMillis);
+        AtomicInteger releasedFreshCount = new AtomicInteger();
+        SocksRpcContract facade = new SocksRpcContract() {
+            @Override public boolean fakeEndpoint(String fakeHost, String realEndpoint, String token) { return false; }
+            @Override public void addWhiteList(InetAddress endpoint, String token) {}
+            @Override public java.util.List<InetAddress> resolveHost(InetAddress srcIp, String host) { return Collections.emptyList(); }
+            @Override public void close() {}
+            @Override public org.rx.net.socks.SocksRpcCapabilities capabilities(String token) {
+                org.rx.net.socks.SocksRpcCapabilities caps = new org.rx.net.socks.SocksRpcCapabilities();
+                caps.addFlag(org.rx.net.socks.SocksRpcCapabilities.EXTERNAL_RAW_CARRIER);
+                return caps;
+            }
+            @Override public org.rx.net.transport.core.carrier.CarrierLease acquireCarrierLease(String carrierType, String peerId, String token) {
+                return svrCm.acquireLease(carrierType, peerId);
+            }
+            @Override public org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String token) {
+                return svrCm.renewLease(leaseId);
+            }
+            @Override public boolean releaseCarrierLease(String leaseId, String token) {
+                releasedFreshCount.incrementAndGet();
+                return svrCm.releaseLease(leaseId);
+            }
+        };
+        UpstreamSupport support = new UpstreamSupport(
+                AuthenticEndpoint.valueOf("benchU:BenchPass2026@127.0.0.1:43101"), facade);
+        support.setRouteId("vps-u2r");
+        support.setUdp2raw(true);
+        support.setCachedCapabilities(facade.capabilities(SocksRpcContract.rpcToken()));
+        org.rx.bean.RandomList<UpstreamSupport> list = new org.rx.bean.RandomList<>();
+        list.add(support, 1);
+        RssUpstreamManager mgr = new RssUpstreamManager(list, new org.rx.bean.RandomList<>(),
+                Collections.emptyMap(), Collections.emptyList());
+        mgr.clientCarrierManager = cliCm;
+        try {
+            // 1. Initial acquire
+            mgr.ensureManagedUdp2rawCarrier(support);
+            RssUpstreamManager.ManagedCarrierBinding b1 = mgr.managedCarrierBindings.get(support);
+            assertNotNull(b1);
+            String lease1 = b1.leaseId;
+            assertEquals(1, svrCm.activeServerLeaseCount());
+            assertEquals(1, cliCm.activeClientCarrierCount());
+
+            // 2. Simulate server lease1 expired (removed on server), and force client renew due now
+            assertTrue(svrCm.releaseLease(lease1));
+            assertEquals(0, svrCm.activeServerLeaseCount());
+            b1.localRenewAtNanos = System.nanoTime() - TimeUnit.SECONDS.toNanos(5);
+
+            // 3. Re-acquire MUST reuse local client slot AND adopt fresh lease2 (NEVER releasing lease2!)
+            mgr.ensureManagedUdp2rawCarrier(support);
+            RssUpstreamManager.ManagedCarrierBinding b2 = mgr.managedCarrierBindings.get(support);
+            assertNotNull(b2);
+            assertNotEquals(lease1, b2.leaseId, "Re-acquired binding must adopt fresh server leaseId");
+            assertEquals(b2.leaseId, b2.handle.leaseId(), "ClientCarrierHandle must adopt fresh server leaseId");
+            assertEquals(0, releasedFreshCount.get(), "Re-acquire on own slot must NEVER release fresh server lease");
+            assertEquals(1, svrCm.activeServerLeaseCount(), "Server must have 1 live lease after re-acquire");
+            assertEquals(1, cliCm.activeClientCarrierCount(), "Client must reuse single local udp2raw carrier slot");
+            assertNotNull(svrCm.renewLease(b2.leaseId), "Freshly adopted lease2 must be renewable on server");
+        } finally {
+            mgr.closeQuietly();
+            svrCm.close();
+            cliCm.close();
+        }
+    }
+
+    @Test
+    @Timeout(25)
+    void s2a_multiplexStreamHalfClose_drainsAndClosesWithoutLeakingStreamEntry() throws Exception {
+        int svrPort = freeTcpUdpPort();
+        SocksConfig svrCfg = new SocksConfig(svrPort);
+        svrCfg.setAdaptiveTcp(true);
+        svrCfg.setAdaptiveProfile(2);
+        svrCfg.setUdpHop(false);
+        svrCfg.setSecurityMode(SecurityMode.FAST);
+        svrCfg.setWhiteList(Collections.emptySet());
+        SocksUser user = new SocksUser("s2au");
+        user.setPassword("S2aSecretPass2026!");
+        SocksProxyServer svr = new SocksProxyServer(svrCfg, new SocksAuthenticator(Collections.singletonList(user)));
+        MultiplexSessionPool pool = new MultiplexSessionPool();
+        EventLoopGroup group = new io.netty.channel.nio.NioEventLoopGroup(1);
+        // Local TCP echo-and-FIN server (simulating HTTP/1.0 or close-after-response origin)
+        java.net.ServerSocket origin = new java.net.ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+        AtomicBoolean originRun = new AtomicBoolean(true);
+        Thread originThr = new Thread(() -> {
+            while (originRun.get()) {
+                try (java.net.Socket s = origin.accept()) {
+                    byte[] buf = new byte[1024];
+                    int n = s.getInputStream().read(buf);
+                    if (n > 0) {
+                        s.getOutputStream().write(buf, 0, n);
+                        s.getOutputStream().flush();
+                    }
+                    s.shutdownOutput();
+                    while (s.getInputStream().read(buf) >= 0) {
+                        // drain until client FIN
+                    }
+                } catch (Exception ignored) {
+                    if (!originRun.get()) break;
+                }
+            }
+        }, "s2a-origin");
+        originThr.setDaemon(true);
+        originThr.start();
+        try {
+            InetSocketAddress svrEp = new InetSocketAddress("127.0.0.1", svrPort);
+            MultiplexSessionConfig cliCfg = new MultiplexSessionConfig(
+                    svrEp, svrEp, false, "s2au", "S2aSecretPass2026!".getBytes(StandardCharsets.UTF_8),
+                    "s2a-route", 1L, 2, "weak", UdpCarrierMode.DIRECT, 1200,
+                    SecurityMode.FAST, true, 0, 2 * 1024 * 1024, EgressConfig.none(),
+                    64, 32, 60_000L, 10_000, false);
+            byte[] meta = org.rx.net.socks.RssNativeHub.encodeTargetMetadata(
+                    new InetSocketAddress("127.0.0.1", origin.getLocalPort()));
+            CountDownLatch gotEcho = new CountDownLatch(1);
+            CountDownLatch remoteFin = new CountDownLatch(1);
+            io.netty.channel.ChannelFuture fut = pool.openStream(
+                    group.next(), cliCfg, svrCfg, null, null, meta, null, false,
+                    ch -> ch.pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {
+                        @Override public void channelRead(io.netty.channel.ChannelHandlerContext ctx, Object msg) {
+                            io.netty.util.ReferenceCountUtil.release(msg);
+                            gotEcho.countDown();
+                        }
+                        @Override public void userEventTriggered(io.netty.channel.ChannelHandlerContext ctx, Object evt) {
+                            if (evt instanceof io.netty.channel.socket.ChannelInputShutdownEvent) {
+                                remoteFin.countDown();
+                            }
+                        }
+                    }));
+            assertTrue(fut.await(10, TimeUnit.SECONDS) && fut.isSuccess(), "openStream must succeed");
+            org.rx.net.transport.core.multiplex.MultiplexStreamChannel ch =
+                    (org.rx.net.transport.core.multiplex.MultiplexStreamChannel) fut.channel();
+            io.netty.buffer.ByteBuf payload = io.netty.buffer.Unpooled.copiedBuffer("hello-half-close", StandardCharsets.UTF_8);
+            ch.writeAndFlush(payload);
+            assertTrue(gotEcho.await(5, TimeUnit.SECONDS), "Must receive echoed response");
+            assertTrue(remoteFin.await(5, TimeUnit.SECONDS), "Must receive remote FIN");
+            // Only call shutdownOutput() (half-close, NEVER close()!) just like SocksTcpFrontendRelayHandler
+            ch.shutdownOutput().sync();
+
+            // Both client & server stream entries MUST drain FIN ACK and close automatically well under 5s!
+            assertTrue(ch.closeFuture().await(5, TimeUnit.SECONDS),
+                    "Half-closed MultiplexStreamChannel must auto-close once FIN ACK drains (S2a)");
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline) {
+                int cliStreams = ch.session().activeStreamCount();
+                int svrStreams = 0;
+                for (org.rx.net.transport.core.multiplex.MultiplexTransportSession s : pool.snapshotSessions()) {
+                    cliStreams = s.activeStreamCount();
+                }
+                java.lang.reflect.Field sessionsField = org.rx.net.socks.RssNativeHub.class.getDeclaredField("sessions");
+                sessionsField.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                java.util.Map<Long, org.rx.net.transport.core.multiplex.MultiplexTransportSession> svrMap =
+                        (java.util.Map<Long, org.rx.net.transport.core.multiplex.MultiplexTransportSession>) sessionsField.get(svr.getNativeHub());
+                for (org.rx.net.transport.core.multiplex.MultiplexTransportSession ss : svrMap.values()) {
+                    svrStreams += ss.activeStreamCount();
+                }
+                if (cliStreams == 0 && svrStreams == 0) {
+                    break;
+                }
+                Thread.sleep(50L);
+            }
+            assertEquals(0, ch.session().activeStreamCount(), "Client session must have 0 leaked streams");
+        } finally {
+            originRun.set(false);
+            try { origin.close(); } catch (Exception ignored) {}
+            pool.close();
+            svr.close();
+            group.shutdownGracefully().syncUninterruptibly();
+        }
+    }
+
+    @Test
+    @Timeout(25)
+    void s2b_datagramOnlySessionClose_sendsSessionCloseAndReclaimsServerRelayImmediately() throws Exception {
+        int svrPort = freeTcpUdpPort();
+        SocksConfig svrCfg = new SocksConfig(svrPort);
+        svrCfg.setAdaptiveTcp(true);
+        svrCfg.setAdaptiveProfile(2);
+        svrCfg.setUdpHop(false);
+        svrCfg.setSecurityMode(SecurityMode.FAST);
+        svrCfg.setWhiteList(Collections.emptySet());
+        // Intentionally leave default 20-minute DEF_UDP_READ_TIMEOUT_SECONDS (1200s) to prove PKT_SESSION_CLOSE closes immediately!
+        SocksUser user = new SocksUser("s2bu");
+        user.setPassword("S2bSecretPass2026!");
+        SocksProxyServer svr = new SocksProxyServer(svrCfg, new SocksAuthenticator(Collections.singletonList(user)));
+        EventLoopGroup group = new io.netty.channel.nio.NioEventLoopGroup(1);
+        DatagramSocket echo = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        AtomicBoolean echoRun = new AtomicBoolean(true);
+        Thread echoThr = new Thread(() -> {
+            byte[] buf = new byte[2048];
+            while (echoRun.get()) {
+                try {
+                    DatagramPacket p = new DatagramPacket(buf, buf.length);
+                    echo.receive(p);
+                    echo.send(new DatagramPacket(p.getData(), p.getOffset(), p.getLength(), p.getSocketAddress()));
+                } catch (Exception ignored) {
+                    break;
+                }
+            }
+        }, "s2b-udp-echo");
+        echoThr.setDaemon(true);
+        echoThr.start();
+        org.rx.net.rss.tcp.RssUdpFirstSession cliSession = null;
+        try {
+            SocksConfig cliSocksCfg = new SocksConfig(0);
+            cliSocksCfg.setAdaptiveTcp(true);
+            cliSocksCfg.setAdaptiveProfile(2);
+            cliSocksCfg.setUdpHop(false);
+            cliSocksCfg.setSecurityMode(SecurityMode.FAST);
+            AuthenticEndpoint ep = AuthenticEndpoint.valueOf("s2bu:S2bSecretPass2026!@127.0.0.1:" + svrPort);
+            io.netty.channel.ChannelFuture cf = org.rx.net.rss.tcp.RssUdpFirstSession.connectClient(
+                    group.next(), cliSocksCfg, ep, null, null, true, null, null);
+            assertTrue(cf.await(10, TimeUnit.SECONDS) && cf.isSuccess(), "datagramOnly RssUdpFirstSession must connect");
+            cliSession = ((org.rx.net.rss.tcp.RssUdpFirstChannel) cf.channel()).session();
+
+            CountDownLatch echoLatch = new CountDownLatch(1);
+            cliSession.setNativeDatagramListener(buf -> {
+                try {
+                    echoLatch.countDown();
+                } finally {
+                    buf.release();
+                }
+            });
+            ByteBuf dg = encodeRfc1928(new InetSocketAddress("127.0.0.1", echo.getLocalPort()), "ping-s2b".getBytes(StandardCharsets.UTF_8));
+            try {
+                assertTrue(cliSession.sendNativeDatagram(dg, 1000));
+            } finally {
+                dg.release();
+            }
+            assertTrue(echoLatch.await(5, TimeUnit.SECONDS), "UDP datagram echo must succeed");
+
+            java.lang.reflect.Field hubField = SocksProxyServer.class.getDeclaredField("udpFirstHub");
+            hubField.setAccessible(true);
+            Object hub = hubField.get(svr);
+            java.lang.reflect.Method activeMethod = hub.getClass().getDeclaredMethod("activeSessionCount");
+            activeMethod.setAccessible(true);
+            assertEquals(1, ((Integer) activeMethod.invoke(hub)).intValue(), "Server must have 1 active datagram session");
+
+            // Close client session -> MUST send PKT_SESSION_CLOSE and reclaim server session + UDP socket immediately!
+            cliSession.closeAndWait(2_000L);
+            cliSession = null;
+            long deadline = System.currentTimeMillis() + 5_000L;
+            int remaining = 1;
+            while (System.currentTimeMillis() < deadline) {
+                remaining = ((Integer) activeMethod.invoke(hub)).intValue();
+                if (remaining == 0) {
+                    break;
+                }
+                Thread.sleep(50L);
+            }
+            assertEquals(0, remaining, "Server RssUdpFirstDatagramRelay session must close immediately on PKT_SESSION_CLOSE (S2b)");
+        } finally {
+            echoRun.set(false);
+            echo.close();
+            if (cliSession != null) cliSession.closeAndWait(1_000L);
+            svr.close();
+            group.shutdownGracefully().syncUninterruptibly();
+        }
+    }
+
+    @Test
+    @Timeout(25)
+    void s3_unconfirmedHotOpenTimeout_freesSessionCapacityWithoutDeadlock() throws Exception {
+        String prevTimeout = System.getProperty("app.rss.native.openTimeoutMillis");
+        System.setProperty("app.rss.native.openTimeoutMillis", "600");
+        int svrPort = freeTcpUdpPort();
+        SocksConfig svrCfg = new SocksConfig(svrPort);
+        svrCfg.setAdaptiveTcp(true);
+        svrCfg.setAdaptiveProfile(2);
+        svrCfg.setUdpHop(false);
+        svrCfg.setSecurityMode(SecurityMode.FAST);
+        svrCfg.setWhiteList(Collections.emptySet());
+        SocksUser user = new SocksUser("s3u");
+        user.setPassword("S3SecretPass2026!");
+        SocksProxyServer svr = new SocksProxyServer(svrCfg, new SocksAuthenticator(Collections.singletonList(user)));
+        MultiplexSessionPool pool = new MultiplexSessionPool(1, org.rx.net.transport.core.stream.RecoveryMemoryBudget.GLOBAL);
+        EventLoopGroup group = new io.netty.channel.nio.NioEventLoopGroup(1);
+        java.net.ServerSocket origin = new java.net.ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+        try {
+            InetSocketAddress svrEp = new InetSocketAddress("127.0.0.1", svrPort);
+            MultiplexSessionConfig cliCfg = new MultiplexSessionConfig(
+                    svrEp, svrEp, false, "s3u", "S3SecretPass2026!".getBytes(StandardCharsets.UTF_8),
+                    "s3-route", 1L, 2, "weak", UdpCarrierMode.DIRECT, 1200,
+                    SecurityMode.FAST, true, 0, 2 * 1024 * 1024, EgressConfig.none(),
+                    2, 2, 60_000L, 10_000, false);
+            byte[] meta = org.rx.net.socks.RssNativeHub.encodeTargetMetadata(
+                    new InetSocketAddress("127.0.0.1", origin.getLocalPort()));
+            // 1. Establish active session cleanly
+            io.netty.channel.ChannelFuture f1 = pool.openStream(group.next(), cliCfg, svrCfg, null, null, meta, null, false, null);
+            assertTrue(f1.await(10, TimeUnit.SECONDS) && f1.isSuccess());
+            org.rx.net.transport.core.multiplex.MultiplexTransportSession activeSession =
+                    ((org.rx.net.transport.core.multiplex.MultiplexStreamChannel) f1.channel()).session();
+            f1.channel().close().sync();
+
+            // 2. Close server so subsequent hot OPENs never receive PKT_OPEN_RESULT
+            svr.close();
+
+            // 3. Open 2 streams (filling maxStreams=2) -> MUST time out with SocketTimeoutException & release slots!
+            io.netty.channel.ChannelFuture f2 = pool.openStream(group.next(), cliCfg, svrCfg, null, null, meta, null, false, null);
+            io.netty.channel.ChannelFuture f3 = pool.openStream(group.next(), cliCfg, svrCfg, null, null, meta, null, false, null);
+            assertTrue(f2.await(5, TimeUnit.SECONDS) && !f2.isSuccess(), "Unconfirmed hot OPEN must time out");
+            assertTrue(f3.await(5, TimeUnit.SECONDS) && !f3.isSuccess(), "Unconfirmed hot OPEN #2 must time out");
+            assertTrue(f2.cause() instanceof java.net.SocketTimeoutException
+                    || f2.cause() instanceof IOException, "Expected timeout/IO failure, got: " + f2.cause());
+            long deadline = System.currentTimeMillis() + 3_000L;
+            while (activeSession.activeStreamCount() > 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50L);
+            }
+            assertEquals(0, activeSession.activeStreamCount(), "Timed-out hot OPENs must be evicted from session.streams (S3)");
+        } finally {
+            if (prevTimeout == null) System.clearProperty("app.rss.native.openTimeoutMillis");
+            else System.setProperty("app.rss.native.openTimeoutMillis", prevTimeout);
+            try { origin.close(); } catch (Exception ignored) {}
+            pool.close();
+            svr.close();
+            group.shutdownGracefully().syncUninterruptibly();
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void s4_autoReadToggle_toleratesClosingEpollEnoentWithoutThrowing() {
+        io.netty.channel.embedded.EmbeddedChannel ch = new io.netty.channel.embedded.EmbeddedChannel() {
+            private final io.netty.channel.DefaultChannelConfig throwingCfg = new io.netty.channel.DefaultChannelConfig(this) {
+                @Override
+                public io.netty.channel.ChannelConfig setAutoRead(boolean autoRead) {
+                    throw new java.io.UncheckedIOException(
+                            new IOException("epoll_ctl(..) failed with error(-2): No such file or directory"));
+                }
+            };
+
+            @Override
+            public io.netty.channel.ChannelConfig config() {
+                return throwingCfg;
+            }
+        };
+        try {
+            assertDoesNotThrow(() -> org.rx.net.Sockets.disableAutoRead(ch),
+                    "Sockets.disableAutoRead must swallow benign closing epoll_ctl ENOENT (S4)");
+            ch.config().setOption(io.netty.channel.ChannelOption.AUTO_READ, Boolean.FALSE);
+        } catch (RuntimeException ignored) {
+            // setOption delegates to throwingCfg.setAutoRead; verify enableAutoRead on a fresh false-autoRead channel below
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+
+        io.netty.channel.embedded.EmbeddedChannel ch2 = new io.netty.channel.embedded.EmbeddedChannel() {
+            private final io.netty.channel.DefaultChannelConfig throwingCfg = new io.netty.channel.DefaultChannelConfig(this) {
+                @Override
+                public boolean isAutoRead() {
+                    return false;
+                }
+
+                @Override
+                public io.netty.channel.ChannelConfig setAutoRead(boolean autoRead) {
+                    throw new java.io.UncheckedIOException(
+                            new IOException("epoll_ctl(..) failed with error(-2): No such file or directory"));
+                }
+            };
+
+            @Override
+            public io.netty.channel.ChannelConfig config() {
+                return throwingCfg;
+            }
+        };
+        try {
+            assertDoesNotThrow(() -> org.rx.net.Sockets.enableAutoRead(ch2),
+                    "Sockets.enableAutoRead must swallow benign closing epoll_ctl ENOENT (S4)");
+        } finally {
+            ch2.finishAndReleaseAll();
+        }
+    }
+
     private static int freeTcpUdpPort() throws IOException {
         java.util.Random rnd = new java.util.Random();
         for (int attempt = 0; attempt < 64; attempt++) {

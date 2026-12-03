@@ -249,7 +249,7 @@ public final class TransportCarrierManager implements AutoCloseable {
         private final TransportCarrierManager owner;
         private final ClientCarrierSlot slot;
         private final InetSocketAddress localUdpEndpoint;
-        private final String leaseId;
+        private volatile String leaseId;
         private final boolean reusedExisting;
         private volatile boolean released;
 
@@ -268,6 +268,17 @@ public final class TransportCarrierManager implements AutoCloseable {
 
         public String leaseId() {
             return leaseId;
+        }
+
+        /** Updates the active server leaseId tracked by this handle and its shared local carrier slot (S1). */
+        public void adoptLeaseId(String newLeaseId) {
+            if (newLeaseId == null || newLeaseId.isEmpty()) {
+                return;
+            }
+            this.leaseId = newLeaseId;
+            if (slot != null) {
+                slot.leaseId = newLeaseId;
+            }
         }
 
         /** True when this handle attached to an already-running client carrier slot rather than launching a new one. */
@@ -290,7 +301,7 @@ public final class TransportCarrierManager implements AutoCloseable {
 
     private static final class ClientCarrierSlot {
         final ClientCarrierKey key;
-        final String leaseId;
+        volatile String leaseId;
         volatile ManagedProcess process;
         volatile Path secretFile;
         volatile String carrierSecret;
