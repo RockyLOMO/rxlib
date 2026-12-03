@@ -2362,7 +2362,10 @@ public final class MultiplexTransportSession {
                     tagged.release();
                 }
             } else {
-                entry.streamFec.encode(kcpPacket, false, entry.fecWireOut);
+                // P03: Pure KCP retransmissions bypass RS parity (existing FLAG_BYPASS wire format);
+                // first-transmitted and mixed packets retain adaptive RS protection.
+                boolean bypassRetxFec = entry.kcpEngine.kcp().isLastOutputRetransmitOnly();
+                entry.streamFec.encode(kcpPacket, bypassRetxFec, entry.fecWireOut);
             }
         } finally {
             kcpPacket.release();

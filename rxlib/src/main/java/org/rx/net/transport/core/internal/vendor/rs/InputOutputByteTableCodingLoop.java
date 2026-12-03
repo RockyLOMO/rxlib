@@ -9,6 +9,8 @@
  */
 package org.rx.net.transport.core.internal.vendor.rs;
 
+import java.util.Arrays;
+
 public final class InputOutputByteTableCodingLoop extends CodingLoopBase {
     public static final InputOutputByteTableCodingLoop INSTANCE = new InputOutputByteTableCodingLoop();
 
@@ -23,23 +25,56 @@ public final class InputOutputByteTableCodingLoop extends CodingLoopBase {
         }
         final byte[][] table = Galois.MULTIPLICATION_TABLE;
         final int end = offset + byteCount;
+        final int unrollLimit = end - 3;
         {
             final byte[] inputShard = inputs[0];
             for (int iOutput = 0; iOutput < outputCount; iOutput++) {
                 final byte[] outputShard = outputs[iOutput];
-                final byte[] multTableRow = table[matrixRows[iOutput][0] & 0xFF];
-                for (int iByte = offset; iByte < end; iByte++) {
-                    outputShard[iByte] = multTableRow[inputShard[iByte] & 0xFF];
+                final int coef = matrixRows[iOutput][0] & 0xFF;
+                if (coef == 0) {
+                    Arrays.fill(outputShard, offset, end, (byte) 0);
+                } else if (coef == 1) {
+                    System.arraycopy(inputShard, offset, outputShard, offset, byteCount);
+                } else {
+                    final byte[] multTableRow = table[coef];
+                    int iByte = offset;
+                    for (; iByte < unrollLimit; iByte += 4) {
+                        outputShard[iByte] = multTableRow[inputShard[iByte] & 0xFF];
+                        outputShard[iByte + 1] = multTableRow[inputShard[iByte + 1] & 0xFF];
+                        outputShard[iByte + 2] = multTableRow[inputShard[iByte + 2] & 0xFF];
+                        outputShard[iByte + 3] = multTableRow[inputShard[iByte + 3] & 0xFF];
+                    }
+                    for (; iByte < end; iByte++) {
+                        outputShard[iByte] = multTableRow[inputShard[iByte] & 0xFF];
+                    }
                 }
             }
         }
         for (int iInput = 1; iInput < inputCount; iInput++) {
             final byte[] inputShard = inputs[iInput];
             for (int iOutput = 0; iOutput < outputCount; iOutput++) {
+                final int coef = matrixRows[iOutput][iInput] & 0xFF;
+                if (coef == 0) {
+                    continue;
+                }
                 final byte[] outputShard = outputs[iOutput];
-                final byte[] multTableRow = table[matrixRows[iOutput][iInput] & 0xFF];
-                for (int iByte = offset; iByte < end; iByte++) {
-                    outputShard[iByte] ^= multTableRow[inputShard[iByte] & 0xFF];
+                if (coef == 1) {
+                    // Canonical pure-XOR loop for HotSpot C2 SuperWord vectorization
+                    for (int iByte = offset; iByte < end; iByte++) {
+                        outputShard[iByte] ^= inputShard[iByte];
+                    }
+                } else {
+                    final byte[] multTableRow = table[coef];
+                    int iByte = offset;
+                    for (; iByte < unrollLimit; iByte += 4) {
+                        outputShard[iByte] ^= multTableRow[inputShard[iByte] & 0xFF];
+                        outputShard[iByte + 1] ^= multTableRow[inputShard[iByte + 1] & 0xFF];
+                        outputShard[iByte + 2] ^= multTableRow[inputShard[iByte + 2] & 0xFF];
+                        outputShard[iByte + 3] ^= multTableRow[inputShard[iByte + 3] & 0xFF];
+                    }
+                    for (; iByte < end; iByte++) {
+                        outputShard[iByte] ^= multTableRow[inputShard[iByte] & 0xFF];
+                    }
                 }
             }
         }

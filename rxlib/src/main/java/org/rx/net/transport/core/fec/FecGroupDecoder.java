@@ -29,7 +29,8 @@ import java.util.function.LongSupplier;
  * Systematic mode-1 Reed-Solomon group decoder with strict pre-allocation validation and bounded memory.
  */
 public final class FecGroupDecoder implements AutoCloseable {
-    private static final int FEEDBACK_GROUP_WINDOW = 16;
+    private static final int FEEDBACK_GROUP_WINDOW = 8;
+    private static final int FAST_LOSS_FEEDBACK_GROUPS = 3;
 
     private static final class DecodeGroup {
         final int groupId;
@@ -44,6 +45,8 @@ public final class FecGroupDecoder implements AutoCloseable {
         int[] shardLens;
         boolean[] present;
         long memoryBytes;
+        /** P03: Set when local memory budget refused buffering a shard; excluded from wire loss feedback. */
+        boolean localDegraded;
 
         DecodeGroup(int groupId, long createdMillis) {
             this.groupId = groupId;
@@ -238,6 +241,8 @@ public final class FecGroupDecoder implements AutoCloseable {
                 stats.evictedGroups++;
                 if (newlyCreated) {
                     activeGroups.remove(groupId);
+                } else {
+                    group.localDegraded = true;
                 }
                 return true;
             }
@@ -258,6 +263,8 @@ public final class FecGroupDecoder implements AutoCloseable {
                 stats.evictedGroups++;
                 if (newlyCreated) {
                     activeGroups.remove(groupId);
+                } else {
+                    group.localDegraded = true;
                 }
                 return true;
             }
@@ -286,7 +293,9 @@ public final class FecGroupDecoder implements AutoCloseable {
         }
         if (g.receivedData >= g.k) {
             // All original data shards already arrived; zero RS CPU required!
-            recordGroupObservation(g.k, g.k, 0, 0, controlOut);
+            if (!g.localDegraded) {
+                recordGroupObservation(g.k, g.k, 0, 0, controlOut);
+            }
             finishGroup(g);
             return;
         }
@@ -350,7 +359,9 @@ public final class FecGroupDecoder implements AutoCloseable {
             }
         }
 
-        recordGroupObservation(g.receivedData, k, Math.max(deliveredRecovered, recovered), maxBurst, controlOut);
+        if (!g.localDegraded) {
+            recordGroupObservation(g.receivedData, k, Math.max(deliveredRecovered, recovered), maxBurst, controlOut);
+        }
         finishGroup(g);
     }
 
@@ -377,6 +388,10 @@ public final class FecGroupDecoder implements AutoCloseable {
         } else if (delta < 0 && delta >= -64) {
             if (bypassReceived < bypassExpected) {
                 bypassReceived++;
+                if (bypassReceived >= bypassExpected) {
+                    // Pure out-of-order reordering closed the gap: do not report false burst loss.
+                    bypassMaxBurst = 0;
+                }
             }
         } else if (delta > 1024) {
             // Large jump (e.g. after long pause/re-sync): reset baseline without bogus overflow
@@ -386,8 +401,10 @@ public final class FecGroupDecoder implements AutoCloseable {
             bypassMaxBurst = 0;
             return;
         }
-        boolean hasLoss = bypassExpected > bypassReceived;
-        if (controlOut != null && ((hasLoss && bypassExpected >= 16) || bypassExpected >= 160)) {
+        int netMissing = bypassExpected - bypassReceived;
+        boolean confirmedLoss = netMissing >= 2 || (netMissing > 0 && delta == 1 && bypassExpected >= 64);
+        boolean periodicDue = bypassExpected >= 160 && (netMissing == 0 || delta == 1 || bypassExpected >= 168);
+        if (controlOut != null && ((confirmedLoss && bypassExpected >= 16) || periodicDue)) {
             emitFeedback(bypassReceived, bypassExpected, 0, bypassMaxBurst, controlOut);
             bypassReceived = 0;
             bypassExpected = 0;
@@ -416,7 +433,10 @@ public final class FecGroupDecoder implements AutoCloseable {
         if (burstLoss > obsMaxBurstLoss) {
             obsMaxBurstLoss = burstLoss;
         }
-        if (obsGroups >= FEEDBACK_GROUP_WINDOW && controlOut != null) {
+        boolean fastLossEscalation = obsGroups >= FAST_LOSS_FEEDBACK_GROUPS
+                && obsRawExpected >= 40
+                && (obsRawExpected - obsRawReceived) * 10 >= obsRawExpected;
+        if ((obsGroups >= FEEDBACK_GROUP_WINDOW || fastLossEscalation) && controlOut != null) {
             emitFeedback(obsRawReceived, obsRawExpected, obsRecovered, obsMaxBurstLoss, controlOut);
             obsGroups = 0;
             obsRawReceived = 0;
@@ -439,8 +459,10 @@ public final class FecGroupDecoder implements AutoCloseable {
                 releaseGroupBytes(g);
                 if (g.k > 0 && g.receivedData < g.k) {
                     stats.unrecoverableGroups++;
-                    int missing = g.k - g.receivedData;
-                    recordGroupObservation(g.receivedData, g.k, 0, missing, controlOut);
+                    if (!g.localDegraded) {
+                        int missing = g.k - g.receivedData;
+                        recordGroupObservation(g.receivedData, g.k, 0, missing, controlOut);
+                    }
                 }
                 stats.evictedGroups++;
             } else {
@@ -469,7 +491,7 @@ public final class FecGroupDecoder implements AutoCloseable {
             releaseGroupBytes(oldest);
             if (oldest.k > 0 && oldest.receivedData < oldest.k) {
                 stats.unrecoverableGroups++;
-                recordGroupObservation(oldest.receivedData, oldest.k, 0, oldest.k - oldest.receivedData, controlOut);
+                // P03: Local decode-group capacity eviction must NOT masquerade as wire loss feedback.
             }
             stats.evictedGroups++;
         }

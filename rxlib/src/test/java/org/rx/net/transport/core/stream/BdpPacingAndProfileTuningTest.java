@@ -190,22 +190,32 @@ public class BdpPacingAndProfileTuningTest {
             }
             assertEquals(0, profile.targetM(), "sustained clean link must bypass parity (m=0)");
 
-            // Feed 5% loss window -> scales up to low-CPU 10:3
+            // Feed 5% loss window -> P03 scales to light-overhead 20:3
             ByteBuf fb5 = makeFeedback(5, 304, 320, 16, 2);
             try {
                 engine.onControl(fb5, ByteBuf::release);
             } finally {
                 fb5.release();
             }
-            assertEquals(10, profile.targetK());
+            assertEquals(20, profile.targetK());
             assertEquals(3, profile.targetM());
 
-            // Feed 18% loss window -> scales up to 20:10
-            ByteBuf fb18 = makeFeedback(6, 262, 320, 50, 4);
+            // Feed 19% loss window -> P03 scales to 20:8 (binomial recovery at ~20% loss)
+            ByteBuf fb19 = makeFeedback(6, 259, 320, 50, 4);
             try {
-                engine.onControl(fb18, ByteBuf::release);
+                engine.onControl(fb19, ByteBuf::release);
             } finally {
-                fb18.release();
+                fb19.release();
+            }
+            assertEquals(20, profile.targetK());
+            assertEquals(8, profile.targetM());
+
+            // Feed 32% severe burst loss window -> scales up to max 20:10
+            ByteBuf fb32 = makeFeedback(7, 218, 320, 90, 7);
+            try {
+                engine.onControl(fb32, ByteBuf::release);
+            } finally {
+                fb32.release();
             }
             assertEquals(20, profile.targetK());
             assertEquals(10, profile.targetM());

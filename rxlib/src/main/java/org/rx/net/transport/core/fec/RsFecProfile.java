@@ -10,12 +10,21 @@
  */
 package org.rx.net.transport.core.fec;
 
+import java.util.Locale;
+
 /**
  * Configuration and fine-grained small-group parity mapping for systematic mode-1 Reed-Solomon FEC (§7.2, §7.3).
  */
 public final class RsFecProfile {
     public static final int MAX_DATA_SHARDS = 64;
     public static final int MAX_PARITY_SHARDS = 64;
+    /**
+     * P03 internal diagnostic override for reliable {@code weak} TCP/KCP stream FEC (never alters normal UDP):
+     * {@code auto} (default), {@code kcp-only} (wire-compatible VER_BYPASS with m=0), or fixed {@code K:M}
+     * / {@code K:M@timeoutMs} (e.g. {@code 10:2}, {@code 20:2}, {@code 20:4@12}).
+     */
+    public static final String PROP_WEAK_STREAM_FEC_MODE = "app.rss.weak.streamFecMode";
+    public static final String PROP_WEAK_STREAM_FEC_TIMEOUT_MS = "app.rss.weak.streamFecTimeoutMs";
 
     private final String name;
     private final int maxK;
@@ -89,9 +98,80 @@ public final class RsFecProfile {
         return new RsFecProfile("weak-20x20", 20, 20, 8, 500, 64, true, 1, false);
     }
 
-    /** Weak adaptive profile for reliable TCP/KCP streams (scales across 10:0..20:10 with loss re-engagement). */
+    /**
+     * Weak adaptive profile for reliable TCP/KCP streams (P03): light-start at 20:4 (20% parity) / 8ms
+     * with singlePacketParity=0 (KCP ARQ handles 1–2 packet tails without 100% parity amplification),
+     * scaling across 10:0 (clean bypass) .. 20:1 / 20:2 / 20:3 / 20:4 / 20:6 / 20:8 .. 20:10 (extreme burst).
+     */
     public static RsFecProfile weakAdaptive() {
-        return new RsFecProfile("weak-adaptive", 20, 10, 20, 10, 8, 500, 64, true, 1, true, false, 4, 16);
+        return new RsFecProfile("weak-adaptive", 20, 10, 20, 4, resolveWeakStreamTimeoutMs(8), 500, 64, true, 0, true, false, 4, 16);
+    }
+
+    /**
+     * Wire-compatible KCP-only diagnostic profile ({@code targetM=0, adaptiveThrottling=false}):
+     * emits standard {@code VER_BYPASS} frames accepted by unmodified {@code weak} RS decoders.
+     */
+    public static RsFecProfile weakStreamKcpOnly() {
+        return new RsFecProfile("weak-kcp-only", 20, 0, 20, 0, resolveWeakStreamTimeoutMs(8), 500, 64, true, 0, false, false, 4, 16);
+    }
+
+    /**
+     * Resolves the {@code weak} reliable-stream RS profile, honoring the internal P03 diagnostic property
+     * {@link #PROP_WEAK_STREAM_FEC_MODE} while leaving normal UDP ({@link #weakDatagramAdaptive()}) untouched.
+     */
+    public static RsFecProfile weakStreamFromSystemProperty() {
+        String raw = System.getProperty(PROP_WEAK_STREAM_FEC_MODE);
+        if (raw == null) {
+            return weakAdaptive();
+        }
+        String mode = raw.trim().toLowerCase(Locale.ROOT);
+        if (mode.isEmpty() || "auto".equals(mode) || "adaptive".equals(mode)) {
+            return weakAdaptive();
+        }
+        if ("kcp-only".equals(mode) || "off".equals(mode) || "none".equals(mode)) {
+            return weakStreamKcpOnly();
+        }
+        int timeoutMs = resolveWeakStreamTimeoutMs(8);
+        int at = mode.indexOf('@');
+        if (at > 0) {
+            String tPart = mode.substring(at + 1).trim();
+            mode = mode.substring(0, at).trim();
+            try {
+                int parsedTimeout = Integer.parseInt(tPart);
+                if (parsedTimeout >= 0 && parsedTimeout <= 100) {
+                    timeoutMs = parsedTimeout;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        int colon = mode.indexOf(':');
+        if (colon > 0 && colon < mode.length() - 1) {
+            try {
+                int k = Integer.parseInt(mode.substring(0, colon).trim());
+                int m = Integer.parseInt(mode.substring(colon + 1).trim());
+                if (k >= 1 && k <= MAX_DATA_SHARDS && m >= 0 && m <= MAX_PARITY_SHARDS && k + m <= 128) {
+                    return new RsFecProfile("weak-fixed-" + k + "x" + m, k, m, k, m, timeoutMs,
+                            500, 64, true, 0, false, false, 4, 16);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return weakAdaptive();
+    }
+
+    private static int resolveWeakStreamTimeoutMs(int defaultMs) {
+        String raw = System.getProperty(PROP_WEAK_STREAM_FEC_TIMEOUT_MS);
+        if (raw == null || raw.trim().isEmpty()) {
+            return defaultMs;
+        }
+        try {
+            int v = Integer.parseInt(raw.trim());
+            if (v >= 0 && v <= 100) {
+                return v;
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return defaultMs;
     }
 
     /**
@@ -184,17 +264,28 @@ public final class RsFecProfile {
 
     /**
      * Fine-grained small-group parity count for {@code actualK} packets in an unfilled or full group.
-     * Prevents generating 10 parity packets for a single data packet (§7.2).
+     * Prevents generating 10 parity packets for a single data packet (§7.2), and when {@code singlePacketParity == 0}
+     * (reliable KCP stream lane) skips parity on 1–2 packet tails and uses rounded scaling instead of aggressive ceil.
      */
     public int parityForActualK(int actualK) {
         if (actualK <= 0 || targetM <= 0) {
             return 0;
         }
-        if (actualK == 1) {
-            return Math.min(singlePacketParity, targetM);
-        }
         if (actualK >= targetK) {
             return targetM;
+        }
+        if (!datagramLane && singlePacketParity == 0) {
+            if (actualK < 3) {
+                return 0;
+            }
+            int scaled = (actualK * targetM + (targetK >>> 1)) / targetK;
+            if (scaled == 0 && actualK >= 4) {
+                scaled = 1;
+            }
+            return Math.min(targetM, scaled);
+        }
+        if (actualK == 1) {
+            return Math.min(singlePacketParity, targetM);
         }
         int scaled = (actualK * targetM + targetK - 1) / targetK;
         return Math.max(1, Math.min(targetM, scaled));

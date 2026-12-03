@@ -157,6 +157,8 @@ public final class KcpCore {
     private long rxDupSegments;
     private long rxBudgetDrops;
     private long zeroWindowProbes;
+    private boolean lastOutputHasInitial;
+    private boolean lastOutputHasRetransmit;
     private int minRtt = Integer.MAX_VALUE;
     private int lastAckedDelay;
 
@@ -442,6 +444,15 @@ public final class KcpCore {
 
     public long zeroWindowProbes() {
         return zeroWindowProbes;
+    }
+
+    /**
+     * P03: Returns {@code true} when the KCP packet currently being emitted contains ONLY
+     * retransmitted segments (no first-transmitted segments), allowing reliable stream FEC
+     * to bypass redundant parity while conservatively keeping FEC on initial or mixed packets.
+     */
+    public boolean isLastOutputRetransmitOnly() {
+        return lastOutputHasRetransmit && !lastOutputHasInitial;
     }
 
     public void setMemoryBudgetHook(MemoryBudgetHook hook) {
@@ -1136,6 +1147,8 @@ public final class KcpCore {
             encodeHeader(out, conv, IKCP_CMD_WINS, 0, wndUnused(), 0, 0, rcvNxt, 0);
             out = flushPacket(out);
         } finally {
+            lastOutputHasInitial = false;
+            lastOutputHasRetransmit = false;
             if (out != null) {
                 out.release();
             }
@@ -1199,6 +1212,8 @@ public final class KcpCore {
             ackcount = 0;
             out = flushPacket(out);
         } finally {
+            lastOutputHasInitial = false;
+            lastOutputHasRetransmit = false;
             if (out != null) {
                 out.release();
             }
@@ -1332,6 +1347,8 @@ public final class KcpCore {
 
             // 7. Flush data & retransmit segments
             int rtomin = nodelay == 0 ? (rxRto >> 3) : 0;
+            boolean outHasInitial = false;
+            boolean outHasRetransmit = false;
 
             for (KcpSegment segment = sndBuf.next; segment != sndBuf; segment = segment.next) {
                 int segLen = segment.dataLength();
@@ -1388,10 +1405,19 @@ public final class KcpCore {
                     }
 
                     if (out != null && out.readableBytes() + need > mtu) {
+                        lastOutputHasInitial = outHasInitial;
+                        lastOutputHasRetransmit = outHasRetransmit;
                         out = flushPacket(out);
+                        outHasInitial = false;
+                        outHasRetransmit = false;
                     }
                     if (out == null) {
                         out = allocPacketBuf();
+                    }
+                    if (sendKind == 1) {
+                        outHasInitial = true;
+                    } else {
+                        outHasRetransmit = true;
                     }
 
                     encodeHeader(out, segment.conv, segment.cmd, segment.frg,
@@ -1413,8 +1439,14 @@ public final class KcpCore {
             }
 
             // 8. Flush remaining buffer
+            lastOutputHasInitial = outHasInitial;
+            lastOutputHasRetransmit = outHasRetransmit;
             out = flushPacket(out);
+            lastOutputHasInitial = false;
+            lastOutputHasRetransmit = false;
         } finally {
+            lastOutputHasInitial = false;
+            lastOutputHasRetransmit = false;
             if (out != null) {
                 out.release();
             }

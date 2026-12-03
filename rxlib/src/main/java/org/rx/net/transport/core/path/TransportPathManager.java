@@ -978,7 +978,8 @@ public final class TransportPathManager implements AutoCloseable {
                 sendSealedUdpPacket(UdpFirstProtocol.PKT_KCP_CTRL, kcpPacket, false,
                         UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0);
             } else {
-                streamFec.encode(kcpPacket, false, streamFecWireOut);
+                boolean bypassRetxFec = kcp != null && kcp.isLastOutputRetransmitOnly();
+                streamFec.encode(kcpPacket, bypassRetxFec, streamFecWireOut);
             }
         } finally {
             kcpPacket.release();
