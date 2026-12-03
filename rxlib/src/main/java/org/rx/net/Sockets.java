@@ -226,7 +226,9 @@ public final class Sockets {
     public static final String ZIP_ENCODER = "ZIP_ENCODER";
     public static final String ZIP_DECODER = "ZIP_DECODER";
     public static final String UDP_FINAL_EGRESS_GUARD = "UDP_FINAL_EGRESS_GUARD";
-    private static final FixedRecvByteBufAllocator UDP_RECV_ALLOCATOR = new FixedRecvByteBufAllocator(65536);
+    private static final FixedRecvByteBufAllocator UDP_RECV_ALLOCATOR =
+            (FixedRecvByteBufAllocator) new FixedRecvByteBufAllocator(65536).maxMessagesPerRead(64);
+    private static final int UDP_SOCKET_BUF_BYTES = 2 * 1024 * 1024;
     public static final LengthFieldPrepender INT_LENGTH_FIELD_ENCODER = new LengthFieldPrepender(4);
     public static final AttributeKey<InetSocketAddress> ATTR_ORIGIN_REMOTE_ADDR = AttributeKey.valueOf("originRemoteAddr");
     static final AttributeKey<SocketAddress> ATTR_CONNECT_HINT = AttributeKey.valueOf("connectHint");
@@ -1293,6 +1295,8 @@ public final class Sockets {
                 .group(reactor(rn, false))
                 .channel(Sockets.udpChannelClass())
                 .option(ChannelOption.SO_REUSEADDR, true)
+                .option(ChannelOption.SO_RCVBUF, UDP_SOCKET_BUF_BYTES)
+                .option(ChannelOption.SO_SNDBUF, UDP_SOCKET_BUF_BYTES)
                 .option(ChannelOption.RCVBUF_ALLOCATOR, recvByteBufAllocator)
                 .attr(SocketConfig.ATTR_CONF, config);
         if (multicast) {
