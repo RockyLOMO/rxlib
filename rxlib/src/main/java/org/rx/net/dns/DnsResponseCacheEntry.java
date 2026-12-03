@@ -146,6 +146,45 @@ final class DnsResponseCacheEntry implements Serializable {
                 answers, authorities, additionals);
     }
 
+    /**
+     * Detached pass-through snapshot for uncacheable upstream responses (e.g. TTL=0, truncated, ECS, or other rcodes)
+     * during foreground single-flight fan-out. Never inserted into {@code responseCache}; preserves exact wire TTLs.
+     */
+    static DnsResponseCacheEntry snapshotUncacheable(DnsResponse response) {
+        if (response == null) {
+            return null;
+        }
+        List<RecordEntry> answers = copySectionPassthrough(response, DnsSection.ANSWER);
+        List<RecordEntry> authorities = copySectionPassthrough(response, DnsSection.AUTHORITY);
+        List<RecordEntry> additionals = copySectionPassthrough(response, DnsSection.ADDITIONAL);
+        return new DnsResponseCacheEntry(System.currentTimeMillis(), 0, response,
+                answers, authorities, additionals);
+    }
+
+    private static List<RecordEntry> copySectionPassthrough(DnsResponse response, DnsSection section) {
+        int count = response.count(section);
+        if (count == 0) {
+            return Collections.emptyList();
+        }
+        List<RecordEntry> records = new ArrayList<RecordEntry>(count);
+        for (int i = 0; i < count; i++) {
+            DnsRecord record = response.recordAt(section, i);
+            if (!(record instanceof DnsRawRecord)) {
+                continue;
+            }
+            if (record.type() == DnsRecordType.OPT || record.type().intValue() == OPT_TYPE) {
+                continue;
+            }
+            DnsRawRecord rawRecord = (DnsRawRecord) record;
+            ByteBuf content = rawRecord.content();
+            byte[] bytes = new byte[content.readableBytes()];
+            content.getBytes(content.readerIndex(), bytes);
+            records.add(new RecordEntry(rawRecord.name(), rawRecord.type().intValue(), rawRecord.dnsClass(),
+                    rawRecord.timeToLive(), bytes));
+        }
+        return records.isEmpty() ? Collections.<RecordEntry>emptyList() : records;
+    }
+
     static List<RecordEntry> copySection(DnsResponse response, DnsSection section) {
         int count = response.count(section);
         if (count == 0) {
@@ -502,9 +541,13 @@ final class DnsResponseCacheEntry implements Serializable {
             }
             int recordTtl = ttl;
             if (!stale) {
-                long elapsedSeconds = Math.max(0L, (nowMillis - createdMillis) / 1000L);
-                long remain = record.ttl - elapsedSeconds;
-                recordTtl = remain <= 0 ? 1 : remain > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) remain;
+                if (freshTtlSeconds <= 0) {
+                    recordTtl = record.ttl <= 0 ? 0 : record.ttl > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) record.ttl;
+                } else {
+                    long elapsedSeconds = Math.max(0L, (nowMillis - createdMillis) / 1000L);
+                    long remain = record.ttl - elapsedSeconds;
+                    recordTtl = remain <= 0 ? 1 : remain > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) remain;
+                }
             }
             response.addRecord(section, new DefaultDnsRawRecord(record.name, DnsRecordType.valueOf(record.type),
                     record.dnsClass, recordTtl, Unpooled.wrappedBuffer(record.content)));

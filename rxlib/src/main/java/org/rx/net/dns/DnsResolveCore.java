@@ -563,8 +563,9 @@ public final class DnsResolveCore {
                                 domain, question.type().intValue(), question.dnsClass(), null, stale, false)
                                 : null;
                         if (entry == null) {
-                            // Uncacheable or cache-disabled response: snapshot into detached entry for safe fan-out.
-                            entry = DnsResponseCacheEntry.tryCreate(response, server.negativeTtl, config.getNegativeTtlCapSeconds());
+                            // Uncacheable (e.g. TTL=0, truncated, ECS) or cache-disabled response:
+                            // snapshot verbatim for single-flight fan-out without inserting into responseCache!
+                            entry = DnsResponseCacheEntry.snapshotUncacheable(response);
                         }
                         outcome = new UpstreamQueryOutcome(entry, response.code(), false);
                     } finally {
