@@ -163,7 +163,7 @@ public final class SharedSessionCongestionControl {
                     inStartup = true;
                     startupStallRounds = 0;
                     startupBestRate = maxDeliveryRateBytesPerSec;
-                    sendBudget.setRateBytesPerSec(Math.max(sendBudget.rateBytesPerSec(), 4L * 1024L * 1024L));
+                    sendBudget.setRateBytesPerSec(Math.max(sendBudget.rateBytesPerSec(), 1800L * 1024L));
                 }
             }
             updateSharedPacingRate();
@@ -244,7 +244,7 @@ public final class SharedSessionCongestionControl {
             return kcp.rmtWnd() > 0 ? Math.min(init, kcp.rmtWnd()) : init;
         }
         double cwndGain = isQueueCongested() ? 1.0
-                : ((inStartup || probeCycleIndex == 0) ? Math.min(2.75, bdpGain * 1.25) : bdpGain);
+                : ((inStartup || probeCycleIndex == 0) ? Math.min(2.25, bdpGain * 1.125) : bdpGain);
         int rtt = effectiveMinRtt();
         double totalBdpBytes = (maxDeliveryRateBytesPerSec * rtt) / 1000.0;
         double totalBdpSegs = (totalBdpBytes * cwndGain) / mss;
@@ -291,8 +291,8 @@ public final class SharedSessionCongestionControl {
         @Override
         public boolean init(KcpCore kcp) {
             int active = Math.max(1, activeBulkStreamCountSupplier.getAsInt());
-            int fairInit = Math.max(minStreamCwnd, 320 / active);
-            int desired = active <= 1 ? Math.max(kcp.cwnd(), fairInit) : Math.min(kcp.cwnd(), fairInit);
+            int fairInit = Math.max(minStreamCwnd, 216 / active);
+            int desired = Math.min(kcp.cwnd(), fairInit);
             int initCwnd = Math.max(minStreamCwnd, Math.min(streamMaxCap, Math.min(kcp.sndWnd(), Math.max(16, desired))));
             kcp.setCwnd(initCwnd);
             kcp.setIncr(initCwnd * Math.max(1, kcp.mss()));
