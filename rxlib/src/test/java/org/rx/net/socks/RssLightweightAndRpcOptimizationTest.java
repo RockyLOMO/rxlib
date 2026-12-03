@@ -376,8 +376,7 @@ class RssLightweightAndRpcOptimizationTest {
 
     @Test
     void lightweight0x8cPiggybackZeroAddedRttForPlainZlibAndEnhancedOverAuto() throws Exception {
-        int[] ports = new int[]{freeMatchedTcpUdpPort(), freeTcpPort()};
-        SocksConfig serverCfg = new SocksConfig(ports[0]);
+        SocksConfig serverCfg = new SocksConfig(0);
         serverCfg.setRssPrivateTransport(true);
         serverCfg.setHandshakeMode(HandshakeMode.LIGHTWEIGHT);
         serverCfg.setAdaptiveTcp(true);
@@ -387,7 +386,8 @@ class RssLightweightAndRpcOptimizationTest {
 
         try (TcpEchoServer echo = new TcpEchoServer();
              SocksProxyServer remote = new SocksProxyServer(serverCfg, singleUserAuth());
-             WireSnifferProxy sniffer = new WireSnifferProxy(new InetSocketAddress("127.0.0.1", ports[0]))) {
+             WireSnifferProxy sniffer = new WireSnifferProxy(new InetSocketAddress("127.0.0.1", remote.getAdaptivePort().port()))) {
+            int[] ports = new int[]{remote.getAdaptivePort().port(), freeTcpPort()};
 
             // 1. Compare exact client->server handshake turns for plain + zlib: LIGHTWEIGHT (0x8c) vs CORE (RXTC)
             int lightweightTurns;

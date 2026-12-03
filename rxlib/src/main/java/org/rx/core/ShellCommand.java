@@ -408,10 +408,12 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
                 List<String> wrapped = new ArrayList<>(argv.size() + 4);
                 wrapped.add("sh");
                 wrapped.add("-c");
-                wrapped.add("child=''; cleanup(){ [ -n \"$child\" ] && kill -TERM \"$child\" 2>/dev/null || true; }; "
+                wrapped.add("exec 3<&0; child=''; watcher=''; "
+                        + "cleanup(){ [ -n \"$child\" ] && kill -TERM \"$child\" 2>/dev/null || true; "
+                        + "[ -n \"$watcher\" ] && kill \"$watcher\" 2>/dev/null || true; }; "
                         + "trap cleanup EXIT HUP INT TERM; "
-                        + "\"$@\" </dev/null & child=$!; "
-                        + "( cat >/dev/null 2>&1; kill -TERM \"$child\" 2>/dev/null; sleep 0.2; kill -KILL \"$child\" 2>/dev/null ) & "
+                        + "\"$@\" </dev/null 3<&- & child=$!; "
+                        + "( cat <&3 >/dev/null 2>&1; kill -TERM \"$child\" 2>/dev/null; sleep 0.2; kill -KILL \"$child\" 2>/dev/null ) & "
                         + "watcher=$!; wait \"$child\"; rc=$?; kill \"$watcher\" 2>/dev/null || true; exit $rc");
                 wrapped.add("rx-supervisor");
                 wrapped.addAll(argv);
