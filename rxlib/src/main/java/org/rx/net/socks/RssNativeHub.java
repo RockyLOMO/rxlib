@@ -500,6 +500,10 @@ public final class RssNativeHub implements AutoCloseable {
                     outbound.close();
                     return;
                 }
+                if (outbound.config() instanceof io.netty.channel.socket.SocketChannelConfig) {
+                    ((io.netty.channel.socket.SocketChannelConfig) outbound.config()).setAllowHalfClosure(true);
+                }
+                org.rx.net.TcpBackpressureHandler.installPair(streamChannel, outbound);
                 outbound.closeFuture().addListener(cf -> {
                     if (streamChannel.isOpen()) {
                         Sockets.closeOnFlushed(streamChannel);

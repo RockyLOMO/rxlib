@@ -250,8 +250,10 @@ public final class SharedSessionCongestionControl {
 
         @Override
         public boolean init(KcpCore kcp) {
-            int desired = Math.max(32, kcp.cwnd());
-            int initCwnd = Math.max(minStreamCwnd, Math.min(streamMaxCap, Math.min(kcp.sndWnd(), desired)));
+            int active = Math.max(1, activeBulkStreamCountSupplier.getAsInt());
+            int fairInit = Math.max(minStreamCwnd, 96 / active);
+            int desired = Math.min(kcp.cwnd(), fairInit);
+            int initCwnd = Math.max(minStreamCwnd, Math.min(streamMaxCap, Math.min(kcp.sndWnd(), Math.max(16, desired))));
             kcp.setCwnd(initCwnd);
             kcp.setIncr(initCwnd * Math.max(1, kcp.mss()));
             this.initialized = true;
