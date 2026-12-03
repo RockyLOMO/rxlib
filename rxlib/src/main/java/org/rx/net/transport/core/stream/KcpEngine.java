@@ -377,8 +377,14 @@ public final class KcpEngine implements AutoCloseable {
             return;
         }
 
-        // Hysteretic shrink (requires sustained lower target or global memory pressure)
-        boolean wantShrink = desiredSnd < curSnd - 64 || desiredRcv < curRcv - 64
+        // Hysteretic shrink (requires sustained lower target or global memory pressure).
+        // Without global memory pressure, never shrink below the profile's baseline sndWnd/rcvWnd
+        // (avoids crippling flowWnd during transient low-rate / idle intervals); under memory pressure, shrink to minSndWnd/minRcvWnd.
+        int shrinkSndFloor = memoryPressured ? params.minSndWnd : Math.min(hardSndCap, params.sndWnd);
+        int shrinkRcvFloor = memoryPressured ? params.minRcvWnd : Math.min(hardRcvCap, params.rcvWnd);
+        int effDesiredSnd = Math.max(shrinkSndFloor, desiredSnd);
+        int effDesiredRcv = Math.max(shrinkRcvFloor, desiredRcv);
+        boolean wantShrink = effDesiredSnd < curSnd - 64 || effDesiredRcv < curRcv - 64
                 || curSnd > hardSndCap || curRcv > hardRcvCap;
         if (wantShrink) {
             if (shrinkCandidateSinceMillis < 0L) {
@@ -386,8 +392,8 @@ public final class KcpEngine implements AutoCloseable {
             }
             long requiredHold = memoryPressured ? 250L : WINDOW_SHRINK_HYSTERESIS_MILLIS;
             if ((nowMillis - shrinkCandidateSinceMillis) >= requiredHold) {
-                int nextSnd = Math.min(hardSndCap, Math.max(params.minSndWnd, (curSnd + desiredSnd) / 2));
-                int nextRcv = Math.min(hardRcvCap, Math.max(params.minRcvWnd, (curRcv + desiredRcv) / 2));
+                int nextSnd = Math.min(hardSndCap, Math.max(shrinkSndFloor, (curSnd + effDesiredSnd) / 2));
+                int nextRcv = Math.min(hardRcvCap, Math.max(shrinkRcvFloor, (curRcv + effDesiredRcv) / 2));
                 if (nextSnd < curSnd || nextRcv < curRcv) {
                     applyDynamicWindow(Math.min(curSnd, nextSnd), Math.min(curRcv, nextRcv), false);
                     shrinkCandidateSinceMillis = nowMillis;
