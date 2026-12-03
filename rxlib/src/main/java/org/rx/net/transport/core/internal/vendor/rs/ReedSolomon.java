@@ -159,8 +159,9 @@ public final class ReedSolomon {
         if (shards.length < totalShardCount || shardPresent.length < totalShardCount) {
             throw new IllegalArgumentException("wrong number of shards");
         }
+        int k = dataShardCount;
         int missingData = 0;
-        for (int i = 0; i < dataShardCount; i++) {
+        for (int i = 0; i < k; i++) {
             if (!shardPresent[i]) {
                 missingData++;
             }
@@ -168,47 +169,117 @@ public final class ReedSolomon {
         if (missingData == 0) {
             return 0;
         }
-        int numberPresent = 0;
-        for (int i = 0; i < totalShardCount; i++) {
-            if (shardPresent[i]) {
-                numberPresent++;
-            }
-        }
-        if (numberPresent < dataShardCount) {
-            throw new IllegalArgumentException("Not enough shards present: " + numberPresent + " < " + dataShardCount);
-        }
-
-        Matrix subMatrix = new Matrix(dataShardCount, dataShardCount);
-        byte[][] subShards = new byte[dataShardCount][];
-        int subMatrixRow = 0;
-        for (int matrixRow = 0; matrixRow < totalShardCount && subMatrixRow < dataShardCount; matrixRow++) {
-            if (shardPresent[matrixRow]) {
-                for (int c = 0; c < dataShardCount; c++) {
-                    subMatrix.set(subMatrixRow, c, matrix.get(matrixRow, c));
-                }
-                subShards[subMatrixRow] = shards[matrixRow];
-                subMatrixRow++;
-            }
-        }
-
-        Matrix dataDecodeMatrix = subMatrix.invert();
-
+        int knownCount = k - missingData;
+        int[] missingIdx = new int[missingData];
+        int[] knownIdx = new int[knownCount];
+        byte[][] subShards = new byte[k][];
         byte[][] outputs = new byte[missingData][];
-        byte[][] matrixRows = new byte[missingData][];
-        int outputCount = 0;
-        for (int iShard = 0; iShard < dataShardCount; iShard++) {
-            if (!shardPresent[iShard]) {
-                outputs[outputCount] = shards[iShard];
-                matrixRows[outputCount] = dataDecodeMatrix.getRow(iShard);
-                outputCount++;
+        int mi = 0;
+        int ki = 0;
+        for (int i = 0; i < k; i++) {
+            if (shardPresent[i]) {
+                knownIdx[ki] = i;
+                subShards[ki] = shards[i];
+                ki++;
+            } else {
+                missingIdx[mi] = i;
+                outputs[mi] = shards[i];
+                mi++;
             }
         }
+        int[] chosenParity = new int[missingData];
+        int pi = 0;
+        for (int p = 0; p < parityShardCount && pi < missingData; p++) {
+            if (shardPresent[k + p]) {
+                chosenParity[pi] = p;
+                subShards[knownCount + pi] = shards[k + p];
+                pi++;
+            }
+        }
+        if (pi < missingData) {
+            throw new IllegalArgumentException("Not enough shards present: " + (knownCount + pi) + " < " + k);
+        }
+
+        // R4.11: Exact r x r Schur-complement systematic decode (zero k x k Matrix inversion!).
+        // Since parity[p_a] = sum_{known} P_a[j]*d_j XOR sum_{missing} S[a,b]*d_{m_b},
+        // d_{m_b} = sum_a S_inv[b,a]*parity[p_a] XOR sum_{known} (sum_a S_inv[b,a]*P_a[j])*d_j.
+        byte[][] matrixRows = new byte[missingData][k];
+        if (missingData == 1) {
+            byte[] pRow = parityRows[chosenParity[0]];
+            byte inv00 = Galois.divide((byte) 1, pRow[missingIdx[0]]);
+            byte[] row = matrixRows[0];
+            if (inv00 == 1) {
+                for (int c = 0; c < knownCount; c++) {
+                    row[c] = pRow[knownIdx[c]];
+                }
+            } else {
+                byte[] invMult = Galois.MULTIPLICATION_TABLE[inv00 & 0xFF];
+                for (int c = 0; c < knownCount; c++) {
+                    row[c] = invMult[pRow[knownIdx[c]] & 0xFF];
+                }
+            }
+            row[knownCount] = inv00;
+        } else if (missingData == 2) {
+            byte[] p0 = parityRows[chosenParity[0]];
+            byte[] p1 = parityRows[chosenParity[1]];
+            byte a00 = p0[missingIdx[0]];
+            byte a01 = p0[missingIdx[1]];
+            byte a10 = p1[missingIdx[0]];
+            byte a11 = p1[missingIdx[1]];
+            byte det = (byte) (Galois.multiply(a00, a11) ^ Galois.multiply(a01, a10));
+            byte invDet = Galois.divide((byte) 1, det);
+            byte i00 = Galois.multiply(a11, invDet);
+            byte i01 = Galois.multiply(a01, invDet);
+            byte i10 = Galois.multiply(a10, invDet);
+            byte i11 = Galois.multiply(a00, invDet);
+            byte[] m00 = Galois.MULTIPLICATION_TABLE[i00 & 0xFF];
+            byte[] m01 = Galois.MULTIPLICATION_TABLE[i01 & 0xFF];
+            byte[] m10 = Galois.MULTIPLICATION_TABLE[i10 & 0xFF];
+            byte[] m11 = Galois.MULTIPLICATION_TABLE[i11 & 0xFF];
+            byte[] r0 = matrixRows[0];
+            byte[] r1 = matrixRows[1];
+            for (int c = 0; c < knownCount; c++) {
+                int col = knownIdx[c];
+                int v0 = p0[col] & 0xFF;
+                int v1 = p1[col] & 0xFF;
+                r0[c] = (byte) (m00[v0] ^ m01[v1]);
+                r1[c] = (byte) (m10[v0] ^ m11[v1]);
+            }
+            r0[knownCount] = i00;
+            r0[knownCount + 1] = i01;
+            r1[knownCount] = i10;
+            r1[knownCount + 1] = i11;
+        } else {
+            Matrix sub = new Matrix(missingData, missingData);
+            for (int a = 0; a < missingData; a++) {
+                byte[] pa = parityRows[chosenParity[a]];
+                for (int b = 0; b < missingData; b++) {
+                    sub.set(a, b, pa[missingIdx[b]]);
+                }
+            }
+            Matrix subInv = sub.invert();
+            for (int b = 0; b < missingData; b++) {
+                byte[] outRow = matrixRows[b];
+                for (int a = 0; a < missingData; a++) {
+                    byte coef = subInv.get(b, a);
+                    outRow[knownCount + a] = coef;
+                    if (coef != 0) {
+                        byte[] pa = parityRows[chosenParity[a]];
+                        byte[] mult = Galois.MULTIPLICATION_TABLE[coef & 0xFF];
+                        for (int c = 0; c < knownCount; c++) {
+                            outRow[c] ^= mult[pa[knownIdx[c]] & 0xFF];
+                        }
+                    }
+                }
+            }
+        }
+
         codingLoop.codeSomeShards(
                 matrixRows,
-                subShards, dataShardCount,
-                outputs, outputCount,
+                subShards, k,
+                outputs, missingData,
                 offset, byteCount);
-        return outputCount;
+        return missingData;
     }
 
     public void decodeMissing(byte[][] shards, boolean[] shardPresent, int offset, int byteCount) {

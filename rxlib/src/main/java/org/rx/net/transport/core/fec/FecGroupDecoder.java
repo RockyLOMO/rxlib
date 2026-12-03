@@ -282,9 +282,8 @@ public final class FecGroupDecoder implements AutoCloseable {
     }
 
     private void deliverDirect(ByteBuf wirePacket, int offset, int len, Consumer<ByteBuf> appOut) {
-        ByteBuf out = alloc.ioBuffer(len);
-        out.writeBytes(wirePacket, offset, len);
-        appOut.accept(out);
+        // R4.11: Zero-copy retainedSlice instead of allocating & copying a fresh ioBuffer per received shard.
+        appOut.accept(wirePacket.retainedSlice(offset, len));
     }
 
     private void tryCompleteOrRecover(DecodeGroup g, Consumer<ByteBuf> appOut, Consumer<ByteBuf> controlOut) {

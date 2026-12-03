@@ -834,11 +834,47 @@ public final class KcpEngine implements AutoCloseable {
         ByteBuf seg;
         int drainedBytes = 0;
         while (!closed && !inboundPaused && (seg = kcp.pollRecvBuf()) != null) {
-            drainedBytes += seg.readableBytes();
-            try {
-                frameDecoder.feed(seg, frameListener, canDeliverInbound);
-            } finally {
-                seg.release();
+            int firstLen = seg.readableBytes();
+            // R4.11: When multiple ordered KCP segments are already queued (e.g., burst or RS recovery),
+            // coalesce up to 16 KiB into one buffer to slash downstream TCP writeAndFlush syscalls on 1-vCPU RX.
+            int nextSize = kcp.peekSize();
+            if (nextSize > 0 && firstLen < 16 * 1024) {
+                int cap = Math.min(16 * 1024, firstLen + nextSize + 4096);
+                ByteBuf coalesced = alloc.ioBuffer(cap);
+                try {
+                    coalesced.writeBytes(seg);
+                    seg.release();
+                    seg = null;
+                    while (!closed && !inboundPaused && coalesced.readableBytes() < 16 * 1024) {
+                        int peek = kcp.peekSize();
+                        if (peek <= 0 || coalesced.readableBytes() + peek > 16 * 1024) {
+                            break;
+                        }
+                        ByteBuf extra = kcp.pollRecvBuf();
+                        if (extra == null) {
+                            break;
+                        }
+                        try {
+                            coalesced.writeBytes(extra);
+                        } finally {
+                            extra.release();
+                        }
+                    }
+                    drainedBytes += coalesced.readableBytes();
+                    frameDecoder.feed(coalesced, frameListener, canDeliverInbound);
+                } finally {
+                    if (seg != null) {
+                        seg.release();
+                    }
+                    coalesced.release();
+                }
+            } else {
+                drainedBytes += firstLen;
+                try {
+                    frameDecoder.feed(seg, frameListener, canDeliverInbound);
+                } finally {
+                    seg.release();
+                }
             }
         }
         if (drainedBytes > 0) {
