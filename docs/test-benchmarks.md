@@ -423,7 +423,7 @@
 
 ## 11. 2026-12-03 · Unified Plan V3（Z1–Z6）：Native v4 0-RTT / Scheme B 多路复用 / T05 / C1–C5 自动载体 / 统一 DNS Core / Z5 调优与 `rssClient ↔ vps247` C/D + A/B 真实公网实测
 
-> 承接 [20261202 统一演进总计划 V3](plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md)（Z1–Z6 已完成编码与双 JDK `PARANOID` 回归，Z7 按计划延期）。公网基准使用独立可复用脚本 `d:\projs\rss-env\tools\bench-rss-vps247.py` 在隔离临时端口与 `/tmp/rss-bench-reusable` 下执行，通过独立 `nftables inet rxbench_acct`（排除 `lo`）精确计量双向 IP 层流量，并在结束时自动清理且逐一核验生产进程零受影响。
+> 承接 [20261202 统一演进总计划 V3](plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md)（Z1–Z6 已完成编码与双 JDK `PARANOID` 回归，Z7 按计划延期）。公网基准使用独立可复用脚本 `d:\projs\rss-env\rss\tools\bench-rss-vps247.py` 在隔离临时端口与 `/tmp/rss-bench-reusable` 下执行，通过独立 `nftables inet rxbench_acct`（排除 `lo`）精确计量双向 IP 层流量，并在结束时自动清理且逐一核验生产进程零受影响。
 
 ### 11.1 Z1–Z6 分阶段提交与双 JDK `PARANOID` 回归基线
 
@@ -439,7 +439,7 @@
 
 ### 11.2 真实公网两轮交错实测：`rssClient ↔ vps247 (182.255.85.247)`（C/D 主对照 + A/B 诊断对照）
 
-- **复测工具与命令**：`python d:\projs\rss-env\tools\bench-rss-vps247.py --groups C,D,A,B --rss-protocol native --rss-zero-rtt true --rounds 2 --dl-mb 12 --ul-mb 6 --conc 4 --conc-mb 3 --with-udp --with-failover`（执行记录 `z6-wan-bench-004`，总耗时 `1227s`，退出码 `0`，两轮交错顺序 `R1: C,D,A,B` → `R2: B,A,D,C`）。
+- **复测工具与命令**：`python d:\projs\rss-env\rss\tools\bench-rss-vps247.py --groups C,D,A,B --rss-protocol native --rss-zero-rtt true --rounds 2 --dl-mb 12 --ul-mb 6 --conc 4 --conc-mb 3 --with-udp --with-failover`（执行记录 `z6-wan-bench-004`，总耗时 `1227s`，退出码 `0`，两轮交错顺序 `R1: C,D,A,B` → `R2: B,A,D,C`）。
 - **实时公网基线**：
   - **R1**：ICMP 15 包平均 RTT **`181.9 ms`**（丢包 **`6.7%`**）；原始直连 UDP 100 PPS（200×256 B）送达 **`86.0%`**（P50 `191.9 ms`、P99 `196.2 ms`、抖动 `0.91 ms`）。
   - **R2**：ICMP 15 包平均 RTT **`181.5 ms`**（丢包 **`13.3%`**）；原始直连 UDP 100 PPS 送达 **`88.5%`**（P50 `173.6 ms`、P99 `179.4 ms`、抖动 `1.01 ms`）。
@@ -491,7 +491,139 @@
      - 当前 `weak` 可靠流默认叠用 `RS 20:10`（1.5× 校验包），在单核 reactor 线程上 RS GF(2^8) 编码直接打满 CPU → 拉高 KCP 定时抖动 → 触发额外 KCP RTO 重传 → 重传数据再次叠加 1.5× RS 奇偶校验 → 形成 **`3.06x–4.70x` IP 层流量放大**（下载 12 MiB 消耗 `36.8–56.4 MiB` IP 流量，对比 Hysteria2 `1.31x–1.34x`）。
    - **次要问题（UDP 冷启动 `HELLO` 重试）**：在 R2 `13.3%` ICMP 丢包窗口下，普通 UDP/8 KiB 测试共出现 `2/6` 次冷启动初始握手丢包（与 R1 Group A `ping` 首包丢包同类），需在 Z7 增强 UDP `HELLO`/首个 datagram 重试预算与快速重传。
 3. **Z7 明确收敛与待办项**：
-   - [ ] **单核 `weak` CPU/流量重构（主优先级）**：对 `weak` 可靠 KCP 流开展 **KCP-only / 轻量化自适应 `RS 10:2` / 仅首传小包 FEC** 与 GF(2^8) 查表批处理优化的 A/B 实测，目标将 1 vCPU 下 VPS CPU 从 `~3000 s/GiB` 降至 `<800 s/GiB`、IP 放大比从 `3.1x–4.7x` 降至 `1.25x–1.50x`，从而逼近并达标 Group C ≥ 80% Group D 吞吐门槛。
-   - [ ] **高丢包下 UDP 冷启动 `HELLO` 重试加固**：消除 13%+ 丢包窗口下新建会话/UDP 流偶发冷初始化超时。
-   - [ ] **受管 `udp2raw`（`--managed-udp2raw`）真机 root 权限实测与 `daily`/`game`/hop 周期专项调优（T9）**。
-   - [ ] **真实 Linux `1 vCPU / 768 MiB` 整机 24h 长稳压测**与 3–5 固定种子 100 MiB 长流归档。
+   - [x] **单核 `weak` CPU/流量重构（主优先级）**：已于 §12 完成 R0–R4.16 调优，VPS CPU 由 `2901–3161 s/GiB` 降至 `300–457 s/GiB`，下载/4 并发 IP 放大比降至 `1.28x–1.35x`，下载与 4 并发稳定达标 `>= 80%` Hysteria2（Part A 单流上传因 `vps247` 默认 `net.core.rmem_max=212992` `UdpRcvbufErrors` 尚未达标 80%，详述见 §12）。
+   - [x] **高丢包下 UDP 冷启动 `HELLO` 重试加固**：已于 §12 R1/S01 收口，R6 v7 与 60 分钟压测 242/242 轮 0 次冷启动整组 0%。
+   - [x] **受管 `udp2raw`（`--managed-udp2raw`）真机 root 权限实测与 512 池按需管理**：已于 §12 R5/R6 Part D1–D2 及 60 分钟真机压测验收（`daily`/`game`/hop 周期专项调优仍归后续）。
+   - [x] **60 分钟真机混载稳定性验收**（按 2026-12-03 用户决策替代本轮 24h soak）：已于 §12.4 完成 `242/242` 轮零故障验收（100 MiB 多随机种子长流及独立 768 MiB cgroup 隔离留待后续）。
+
+---
+
+## 12. 2026-12-03 ~ 2026-12-04 · RSS Native `weak` 性能回归修复（R0–R6 / `P00–P06` / `S01–S05`）与 60 分钟真机混载稳定性验收
+
+> 承接 [20261203 RSS Native `weak` 性能回归与稳定性修复专项计划](plan/20261203-rss-native-weak-performance-regression-and-stability-plan.md)（基线 `master@7f48ad29f` / `734c15c8f`，共 22 个单因素功能/性能/稳定性提交落地至 `master@3145aecd8` 并通过 `git merge master` 合入 `rss-21@e2e7630d2`，`git merge-base --is-ancestor master rss-21 == 0`）。所有公网实验均在隔离临时端口与 `/tmp/rss-bench-reusable` 下执行，全程不触碰 `/home/rss-svr` 及生产端口，并在每轮结束后自动校验 `vps_intact=true`、`cli_intact=true`。
+
+### 12.1 R0 归因基线（`L0/L1/N1/H1`）与 P03 A/B 证据
+
+#### A. R0 四版本/协议同窗基线（`run2/r0_matrix.json`，2026-12-03 18:04+0800）
+- **环境与实时线路**：`L0` 冻结 R1–R5 JAR（`bffe98c4e`，SHA-256 `f020f87e6d76...`）vs `L1`/`N1` Z6 最新 JAR（`9ccd20f3a`，SHA-256 `721134bef6a2...`）vs `H1` Hysteria2 BBR；实时 ICMP RTT `181.7 ms`（`6.7%` 丢包），原始直连 UDP 200×256B 送达 `88.0%`（P50 `173.6 ms`、P99 `179.9 ms`）。
+- **结论定位**：`L0-A (576.8) > L1-A (485.6) > N1-A (323.3 KiB/s)`、`L0-C (384.7) ≈ L1-C (367.7) > N1-C (299.3 KiB/s)`，证明 Z6 的退化由 **公共 Core 瓶颈（`RS 20:10` CPU + KCP 重传入 FEC 形成 `2.78x–3.74x` 放大）** 与 **Native 独有热路径缺陷（P01 准入后静默丢包 + P02 每包 `30×` `drain/rescheduleTick` + P04 `onAppLimited` 空实现塌陷）** 共同导致。
+
+| 组别 | 冷 `ping` P50 | 单流 12 MiB 下载<br>吞吐 / IP 放大 / VPS CPU | 单流 6 MiB 上传<br>吞吐 / IP 放大 / VPS CPU | 4×3 MiB 并发<br>聚合吞吐 / IP 放大 / VPS CPU | 普通 UDP 256B / 8KiB |
+| --- | ---: | --- | --- | --- | :---: |
+| **L0-A** (冻结 R1–R5 裸UDP) | `718.5 ms` | `576.8 KiB/s` · `1.81x` · `1478.0 s/GiB` | `456.2 KiB/s` · `1.47x` · `1392.6 s/GiB` | `603.3 KiB/s` · `1.80x` · `998.4 s/GiB` | `97.5%` / `0.0%` *(旧无T05)* |
+| **L1-A** (Z6 `socks5` 裸UDP) | `682.1 ms` | `485.6 KiB/s` · `2.35x` · `2052.3 s/GiB` | `596.4 KiB/s` · `1.48x` · `1525.8 s/GiB` | `767.0 KiB/s` · `2.76x` · `1129.0 s/GiB` | `99.5%` / `100.0%` |
+| **N1-A** (Z6 `native` 裸UDP) | `489.7 ms` | `323.3 KiB/s` · `3.71x` · `2923.5 s/GiB` | `393.0 KiB/s` · `1.72x` · `1844.9 s/GiB` | `588.4 KiB/s` · `2.19x` · `1396.9 s/GiB` | `99.0%` / `100.0%` |
+| **H1-B** (Hy2 BBR 裸UDP) | `188.8 ms` | `3869.2 KiB/s` · `1.14x` · `106.7 s/GiB` | `2804.1 KiB/s` · `1.05x` · `134.8 s/GiB` | `8107.4 KiB/s` · `1.13x` · `54.6 s/GiB` | — |
+| **L0-C** (冻结 R1–R5+u2r) | `605.1 ms` | `384.7 KiB/s` · `3.42x` · `2743.5 s/GiB` | `417.4 KiB/s` · `1.65x` · `1943.9 s/GiB` | `532.6 KiB/s` · `2.04x` · `1450.7 s/GiB` | `99.5%` / `0.0%` |
+| **L1-C** (Z6 `socks5`+u2r) | `666.2 ms` | `367.7 KiB/s` · `2.78x` · `2793.8 s/GiB` | `484.6 KiB/s` · `1.94x` · `2051.4 s/GiB` | `179.2 KiB/s` (`ok=False`) · `2.93x` · `1979.6 s/GiB` | `98.5%` / `100.0%` |
+| **N1-C** (Z6 `native`+u2r) | `510.1 ms` | `299.3 KiB/s` · `3.74x` · `3485.0 s/GiB` | `334.0 KiB/s` · `2.05x` · `2674.3 s/GiB` | `522.9 KiB/s` · `2.97x` · `1914.9 s/GiB` | `96.0%` / `0.0%` *(冷init丢包)* |
+| **H1-D** (Hy2 BBR+u2r) | `189.3 ms` | `2125.4 KiB/s` · `1.20x` · `260.3 s/GiB` | `1525.8 KiB/s` · `1.36x` · `436.9 s/GiB` | `2018.2 KiB/s` · `1.21x` · `401.9 s/GiB` | — |
+
+#### B. R3/P03 单因素 FEC 策略公网 A/B（`p03_ab/p03_ab.json`，ICMP RTT `181.7 ms` / `13.3%` 丢包）
+- 在落地 R1 (`1a17df319`) + R2 (`9b4be3f5a`) + R3 (`744517232`) 后，同窗对比 `N1-C` 可靠流内部诊断模式与 `H1-D`：
+  - **`auto`（轻起步自适应 RS + KCP 重传旁路 FEC）**：下载 **`1435.2 KiB/s`**（`1.71x`，`423.3 s/GiB`）vs `H1-D` `787.0 KiB/s`（`850.8 s/GiB`），单核 CPU 由 R0 的 `3485.0 s/GiB` 暴降 **`8.2×`**；
+  - `kcp-only`：下载 `1214.2 KiB/s`（`1.58x`，`493.2 s/GiB`）、4×3M `1515.3 KiB/s`（`547.0 s/GiB`）；
+  - `20:1`：下载 `1011.2 KiB/s`（`1.90x`，`736.4 s/GiB`）、4×3M `1641.3 KiB/s`（`508.6 s/GiB`）；
+  - `20:2`：下载 `1052.4 KiB/s`（`1.77x`，`631.5 s/GiB`）、4×3M `1989.8 KiB/s`（`429.2 s/GiB`）；
+  - 普通 UDP 仍保持独立自适应 RS 反馈通道，不受可靠流轻起步策略降级影响。
+
+### 12.2 R1–R5 及压测修复提交演进（`master` 严格 Java 8 → `git merge master` 至 `rss-21`）
+
+| 阶段 | `master` 提交 | 核心单因素改动 |
+| --- | :---: | --- |
+| **R1 (P01/S01)** | `1a17df319` | `UdpPacingScheduler` 可靠帧原子预留/提交、`antiAmp` 发送前预留、`RssNativeHub` 幂等 `OpenClaimTable` 重发完整初始 `OPEN_RESULT`、热 `OPEN` 重试保留 `earlyData` 与首包有界等待 |
+| **R2 (P02)** | `9b4be3f5a` | EventLoop 批处理 `drain`/`flush`、O(1) `rescheduleTick` 快路径与合并 UDP `flush` |
+| **R3 (P03)** | `744517232` | KCP 重传包旁路 FEC、可靠流轻起步自适应 RS、剔除本地 shed/内存预算耗尽对丢包率反馈的污染、优化 RS 编码循环 |
+| **R4 (P04–P06)** | `baa1607ec`..`a2a132b5f` *(12 项单因素迭代)* | 补齐 `SharedSessionCongestionControl.onAppLimited()`、剔除反向 `DELIVERY_ACK` 细流污染 BDP、O(1) DRR 公平调度、零拷贝 `sealTagged`、`udp2raw` MTU 守卫、O(1) `KcpCore.check`、SACK 感知 `nsndBuf < cwnd` 在途控制、Schur 补 RS 快速解码与零拷贝 FEC 交付、近期 minRTT 队列过滤与弱网 2× ACK 冗余、按会话 SRTT/probe 预置新流初始 RTO（消除 200ms 初始 RTO 风暴）、`6ms / 16KiB` 微突发平滑与亚 10ms `tsFlush` |
+| **R5 (S02–S05)** | `e25048ebc`、`c05c62aeb`、`ff597ab3f`、`a39c2194e` | `plain` TCP 与 RPC 健康解耦（RPC 失败不归零 `plain` 权重）；受管 `udp2raw` 实例代际/密钥指纹复用键、租约拥有者校验、异常恢复与 shutdown hook 清理；`RssServer` 512 端口 hop 池按需启停（`ip_local_reserved_ports` 合并 + owner/generation nft 表 + 失败不关 `adaptiveTcp`）；安全交叉修复（`openUdpRelayGroup` 鉴权、`MultiplexSessionConfig.poolKey()` 完整隔离、grant TTL 匹配 replay cache、`onOpenDatagramFlow` 路由/计费）；DNS single-flight 保留不可缓存响应扇出；`managedUdp2raw` YAML 读取注册与 POSIX stdin-EOF 守护重定向修复 |
+| **长稳压测修复 1 (S1–S4)** | `8e6b25074` | 60 分钟压测首跑暴露并修复 4 项长稳缺陷：**S1** `ClientCarrierHandle.adoptLeaseId()` + 单调半 TTL 续租与过期兜底重建；**S2** `MultiplexStreamChannel`/`RssUdpFirstChannel` 半关闭排空与 `PKT_SESSION_CLOSE` + `RssNativeHub` 单定时惰性空闲会话/数据报流回收（保持空闲零 timer 不变量）；**S3** 热 `OPEN` 超时与 `isDeadCarrier()` 僵尸会话驱逐；**S4** 关闭期 `Sockets.disableAutoRead` Epoll `ENOENT` 防护与 `notifyAllStreamsWritability` CME 隔离 |
+| **长稳压测修复 2 (S1/S4b)** | `3145aecd8` | 修复 `ResourceWatchman.JvmMetricsProvider.physicalFreeBytes()` 在 Linux 读取 `/proc/meminfo` `MemAvailable:`（而非裸 `MemFree`），根除健康 Linux 页缓存触发 `Level.CRITICAL` 导致 `RpcTransportClientPool` 缩容至 `0` 饿死租约续租与 DNS RPC；补齐 `Sockets.enableAutoRead` 半关闭（`isInputShutdown()`）防护及 `GlobalChannelHandler` 关闭期 `epoll_ctl ENOENT` 降级 |
+
+### 12.3 R6 正式真实公网验收（`r6_acceptance_v7/r6_acceptance.json`，2026-12-04 01:46–02:02+0800）
+
+- **测试基线**：`latest` JAR (`a2a132b5f`, SHA-256 `40446500...`) vs `L0` 冻结 JAR (`f020f87e6d76...`) vs `H1` Hysteria2 BBR；实时基线 ICMP RTT `176.8 ms`（0% 丢包），原始直连 UDP 200×256B 送达 `100.0%`（P50 `169.9 ms`、P99 `175.0 ms`）。所有大流传输均 `100%` `sha_ok=True`、`tcp_fallback_bytes=0 B`；清理核验 `vps_intact=true`、`cli_intact=true`。
+
+#### A. Part A · C/D 主对照（`N1-C` vs `H1-D`，双方外置 `udp2raw --cipher-mode none`，`hop off`，3 轮交错）
+
+| 指标 | `N1-C` 中位数 [min .. max]<br>(3 轮原值) | `H1-D` 中位数 [min .. max]<br>(3 轮原值) | `N1 / H1` 占比 | 80% 门槛 | `N1-C` IP 放大比<br>(中位 / 3 轮) | VPS CPU (`s/GiB`)<br>`N1-C` vs `H1-D` |
+| --- | --- | --- | ---: | :---: | :---: | :---: |
+| **单流 12 MiB 下载** | **`1861.0`** `[1745.7 .. 1886.4]`<br>(`1745.7 / 1886.4 / 1861.0`) | `2044.7` `[1701.6 .. 2067.1]`<br>(`2067.1 / 1701.6 / 2044.7`) | **`91.0%`** | **PASS** | **`1.30x`**<br>(`1.34 / 1.30 / 1.28`) | **`456.5`** vs `428.4` *(达 <800)* |
+| **4×3 MiB 并发下载** | **`2132.8`** `[1564.6 .. 2195.8]`<br>(`1564.6 / 2195.8 / 2132.8`) | `2034.6` `[1988.5 .. 2410.8]`<br>(`1988.5 / 2034.6 / 2410.8`) | **`104.8%`** | **PASS** | **`1.33x`**<br>(`1.35 / 1.32 / 1.33`) | **`428.4`** vs `434.3` *(达 <800)* |
+| **单流 6 MiB 上传** | `987.9` `[645.5 .. 1093.9]`<br>(`987.9 / 1093.9 / 645.5`) | `1982.6` `[1789.3 .. 2171.8]`<br>(`1982.6 / 2171.8 / 1789.3`) | **`49.8%`** | **未达标** | `1.77x`<br>(`2.59 / 1.37 / 1.77`) | `747.5` vs `308.9` *(达 <800)* |
+
+> **Part A 上传未达标诚实归因（不降门槛、不掩盖）**：
+> - 跨版本复测中（v5 `75.0%`、v6 `59.8%`、v7 `49.8%`），`N1-C` 下载与 4 并发已持续稳定达标 **`91.0%–180.3%`** Hysteria2 且 VPS CPU 仅 `415–457 s/GiB`、IP 放大比降至 **`1.30x–1.33x`**（较 R0 的 `299.3 KiB/s` / `3485 s/GiB` / `3.74x` 分别提升 **`6.2×`** 吞吐、降 **`7.6×`** CPU、降 **`2.9×`** 线流量）。
+> - 单流 6 MiB 上传未能稳定跨越 80% 门槛的已实证瓶颈位于 **服务端内核接收缓冲**：`vps247` 默认未调优 `net.core.rmem_max = 212,992 B`（约 208 KiB，无法被非 sysctl 调优的用户态 `SO_RCVBUF` 突破），客户端经 `udp2raw` 上行高速写入时在 `vps247` 本地 `/proc/net/snmp` 产生 **`1,341–3,085` 次 `UdpRcvbufErrors`** 丢包，引发 KCP 上行重传与 `1.77x–2.59x` 线放大。对照下表 Part B 同窗测试中 `N1-C` 单流 6 MiB 上传达到 **`2037.6 KiB/s`**（`372.1 s/GiB`），60 分钟压测中 242 轮 2 MiB 上传中位数 **`1528.3 KiB/s`**（max `2479.8 KiB/s`），但按 Plan §14 严格判定，**Part A `ul_6M` vs `H1-D` 仍如实保留“未达标（49.8%）”状态**。
+
+#### B. Part B · 同窗回归对比（`L0-C` vs `L1-C` vs `N1-C`，`udp2raw --cipher-mode none`，`hop off`）
+
+| 组别 | 冷 `ping` P50 (`3` 次) | 热 `ping` P50 (`5` 次) | 单流 12 MiB 下载<br>吞吐 / 放大 / VPS CPU / FB | 单流 6 MiB 上传<br>吞吐 / 放大 / VPS CPU | 4×3 MiB 并发<br>聚合吞吐 / 放大 / VPS CPU |
+| --- | ---: | ---: | --- | --- | --- |
+| **L0-C** (冻结 R1–R5) | `715.5 ms` (`664.5..1733.0`) | `588.9 ms` (`581.2..2084.3`) | `617.9 KiB/s` · `1.63x` · `932.7 s/GiB` · `fb=4694 B` | `408.7 KiB/s` · `1.62x` · `1000.1 s/GiB` | `897.9 KiB/s` · `1.99x` · `1018.0 s/GiB` |
+| **L1-C** (最新 `socks5`) | `695.6 ms` (`630.4..2983.8`) | `556.7 ms` (`539.7..581.2`) | `1023.6 KiB/s` · `1.69x` · `983.0 s/GiB` · `fb=509 B` | `716.0 KiB/s` · `2.50x` · `1182.7 s/GiB` | `1756.9 KiB/s` · `1.64x` · `497.5 s/GiB` |
+| **N1-C** (最新 `native`) | **`486.2 ms`** (`479.9..1443.2`) | **`385.4 ms`** (`379.7..389.5`) | **`3138.1 KiB/s`** · **`1.30x`** · **`300.4 s/GiB`** · **`fb=0 B`** | **`2037.6 KiB/s`** · `2.14x` · **`372.1 s/GiB`** | **`3632.9 KiB/s`** · **`1.32x`** · **`216.7 s/GiB`** |
+| **N1 vs L0 / L1 占比** | `-32.0%` / `-30.1%` | `-34.6%` / `-30.8%` | **`507.9%`** / **`306.6%`** (**PASS**) | **`498.6%`** / **`284.6%`** (**PASS**) | **`404.6%`** / **`206.8%`** (**PASS**) |
+
+- **架构收益实证**：`N1-C` 全部三项吞吐大幅超越 `>=90% L0` 与 `>=90% L1` 门槛（达到 `L0` 的 `4.05×–5.08×`、`L1` 的 `2.07×–3.07×`），冷/热 `ping` TTFB 较 `L0`/`L1` 降低 **`30.1%–34.6%`**（且 5 次热 `ping` 稳定在 `379.7–389.5 ms`，会话复用仅 `270 B` RPC、下载期间 `rpc_ctrl_bytes=0 B`、`tcp_fallback_bytes=0 B`）。
+
+#### C. Part C（普通 UDP 独立验收 + 活会话黑洞切换）与 Part D（Linux 真机 Root 受管载体与 512 端口池）
+- **普通 UDP 256 B（150 包）**：送达 **`100.0%` (`150/150`)**、`0` 重复、P50 `181.3 ms`、P95 `271.5 ms`、P99 `314.4 ms`、`tcp_fallback_bytes=0 B`（验证可靠流 RS 调优未损害普通 UDP 独立 RS 保护）。
+- **大数据报 UDP 8 KiB（60 包）**：送达 **`100.0%` (`60/60`)**、`0` 重复、P50 `185.7 ms`、P95 `198.5 ms`、P99 `214.1 ms`、`tcp_fallback_bytes=0 B`。
+- **活同会话 24s 双向黑洞切换（`320 KiB` 慢流）**：`SIGSTOP`/`SIGCONT` VPS `udp2raw` → **`tcp 0 -> 1 -> 0`**、完整交付 `327,680 / 327,680 B`（**`sha_ok=True`**、`25.919 s`）。
+- **Part D1 · 512 端口 hop 全局池真机 Root 验收（`24000-24511`）**：启动期零主动 nft 表（`nft_at_boot_empty=true`）；首个 hop 请求按需建立属主/代际隔离表 `table inet rxrss_hop_24000_24511_pid_302847_inst6e1e3dbc_g1`；合并 `ip_local_reserved_ports=true` 且不修改 `ip_local_port_range`（`ephemeral_range_untouched=true`）；停服后表自动清空（`nft_after_stop_empty=true`）。
+- **Part D2 · 受管 `udp2raw` 真机 Root 验收**：自动拉起服务端与客户端单实例进程，命令含 `--cipher-mode none --auth-mode hmac_sha1 --conf-file /tmp/rx-udp2raw-*.conf`；`no_secret_k_in_ps=true`（`-k` 密钥不入 `ps`/日志）、临时密钥文件权限 **`-rw------- (0600)`**；4 MiB 下载 **`sha_ok=True`**；正常停服后 `clean_stop_vps_u2r=true`、`clean_stop_cli_u2r=true`、`clean_stop_tmp_confs=true`。
+
+### 12.4 60 分钟连续混载真机稳定性压测（`r6_soak_60m/soak_60m.json`，2026-12-04 04:25–05:28+0800）
+
+> 在 `master@3145aecd8` 合并至 `rss-21@e2e7630d2`（Fat JAR SHA-256 `1e294e4949ff...`）上执行：先以 6 分钟预演 v2（`soak_preflight_6m_v2.json`，19/19 轮全通、4 次续租、`epoll_ctl=0`、`fds 33->50->40`）验证修复闭环，随后运行完整 **60 分钟连续混载压测**（`duration=3600s` + `T+1800s` 受控 25s 路径黑洞窗口 + `60s` 停载恢复观察窗，全程启用受管 `udp2raw`）。
+> - **硬件边界说明**：`vps247` 为真实 1 vCPU / `960 MiB`（`MemTotal=983,724 kB`，含既有线上生产服务共享主机），本轮以 `VmRSS`、`MemAvailable`、`SwapUsed`、`fds`、`Threads`、conntrack 及零增长趋势核验 `1 vCPU / 768 MiB` 预算；独立 `768 MiB` cgroup/VM 硬限隔离未另设容器，如实标注。按 2026-12-03 计划约定，1h 稳定不代表 24h 或无限期无泄漏。
+
+#### A. 业务负载汇总（连续 242 轮、累计校验 `2.364 GiB` TCP 有效载荷 + 242 轮双档 UDP + 726 次短连接 + 242 次 DNS）
+
+| 业务负载项 | 完成 / 失败 | 完整性 / 零送达统计 | 吞吐或延迟分布（`min / P50 / P95 / P99 / max`） |
+| --- | :---: | --- | --- |
+| **TCP 单流下载（4 MiB）** | **`242 / 0`** | `1,015,021,568 B`，100% SHA-256 | `499.1 / 2597.1 / 2922.2 / 3070.0 / 3106.9 KiB/s`（均值 `2526.4`） |
+| **TCP 单流上传（2 MiB）** | **`242 / 0`** | `507,510,784 B`，100% SHA-256 | `493.5 / 1528.3 / 2176.3 / 2365.1 / 2479.8 KiB/s`（均值 `1555.5`） |
+| **TCP 并发下载（2×2 MiB）** | **`242 / 0`** | `1,015,021,568 B`，100% SHA-256 | `807.5 / 2575.3 / 3040.0 / 3149.6 / 3261.9 KiB/s`（均值 `2551.4`） |
+| **短连接 HTTP Ping（3 次/轮）** | **`242 / 0`** | `726/726` 成功 | `296.9 / 304.3 / 315.3 / 328.9 / 477.2 ms` |
+| **普通 UDP 256 B** | **`242 / 0`** | 0 次整组 0%；均值 **`99.97%`**（min `98.0%`） | P99 延迟：`148.4 / 153.3 / 162.3 / 176.2 / 211.5 ms` |
+| **大数据报 UDP 8 KiB** | **`242 / 0`** | 0 次整组 0%；均值 **`99.92%`**（min `93.33%`） | P99 延迟：`148.6 / 151.5 / 160.3 / 182.3 / 225.6 ms` |
+| **统一 DNS Core 查询** | **`242 / 0`** | 0 失败（热 L1 + 1s 后台刷新命中） | `0.63 / 0.88 / 1.48 / 421.82 / 1058.22 ms` |
+| **受控中段路径黑洞（`T+1806.4s` 单列）** | **PASS** | `SIGSTOP` VPS `u2r PID 525535` 25s；`327,680 B` **`sha_ok=True`** | **`tcp 0 -> 1 -> 0`**（`24.993 s`），立即恢复纯 UDP 并继续无故障运行 30 分钟 |
+
+#### B. 60 分钟资源轨迹、GC、受管载体续租与日志审计（65 次 ~60s 周期采样 + 60s Grace 回收）
+
+| 采样节点 | VPS JVM `VmRSS` | VPS `fds` / `Threads` | VPS 累计 CPU (`JVM` / `u2r`) | `tcp_fb` | CLI JVM `VmRSS` / `fds` | 受管 `udp2raw` PID (`vps` / `cli`) |
+| --- | ---: | :---: | :---: | :---: | :---: | :---: |
+| **`T+0s`（启动基线）** | `238,392 kB` (`232.8 MiB`) | `33` / `34` | `34.97 s` / `0.02 s` | `0` | `442,416 kB` / `72` | `[525535]` / `[1181687]` |
+| **`T+257s`（4 分钟）** | `304,656 kB` (`297.5 MiB`) | `50` / `35` | `118.33 s` / — | `0` | `530,336 kB` / `154` | `[525535]` / `[1181687]` |
+| **`T+627s`（峰值 RSS）** | `307,660 kB` (`300.4 MiB`) | `50` / `35` | `231.72 s` / — | `0` | `541,996 kB` / `154` | `[525535]` / `[1181687]` |
+| **`T+1213s`（20 分钟）** | `301,544 kB` (`294.5 MiB`) | `50` / `33` | `390.25 s` / — | `0` | `546,864 kB` / `154` | `[525535]` / `[1181687]` |
+| **`T+1791s`（故障前）** | `301,300 kB` (`294.2 MiB`) | `52` / `35` | `525.62 s` / — | `0` | `422,640 kB` / `160` | `[525535]` / `[1181687]` |
+| **`T+1862s`（故障恢复后）** | `301,576 kB` (`294.5 MiB`) | `48` / `36` | `534.12 s` / — | `0` | `422,660 kB` / `135` | `[525535]` / `[1181687]` |
+| **`T+2963s`（49 分钟）** | `302,672 kB` (`295.6 MiB`) | `51` / `37` | `819.75 s` / — | `0` | `442,328 kB` / `159` | `[525535]` / `[1181687]` |
+| **`T+3610s`（停载末态）** | `302,532 kB` (`295.4 MiB`) | `51` / `35` | `961.66 s` / `313.78 s` | `0` | `448,352 kB` / `159` | `[525535]` / `[1181687]` |
+| **`T+3671s`（+60s Grace）** | **`302,472 kB` (`295.4 MiB`)** | **`42` / `33`** | `965.92 s` / — | **`0`** | **`448,300 kB` / `113`** | `[525535]` / `[1181687]` |
+
+- **关键稳定性结论**：
+  - **零漂移与清晰回落**：VPS JVM `VmRSS` 在 `T+257s..T+3671s` 持续平稳于 `294.2–300.4 MiB`（零爬升），`fds` 稳态 `50–53` 并在 60s grace 回落至 `42`（CLI `fds` 由 `159` 回落至 `113`），`Threads` 稳态 `33–37` 回落至 `33`，VPS `conntrack` `191 -> 145..282 -> 196`，VPS `SwapUsed` `201,696 -> 188,388 kB`；客户端 `jstat` 60 分钟 `YGC 12 -> 169`（`0.65 s`）、**`FGC = 0` (`0.000 s`)**、Old Gen `29.2 -> 33.1 MiB`。
+  - **1 vCPU 平均负载**：60 分钟混载总计消耗 VPS JVM `926.69 s`（`25.7%` 单核）+ 受管 `udp2raw` `313.76 s`（`8.7%` 单核，RSS `704 kB`）= **`1240.45 s`（平均 `34.4%` 1 vCPU，含 UDP/DNS/空闲折合 `524.8 s/GiB`）**。
+  - **受管载体续租与错误扫描**：全程同一对受管 `udp2raw` 实例（`525535` / `1181687`）存活 60 分钟，**`cli_u2r_lease_renewals = 40`**（严格 90s 半 TTL 续租同一租约）、**`vps_u2r_idle_stops = 0`**；日志全量扫描 **`vps_oom_or_leak_lines = 0`**、**`cli_oom_or_leak_lines = 0`**、**`vps_epoll_ctl_errors = 0`**、**`cli_pool_capacity_errors = 0`**；停服后 `vps_u2r_clean = true`、`cli_u2r_clean = true`（注：`graceful_shutdown.*_tmp_confs_clean` 报告 `false` 系因先前诊断脚本 `SIGKILL` 遗留的历史 `/tmp/rx-udp2raw-*` 文件未被清空，干净主机停服删文件已于 Part D2 验证为 `true`）；另在 `21:05:00–21:05:02` 偶现 2 条 Caffeine 异步维护任务入 `ThreadPool GLOBAL` 满队瞬时拒绝告警，对全部 242 轮业务零影响；`vps_intact = true`、`cli_intact = true`。
+
+### 12.5 双 JDK `PARANOID` 全量回归与 Plan §14 验收记分卡
+
+- **Temurin JDK 8 (`master@3145aecd8`，`-DskipTests=false -Dio.netty.leakDetection.level=PARANOID`)**：
+  - 全量 `677` 项用例，**`LEAK = 0`**；全部 R1–R5/Transport/Native/FEC/Pacing/CC/Carrier/DNS/Pool/Watchman 用例（含 `R5StabilitySecurityAndCarrierTest` 10/10、`ResourceWatchmanTest` 11/11、`ObjectPoolV5DynamicCapacityTest` 8/8、`RssTest` 81/81 跳过 2、`DnsOptimizationTest` 24/24、`DnsServerIntegrationTest` 10/10、`DnsTcpPortMuxHandlerTest` 4/4、`Z4DnsCoreUnifiedCacheTest` 5/5）**100% PASS**。
+  - 诚实记录的非本轮回归项：`SocksProxyServerIntegrationTest` 第 2049 & 2108 行（R0 之前既有失败，`dailyPortFirst=0` 默认值导致）；`ShadowsocksServerIntegrationTest:225` 在全量并发跑时遇 1 次随机端口 `BindException`，紧随其后 JDK 8 `PARANOID` 独立复跑 **`12/12 PASS`（`LEAK=0`）**。
+- **OpenJDK 21 (`rss-21@e2e7630d2`，经 `git merge --no-edit master`，`IS_ANCESTOR_EXIT=0`，Fat JAR SHA-256 `1E294E4949FFDB62FA90030E4E9C4CC615164AAC4714BECCE84EB63174C0ADE6`)**：
+  - 全量 `677` 项用例，**`LEAK = 0`**；全部 Transport/Native/FEC/Carrier/`R5StabilitySecurityAndCarrierTest`（10/10）/`RssTest`（81/81）/`ShadowsocksServerIntegrationTest`（12/12）**100% PASS**。
+  - 诚实记录的既有 JDK 21/worktree 项：`SocksProxyServerIntegrationTest` 2049 & 2108（R0 前既有）；`DnsTcpPortMuxHandlerTest:79`（JDK 21 `OpenJdkSelfSignedCertGenerator` 证书生成异常）；`DnsOptimizationTest`（2 项）与 `DnsServerIntegrationTest:206`（Netty 4.2 A/AAAA 行为差异）；`ResourceWatchmanTest:110`（`rss-21` worktree `rx.mv.db` H2 锁冲突，JDK 8 上 11/11 通过）。
+
+| Plan §14 硬门槛 | 实测结论 | 关键证据 |
+| --- | :---: | --- |
+| **1. C/D 主对照（`N1-C` vs `H1-D`，`udp2raw cipher none`，`hop off`，>=80%）** | **部分未达标** | **下载 `91.0%` PASS**（`1.30x`、`456.5 s/GiB`）、**4×3M 并发 `104.8%` PASS**（`1.33x`、`428.4 s/GiB`）、**普通 UDP 256B/8KiB `100.0%` PASS**；**单流 6M 上传 `49.8%` 未达 80% 门槛**（`vps247` 默认 `net.core.rmem_max=212992` `UdpRcvbufErrors` 导致；不降门槛，如实保留未通过状态） |
+| **2. 同窗 `L0-C / L1-C / N1-C`（>=90% L0 & >=90% L1）** | **PASS** | 下载 `507.9%/306.6%`、上传 `498.6%/284.6%`、4×3M `404.6%/206.8%`；冷/热 `ping` 降 `30.1%–34.6%`；`tcp_fallback_bytes=0 B` |
+| **3. 60 分钟连续混载稳定性（1 vCPU / 768 MiB 预算 + 受控故障窗口）** | **PASS** *(注宿主 `960 MiB`)* | `242/242` 全负载 0 失败（`2.364 GiB` SHA-256）、`T+1806s` 黑洞 `tcp 0->1->0`、`VmRSS` 稳态 `294–300 MiB`、FDs `51->42` 回落、`FGC=0`、`40` 次续租、`0` OOM/LEAK/`epoll_ctl` |
+| **4. 安全 / 正确性 / 受管载体 / 512 Hop 池真机 Root / DNS / 兼容** | **PASS** | `R5StabilitySecurityAndCarrierTest` 10/10、Part D1 512 池按需表与预留端口、Part D2 受管 `udp2raw` `0600` 无密钥泄漏 |
+| **5. 双 JDK `PARANOID`（`master` JDK 8 → `git merge` `rss-21` JDK 21 + Fat JAR）** | **PASS** *(既有非本轮失败单列)* | 双 JDK 677 用例均 **`LEAK=0`**；`git merge-base --is-ancestor master rss-21 == 0`；Fat JAR SHA-256 已归档 |
+| **6. 文档 / 计划 / 参考手册 / `.memory` ADR 同步** | **PASS** | §10/§11 零覆盖，§12 完整追加；未达标项与环境边界全部如实记录 |
