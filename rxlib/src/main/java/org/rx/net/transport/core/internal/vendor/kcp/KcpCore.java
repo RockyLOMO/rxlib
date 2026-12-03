@@ -1567,6 +1567,12 @@ public final class KcpCore {
                 tsFlush = current + interval;
             }
             flush();
+            if (pacedOut && cc != null) {
+                int paceDelay = Math.max(2, cc.nextPacingDelayMillis(this));
+                if (paceDelay < interval) {
+                    tsFlush = current + paceDelay;
+                }
+            }
         }
     }
 
@@ -1584,6 +1590,12 @@ public final class KcpCore {
         }
         tsFlush = current + interval;
         flush();
+        if (pacedOut && cc != null) {
+            int paceDelay = Math.max(2, cc.nextPacingDelayMillis(this));
+            if (paceDelay < interval) {
+                tsFlush = current + paceDelay;
+            }
+        }
     }
 
     public boolean isPacedOut() {
