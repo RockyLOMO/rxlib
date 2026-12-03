@@ -819,7 +819,7 @@ public final class MultiplexTransportSession {
 
     private static SendBudget createSessionSendBudget(RssProfile profile) {
         if (profile == RssProfile.WEAK) {
-            return new SendBudget(2L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
+            return new SendBudget(4L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
                     SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 25);
         }
         if (profile == RssProfile.DAILY) {

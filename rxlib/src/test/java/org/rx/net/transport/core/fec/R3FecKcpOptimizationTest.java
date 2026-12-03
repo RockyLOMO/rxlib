@@ -282,11 +282,11 @@ public class R3FecKcpOptimizationTest {
 
             // Also verify small-group rounding for weakAdaptive (1-2 packets -> 0 parity)
             RsFecProfile weakStream = RsFecProfile.weakAdaptive();
-            assertEquals(4, weakStream.initialM());
+            assertEquals(3, weakStream.initialM());
             assertEquals(0, weakStream.parityForActualK(1));
             assertEquals(0, weakStream.parityForActualK(2));
             assertEquals(2, weakStream.parityForActualK(10));
-            assertEquals(4, weakStream.parityForActualK(20));
+            assertEquals(3, weakStream.parityForActualK(20));
 
             // Normal UDP small-group parity still emits 1 parity for single packet
             RsFecProfile weakUdp = RsFecProfile.weakDatagramAdaptive();

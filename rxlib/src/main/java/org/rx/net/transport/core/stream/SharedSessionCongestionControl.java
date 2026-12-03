@@ -25,8 +25,9 @@ import java.util.function.LongSupplier;
 public final class SharedSessionCongestionControl {
     private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
     private static final int RATE_WINDOW_SLOTS = 8;
-    private static final double[] PROBE_GAINS = {1.50, 0.90, 1.0, 1.0, 1.0, 1.0};
+    private static final double[] PROBE_GAINS = {1.50, 1.25, 0.90, 1.0, 1.0, 1.0};
     private static final long SHARED_PACING_FLOOR_BYTES_PER_SEC = 256L * 1024L;
+    private static final double IDLE_REENTER_STARTUP_THRESHOLD_BPS = 2.0 * 1024.0 * 1024.0;
 
     private final SendBudget sendBudget;
     private final double bdpGain;
@@ -156,6 +157,14 @@ public final class SharedSessionCongestionControl {
             roundStartMillis = now;
             roundDeliveredBytes = ackedBytes;
             roundAppLimited = false;
+            if (!isQueueCongested()) {
+                probeCycleIndex = 0;
+                if (maxDeliveryRateBytesPerSec < IDLE_REENTER_STARTUP_THRESHOLD_BPS) {
+                    inStartup = true;
+                    startupStallRounds = 0;
+                    startupBestRate = maxDeliveryRateBytesPerSec;
+                }
+            }
             updateSharedPacingRate();
             return;
         }
@@ -225,11 +234,12 @@ public final class SharedSessionCongestionControl {
         sendBudget.setRateBytesPerSec(Math.max(SHARED_PACING_FLOOR_BYTES_PER_SEC, targetRate));
     }
 
-    private int computeFairStreamCwnd(KcpCore kcp, int streamMaxCap) {
+    private int computeFairStreamCwnd(KcpCore kcp, int streamMaxCap, int ackedSegs) {
         int mss = Math.max(1, kcp.mss());
         int active = Math.max(1, activeBulkStreamCountSupplier.getAsInt());
+        int startupGrow = Math.max(2, ackedSegs);
         if (maxDeliveryRateBytesPerSec <= 0.0) {
-            int init = Math.max(minStreamCwnd, Math.min(streamMaxCap, kcp.cwnd() + 2));
+            int init = Math.max(minStreamCwnd, Math.min(streamMaxCap, kcp.cwnd() + startupGrow));
             return kcp.rmtWnd() > 0 ? Math.min(init, kcp.rmtWnd()) : init;
         }
         double cwndGain = isQueueCongested() ? 1.0 : bdpGain;
@@ -239,7 +249,7 @@ public final class SharedSessionCongestionControl {
         // Fair share per active stream, with headroom (+8 segs) so light/bursty streams stay snappy
         int fairTarget = (int) Math.ceil(totalBdpSegs / active) + 8;
         if (inStartup && !isQueueCongested()) {
-            fairTarget = Math.max(fairTarget, Math.min(kcp.sndWnd(), kcp.cwnd() + 2));
+            fairTarget = Math.max(fairTarget, Math.min(kcp.sndWnd(), kcp.cwnd() + startupGrow));
         }
         int bounded = Math.max(minStreamCwnd, Math.min(streamMaxCap, Math.min(kcp.sndWnd(), fairTarget)));
         if (kcp.rmtWnd() > 0) {
@@ -312,7 +322,7 @@ public final class SharedSessionCongestionControl {
                 roundAppLimited = false;
             }
             recordDeliveredBytes(ackedBytes, Math.max(1, kcp.mss()));
-            int cwnd = computeFairStreamCwnd(kcp, streamMaxCap);
+            int cwnd = computeFairStreamCwnd(kcp, streamMaxCap, ackedSegs);
             kcp.setCwnd(cwnd);
             kcp.setIncr(cwnd * Math.max(1, kcp.mss()));
         }
@@ -324,9 +334,9 @@ public final class SharedSessionCongestionControl {
                 kcp.setCwnd(trimmed);
                 kcp.setIncr(trimmed * Math.max(1, kcp.mss()));
                 inStartup = false;
-                probeCycleIndex = 1;
+                probeCycleIndex = 2;
             } else {
-                int cwnd = computeFairStreamCwnd(kcp, streamMaxCap);
+                int cwnd = computeFairStreamCwnd(kcp, streamMaxCap, 0);
                 kcp.setCwnd(cwnd);
                 kcp.setIncr(cwnd * Math.max(1, kcp.mss()));
             }

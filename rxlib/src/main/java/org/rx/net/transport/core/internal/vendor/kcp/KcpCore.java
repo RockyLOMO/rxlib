@@ -1247,95 +1247,15 @@ public final class KcpCore {
 
         ByteBuf out = null;
         try {
-            // 1. Flush ACKs
-            int count = ackcount;
-            for (int i = 0; i < count; i++) {
-                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
-                    out = flushPacket(out);
-                }
-                if (out == null) {
-                    out = allocPacketBuf();
-                }
-                int base = i * 2;
-                encodeHeader(out, conv, IKCP_CMD_ACK, 0, wnd, acklist[base + 1], acklist[base], una, 0);
-                txAckCount++;
-            }
-            ackcount = 0;
+            // 1-3. Flush ACKs & window probe commands (extracted to keep hot flush() small for C2 JIT)
+            out = flushControlCommands(out, now, wnd, una);
 
-            // 2. Probe window size if remote window is zero
-            if (rmtWnd == 0) {
-                if (probeWait == 0) {
-                    probeWait = IKCP_PROBE_INIT;
-                    tsProbe = now + probeWait;
-                } else if (itimediff(now, tsProbe) >= 0) {
-                    if (probeWait < IKCP_PROBE_INIT) {
-                        probeWait = IKCP_PROBE_INIT;
-                    }
-                    probeWait += probeWait / 2;
-                    if (probeWait > IKCP_PROBE_LIMIT) {
-                        probeWait = IKCP_PROBE_LIMIT;
-                    }
-                    tsProbe = now + probeWait;
-                    probe |= IKCP_ASK_SEND;
-                    zeroWindowProbes++;
-                }
-            } else {
-                tsProbe = 0;
-                probeWait = 0;
-            }
-
-            // 3. Flush window probe commands
-            if ((probe & IKCP_ASK_SEND) != 0) {
-                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
-                    out = flushPacket(out);
-                }
-                if (out == null) {
-                    out = allocPacketBuf();
-                }
-                encodeHeader(out, conv, IKCP_CMD_WASK, 0, wnd, 0, 0, una, 0);
-            }
-            if ((probe & IKCP_ASK_TELL) != 0) {
-                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
-                    out = flushPacket(out);
-                }
-                if (out == null) {
-                    out = allocPacketBuf();
-                }
-                encodeHeader(out, conv, IKCP_CMD_WINS, 0, wnd, 0, 0, una, 0);
-            }
-            probe = 0;
-
-            // 4. Calculate effective window size
+            // 4-5. Calculate effective window & move segments from sndQueue -> sndBuf
             int effCwnd = Math.min(sndWnd, rmtWnd);
             if (cc != null || nocwnd == 0) {
                 effCwnd = Math.min(cwnd, effCwnd);
             }
-
-            // 5. Move segments from sndQueue -> sndBuf
-            while (itimediff(sndNxt, sndUna + effCwnd) < 0) {
-                if (KcpSegment.isEmpty(sndQueue)) {
-                    break;
-                }
-                KcpSegment newseg = sndQueue.next;
-                int segLen = newseg.dataLength();
-                newseg.unlink();
-                nsndQue--;
-                sndQueueBytes -= segLen;
-                KcpSegment.addTail(newseg, sndBuf);
-                nsndBuf++;
-                sndBufBytes += segLen;
-
-                newseg.conv = conv;
-                newseg.cmd = IKCP_CMD_PUSH;
-                newseg.wnd = wnd;
-                newseg.ts = now;
-                newseg.sn = sndNxt++;
-                newseg.una = rcvNxt;
-                newseg.resendts = now;
-                newseg.rto = rxRto;
-                newseg.fastack = 0;
-                newseg.xmit = 0;
-            }
+            moveSendQueueToBuf(now, wnd, effCwnd);
 
             // 6. Notify app-limited
             if (cc != null && KcpSegment.isEmpty(sndQueue)) {
@@ -1345,7 +1265,7 @@ public final class KcpCore {
                 }
             }
 
-            // 7. Flush data & retransmit segments
+            // 7-8. Flush data & retransmit segments
             int rtomin = nodelay == 0 ? (rxRto >> 3) : 0;
             boolean outHasInitial = false;
             boolean outHasRetransmit = false;
@@ -1456,6 +1376,99 @@ public final class KcpCore {
         }
 
         // 9. Update congestion window on fast retransmit / timeout
+        if (change != 0 || lost || cwnd < 1) {
+            applyFlushCongestionFeedback(change, lost, priorCwnd, resent);
+        }
+    }
+
+    private ByteBuf flushControlCommands(ByteBuf out, int now, int wnd, int una) {
+        int count = ackcount;
+        if (count > 0) {
+            for (int i = 0; i < count; i++) {
+                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
+                    out = flushPacket(out);
+                }
+                if (out == null) {
+                    out = allocPacketBuf();
+                }
+                int base = i * 2;
+                encodeHeader(out, conv, IKCP_CMD_ACK, 0, wnd, acklist[base + 1], acklist[base], una, 0);
+                txAckCount++;
+            }
+            ackcount = 0;
+        }
+        if (rmtWnd == 0) {
+            if (probeWait == 0) {
+                probeWait = IKCP_PROBE_INIT;
+                tsProbe = now + probeWait;
+            } else if (itimediff(now, tsProbe) >= 0) {
+                if (probeWait < IKCP_PROBE_INIT) {
+                    probeWait = IKCP_PROBE_INIT;
+                }
+                probeWait += probeWait / 2;
+                if (probeWait > IKCP_PROBE_LIMIT) {
+                    probeWait = IKCP_PROBE_LIMIT;
+                }
+                tsProbe = now + probeWait;
+                probe |= IKCP_ASK_SEND;
+                zeroWindowProbes++;
+            }
+        } else {
+            tsProbe = 0;
+            probeWait = 0;
+        }
+        if (probe != 0) {
+            if ((probe & IKCP_ASK_SEND) != 0) {
+                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
+                    out = flushPacket(out);
+                }
+                if (out == null) {
+                    out = allocPacketBuf();
+                }
+                encodeHeader(out, conv, IKCP_CMD_WASK, 0, wnd, 0, 0, una, 0);
+            }
+            if ((probe & IKCP_ASK_TELL) != 0) {
+                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
+                    out = flushPacket(out);
+                }
+                if (out == null) {
+                    out = allocPacketBuf();
+                }
+                encodeHeader(out, conv, IKCP_CMD_WINS, 0, wnd, 0, 0, una, 0);
+            }
+            probe = 0;
+        }
+        return out;
+    }
+
+    private void moveSendQueueToBuf(int now, int wnd, int effCwnd) {
+        while (itimediff(sndNxt, sndUna + effCwnd) < 0) {
+            if (KcpSegment.isEmpty(sndQueue)) {
+                break;
+            }
+            KcpSegment newseg = sndQueue.next;
+            int segLen = newseg.dataLength();
+            newseg.unlink();
+            nsndQue--;
+            sndQueueBytes -= segLen;
+            KcpSegment.addTail(newseg, sndBuf);
+            nsndBuf++;
+            sndBufBytes += segLen;
+
+            newseg.conv = conv;
+            newseg.cmd = IKCP_CMD_PUSH;
+            newseg.wnd = wnd;
+            newseg.ts = now;
+            newseg.sn = sndNxt++;
+            newseg.una = rcvNxt;
+            newseg.resendts = now;
+            newseg.rto = rxRto;
+            newseg.fastack = 0;
+            newseg.xmit = 0;
+        }
+    }
+
+    private void applyFlushCongestionFeedback(int change, boolean lost, int priorCwnd, int resent) {
         if (change != 0) {
             if (cc != null) {
                 cc.onFastRetransmit(this, change, nsndBuf, priorCwnd);
@@ -1469,7 +1482,6 @@ public final class KcpCore {
                 incr = cwnd * mss;
             }
         }
-
         if (lost) {
             if (cc != null) {
                 cc.onTimeout(this, priorCwnd);
@@ -1482,7 +1494,6 @@ public final class KcpCore {
                 incr = mss;
             }
         }
-
         if (cwnd < 1) {
             cwnd = 1;
             incr = mss;
@@ -1555,26 +1566,9 @@ public final class KcpCore {
             return paceMinDelay > 0 ? current + Math.min(interval, paceMinDelay) : current;
         }
         int tmFlush = itimediff(localTsFlush, current);
-        int tmPacket = Integer.MAX_VALUE;
-        for (KcpSegment seg = sndBuf.next; seg != sndBuf; seg = seg.next) {
-            int diff = itimediff(seg.resendts, current);
-            if (diff <= 0) {
-                if (paceMinDelay > 0) {
-                    if (paceMinDelay < tmPacket) {
-                        tmPacket = paceMinDelay;
-                    }
-                    continue;
-                }
-                return current;
-            }
-            if (diff < tmPacket) {
-                tmPacket = diff;
-            }
-        }
-        int minimal = Math.min(tmPacket, tmFlush);
-        if (minimal >= interval) {
-            minimal = interval;
-        }
+        // P02/P04: update(current) will NOT invoke flush() until current >= tsFlush; returning < tsFlush
+        // only causes 1ms no-op wakeups when a segment's resendts falls inside the current flush interval.
+        int minimal = Math.min(tmFlush, interval);
         if (paceMinDelay > 0 && minimal < paceMinDelay && paceMinDelay <= interval) {
             minimal = paceMinDelay;
         }
