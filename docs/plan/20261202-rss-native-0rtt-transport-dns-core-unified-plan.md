@@ -1,7 +1,7 @@
 # RSS 统一实施总计划 V3：Native 0-RTT、多路复用、自动载体管理、Transport Core、DNS Core 与 weak 性能
 
 > 2026-12-02；合并基线 [master 405f6d71](https://github.com/RockyLOMO/rxlib/commit/405f6d71da3a78653e39c4272daf72a81853dbf7)。
-> 用户决策：合并前述两份计划及对话中的原生协议设计，直接从支持 0-RTT 的最终协议开始，不先交付过渡 1-RTT 协议；优先复用 rxlib 自身公共能力；weak 性能与 DNS Core 同轮实施。V2 用户确认方案 B：共享 Transport Session、每可靠 Stream 独立 KCP；本轮正式实现多路复用，24 小时长稳测试暂缓。V3 用户确认保留旧 RSS SOCKS5 增强协议；外部 udp2raw 由 RSS 自动创建/维护/释放，Server 单实例共享，端口跳跃 Server 全局共享端口池；udp2raw 不再加密，原 RSS 包作为透明 payload 发送，不重复压缩/冗余。
+> 用户决策：合并前述两份计划及对话中的原生协议设计，直接从支持 0-RTT 的最终协议开始，不先交付过渡 1-RTT 协议；优先复用 rxlib 自身公共能力；weak 性能与 DNS Core 同轮实施。V2 用户确认方案 B：共享 Transport Session、每可靠 Stream 独立 KCP；本轮正式实现多路复用，24 小时长稳测试原暂缓；2026-12-03 用户改为 1h 稳定性验收，替代本计划的 24h soak。V3 用户确认保留旧 RSS SOCKS5 增强协议；外部 udp2raw 由 RSS 自动创建/维护/释放，Server 单实例共享，端口跳跃 Server 全局共享端口池；udp2raw 不再加密，原 RSS 包作为透明 payload 发送，不重复压缩/冗余。
 > 本文是新的唯一实施入口；两份原计划保留历史，不作为独立执行任务：[weak/Transport Core](20261202-rss-weak-performance-and-transport-core-consolidation.md)、[DNS Cache V2](20261202-rss-dns-cache-background-refresh.md)。继续承接 [UDP-first](20261201-rss-udp-first-kcp-udpspeeder-plan.md)、[Review 加固](20261202-rss-udp-first-review-hardening.md) 和 [DNS 路由](20261130-rss-dns-routing-refactor.md)。以下原计划证据均保留其源码基线，不宣称已经修复。本文件仅计划，不是实现报告。
 
 ## A. 总决策与冲突消解
@@ -14,7 +14,7 @@
 - 保留旧 RSS SOCKS5 增强协议及其合法增强档/载体能力，Native 优先但不强制淘汰；标准第三方 SOCKS5 降级为 plain 与旧 RSS 增强兼容是两种不同情况。共享传输算法与载体管理，不另造第二套 KCP/FEC/加密实现，不要求旧 peer 支持新 wire/自动载体 RPC。
 - 四个增强档按上游配置可选 Direct / Hop / 外部 udp2raw；同一 Session/上游 hop 与 udp2raw 严格互斥，同一 Server 可同时服务三类。RSS 自动管理载体为本轮 P0，详见 C；不再要求用户为每个上游手动部署固定 UDP 映射。外部程序仍为预装原版可执行文件，无新增 JAR/JNI。
 - DNS 只使用当前合法出口；Native 不替代 DNS Core，不让 RPC 能力选择绕过 DNS 路由/ACL。DNS 默认与 V2 一致，保留简洁单任务，不将 transport 动态调度/CPU 监测用于 DNS。
-- 24h soak 移至 Z7 后续专项，不作为本轮发布门槛；仍执行单核 768 MiB、60–300s 流量对照、并发/内存/泄漏/生命周期及故障回归。DNS stale 24h 保留期限不变。
+- 本计划原 24h soak 改为 1h（60 分钟）稳定性验收，列入下一轮 weak 修复后的验收，不再要求 24h 才能完成；仍执行单核 768 MiB、60–300s 流量对照、并发/内存/泄漏/生命周期及故障回归。1h 不证明 24h 或长期无泄漏。DNS stale 24h 保留期限不变。
 - 下文 T/D 保留原计划具体证据和工作项，A/N/Z 具有新增决策和统一执行顺序的优先权；历史编号 W、D 阶段仅用于追溯，不再各自单独发版。
 
 ## N. P0：RSS Native 0-RTT 最终协议
@@ -175,7 +175,7 @@ TransportPeer (authenticated peer + allowed route)
 | 优先级 | 内容 |
 | --- | --- |
 | P0 | 握手/绑定安全、初始握手半成功恢复、传输配置与 codec 单一所有者、补齐普通 UDP 压缩/分片、发送队列内存硬限 |
-| P1 | weak 单流/上传/多并发性能、动态 deadline、共享出口预算、流量/CPU 优化、固定载体公网对照、多 Stream 同一活会话切换及本轮资源/稳定性验收（24h soak 延后） |
+| P1 | weak 单流/上传/多并发性能、动态 deadline、共享出口预算、流量/CPU 优化、固定载体公网对照、多 Stream 同一活会话切换及本轮资源/稳定性验收（1h 稳定性验收） |
 | P2 | daily 专项性能、game-fec/game-replication 专项性能、端口跳跃专项调优 |
 
 P0/P1 是本轮交付范围。daily/game 后置的是性能专项，不是安全、正确性或共享组件回归；plain 必须原样透明。禁止为了提升 weak 而破坏其他 profile、RPC、公共 TCP/UDP 或现有端口安全契约。
@@ -208,7 +208,7 @@ weak 优化优先级：可靠交付与资源安全为硬约束；先达到稳定
 | weak-hop 单流 10 MiB | 740.7 KiB/s | — | 与 weak 非严格配对，不能归因于跳跃 |
 | 普通 UDP weak | 199/200，P99 192.6ms | 未记录同类对照 | 短样本，不代表长稳 |
 
-旧 weak 10 MiB 截断测得 29.4 KiB/s；已有显著单流提升，但未证明所有方向、并发和成本全面优于 Hysteria2。既有公网文档未明确 Hysteria2 实际是否启用端口跳跃、完整拥塞控制配置和精确双向线字节，不能推断差距由 hop 导致。旧恢复实测是解除黑洞后新建连接，不是同一存活 TCP fallback 会话恢复。960 MiB 短测也不等于 768 MiB 24h 通过。
+旧 weak 10 MiB 截断测得 29.4 KiB/s；已有显著单流提升，但未证明所有方向、并发和成本全面优于 Hysteria2。既有公网文档未明确 Hysteria2 实际是否启用端口跳跃、完整拥塞控制配置和精确双向线字节，不能推断差距由 hop 导致。旧恢复实测是解除黑洞后新建连接，不是同一存活 TCP fallback 会话恢复。960 MiB 短测也不等于 768 MiB 1h 稳定性验收通过。
 
 ### T3. 正式测试：weak / Hysteria2 公平对照（P1，基线先做）
 
@@ -238,7 +238,7 @@ weak 优化优先级：可靠交付与资源安全为硬约束；先达到稳定
 | 模拟链路 | RTT 50/150/250/400ms，独立双向 0/1/5/10/20/30% 丢包，非对称丢包、burst、乱序、限带/真实拥塞 |
 | 真实公网 | 至少 3–5 轮交错/随机化测试，记录每轮 RTT/丢包基线和测窗时间；公网本身不可固定随机种子，netem 使用固定种子 |
 | 故障 | 同一存活会话 UDP→TCP→UDP、单向黑洞、初始 ACK 丢失、载体短断、udp2raw 外部进程重启 |
-| 资源 | 1 vCPU / 768 MiB；有限时长稳态/并发/连接反复创建释放（与 60–300s 性能测窗配合）；RSS 与外部进程合计 CPU/内存、FD、direct memory、GC、预算拒绝；24h soak 移至 Z7 |
+| 资源 | 1 vCPU / 768 MiB；有限时长稳态/并发/连接反复创建释放（与 60–300s 性能测窗配合）；RSS 与外部进程合计 CPU/内存、FD、direct memory、GC、预算拒绝；1h 稳定性验收列入 Z7，替代原 24h soak |
 
 #### T3.3 记录与验收
 
@@ -515,13 +515,16 @@ Tasks.schedulePeriod(refreshTick, 1000)
 | Z4 | DNS Core D1/D2/D3：统一 cache/entry/loader、TTL/rcode、真实 TTL RPC/标准 SOCKS5、一个背景定时任务、删除重复 RSS 缓存 | 真实 TTL/stale/路由隔离/热刷新/关闭，前后台同 key 合并，不增加专用线程或 L2 扫描；可与 Z2/Z3 独立实现，合并验收依赖最终路由 | **已完成**（`master@8d331b670`，JDK 8 55/55 `PARANOID LEAK=0`） |
 | Z5 | T07/T08/T09 动态 deadline、weak 上传/下载/并发、混合公平性、冗余和 CPU/流量；单项 A/B | 先到吞吐和稳定性约束，再降成本；保留独立 benchmark commits 与数据 | **已完成**（`master@177eb6456`，JDK 8 12/12 + 24/24 `PARANOID LEAK=0`） |
 | Z6 | 全集成：Native/旧兼容、DNS Core + weak 混合负载、C/D 自动载体主对照、双 JDK、768MiB/1核有限时长资源/稳定性回归、真实多流同会话故障恢复 | 完整报告，安全/资源硬门槛、吞吐/延迟/流量/CPU、失败与剩余问题；无跳过后宣称完成 | **工程/安全/功能/实测已完成，C/D 吞吐门槛未达标（诚实归因见 [test-benchmarks.md §11](../test-benchmarks.md)）**（`a6341bae0`、`551701390`、`rss-21@9ccd20f3a`） |
-| Z7 | P2 后续 daily/game 专项、hop 周期调优（T9）、单核 `weak` RS/CPU 降本达标 C/D 80% 门槛及 24h soak（暂缓） | game 两档同条件对比；24h soak 作为后续待办并记录未执行 | **待执行（延期）** |
+| Z7 | P2 后续 daily/game 专项、hop 周期调优（T9）、单核 `weak` RS/CPU 降本达标 C/D 80% 门槛、Native/旧 SOCKS5 增强 weak 同条件回归及 1h 稳定性验收 | weak 性能与资源验收未达标不得标记通过；game 两档同条件对比；1h 稳定性验收替代原 24h，记录实际结果 | **待执行** |
 
 ### Z.1 交叉验收清单
 
+- [ ] **Native 与旧 RSS SOCKS5 增强 weak 性能回归诊断**：历史 §10 R1–R5 weak 裸 UDP 下载 1301.9–1445.0 KiB/s，§11 Native 裸 UDP 369.8–496.2 KiB/s，Native+udp2raw 314.1–314.9 KiB/s；历史测窗/负载不同，仅作为回归信号，不归因于协议本身。先用同一最新 JAR 显式 `protocol=socks5` vs `protocol=native`（核实实际协议命中），同一 profile、载体、FEC、安全、MTU、负载与网络条件交错对照，分开冷/热连接、单流上传/下载、4 路并发、CPU s/GiB、线字节及重传/FEC/pacing/deadline 指标；再与冻结 R1–R5 版本同条件对照，定位共享 Core 与 Native 独有回归。先恢复性能，再执行 C/D 正式门槛，不以旧版兼容作为绕过验收的方式。
+- [ ] **1h 稳定性验收（用户确认替代 24h）**：Linux 1 vCPU / 768 MiB 整机限制，连续 60 分钟混合 weak TCP 上传/下载、多流并发、普通 UDP、短连接反复建立/关闭、DNS 与认证 RPC；穿插受控载体异常及同会话恢复，区分故障窗口与健康吞吐。按固定周期记录 JVM/整机/udp2raw CPU、heap/direct/RSS、FD、线程、Session/Stream、队列/预算、GC、失败/超时、SHA-256 与尾延迟；验证无 OOM、无未预期断链/数据错误、无泄漏、无持续资源增长，结束后资源在合理 grace 内回落。保留实际峰值及趋势、失败及未覆盖场景；不将 1h 结果描述为 24h 长稳通过，DNS 24h stale 不变。
+
 - [x] 统一代码审查：公共 ThreadPool/ObjectPool/Tasks/cache 优先；Transport Core 唯一有效配置、codec 和协议安全所有者（`TransportPipeline`）；DNS Core 唯一 DNS cache/刷新；RSS Native/标准 SOCKS5 仅业务适配。无新运行时 JAR/JNI、无 kcptun、GFW 不恢复（`3258d3a8e`..`551701390`）。
 - [x] Native 冷连接、warm grant、0-RTT OPEN/early data 安全边界、票据撤销、RPC 中断/重连、明确协议降级、无凭据冷路径、普通/增强 profile、直接/嵌套/udpclient 的单元/集成与公网实测验证；禁止双业务路径、目标副作用重复及未授权降级（`Z1`–`Z2` 双 JDK `PARANOID LEAK=0` + `z6-wan-bench-004` 全 24 次健康大流 `tcp_fallback_bytes=0 B`）。
-- [ ] T1–T9 原计划全部 P0/P1 验收与 **C/D 80% 吞吐候选门槛**：已完成 C/D 主对照与 A/B 诊断两轮交错公网实测（`z6-wan-bench-004`，双向 `nftables` IP 字节 + CPU s/GiB + `VmRSS 279–312 MiB`），但 **Group C 吞吐为 Group D 的 `19.7%`（下载）/ `26.8%`（上传）/ `23.3%`（4 并发），尚未达到 80% 候选门槛**（实测根因为 1 vCPU 下 `RS 20:10` CPU 打满 `2901–3161 s/GiB` + `3.06x–4.70x` IP 放大，详见 [test-benchmarks.md §11.3](../test-benchmarks.md)）；24h soak 明确延期至 Z7。
+- [ ] T1–T9 原计划全部 P0/P1 验收与 **C/D 80% 吞吐候选门槛**：已完成 C/D 主对照与 A/B 诊断两轮交错公网实测（`z6-wan-bench-004`，双向 `nftables` IP 字节 + CPU s/GiB + `VmRSS 279–312 MiB`），但 **Group C 吞吐为 Group D 的 `19.7%`（下载）/ `26.8%`（上传）/ `23.3%`（4 并发），尚未达到 80% 候选门槛**（实测根因为 1 vCPU 下 `RS 20:10` CPU 打满 `2901–3161 s/GiB` + `3.06x–4.70x` IP 放大，详见 [test-benchmarks.md §11.3](../test-benchmarks.md)）；1h 稳定性验收待 Z7。
 - [x] N6 多路复用硬门槛：共享会话、独立 KCP、普通 UDP 无 ARQ、stream/flow 生命周期和安全隔离、总预算/有界 DRR 公平调度（公网 4×3M `122–154 KiB/s`/流无饥饿）、活多流会话 `UDP→TCP→UDP` 切换（公网 4/4 `sha_ok=True`、`tcp 0->1->0`）、热 OPEN 无新增 RPC/握手；TCP fallback HOL 如实记录（`3c7208cbd`、`177eb6456`、`a6341bae0`、`551701390`）。
 - [ ] C1–C5 自动载体管理硬门槛：Server 单 `udp2raw` 实例、Client 按兼容上游共享、强制 `--cipher-mode none`、512 端口 `20000-20511` hop 全局预留/冲突保护、4 个 RPC lease、stdin-EOF 退出清理均已完成编码与双 JDK 单测（`9f61adb31`，`Z3CarrierAndDatagramTest` 16/16 PASS）；**受管 `udp2raw`（`--managed-udp2raw`）真机 Linux root/CAP_NET_RAW 进程管理与 `udpHop` 抓包尚未在生产主机实跑，保留至 Z7**（本轮 C/D 实测使用外部同参数 `udp2raw --cipher-mode none` 进程）。
 - [x] D1–D7 验收：统一 DNS Core 缓存、EDNS0 OPT `ttl=0` 跳过且保留 ECS 拒绝、默认 RSS `prefetch=true`/`serveExpired=true`/`MEMORY`/5s 负缓存上限、通用 DNS 默认关闭、`serveExpiredReplyTtlSeconds=60`/24h 保留/1800ms timeout、单 1000ms 热 L1 后台刷新（单在途、不扫 L2）全部通过双 JDK 回归（`8d331b670`，`Z4DnsCoreUnifiedCacheTest` + DNS 回归 55/55 PASS、`LEAK=0`）。
@@ -531,4 +534,4 @@ Tasks.schedulePeriod(refreshTick, 1000)
 
 ### Z.2 非目标、候选参数与风险
 
-不替换 KCP/RS/XOR/复制基础，不新增 profile、不翻译/内嵌外部 udp2raw raw socket 代码、不自动下载或升级可执行程序（按 C 自动启动/管理预装程序）、不复刻 QUIC/Hysteria2，不强制公共 RPC 转 UDP，不改无关 NodeRegistry/SS 用户限速业务；DNS Core 统一不等于新建第三缓存层或 DNS 调度体系。早期数据重放、加密 nonce、跨重启副作用、目标连接状态与路径切换是关键风险，先审查协议与复现，不宣称任意透明应用 0-RTT 安全可重放。共享 Session 扩大故障影响范围，TCP fallback 固有 HOL 不能承诺消除；24h soak 待 Z7，不降低其他安全/资源门槛。外部 udp2raw 认证模式、系统权限、父进程异常退出与端口独占/conntrack 必须实测；具体 carrier 类名/租约/端口配置、新 wire 版本/类名、每 Session/peer 上限及 idle 参数、票据 5min/1min、early budget、3倍放大限制、32MiB、共享公平算法、80% 吞吐/110% P99 候选及 DNS 1000ms/30s/30min 初值需按基线与安全审查验证。旧计划的源码证据不等于最新代码已复现问题。此提交只更新计划，不执行 Java/Maven/真机测试。
+不替换 KCP/RS/XOR/复制基础，不新增 profile、不翻译/内嵌外部 udp2raw raw socket 代码、不自动下载或升级可执行程序（按 C 自动启动/管理预装程序）、不复刻 QUIC/Hysteria2，不强制公共 RPC 转 UDP，不改无关 NodeRegistry/SS 用户限速业务；DNS Core 统一不等于新建第三缓存层或 DNS 调度体系。早期数据重放、加密 nonce、跨重启副作用、目标连接状态与路径切换是关键风险，先审查协议与复现，不宣称任意透明应用 0-RTT 安全可重放。共享 Session 扩大故障影响范围，TCP fallback 固有 HOL 不能承诺消除；1h 稳定性验收待 Z7（替代原 24h soak），不降低其他安全/资源门槛。外部 udp2raw 认证模式、系统权限、父进程异常退出与端口独占/conntrack 必须实测；具体 carrier 类名/租约/端口配置、新 wire 版本/类名、每 Session/peer 上限及 idle 参数、票据 5min/1min、early budget、3倍放大限制、32MiB、共享公平算法、80% 吞吐/110% P99 候选及 DNS 1000ms/30s/30min 初值需按基线与安全审查验证。旧计划的源码证据不等于最新代码已复现问题。此提交只更新计划，不执行 Java/Maven/真机测试。
