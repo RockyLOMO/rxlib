@@ -33,7 +33,7 @@ public class RssClientConf {
                         switch (field) {
                             case "id": case "weight": case "type": case "endpoint": case "rssEndpoint":
                             case "rpcEndpoint": case "rpcAuthSecret": case "tcpClient": case "udpClient":
-                            case "adaptiveUdpClient": case "udpPort": case "egress":
+                            case "adaptiveUdpClient": case "udpPort": case "egress": case "managedUdp2raw":
                                 break;
                             default:
                                 throw new IllegalArgumentException("Unknown RSS upstream field: " + field);
@@ -56,7 +56,67 @@ public class RssClientConf {
                     server.setAdaptiveUdpClient(readSocketAddress(obj.get("adaptiveUdpClient")));
                     server.setUdpPort(obj.getInteger("udpPort"));
                     server.setEgress(readEgress(obj.get("egress")));
+                    server.managedUdp2raw = obj.getBoolean("managedUdp2raw");
                     return server;
+                });
+        JSONFactory.getDefaultObjectReaderProvider().register(
+                org.rx.net.transport.core.carrier.ManagedUdp2rawConfig.class,
+                (ObjectReader<org.rx.net.transport.core.carrier.ManagedUdp2rawConfig>) (jsonReader, fieldType, fieldName, features) -> {
+                    JSONObject obj = jsonReader.read(JSONObject.class);
+                    if (obj == null) {
+                        return null;
+                    }
+                    org.rx.net.transport.core.carrier.ManagedUdp2rawConfig mc =
+                            new org.rx.net.transport.core.carrier.ManagedUdp2rawConfig();
+                    for (String field : obj.keySet()) {
+                        switch (field) {
+                            case "enabled":
+                                Boolean en = obj.getBoolean("enabled");
+                                if (en != null) mc.setEnabled(en);
+                                break;
+                            case "binaryPath":
+                                if (obj.getString("binaryPath") != null) mc.setBinaryPath(obj.getString("binaryPath"));
+                                break;
+                            case "listenHost":
+                                mc.setListenHost(obj.getString("listenHost"));
+                                break;
+                            case "listenPort":
+                                Integer lp = obj.getInteger("listenPort");
+                                if (lp != null) mc.setListenPort(lp);
+                                break;
+                            case "rawMode":
+                                mc.setRawMode(obj.getString("rawMode"));
+                                break;
+                            case "cipherMode":
+                                mc.setCipherMode(obj.getString("cipherMode"));
+                                break;
+                            case "authMode":
+                                mc.setAuthMode(obj.getString("authMode"));
+                                break;
+                            case "leaseTtlSeconds":
+                                Integer ttl = obj.getInteger("leaseTtlSeconds");
+                                if (ttl != null) mc.setLeaseTtlSeconds(ttl);
+                                break;
+                            case "renewIntervalSeconds":
+                                Integer ren = obj.getInteger("renewIntervalSeconds");
+                                if (ren != null) mc.setRenewIntervalSeconds(ren);
+                                break;
+                            case "idleGraceSeconds":
+                                Integer ig = obj.getInteger("idleGraceSeconds");
+                                if (ig != null) mc.setIdleGraceSeconds(ig);
+                                break;
+                            case "autoRule":
+                                Boolean ar = obj.getBoolean("autoRule");
+                                if (ar != null) mc.setAutoRule(ar);
+                                break;
+                            case "carrierSecret":
+                                mc.setCarrierSecret(obj.getString("carrierSecret"));
+                                break;
+                            default:
+                                throw new IllegalArgumentException("Unknown managedUdp2raw field: " + field);
+                        }
+                    }
+                    return mc;
                 });
     }
 
