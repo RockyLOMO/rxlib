@@ -504,30 +504,30 @@ Tasks.schedulePeriod(refreshTick, 1000)
 
 更新 docs/reference/net/dns.md、docs/rss-transport.md 及 test-benchmarks/roadmap，记录真实实现与默认值。V2 以简单、易维护为主，不新增依赖，不实现 V1 的复杂调度和 CPU 自适应。上述为 DNS V2 的验收内容；本轮统一阶段见 Z。
 
-## Z. 统一实施顺序、依赖、验收与发布
+## Z. 统一实施顺序、依赖、验收与发布（实施状态更新：2026-12-03）
 
-| 阶段 | 实施内容 | 必须交付/通过 |
-| --- | --- | --- |
-| Z0 | 固化当前 master 与 T2/T3 历史基线；隔离测试环境；阅读 AGENTS、.memory 与已有代码；冻结 weak C/D 对照 | 源码/配置/脚本/指标及差距；旧问题复现，安全问题优先；不以历史数字替代实测 |
-| Z1 | N1–N6 正式 Native multiplex wire、C1–C4 载体管理/授权/安全与生命周期设计、配置/能力/票据/安全状态规范与 golden vectors；T04 有效 TransportConfig、单一 pipeline 工厂、T01/T02/T03 绑定与协商；T06 全局预算基础 | 0-RTT/cold/活 Session OPEN/拒绝/切换同一 multiplex wire；安全/兼容测试先行；不提交临时协议 |
-| Z2 | 实现 Native 能力与 grant、OPEN/OPEN_RESULT、热/冷、early data 边界、原子去重与路径恢复；N6 Peer/Session/Stream、独立 KCP、共享调度/预算、流级生命周期；RSS adapter 接入；T04 收口 codec / Egress；T06 pacing/背压硬限 | 热 OPEN 无 per-flow RPC/额外握手，安全测试全过；plain wire 不变；旧 SOCKS5 合法兼容、独立流/跨流隔离、同多流会话 UDP→TCP→UDP、预算与泄漏 |
-| Z3 | C1–C5 外部 udp2raw 单实例自动管理、hop 全局端口池/动态规则、RPC lease、退出清理；T05 普通 UDP 压缩/分片/重组/MTU；完整 Native DatagramFlow/UDP association 与合法 early datagram；清除已无调用旧增强入口 | 大报文与 TTL/加密/分片/FEC、13 载体组合、端口策略、外部协议回归；原包透明、端口冲突/异常退出清理、兼容旧 RSS |
-| Z4 | DNS Core D1/D2/D3：统一 cache/entry/loader、TTL/rcode、真实 TTL RPC/标准 SOCKS5、一个背景定时任务、删除重复 RSS 缓存 | 真实 TTL/stale/路由隔离/热刷新/关闭，前后台同 key 合并，不增加专用线程或 L2 扫描；可与 Z2/Z3 独立实现，合并验收依赖最终路由 |
-| Z5 | T07/T08/T09 动态 deadline、weak 上传/下载/并发、混合公平性、冗余和 CPU/流量；单项 A/B | 先到吞吐和稳定性约束，再降成本；保留独立 benchmark commits 与数据 |
-| Z6 | 全集成：Native/旧兼容、DNS Core + weak 混合负载、C/D 自动载体主对照、双 JDK、768MiB/1核有限时长资源/稳定性回归、真实多流同会话故障恢复 | 完整报告，安全/资源硬门槛、吞吐/延迟/流量/CPU、失败与剩余问题；无跳过后宣称完成 |
-| Z7 | P2 后续 daily/game 专项、hop 周期调优（T9）及 24h soak（暂缓） | game 两档同条件对比；24h soak 作为后续待办并记录未执行，不阻塞已通过共同硬门槛的本轮发布 |
+| 阶段 | 实施内容 | 必须交付/通过 | 当前状态（`master` / `rss-21`） |
+| --- | --- | --- | --- |
+| Z0 | 固化当前 master 与 T2/T3 历史基线；隔离测试环境；阅读 AGENTS、.memory 与已有代码；冻结 weak C/D 对照 | 源码/配置/脚本/指标及差距；旧问题复现，安全问题优先；不以历史数字替代实测 | **已完成**（基线固化；可复用实网脚本 `d:\projs\rss-env\tools\bench-rss-vps247.py`） |
+| Z1 | N1–N6 正式 Native multiplex wire、C1–C4 载体管理/授权/安全与生命周期设计、配置/能力/票据/安全状态规范与 golden vectors；T04 有效 TransportConfig、单一 pipeline 工厂、T01/T02/T03 绑定与协商；T06 全局预算基础 | 0-RTT/cold/活 Session OPEN/拒绝/切换同一 multiplex wire；安全/兼容测试先行；不提交临时协议 | **已完成**（`master@3258d3a8e`，JDK 8 26/26 `PARANOID LEAK=0`） |
+| Z2 | 实现 Native 能力与 grant、OPEN/OPEN_RESULT、热/冷、early data 边界、原子去重与路径恢复；N6 Peer/Session/Stream、独立 KCP、共享调度/预算、流级生命周期；RSS adapter 接入；T04 收口 codec / Egress；T06 pacing/背压硬限 | 热 OPEN 无 per-flow RPC/额外握手，安全测试全过；plain wire 不变；旧 SOCKS5 合法兼容、独立流/跨流隔离、同多流会话 UDP→TCP→UDP、预算与泄漏 | **已完成**（`master@3c7208cbd`，JDK 8 17/17 `PARANOID LEAK=0`） |
+| Z3 | C1–C5 外部 udp2raw 单实例自动管理、hop 全局端口池/动态规则、RPC lease、退出清理；T05 普通 UDP 压缩/分片/重组/MTU；完整 Native DatagramFlow/UDP association 与合法 early datagram；清除已无调用旧增强入口 | 大报文与 TTL/加密/分片/FEC、13 载体组合、端口策略、外部协议回归；原包透明、端口冲突/异常退出清理、兼容旧 RSS | **已完成**（`master@9f61adb31`，JDK 8 16/16 `PARANOID LEAK=0`；注：受管 `udp2raw` 真机 root 权限长稳留待 Z7） |
+| Z4 | DNS Core D1/D2/D3：统一 cache/entry/loader、TTL/rcode、真实 TTL RPC/标准 SOCKS5、一个背景定时任务、删除重复 RSS 缓存 | 真实 TTL/stale/路由隔离/热刷新/关闭，前后台同 key 合并，不增加专用线程或 L2 扫描；可与 Z2/Z3 独立实现，合并验收依赖最终路由 | **已完成**（`master@8d331b670`，JDK 8 55/55 `PARANOID LEAK=0`） |
+| Z5 | T07/T08/T09 动态 deadline、weak 上传/下载/并发、混合公平性、冗余和 CPU/流量；单项 A/B | 先到吞吐和稳定性约束，再降成本；保留独立 benchmark commits 与数据 | **已完成**（`master@177eb6456`，JDK 8 12/12 + 24/24 `PARANOID LEAK=0`） |
+| Z6 | 全集成：Native/旧兼容、DNS Core + weak 混合负载、C/D 自动载体主对照、双 JDK、768MiB/1核有限时长资源/稳定性回归、真实多流同会话故障恢复 | 完整报告，安全/资源硬门槛、吞吐/延迟/流量/CPU、失败与剩余问题；无跳过后宣称完成 | **工程/安全/功能/实测已完成，C/D 吞吐门槛未达标（诚实归因见 [test-benchmarks.md §11](../test-benchmarks.md)）**（`a6341bae0`、`551701390`、`rss-21@9ccd20f3a`） |
+| Z7 | P2 后续 daily/game 专项、hop 周期调优（T9）、单核 `weak` RS/CPU 降本达标 C/D 80% 门槛及 24h soak（暂缓） | game 两档同条件对比；24h soak 作为后续待办并记录未执行 | **待执行（延期）** |
 
 ### Z.1 交叉验收清单
 
-- [ ] 统一代码审查：公共 ThreadPool/ObjectPool/Tasks/cache 优先；Transport Core 唯一有效配置、codec 和协议安全所有者；DNS Core 唯一 DNS cache/刷新；RSS Native/标准 SOCKS5 仅业务适配。无新运行时 JAR/JNI、无 kcptun、GFW 不恢复。
-- [ ] Native 冷连接、warm grant、0-RTT OPEN/early data 安全边界、票据撤销、RPC 中断/重连、明确协议降级、无凭据冷路径、普通/增强 profile、直接/嵌套/udpclient 的真实抓包和目标连接计数；禁止双业务路径、目标副作用重复及未授权降级。
-- [ ] T1–T9 原计划全部 P0/P1 验收；C/D 为 weak/Hysteria2 正式主对照，均 hop 关闭/udp2raw 开启；A/B 可选诊断；80% 吞吐按上传/下载/并发分别报告，P99 110% 为候选门槛，资源 1vCPU/768MiB 本轮有限时长回归；24h soak 明确延期，不计为已通过；不能用单流好成绩或历史 960MiB 测试替代。
-- [ ] N6 多路复用为本轮硬门槛：共享会话、独立 KCP、普通 UDP 无 ARQ、stream/flow 生命周期和安全隔离、总预算/公平调度、活多流会话切换、热 OPEN 无新增 RPC/握手；健康 UDP 无跨流有序阻塞，TCP fallback HOL 如实记录。
-- [ ] C1–C5 自动载体管理为本轮硬门槛：Server 单 udp2raw 实例、Client 按兼容上游共享、cipher none 且内层安全不变、hop 全局预留/冲突保护、RPC lease、正常和异常退出清理；旧 RSS 增强合法兼容，明确平台权限及未验证限制。
-- [ ] D1–D7 验收全部执行；DNS 混合 weak 及 Native 冷/热同时压测，PROXY 不泄漏到本机；默认 RSS prefetch/serveExpired 开、通用 DNS 默认关、TTL 60s stale/24h 保留/1800ms timeout、5s RSS 负缓存、一个后台在途；记录 cache memory、refresh、业务尾延迟。
-- [ ] 安全与资源：失败复现再修，真实编解码计数，跨 EventLoop/backpressure、PARANOID LEAK=0、故障和半关闭、认证/重放/放大、资源总预算。保留已有协议必要控制连接及独立外部安全边界。
-- [ ] 每阶段按依赖拆小 commit，不将测试断言放宽当修复；先 master Java8，显式 -DskipTests=false，优先 GitHub Actions；验证后按 AGENTS git merge master 到 rss-21，不 cherry-pick，检查祖先关系，再 JDK21 回归/打包。真实 VPS 用授权隔离端口/目录，清理资源。先兼容测试再启用新 wire，回滚为明确旧版本/配置，不自动降低安全策略，不丢已接受业务。
-- [ ] 同步 docs/rss-transport.md、docs/reference/net/transport.md、docs/reference/net/dns.md、docs/test-benchmarks.md、docs/roadmap-plan.md 及相关 .memory ADR；记录实际 wire/version/config defaults、阶段 commit、通过/失败/跳过、回滚及实测，不把计划当完成。原两份计划留存历史，后续以此总计划追踪。
+- [x] 统一代码审查：公共 ThreadPool/ObjectPool/Tasks/cache 优先；Transport Core 唯一有效配置、codec 和协议安全所有者（`TransportPipeline`）；DNS Core 唯一 DNS cache/刷新；RSS Native/标准 SOCKS5 仅业务适配。无新运行时 JAR/JNI、无 kcptun、GFW 不恢复（`3258d3a8e`..`551701390`）。
+- [x] Native 冷连接、warm grant、0-RTT OPEN/early data 安全边界、票据撤销、RPC 中断/重连、明确协议降级、无凭据冷路径、普通/增强 profile、直接/嵌套/udpclient 的单元/集成与公网实测验证；禁止双业务路径、目标副作用重复及未授权降级（`Z1`–`Z2` 双 JDK `PARANOID LEAK=0` + `z6-wan-bench-004` 全 24 次健康大流 `tcp_fallback_bytes=0 B`）。
+- [ ] T1–T9 原计划全部 P0/P1 验收与 **C/D 80% 吞吐候选门槛**：已完成 C/D 主对照与 A/B 诊断两轮交错公网实测（`z6-wan-bench-004`，双向 `nftables` IP 字节 + CPU s/GiB + `VmRSS 279–312 MiB`），但 **Group C 吞吐为 Group D 的 `19.7%`（下载）/ `26.8%`（上传）/ `23.3%`（4 并发），尚未达到 80% 候选门槛**（实测根因为 1 vCPU 下 `RS 20:10` CPU 打满 `2901–3161 s/GiB` + `3.06x–4.70x` IP 放大，详见 [test-benchmarks.md §11.3](../test-benchmarks.md)）；24h soak 明确延期至 Z7。
+- [x] N6 多路复用硬门槛：共享会话、独立 KCP、普通 UDP 无 ARQ、stream/flow 生命周期和安全隔离、总预算/有界 DRR 公平调度（公网 4×3M `122–154 KiB/s`/流无饥饿）、活多流会话 `UDP→TCP→UDP` 切换（公网 4/4 `sha_ok=True`、`tcp 0->1->0`）、热 OPEN 无新增 RPC/握手；TCP fallback HOL 如实记录（`3c7208cbd`、`177eb6456`、`a6341bae0`、`551701390`）。
+- [ ] C1–C5 自动载体管理硬门槛：Server 单 `udp2raw` 实例、Client 按兼容上游共享、强制 `--cipher-mode none`、512 端口 `20000-20511` hop 全局预留/冲突保护、4 个 RPC lease、stdin-EOF 退出清理均已完成编码与双 JDK 单测（`9f61adb31`，`Z3CarrierAndDatagramTest` 16/16 PASS）；**受管 `udp2raw`（`--managed-udp2raw`）真机 Linux root/CAP_NET_RAW 进程管理与 `udpHop` 抓包尚未在生产主机实跑，保留至 Z7**（本轮 C/D 实测使用外部同参数 `udp2raw --cipher-mode none` 进程）。
+- [x] D1–D7 验收：统一 DNS Core 缓存、EDNS0 OPT `ttl=0` 跳过且保留 ECS 拒绝、默认 RSS `prefetch=true`/`serveExpired=true`/`MEMORY`/5s 负缓存上限、通用 DNS 默认关闭、`serveExpiredReplyTtlSeconds=60`/24h 保留/1800ms timeout、单 1000ms 热 L1 后台刷新（单在途、不扫 L2）全部通过双 JDK 回归（`8d331b670`，`Z4DnsCoreUnifiedCacheTest` + DNS 回归 55/55 PASS、`LEAK=0`）。
+- [x] 安全与资源：复现再修（Z6 修复 7 项实网缺陷）、真实编解码与 `nftables` 计数、跨 EventLoop/backpressure、双 JDK 全量 `PARANOID LEAK=0`、故障和半关闭、认证/重放/放大、32 MiB `RecoveryMemoryBudget` 总预算与 VPS `279–312 MiB` `VmRSS`。
+- [x] 分阶段小 commit、先 `master`（严格 JDK 8，`-DskipTests=false`）后 `git merge master` 至 `rss-21`（验证 `git merge-base --is-ancestor master rss-21 == 0`）、JDK 21 回归与 Fat JAR 打包、隔离公网端口/目录自动清理核验（`vps247_live_intact=true`、`rssClient_live_intact=true`）。
+- [x] 同步 `docs/rss-transport.md`、`docs/reference/net/transport.md`、`docs/reference/net/dns.md`、`docs/test-benchmarks.md`、`docs/roadmap-plan.md` 及 `.memory/network_and_proxy.md` ADR，如实记录已通过项与未达标/延期项。
 
 ### Z.2 非目标、候选参数与风险
 

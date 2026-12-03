@@ -411,10 +411,87 @@
 
 ### 10.3 实测结论与发现
 1. **R1–R5 硬性收益在真实高丢包公网全部兑现**：相比旧版 Dec 1 RSS，新版 `weak` 10 MiB 单流下载提速 **`44×–49×`**（`29.4 → 1301.9–1445.0 KiB/s`，超过同测窗 Hysteria2 `902.4 KiB/s`），`weak`/`weak-hop`/`game-fec` 冷建连延迟降低 **317–444 ms**，普通 UDP 100 PPS 送达率由原始 `89.5%` / 旧 `weak` `88.0%` 提升至 **`99.5%`** 且保持 `0` 重复包与 `<200 ms` P99。
-2. **`daily` 定位清晰**：`daily` 关闭 FEC 且开启 AIMD 拥塞控制（`nc=false`），在 10.5% 真实丢包下与 `plain` 同处 Mathis 吞吐天花板（`~20 KiB/s`），验证了高丢包公网应使用 `weak`（RS + BDP pacing），`daily` 面向低丢包省流场景。
+2. **`daily` 定位清晰**：`daily` 使用统一 `FecEngineFactory` 下的自适应 XOR FEC（`XorFecEngine` / `AdaptiveUdpFec`）并开启 AIMD 拥塞控制（`nc=false`），在 10.5% 真实丢包下与 `plain` 同处 Mathis 吞吐天花板（`~20 KiB/s`，低丢包省流定位；其高损下自适应 XOR 触发细节归口 Z7 专项验证），证明高丢包公网应使用 `weak`（RS + BDP pacing）。
 3. **4 并发聚合吞吐仍弱于 Hysteria2**（`weak` 4×4 MiB `759.4 KiB/s` vs Hysteria2 `1948.5 KiB/s`）：实测反映单核 `vps247`（`-Dapp.net.reactorThreadAmount=1`）上 4 路并发 RS 编解码与 pacing 竞争仍有优化空间，可作为后续针对性调优基线。
 
 ### 10.4 尚未执行的验收项
-- [ ] Linux `1 vCPU / 768 MiB` 整机 **24h 长稳压测**（验证 32 MiB `RecoveryMemoryBudget`、Netty 堆外 direct memory 与 FD 长期无漂移）。
-- [ ] 外置独立部署 **`udp2raw` 进程**与 `udpHop` 实机抓包对照（单列 `udp2raw` 外层线字节与 CPU）。
-- [ ] 公网 3–5 固定随机种子 **100 MiB 持续大流**多轮交错压测及精确双向 `nftables` 字节 / CPU s/GiB 归档。
+- [ ] Linux `1 vCPU / 768 MiB` 整机 **24h 长稳压测**（验证 32 MiB `RecoveryMemoryBudget`、Netty 堆外 direct memory 与 FD 长期无漂移，归口 Z7）。
+- [x] 外置独立部署 **`udp2raw` 进程**（`--cipher-mode none`）主对照（C/D）及双向 `nftables` 精确 IP 字节 / CPU s/GiB 实测（已于 §11 执行并归档；`udpHop` 抓包与周期调优归口 Z7）。
+- [ ] 公网 3–5 固定随机种子 **100 MiB 持续大流**多轮交错压测（归口 Z7）。
+
+---
+
+## 11. 2026-12-03 · Unified Plan V3（Z1–Z6）：Native v4 0-RTT / Scheme B 多路复用 / T05 / C1–C5 自动载体 / 统一 DNS Core / Z5 调优与 `rssClient ↔ vps247` C/D + A/B 真实公网实测
+
+> 承接 [20261202 统一演进总计划 V3](plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md)（Z1–Z6 已完成编码与双 JDK `PARANOID` 回归，Z7 按计划延期）。公网基准使用独立可复用脚本 `d:\projs\rss-env\tools\bench-rss-vps247.py` 在隔离临时端口与 `/tmp/rss-bench-reusable` 下执行，通过独立 `nftables inet rxbench_acct`（排除 `lo`）精确计量双向 IP 层流量，并在结束时自动清理且逐一核验生产进程零受影响。
+
+### 11.1 Z1–Z6 分阶段提交与双 JDK `PARANOID` 回归基线
+
+| 阶段 | `master` 提交 | 核心交付范围 | Temurin JDK 8 (`1.8.0_504`) `PARANOID` | OpenJDK 21 (`21.0.12.1`) `PARANOID` |
+| --- | :---: | --- | --- | --- |
+| **Z1** | `3258d3a8e` | T01–T04/T06 传输内核加固（`TransportPipeline` 单一工厂、有效 `TransportConfig`、`UdpPacingScheduler` 预算基础）+ Native v4（`"RXU4"`）线协议与安全原语（`NativeProtocol`、`OpenClaimTable`） | `26/26` 通过，`LEAK=0` | 含入统一回归 |
+| **Z2** | `3c7208cbd` | Native v4 0-RTT（冷 1-RTT / Warm Grant 0-RTT / 活会话热 OPEN）、Scheme B 多路复用（`MultiplexTransportSession` / `MultiplexStreamChannel` / `MultiplexSessionPool`）、`RssNativeHub` 与 RSS `protocol=auto|native|socks5` / `zeroRtt` 适配 | `17/17` 通过，`LEAK=0` | 含入统一回归 |
+| **Z3** | `9f61adb31` | T05 Core 数据报 LZ4 编解码与预算有界分片器（`CoreDatagramCodec` / `CoreDatagramFragmenter` / `CoreDatagramWireAdapter`）+ C1–C5 自动共享 `udp2raw` 载体管理（`TransportCarrierManager` / `ManagedUdp2rawConfig` 强制 `--cipher-mode none` / `ShellCommand` 安全 argv + stdin-EOF 守护 / 512 端口 `20000-20511` hop 池 / 4 个 carrier lease RPC） | `16/16` 通过，`LEAK=0` | 含入统一回归 |
+| **Z4** | `8d331b670` | 统一 DNS Core 缓存与单 1000ms 周期热 L1 后台刷新（`serveExpiredReplyTtlSeconds=60`、每实例 `DnsCacheConfig`、跳过 `ttl=0` EDNS0 OPT 同时保持 RFC 7871 ECS 拒绝、RSS 5s 负缓存上限且不进入 24h stale、`MemoryCache`/`H2StoreCache.forEachInMemory`、移除 `RssDnsInterceptor` 重复 `Answers` 缓存） | `55/55` 通过，`LEAK=0` | 含入统一回归 |
+| **Z5** | `177eb6456` | `weak` 性能调优：T07 EventLoop 动态 one-shot deadline 调度（`RssUdpFirstSession` + `MultiplexTransportSession`，零空闲唤醒）、T08 共享 peer/session BDP pacing（`SharedSessionCongestionControl`）+ 有界 DRR 公平调度、T09 pacing 队列驻留上限（`<=40ms`）+ 批量 ACK flush + 零分配 scratch-buffer AEAD/HMAC | `12/12` + `24/24` 通过，`LEAK=0` | 合并至 `rss-21`（`ddfcd9549`）：14 类 **`79/79` 通过，`LEAK=0`** |
+| **Z6 实网加固 1** | `a6341bae0` | 公网首跑暴露并修复 5 项实网缺陷：`SocksProxyServer` `!udpHop` 绑定 `listen` 避免 `20000` 端口冲突、移除 `RssUdpFirstHub` 过时 pre-T05 `FLAG_DATAGRAM_ONLY\|FLAG_COMPRESS` 拦截、`RssNativeHub` 安装 `TcpBackpressureHandler.installPair` 与 `allowHalfClosure`、`MultiplexStreamChannel` 延迟 FIN 与进展感知排空看门狗、`MultiplexTransportSession` 统一 `drainPacingAndNotify` 写水位唤醒与 `awaitingPeerActivity` 下载黑洞探测 | `28/28` 通过，`LEAK=0` | 合并至 `rss-21`（`c528a2865`）：7 类 **`32/32` 通过，`LEAK=0`** |
+| **Z6 实网加固 2** | `551701390` | 公网二跑暴露并修复 2 项实网缺陷：服务端先发 `PKT_SWITCH_COMMIT_ACK` 再经 TCP 回放未确认流数据（避免客户端丢弃 `epoch+1` 回放数据+FIN）、`SharedSessionCongestionControl` 增加每 RTT 退避冷却、共享 EWMA SRTT、`256 KiB/s` pacing 下限与单流 `2 MiB` inflight 预算唤醒 | 定向全通，`LEAK=0` | 合并至 `rss-21`（`9ccd20f3a`）：回归全通，`LEAK=0`，Fat JAR `rxlib-3.1.1-SNAPSHOT.jar`（SHA-256 `721134be...`） |
+
+### 11.2 真实公网两轮交错实测：`rssClient ↔ vps247 (182.255.85.247)`（C/D 主对照 + A/B 诊断对照）
+
+- **复测工具与命令**：`python d:\projs\rss-env\tools\bench-rss-vps247.py --groups C,D,A,B --rss-protocol native --rss-zero-rtt true --rounds 2 --dl-mb 12 --ul-mb 6 --conc 4 --conc-mb 3 --with-udp --with-failover`（执行记录 `z6-wan-bench-004`，总耗时 `1227s`，退出码 `0`，两轮交错顺序 `R1: C,D,A,B` → `R2: B,A,D,C`）。
+- **实时公网基线**：
+  - **R1**：ICMP 15 包平均 RTT **`181.9 ms`**（丢包 **`6.7%`**）；原始直连 UDP 100 PPS（200×256 B）送达 **`86.0%`**（P50 `191.9 ms`、P99 `196.2 ms`、抖动 `0.91 ms`）。
+  - **R2**：ICMP 15 包平均 RTT **`181.5 ms`**（丢包 **`13.3%`**）；原始直连 UDP 100 PPS 送达 **`88.5%`**（P50 `173.6 ms`、P99 `179.4 ms`、抖动 `1.01 ms`）。
+- **对比分组**：
+  - **Group C（主对照）**：RSS Native v4 `weak` + `udp2raw`（`faketcp`，`--cipher-mode none`，`udpHop=false`）
+  - **Group D（主基线）**：Hysteria2（BBR）+ `udp2raw`（`faketcp`，`--cipher-mode none`，固定端口 `:18445`）
+  - **Group A（诊断）**：RSS Native v4 `weak` 裸直连 UDP（`udpHop=false`, `udp2raw=false`）
+  - **Group B（诊断）**：Hysteria2（BBR）裸直连 UDP（固定端口 `:18445`）
+
+#### A. TCP 延迟、吞吐、双向 IP 层流量消耗（`nftables`）与 CPU s/GiB 汇总（全 24 次大流传输 `sha_ok=True`，RSS 健康路径 `tcp_fallback_bytes=0 B`）
+
+| 分组 & 轮次 | 冷 `GET /ping` P50 (ms) | 单流 12 MiB 下载<br>吞吐 / IP 总流 (放大比) / VPS CPU | 单流 6 MiB 上传<br>吞吐 / IP 总流 (放大比) / VPS CPU | 4×3 MiB 并发下载<br>聚合吞吐 (4流分布) / IP 总流 (放大比) / VPS CPU | VPS 末态资源<br>(`VmRSS` / 线程 / FD) |
+| --- | ---: | --- | --- | --- | --- |
+| **C (R1)**<br>RSS Native+u2r | `742.1`<br>(`65.3 KiB`) | `314.1 KiB/s` (`39.1s`)<br>`36.75 MiB` (**`3.06x`**) · `34.0s` (`2901 s/GiB`) | `507.3 KiB/s` (`12.1s`)<br>`10.79 MiB` (**`1.80x`**) · `10.96s` (`1871 s/GiB`) | `489.5 KiB/s` (`148/133/122/127`)<br>`56.39 MiB` (**`4.70x`**) · `22.88s` (`1952 s/GiB`) | JVM `289.5 MiB` / `31` / `43`<br>u2r `1.0 MiB` / `1` / `13` |
+| **C (R2)**<br>RSS Native+u2r | `721.0`<br>(`52.0 KiB`) | `314.9 KiB/s` (`39.0s`)<br>`37.57 MiB` (**`3.13x`**) · `37.04s` (`3161 s/GiB`) | `659.2 KiB/s` (`9.3s`)<br>`13.22 MiB` (**`2.20x`**) · `9.12s` (`1557 s/GiB`) | `543.3 KiB/s` (`142/154/136/141`)<br>`49.02 MiB` (**`4.08x`**) · `22.81s` (`1947 s/GiB`) | JVM `284.1 MiB` / `33` / `43`<br>u2r `1.0 MiB` / `1` / `13` |
+| **D (R1)**<br>Hy2 BBR+u2r | `193.1`<br>(`26.0 KiB`) | `1516.1 KiB/s` (`8.1s`)<br>`16.03 MiB` (`1.34x`) · `6.49s` (`554 s/GiB`) | `1471.7 KiB/s` (`4.2s`)<br>`8.48 MiB` (`1.41x`) · `2.73s` (`466 s/GiB`) | `1763.9 KiB/s` (`467/464/441/466`)<br>`16.07 MiB` (`1.34x`) · `5.78s` (`493 s/GiB`) | Hy2 `33.2 MiB` / `7` / `10`<br>u2r `1.0 MiB` / `1` / `11` |
+| **D (R2)**<br>Hy2 BBR+u2r | `186.6`<br>(`33.9 KiB`) | `1681.6 KiB/s` (`7.3s`)<br>`16.06 MiB` (`1.34x`) · `5.54s` (`473 s/GiB`) | `2887.3 KiB/s` (`2.1s`)<br>`7.31 MiB` (`1.22x`) · `0.64s` (`109 s/GiB`) | `2674.8 KiB/s` (`669/692/682/699`)<br>`15.71 MiB` (`1.31x`) · `1.66s` (`142 s/GiB`) | Hy2 `35.4 MiB` / `7` / `10`<br>u2r `1.0 MiB` / `1` / `11` |
+| **A (R1)**<br>RSS Native 裸UDP | *首包丢包* | `496.2 KiB/s` (`24.8s`)<br>`28.04 MiB` (`2.34x`) · `23.61s` (`2015 s/GiB`) | `420.7 KiB/s` (`14.6s`)<br>`8.30 MiB` (`1.38x`) · `9.83s` (`1678 s/GiB`) | `812.2 KiB/s` (`252/213/211/203`)<br>`31.69 MiB` (`2.64x`) · `14.39s` (`1228 s/GiB`) | JVM `311.6 MiB` / `32` / `38` |
+| **A (R2)**<br>RSS Native 裸UDP | `455.8`<br>(`16.7 KiB`) | `369.8 KiB/s` (`33.2s`)<br>`45.77 MiB` (`3.81x`) · `30.00s` (`2560 s/GiB`) | `661.9 KiB/s` (`9.3s`)<br>`7.46 MiB` (`1.24x`) · `5.12s` (`874 s/GiB`) | `607.4 KiB/s` (`152/168/158/156`)<br>`26.10 MiB` (`2.17x`) · `14.80s` (`1263 s/GiB`) | JVM `279.4 MiB` / `32` / `44` |
+| **B (R1)**<br>Hy2 BBR 裸UDP | `191.9`<br>(`19.2 KiB`) | `3249.6 KiB/s` (`3.8s`)<br>`14.68 MiB` (`1.22x`) · `1.46s` (`125 s/GiB`) | `3167.7 KiB/s` (`1.9s`)<br>`6.29 MiB` (`1.05x`) · `0.73s` (`125 s/GiB`) | `5856.3 KiB/s` (`1791/2050/1466/2036`)<br>`14.66 MiB` (`1.22x`) · `0.85s` (`73 s/GiB`) | Hy2 `37.0 MiB` / `8` / `10` |
+| **B (R2)**<br>Hy2 BBR 裸UDP | `200.4`<br>(`15.0 KiB`) | `3509.8 KiB/s` (`3.5s`)<br>`14.47 MiB` (`1.21x`) · `1.51s` (`129 s/GiB`) | `2392.7 KiB/s` (`2.6s`)<br>`6.31 MiB` (`1.05x`) · `0.68s` (`116 s/GiB`) | `5233.8 KiB/s` (`1310/1582/1634/1662`)<br>`14.48 MiB` (`1.21x`) · `0.92s` (`79 s/GiB`) | Hy2 `35.0 MiB` / `9` / `10` |
+
+> 注：表中 `IP 总流` 为 `nftables prerouting + postrouting` 精确双向 IP 字节（例如 C R1 下载 `36.75 MiB` = 入 `1.28 MiB` + 出 `35.46 MiB`；RPC 控制流量仅 `218–4,383 B`）；客户端 CPU 同期实测为 C 下载 `1010–1245 s/GiB`、上传 `515–652 s/GiB`、4 并发 `707–796 s/GiB`（对比 D 下载 `250–253 s/GiB`、上传 `138–215 s/GiB`、4 并发 `214–248 s/GiB`）。
+
+#### B. 普通 UDP（256 B 100 PPS & 8 KiB 大数据报）与活同会话 UDP→TCP→UDP 黑洞无缝恢复
+
+| 分组 & 轮次 | 普通 UDP 256 B (200包)<br>送达率 / 重复 / P50 / P99 / IP 流量 | 大数据报 UDP 8 KiB (30包)<br>送达率 / 重复 / P50 / P99 / IP 流量 | 活同会话 24s 双向黑洞恢复 (`320 KiB` 慢流)<br>`SHA-256` / 耗时 / `:19900` TCP 连接生命周期 |
+| --- | --- | --- | --- |
+| **C (R1)** | **`96.0%`** (`192/200`) · `0` · `187.7 / 377.1 ms` · `330.9 KiB` | **`96.67%`** (`29/30`) · `0` · `190.6 / 209.2 ms` · `73.4 KiB` | **`sha_ok=True`** · `31.44s` · **`tcp 0 -> 1 -> 0`**（`SIGSTOP`/`SIGCONT` `u2r_vps`） |
+| **C (R2)** | `0.0%` (`0/200`, `29.7 KiB`) *(13.3% 丢包下冷 init 丢包)* | `0.0%` (`0/30`, `17.4 KiB`) *(冷 init 丢包)* | **`sha_ok=True`** · `36.53s` · `tcp 0 -> 1 -> 1`（数据已由 TCP 无损交付；+8s 时 UDP 恢复探针仍在途） |
+| **D (R1 / R2)** | `84.5% / 86.0%` · `0` · `184.3/181.6` · `194.9/184.4 ms` | **`0.0% / 0.0%`** *(Hysteria2 不支持 >MTU UDP 分片)* | — |
+| **A (R1)** | **`97.5%`** (`195/200`) · `0` · `185.3 / 338.2 ms` · `264.6 KiB` | **`96.67%`** (`29/30`) · `0` · `182.1 / 223.8 ms` · `48.1 KiB` | **`sha_ok=True`** · `33.23s` · **`tcp 0 -> 1 -> 0`**（双向 `nft` UDP 丢包） |
+| **A (R2)** | **`97.5%`** (`195/200`) · `0` · `195.6 / 367.8 ms` · `261.2 KiB` | `0.0%` (`0/30`, `0.4 KiB`) *(13.3% 丢包下冷 init 丢包)* | **`sha_ok=True`** · `32.26s` · **`tcp 0 -> 1 -> 0`** |
+| **B (R1 / R2)** | `90.0% / 88.0%` · `0` · `175.0/183.4` · `185.3/201.4 ms` | **`0.0% / 0.0%`** *(Hysteria2 不支持 >MTU UDP 分片)* | — |
+
+- **远端清理核验**：`vps247_live_intact: true`、`rssClient_live_intact: true`，临时进程、`/tmp/rss-bench-reusable` 与临时 `nft` 表全部归零。
+
+### 11.3 实测结论、未达标项诚实归因与 Z7 优化方向
+
+1. **已实证达成项**：
+   - **Native v4 Scheme B 多路复用与完整性**：全部 24 次大流传输 `100%` `sha_ok=True`，4 并发流在 `SharedSessionCongestionControl` + 有界 DRR 下公平均衡（无饥饿，Group C `122–154 KiB/s`/流，Group A `152–252 KiB/s`/流），所有健康 UDP 传输 `tcp_fallback_bytes = 0 B`、RPC 控制字节极低（`0.2–4.4 KiB`）。
+   - **活同会话黑洞切换**：`4/4` 次 24s 双向黑洞切换 `sha_ok=True`（完整交付 `327,680 B`），3/4 次在 +8s 窗口内完成完整 `tcp 0 -> 1 -> 0` 往返闭环。
+   - **T05 大数据报与普通 UDP 优势**：RSS `weak`（LZ4 + 认证分片 + RS FEC）在 256 B UDP 取得 `96.0%–97.5%` 送达率（高于原始 WAN `86.0%–88.5%` 与 Hysteria2 `84.5%–90.0%`），在 8 KiB 大数据报取得 `96.67%`（P99 `209–224 ms`），而 Hysteria2 4 轮均 `0.0%`。
+   - **低配内存与零泄漏**：`vps247`（1 vCPU）RSS Server 稳态 `VmRSS = 279–312 MiB`（`udp2raw 1.0 MiB`），远低于 `768 MiB` 红线；双 JDK 全部回归 `PARANOID LEAK=0`。
+2. **未达标项诚实披露（Group C vs Group D 尚未达到 T3.3 80% 吞吐候选门槛）**：
+   - 两轮均值对比：Group C 下载 `314.5 vs 1598.9 KiB/s`（**`19.7%`**）、上传 `583.3 vs 2179.5 KiB/s`（**`26.8%`**）、4×3M 并发 `516.4 vs 2219.4 KiB/s`（**`23.3%`**）。
+   - **实测证据锁定的根因**：
+     - 在 `vps247` 单核（1 vCPU）上，Group C 12 MiB 下载耗用 **`34.0–37.0 s` VPS CPU / `39.0 s` 挂钟时间（约 87%–95% 单核打满，`2901–3161 s/GiB`）**，其中 JVM 占 `~29–31 s`、`udp2raw` 占 `~5.4 s`；对比 Group D 仅 **`473–554 s/GiB`**（低 **`5.9×`**）。
+     - 当前 `weak` 可靠流默认叠用 `RS 20:10`（1.5× 校验包），在单核 reactor 线程上 RS GF(2^8) 编码直接打满 CPU → 拉高 KCP 定时抖动 → 触发额外 KCP RTO 重传 → 重传数据再次叠加 1.5× RS 奇偶校验 → 形成 **`3.06x–4.70x` IP 层流量放大**（下载 12 MiB 消耗 `36.8–56.4 MiB` IP 流量，对比 Hysteria2 `1.31x–1.34x`）。
+   - **次要问题（UDP 冷启动 `HELLO` 重试）**：在 R2 `13.3%` ICMP 丢包窗口下，普通 UDP/8 KiB 测试共出现 `2/6` 次冷启动初始握手丢包（与 R1 Group A `ping` 首包丢包同类），需在 Z7 增强 UDP `HELLO`/首个 datagram 重试预算与快速重传。
+3. **Z7 明确收敛与待办项**：
+   - [ ] **单核 `weak` CPU/流量重构（主优先级）**：对 `weak` 可靠 KCP 流开展 **KCP-only / 轻量化自适应 `RS 10:2` / 仅首传小包 FEC** 与 GF(2^8) 查表批处理优化的 A/B 实测，目标将 1 vCPU 下 VPS CPU 从 `~3000 s/GiB` 降至 `<800 s/GiB`、IP 放大比从 `3.1x–4.7x` 降至 `1.25x–1.50x`，从而逼近并达标 Group C ≥ 80% Group D 吞吐门槛。
+   - [ ] **高丢包下 UDP 冷启动 `HELLO` 重试加固**：消除 13%+ 丢包窗口下新建会话/UDP 流偶发冷初始化超时。
+   - [ ] **受管 `udp2raw`（`--managed-udp2raw`）真机 root 权限实测与 `daily`/`game`/hop 周期专项调优（T9）**。
+   - [ ] **真实 Linux `1 vCPU / 768 MiB` 整机 24h 长稳压测**与 3–5 固定种子 100 MiB 长流归档。

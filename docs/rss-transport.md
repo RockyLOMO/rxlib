@@ -112,8 +112,23 @@ egress:
 - `RssUdpMtuBudget` 统一负责加密决策前置、实际 AES 后置的 MTU 预算计算：`udpMtu` / `dailyUdpMtu` 表示净 RSS UDP payload 上限（不含外层 IP/UDP 头；`0` 表示该层不设显式限制，嵌套 SOCKS5 承载仅扣减一次外层 SOCKS5 UDP 头长）。
 - 原生增强 UDP（`RssDatagramHandler`）：按收益 LZ4（≥96 B、净省 ≥24 B 且 ≥12%）→ 按预算判断是否需要认证分片（`RssDatagramFragmenter`，`FRAG_MAGIC = 0x0001`，单会话上限 16 组 / 256 KiB、全局上限 24 MiB、超时 750 ms）→ `AdaptiveUdpFec`（`daily` XOR）/ `ReedSolomonFecEngine`（`weak` RS `20:10 / 8ms`、`game-fec` RS `2:4 / 1ms`）/ `AdaptiveUdpReplication`（`game-replication` 自适应 1～3 倍）→ 外层 `RssDatagramCipher`（AES-128-GCM）或 `RssDatagramMac` → 最终出口长度守卫。原生 UDP 永不经 KCP/ARQ。
 - 增强 TCP 流的 UDP 数据面（`AdaptiveTcpHandler` + `AdaptiveTcpStream` + `TransportPathManager` + `AdaptiveUdpPort`）：在握手阶段统一协商 5 档 profile ID、`udpHop` / `udp2raw` 与有效 `udpMtu`，自动扣除 `AdaptiveUdpPort`（32 B）+ `PacketAuth`（38 B）+ FEC 头长设定 `KcpCore` MSS，避免 IP 分片。
-- 默认专用 UDP 端口段为 `20000-20127`（Server `-udpHopPorts=起始-结束`）。首对由全部增强 TCP 流共用，其余每对服务一个原生增强 UDP 组；Windows 绑定双 socket，Linux 使用 `nft` 将第二端口重定向至主端口（需要 `CAP_NET_ADMIN`）。
+- 默认专用 UDP 端口段已扩展至 `20000-20511`（512 端口 / 256 对，Server `-udpHopPorts=起始-结束`）。首对由全部增强 TCP 流共用，其余每对服务一个原生增强 UDP 组；Windows 绑定双 socket，Linux 使用 `nft` 将第二端口重定向至主端口（需要 `CAP_NET_ADMIN`）。
 - 第三方内置源码与许可证清单见根目录 [THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)（零新增 Maven 运行时依赖、无 JNI、无外部常驻子进程）。
+
+## 5.5 Native v4 0-RTT、Scheme B 多路复用、T05 数据报、C1–C5 自动共享载体与统一 DNS Core（2026-12-03，Z1–Z6）
+
+- **Native v4（`"RXU4"`）与 0-RTT / Scheme B 多路复用（Z1–Z2）**：
+  - `shadowUsers[].transport` 新增 `protocol`（`auto` 默认 / `native` / `socks5`，`plain` 禁止 `native`）与 `zeroRtt`（增强 Native 默认 `true`，`plain` 禁止）。
+  - 四个增强档在两端协商支持 Native v4 时，经 `MultiplexSessionPool` / `MultiplexTransportSession` / `MultiplexStreamChannel` 与服务端 `RssNativeHub` 在同一共享 UDP-first 会话上多路复用独立 KCP 流与无 ARQ 原生 UDP 数据报流（活会话热 `OPEN` 零额外 RPC / 握手；支持冷 1-RTT、Warm Grant 0-RTT 与活会话热 `OPEN`，服务端 `OpenClaimTable` 保证非幂等目标连接原子去重）；同多流会话黑洞时先发 `PKT_SWITCH_COMMIT_ACK` 再经 TCP 回放未确认数据，实现 `UDP -> TCP -> UDP` 无损续传。
+- **T05 Core 数据报编解码与预算分片（Z3）**：
+  - `CoreDatagramCodec`（按收益 LZ4 压缩）、`CoreDatagramFragmenter`（64 分片上限 + 256 KiB 单会话/全局 `RecoveryMemoryBudget` 约束）与 `CoreDatagramWireAdapter` 直接接入 Native v4 / UDP-first 数据报路径，支持 `>MTU`（如 8 KiB）大数据报在无 ARQ 下可靠穿越高损链路。
+- **C1–C5 自动共享外部 `udp2raw` 载体管理（Z3）**：
+  - `TransportCarrierManager` 与 `ManagedUdp2rawConfig` 支持管理员显式开启自动托管预装 `wangyu-/udp2raw`（Server CLI：`-managedUdp2raw=1`、`-udp2rawBin`、`-udp2rawListenHost`、`-udp2rawListenPort`、`-udp2rawRawMode=faketcp|udp|icmp`、`-udp2rawAuthMode=hmac_sha1|...`、`-udp2rawSecret`），**强制 `--cipher-mode none`**（绝不双层加密，拒绝其他 cipher 配置），经安全 `ShellCommand` argv + stdin-EOF 守护子进程与 4 个载体租约 RPC（`acquire`/`renew`/`release`/`status`）实现 Server 单实例共享、Client 同兼容上游共享与异常退出自动清理。
+- **统一 DNS Core 缓存与单 1000ms 周期热 L1 后台刷新（Z4）**：
+  - 移除 `RssDnsInterceptor` 独立重复 `Answers` 缓存，与 `DnsServer`/`DnsResolveCore` 统一复用每实例 `DnsCacheConfig`、`DnsResponseCacheEntry` 与 L1-only `forEachInMemory` 扫描。
+  - 通用 `DnsServer` 默认保持关闭；RSS 内置默认 `prefetch=true`、`serveExpired=true`、`serveExpiredReplyTtlSeconds=60`、`serveExpiredTtlSeconds=86400`、`serveExpiredClientTimeoutMillis=1800`、`storage=MEMORY`、**`negativeTtlCapSeconds=5`**（负缓存绝不进入 24h stale 保留）；跳过 `ttl=0` EDNS0 OPT 记录同时保留 RFC 7871 ECS 拒绝；单 1000ms 周期后台任务（最多 1 个在途刷新、不扫 L2、失败 30s 冷却）只刷新近期热 L1 正记录。
+- **Z5 `weak` 性能调优（T07–T09）**：
+  - `RssUdpFirstSession` 与 `MultiplexTransportSession` 全面采用 EventLoop 动态 one-shot deadline 调度（零空闲定时唤醒）；`SharedSessionCongestionControl` 提供会话级共享 BDP pacing、每 RTT 退避冷却、`256 KiB/s` 下限、单流 `2 MiB` inflight 预算唤醒与有界 DRR 公平调度；pacing 队列驻留硬限 `<=40ms`、批量 ACK flush 及零分配 scratch-buffer AEAD/HMAC。
 
 ## 6. 核心监控指标与堆外内存基线
 
