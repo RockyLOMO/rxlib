@@ -1953,7 +1953,7 @@ public final class MultiplexTransportSession {
                 Math.min(base.initialInflightBytes, 256 * 1024),
                 Math.min(base.maxInflightBytes, cap),
                 Math.min(base.maxResumeBufferBytes, cap),
-                base.sndWnd, base.rcvWnd, base.minSndWnd, base.maxSndWnd, base.minRcvWnd, base.maxRcvWnd,
+                Math.max(base.sndWnd, 1024), base.rcvWnd, base.minSndWnd, base.maxSndWnd, base.minRcvWnd, base.maxRcvWnd,
                 base.usePacingCc, base.bdpGain);
     }
 
