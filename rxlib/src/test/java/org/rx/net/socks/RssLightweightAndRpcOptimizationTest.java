@@ -361,9 +361,22 @@ class RssLightweightAndRpcOptimizationTest {
         }
     }
 
+    private static int freeMatchedTcpUdpPort() throws Exception {
+        for (int i = 0; i < 64; i++) {
+            try (ServerSocket ss = new ServerSocket(0)) {
+                int port = ss.getLocalPort();
+                try (DatagramSocket ds = new DatagramSocket(port)) {
+                    return port;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return freeTcpPort();
+    }
+
     @Test
     void lightweight0x8cPiggybackZeroAddedRttForPlainZlibAndEnhancedOverAuto() throws Exception {
-        int[] ports = freeTcpPorts(2);
+        int[] ports = new int[]{freeMatchedTcpUdpPort(), freeTcpPort()};
         SocksConfig serverCfg = new SocksConfig(ports[0]);
         serverCfg.setRssPrivateTransport(true);
         serverCfg.setHandshakeMode(HandshakeMode.LIGHTWEIGHT);

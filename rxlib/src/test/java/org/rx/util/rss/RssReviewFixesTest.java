@@ -393,13 +393,16 @@ class RssReviewFixesTest {
         org.rx.net.socks.Socks5Client.Socks5UdpSession udpSession = null;
         try {
             RssRpcApp app = new RssRpcApp(socksServer);
-            org.rx.net.rpc.RpcServerConfig rpcCfg = new org.rx.net.rpc.RpcServerConfig(
-                    new org.rx.net.transport.TcpServerConfig(ports[1]));
-            rpcCfg.getTransportConfig().setEnableAdaptiveUdp(false);
+            String rpcSecret = "nat-claim-fast-rpc-secret";
+            org.rx.net.rpc.RpcServerConfig rpcCfg = RssServer.configureRssRpcServerConfig(
+                    ports[1], rpcSecret, null, null, org.rx.net.EgressConfig.none());
             rpcServer = org.rx.net.rpc.Remoting.register(app, rpcCfg);
             org.rx.net.rpc.RpcClientConfig<SocksRpcContract> cliCfg =
                     org.rx.net.rpc.RpcClientConfig.statefulMode("127.0.0.1:" + ports[1], 0);
             cliCfg.getTransportConfig().setEnableAdaptiveUdp(false);
+            cliCfg.getTransportConfig().setSecurityMode(org.rx.net.SecurityMode.FAST);
+            cliCfg.getTransportConfig().setEnableEncryption(true);
+            cliCfg.getTransportConfig().setAuthSecret(rpcSecret);
             facade = org.rx.net.rpc.Remoting.createFacade(SocksRpcContract.class, cliCfg);
 
             udpClient = new org.rx.net.socks.Socks5Client(
