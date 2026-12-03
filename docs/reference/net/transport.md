@@ -26,13 +26,14 @@
 - **`DatagramTransport` / `DatagramTransportConfig`**:
   原始 `ByteBuf` 无连接 UDP 传输组件，默认单端口绑定（`reusePortBindCount = 1`），支持直发/直收原始 datagram，也可通过 `installDatagramHandler(RssDatagramHandler)` 在 EventLoop 上同步挂载认证分片与 FEC 保护。
 
-- **Transport Core v4（Native 0-RTT、Scheme B 多路复用、T05 数据报、C1–C5 自动载体与 Z5 调优）**:
+- **Transport Core v4（Native 0-RTT、Scheme B 多路复用、T05 数据报、C1–C5 自动载体与 R1–R5/长稳加固）**:
   - **`TransportPipeline`**：统一收口有效 `TransportConfig`、认证 AEAD、业务压缩与 `EgressCodec` 的单一 pipeline 组装工厂（T04）。
-  - **`NativeProtocol`（`"RXU4"`）与 `OpenClaimTable`**：支持冷 1-RTT、Warm Grant 0-RTT 与活会话热 `OPEN` 的统一多路复用线协议与安全原语；`SessionPacketAuth` / `UdpFirstProtocol.PacketAuth` 使用零分配 scratch buffer 执行 AEAD/HMAC；`OpenClaimTable` 保证 0-RTT/重试 `OPEN` 的目标连接原子去重。
-  - **`MultiplexTransportSession` / `MultiplexStreamChannel` / `MultiplexSessionPool` / `MultiplexSessionConfig`**：Scheme B 共享 UDP-first 多路复用会话（独立 KCP 流 + 无 ARQ 原生 UDP 数据报流、同会话 4 阶段 `UDP -> TCP -> UDP` 切换屏障且先发 `PKT_SWITCH_COMMIT_ACK` 再经 TCP 回放、EventLoop 动态 one-shot deadline 调度零空闲唤醒、进展感知半关闭排空与 `awaitingPeerActivity` 下载黑洞探测）。
-  - **`SharedSessionCongestionControl` & `UdpPacingScheduler`**：会话级共享 BDP delivery-rate pacing（含每 RTT 退避冷却、共享 EWMA SRTT、`256 KiB/s` 下限、单流 `2 MiB` inflight 预算唤醒、pacing 队列驻留上限 `<=40ms`）与有界 DRR 多流公平调度。
+  - **`NativeProtocol`（`"RXU4"`）与 `OpenClaimTable`**：支持冷 1-RTT、Warm Grant 0-RTT 与活会话热 `OPEN` 的统一多路复用线协议与安全原语；`SessionPacketAuth` / `UdpFirstProtocol.PacketAuth` 使用零分配 scratch buffer 与零拷贝 `sealTagged` 执行 AEAD/HMAC；`OpenClaimTable` 保证 0-RTT/重试 `OPEN` 的目标连接原子去重，并在重复 `SESSION_OPEN` 时幂等重发完整初始 `OPEN_RESULT`。
+  - **`MultiplexTransportSession` / `MultiplexStreamChannel` / `MultiplexSessionPool` / `MultiplexSessionConfig`**：Scheme B 共享 UDP-first 多路复用会话（独立 KCP 流 + 无 ARQ 原生 UDP 数据报流、同会话 4 阶段 `UDP -> TCP -> UDP` 切换屏障且先发 `PKT_SWITCH_COMMIT_ACK` 再经 TCP 回放、EventLoop 批处理 `drain`/`flush` 与 O(1) 动态 one-shot deadline 调度零空闲唤醒、进展感知双向半关闭排空、`PKT_SESSION_CLOSE` + `RssNativeHub` 单定时惰性空闲会话/数据报流回收、`isDeadCarrier()` 与热 `OPEN` 超时僵尸驱逐、完整维度 `poolKey()` 隔离与按会话 SRTT/probe 预置新流初始 RTO）。
+  - **`SharedSessionCongestionControl`、`KcpCore` & `UdpPacingScheduler`**：会话级共享 BDP delivery-rate pacing（补齐 `onAppLimited()` 与反向 `DELIVERY_ACK` 细流过滤、近窗 minRTT 队列过滤、`6ms / 16KiB` 微突发平滑与亚 10ms `tsFlush`、可靠帧原子预留/提交与 `antiAmp` 发送前预留、SACK 感知 `nsndBuf < cwnd` 在途控制、弱网 2× ACK 冗余与 O(1) `KcpCore.check`）与 O(1) 有界 DRR 多流公平调度；`weak` 可靠流采用轻起步自适应 RS + KCP 重传旁路 FEC + Schur 补快速 RS 解码与零拷贝 FEC 交付（普通 UDP 保持独立自适应 RS 反馈通道）。
   - **`CoreDatagramCodec` / `CoreDatagramFragmenter` / `CoreDatagramWireAdapter`（T05）**：Core 层按收益 LZ4 压缩、预算受限认证分片/重组与统一 datagram 适配。
-  - **`TransportCarrierManager` / `ManagedUdp2rawConfig` / `CarrierLease`（C1–C5）**：受管共享外部 `wangyu-/udp2raw` 载体管理器，硬编码强制 `--cipher-mode none`，经安全 `ShellCommand` argv + stdin-EOF 守护与 4 个载体租约 RPC 协同 512 端口（`20000-20511`）全局 hop 端口池。
+  - **`TransportCarrierManager` / `ManagedUdp2rawConfig` / `CarrierLease`（C1–C5）**：受管共享外部 `wangyu-/udp2raw` 载体管理器，硬编码强制 `--cipher-mode none`、密钥通过 `0600` 临时文件传递（绝不入 argv/日志）、按实例代际与密钥指纹隔离复用、租约拥有者校验与单调半 TTL 续租（`ClientCarrierHandle.adoptLeaseId()`）、经安全 `ShellCommand` argv + POSIX stdin-EOF 守护与 shutdown hook 清理，并按需启停 512 端口（`20000-20511`）全局 hop 端口池（合并 `ip_local_reserved_ports` 与属主/代际隔离 `nftables` 表）。
+  - **Linux 内存压力与半关闭 Epoll 稳定性**：`ResourceWatchman` 在 Linux 读取 `/proc/meminfo` `MemAvailable:`（避免健康页缓存误报 `CRITICAL` 导致连接池缩容饿死）；`Sockets.enableAutoRead`/`disableAutoRead` 校验通道活跃与半关闭输入状态以规避 Netty 4.2 Epoll `epoll_ctl ENOENT`。
 
 ## 基础 I/O 组件 (org.rx.net.transport)
 

@@ -43,7 +43,7 @@
 3. `serveExpired=true` 且存在有效正记录 stale entry 时，上游失败或超过 `serveExpiredClientTimeoutMillis` 会返回 stale response（回复 TTL 取 `min(serveExpiredReplyTtlSeconds, 剩余保留时间)`，默认 `60s`）；返回 stale 或刷新失败绝不延长 `freshUntil`/`retainUntil`。
 4. `prefetch=true` 或 `serveExpired=true` 时，启动**单一 `Tasks.schedulePeriod` 后台刷新任务**（默认 `1000ms` 周期、**最多 1 个在途刷新**、不补刷）：仅经 `MemoryCache`/`H2StoreCache.forEachInMemory` 扫描有界 L1 内存中的近期热正记录（窗口 `hotWindowSeconds=1800`、最小前台命中 `hotMinHits=2`），绝不遍历 L2 磁盘；后台刷新失败进入冷却（`backgroundFailureCooldownMillis=30000`），且后台写入不刷新 `lastAccessAt`；同时保留前台 fresh 命中后段触发的单 key 合并刷新。
 5. 只缓存可深拷贝的 `DnsRawRecord`：自动跳过 `ttl=0` 的 EDNS0 OPT 元记录以正常缓存常规上游响应，同时**保留对 RFC 7871 EDNS Client Subnet (ECS) 的保守拒绝**（含 ECS 选项的响应绝不跨客户端共享缓存）。
-6. 负缓存（`NXDOMAIN` / `NODATA`）：受 `negativeTtlCapSeconds` 约束（通用默认 `0` 不额外截断，RSS 默认 `5` 秒）且**永不进入 24h `serveExpired` 保留**；`SERVFAIL`/超时永不缓存、不覆盖既有成功记录。
+6. 负缓存（`NXDOMAIN` / `NODATA`）：受 `negativeTtlCapSeconds` 约束（通用默认 `0` 不额外截断，RSS 默认 `5` 秒）且**永不进入 24h `serveExpired` 保留**；`SERVFAIL`/超时永不缓存、不覆盖既有成功记录。同 key 并发 single-flight 在上游返回不可缓存响应（如 `SERVFAIL` 或含 ECS 响应）时仍完整扇出交付所有等待者且绝不写回缓存；当 `serveExpiredClientTimeoutMillis == 0` 且冷未命中时不再人为截断等待至 1500ms。
 7. `RssDnsInterceptor` 已移除重复的独立 `Answers` 缓存，直接复用统一 DNS Core 缓存与共享后台任务，并以独立每实例 `DnsCacheConfig` 默认开启 `prefetch=true`、`serveExpired=true`、`storage=MEMORY`、`negativeTtlCapSeconds=5`（不修改全局 `RxConfig.INSTANCE`；显式关闭生效）。
 8. `DnsClient.resolve/resolveAll` 目前不使用 rxlib response cache；它们仍由 Netty `DnsNameResolver` 自身处理 resolve cache。
 

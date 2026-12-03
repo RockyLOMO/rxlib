@@ -6,15 +6,18 @@
 
 ---
 
-## Unified Plan V3（Z1–Z6：Native v4 0-RTT / Scheme B / T05 / C1–C5 / 统一 DNS Core / Z5 调优）进展与 Z7 待办（2026-12-03）
+## Unified Plan V3（Z1–Z6）与 RSS Native `weak` 专项修复（R0–R6）进展及剩余待办（2026-12-04）
 
-- **Z1–Z6 全量代码落地与双 JDK `PARANOID` 回归已通过（`master` `3258d3a8e`..`551701390`，合入 `rss-21@9ccd20f3a`）**：详见 [plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md](plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md) 与 [test-benchmarks.md §11](test-benchmarks.md)。已交付 Native v4（`"RXU4"`）0-RTT 与 Scheme B 多路复用（`MultiplexTransportSession`/`MultiplexStreamChannel`/`MultiplexSessionPool`/`RssNativeHub`）、T05 Core 数据报 LZ4/分片、C1–C5 自动共享 `udp2raw`（强制 `--cipher-mode none`）与 512 端口 `20000-20511` hop 池、统一 DNS Core 缓存（`serveExpiredReplyTtlSeconds=60`、RSS 5s 负缓存上限、1000ms 单在途热 L1 后台刷新）、以及 Z5 EventLoop 动态 deadline、共享 BDP/DRR 与零分配加密；双 JDK 回归全部 **`PARANOID LEAK=0`**。
-- **`rssClient ↔ vps247` 两轮交错公网主对照（C/D + A/B，含精确双向 `nftables` IP 流量与 CPU s/GiB）已完成**（可复用脚本 `d:\projs\rss-env\tools\bench-rss-vps247.py`）：24/24 大流 `sha_ok=True` 且健康路径 `tcp_fallback_bytes=0 B`、4 并发公平无饥饿、4/4 活同会话 24s 双向黑洞无缝恢复（`tcp 0->1->0`）、普通 UDP 256B `96.0%–97.5%` / 8 KiB `96.67%`（Hysteria2 8 KiB 为 `0.0%`）、VPS `VmRSS = 279–312 MiB << 768 MiB`。
-- **尚未达成与延期至 Z7 的核心事项**：
-  - [ ] **关闭 Group C vs Group D 80% 吞吐差距（最高优先级）**：实测 Group C 为 Group D 的 `19.7%`（下载）/ `26.8%`（上传）/ `23.3%`（4 并发），根因为 1 vCPU 下 `weak` 可靠流默认 `RS 20:10` 打满单核（`2901–3161 s/GiB` ≈ `5.9×` Group D）并叠加 KCP RTO 重传导致 `3.06x–4.70x` IP 流量放大；Z7 需推进 KCP-only / 轻量化自适应 `RS 10:2` 与 GF(2^8) 批处理 A/B 调优。
-  - [ ] **高丢包下 UDP 冷启动 `HELLO` 重试加固**：修复 13%+ 丢包下新建会话/UDP 流偶发冷初始化超时（R2 `2/6` UDP 起始丢包）。
-  - [ ] **受管 `udp2raw`（`--managed-udp2raw`）Linux root/CAP_NET_RAW 真机进程管理与 `udpHop` 抓包/周期调优（T9）**。
-  - [ ] **P2 `daily`/`game-fec`/`game-replication` 专项对照**及 **真实 `1 vCPU / 768 MiB` 整机 24h 长稳 + 100 MiB 多随机种子压测**。
+- **Z1–Z6 + R0–R6 全量代码落地与双 JDK `PARANOID` 回归已通过（`master` `3258d3a8e`..`3145aecd8`，合入 `rss-21@e2e7630d2`）**：详见 [plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md](plan/20261202-rss-native-0rtt-transport-dns-core-unified-plan.md)、[plan/20261203-rss-native-weak-performance-regression-and-stability-plan.md](plan/20261203-rss-native-weak-performance-regression-and-stability-plan.md) 与 [test-benchmarks.md §11–§12](test-benchmarks.md)。在 Z1–Z6 基础上，R1–R5 与长稳修复落地 22 个单因素提交：可靠发送原子准入、Native 冷启动幂等、EventLoop 批处理与合并 flush、KCP 重传旁路 FEC 与轻起步自适应 RS、Schur 补快速 RS 解码、SACK 感知在途控制、`onAppLimited`/近窗 minRTT/微突发平滑、plain-RPC 健康解耦、受管 `udp2raw` 租约续租/代际隔离、按需 512 端口 hop 池、`ResourceWatchman` Linux `/proc/meminfo` `MemAvailable` 修复与半关闭 `epoll_ctl ENOENT` 防护；双 JDK 677 用例回归全部 **`PARANOID LEAK=0`**（既有非本轮失败单列于 §12.5）。
+- **`rssClient ↔ vps247` R6 验收与 60 分钟连续混载真机压测结果（[test-benchmarks.md §12](test-benchmarks.md)）**：
+  - [x] **下载与 4 并发达标 C/D 80% 门槛 & CPU/流量降本**：3 轮交错主对照（`r6_acceptance_v7`）`N1-C` 下载 `1861.0 vs 2044.7 KiB/s`（**`91.0%`**、`1.30x`、`456.5 s/GiB`）、4×3M 并发 `2132.8 vs 2034.6 KiB/s`（**`104.8%`**、`1.33x`、`428.4 s/GiB`），单核 VPS CPU 较 R0（`3485 s/GiB`）下降 **`7.6×`**，线流量放大由 `3.74x` 降至 `1.30x`。
+  - [x] **`L0/L1/N1` 同窗回归、UDP 冷启动与普通 UDP 独立保护**：Part B `N1-C` 达到 `L0` 的 `4.05×–5.08×`、`L1` 的 `2.07×–3.07×`（下载 `3138.1` / 上传 `2037.6` / 4×3M `3632.9 KiB/s`），冷/热 `ping` 降 `30.1%–34.6%`，`tcp_fallback_bytes=0 B`；普通 UDP 256B 与 8KiB 均 `100.0%`（0 重复）。
+  - [x] **受管 `udp2raw` 与 512 端口 hop 全局池真机 Root 验收**：Part D1/D2 验证按需 `nftables` 属主/代际表、合并 `ip_local_reserved_ports`、`--cipher-mode none`、`0600` 临时密钥文件无 `-k` 泄漏与停服清理。
+  - [x] **60 分钟连续混载稳定性验收（替代原 24h）**：`soak_60m.json` 完成 `242/242` 轮 0 失败（`2.364 GiB` SHA-256、UDP 256B `99.97%`、UDP 8KiB `99.92%`、DNS P50 `0.88 ms`、40 次受管 `udp2raw` 续租、`T+1806s` 受控黑洞 `tcp 0->1->0` 完整恢复），VPS `VmRSS` 稳态 `294–300 MiB`（零增长，注宿主 `960 MiB`）、FDs `51 -> 42`、CLI `FGC=0`、`0` OOM/LEAK/`epoll_ctl`。
+- **仍未达成与留待后续的核心事项**：
+  - [ ] **关闭 Part A 单流 6 MiB 上传 vs `H1-D` 80% 差距**：`r6_acceptance_v7` Part A 上传中位数 `987.9 vs 1982.6 KiB/s`（**`49.8%`**，未达 80% 门槛），实证根因为 `vps247` 默认内核 `net.core.rmem_max=212992` 导致高速上行触发 `1,341–3,085` 次 `UdpRcvbufErrors`；需进一步评估内核接收缓冲调优或上行微突发节流复测。
+  - [ ] **P2 `daily`/`game-fec`/`game-replication` 专项对照与 `udpHop` 周期调优（T9）**。
+  - [ ] **独立 `768 MiB` cgroup/VM 硬限隔离复测**及 3–5 固定种子 100 MiB 长流归档。
 
 ---
 
