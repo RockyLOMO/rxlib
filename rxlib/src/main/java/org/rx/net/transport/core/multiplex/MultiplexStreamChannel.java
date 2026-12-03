@@ -9,6 +9,7 @@ import io.netty.channel.ChannelOutboundBuffer;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.DefaultChannelConfig;
 import io.netty.channel.EventLoop;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.ChannelInputShutdownEvent;
 import io.netty.channel.socket.ChannelInputShutdownReadComplete;
 import io.netty.channel.socket.DuplexChannel;
@@ -69,6 +70,7 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
         this.session = session;
         this.streamId = streamId;
         this.config = new DefaultChannelConfig(this);
+        this.config.setWriteBufferWaterMark(new WriteBufferWaterMark(128 * 1024, 256 * 1024));
         this.localAddress = localAddress;
         this.remoteAddress = remoteAddress;
     }

@@ -24,7 +24,7 @@ import java.util.function.LongSupplier;
 public final class BdpPacingCongestionControl implements KcpCongestionControl {
     private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
     private static final int RATE_WINDOW_SLOTS = 8;
-    private static final double[] PROBE_GAINS = {1.35, 0.85, 1.0, 1.0, 1.0, 1.0};
+    private static final double[] PROBE_GAINS = {1.50, 1.25, 0.90, 1.0, 1.0, 1.0};
 
     private final SendBudget sendBudget;
     private final double bdpGain;
@@ -128,7 +128,12 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
 
     @Override
     public void setMaxCwnd(int newMaxCwnd) {
-        this.maxCwnd = Math.max(this.minCwnd, newMaxCwnd);
+        int next = Math.max(this.minCwnd, newMaxCwnd);
+        if (next > this.maxCwnd && !isQueueCongested()) {
+            this.startupStallRounds = 0;
+            this.probeCycleIndex = 0;
+        }
+        this.maxCwnd = next;
     }
 
     @Override
@@ -199,7 +204,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             roundStartMillis = now;
             roundDeliveredBytes = ackedBytes;
             roundAppLimited = false;
-            updateWindowAndPacing(kcp);
+            updateWindowAndPacing(kcp, ackedSegs);
             return;
         }
         roundDeliveredBytes += ackedBytes;
@@ -232,7 +237,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         }
 
         advanceCycleIfDue(now, rtt);
-        updateWindowAndPacing(kcp);
+        updateWindowAndPacing(kcp, ackedSegs);
     }
 
     @Override
@@ -246,7 +251,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             inStartup = false;
             probeCycleIndex = 1; // enter drain phase
         } else {
-            updateWindowAndPacing(kcp);
+            updateWindowAndPacing(kcp, 0);
         }
     }
 
@@ -264,7 +269,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             }
         } else {
             // Random-loss timeout without standing queue: trim gently, never collapse to 1!
-            int gentle = Math.max(minCwnd, (priorCwnd * 3) / 4);
+            int gentle = Math.max(minCwnd, (priorCwnd * 7) / 8);
             kcp.setCwnd(gentle);
             kcp.setIncr(gentle * Math.max(1, kcp.mss()));
         }
@@ -332,10 +337,11 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         return 50;
     }
 
-    private void updateWindowAndPacing(KcpCore kcp) {
+    private void updateWindowAndPacing(KcpCore kcp, int ackedSegs) {
         int mss = Math.max(1, kcp.mss());
+        int startupGrow = Math.max(2, ackedSegs);
         if (maxDeliveryRateBytesPerSec <= 0.0) {
-            int startupCwnd = Math.min(maxCwnd, Math.max(minCwnd, kcp.cwnd() + 2));
+            int startupCwnd = Math.min(maxCwnd, Math.max(minCwnd, kcp.cwnd() + startupGrow));
             kcp.setCwnd(Math.min(startupCwnd, kcp.rmtWnd()));
             kcp.setIncr(kcp.cwnd() * mss);
             return;
@@ -348,10 +354,10 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             cwndGain = 1.0;
         } else if (inStartup) {
             pacingGain = Math.min(2.0, bdpGain);
-            cwndGain = bdpGain;
+            cwndGain = Math.min(2.75, bdpGain * 1.25);
         } else {
             pacingGain = PROBE_GAINS[probeCycleIndex];
-            cwndGain = bdpGain;
+            cwndGain = probeCycleIndex == 0 ? Math.min(2.75, bdpGain * 1.25) : bdpGain;
         }
 
         long targetRate = Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * pacingGain);
@@ -364,7 +370,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         double bdpBytes = (maxDeliveryRateBytesPerSec * rtt) / 1000.0;
         int targetCwnd = (int) Math.ceil((bdpBytes * cwndGain) / mss) + 4;
         if (inStartup && !isQueueCongested()) {
-            targetCwnd = Math.max(targetCwnd, Math.min(kcp.sndWnd(), kcp.cwnd() + 2));
+            targetCwnd = Math.max(targetCwnd, Math.min(kcp.sndWnd(), kcp.cwnd() + startupGrow));
         }
         int bounded = Math.max(minCwnd, Math.min(maxCwnd, Math.min(kcp.sndWnd(), targetCwnd)));
         if (kcp.rmtWnd() > 0) {

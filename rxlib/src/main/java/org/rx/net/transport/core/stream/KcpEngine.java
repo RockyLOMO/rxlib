@@ -173,6 +173,11 @@ public final class KcpEngine implements AutoCloseable {
         core.setWireHeadroom(wireHeadroom);
         core.nodelay(params.nodelay, params.intervalMillis, params.fastResend, 0);
         core.setMinRto(params.minRtoMillis);
+        if (!params.immediateAckOnFirstOrGap && params.usePacingCc) {
+            // P03/P04: Give ACK coalescing + RS FEC recovery + pacing dwell bounded headroom above SRTT
+            // (analogous to QUIC RFC 9002 max_ack_delay=25ms) without inflating high-RTT tail recovery.
+            core.setRtoHeadroom(Math.max(25, params.ackCoalesceMillis * 3), 0);
+        }
         core.wndSize(params.sndWnd, params.rcvWnd);
         if (params.sndWnd > peakSndWnd) {
             peakSndWnd = params.sndWnd;
