@@ -21,10 +21,23 @@ public interface UdpPath extends AutoCloseable {
     boolean sendUdp(ByteBuf packet);
 
     /**
+     * Returns whether the underlying UDP carrier socket is currently active and able to accept packets.
+     */
+    default boolean isActive() {
+        return true;
+    }
+
+    /**
      * Returns whether the underlying UDP carrier socket is currently writable.
      */
     default boolean isWritable() {
         return true;
+    }
+
+    /**
+     * Flushes any buffered UDP writes if the implementation batches writes before flushing.
+     */
+    default void flushUdp() {
     }
 
     /**

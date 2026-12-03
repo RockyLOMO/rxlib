@@ -78,6 +78,11 @@ public final class UdpPacingScheduler implements AutoCloseable {
     private int interactiveQueuedBytes;
     private int bulkQueuedBytes;
 
+    // P01: Atomic single-EventLoop reservation held between KCP pre-flight gate and submit(BULK_DATA).
+    private int reservedReliableBytes;
+    private int reservedReliablePackets;
+    private int reservedReliableSliceBytes;
+
     private long sentControlPackets;
     private long sentInteractivePackets;
     private long sentBulkPackets;
@@ -85,7 +90,14 @@ public final class UdpPacingScheduler implements AutoCloseable {
     private long expiredInteractiveDrops;
     private long shedParityDrops;
     private long budgetRejectedDrops;
+    private long reliableRejectedDrops;
+    private long sendNowRejectedDrops;
     private long pacedBulkEnqueues;
+    private long drainCalls;
+    private long fastPathSends;
+    private long bulkQueueDwellSamples;
+    private long bulkQueueDwellSumMillis;
+    private long maxBulkQueueDwellMillis;
     private boolean closed;
 
     public UdpPacingScheduler(UdpPath udpPath, SendBudget sendBudget) {
@@ -102,42 +114,105 @@ public final class UdpPacingScheduler implements AutoCloseable {
         return sendBudget;
     }
 
+    private long computeDwellCapBytes() {
+        return Math.max(4L * 1024L, Math.min(256L * 1024L, (sendBudget.rateBytesPerSec() * 40L) / 1000L));
+    }
+
     /**
-     * Pre-flight gate checked by KCP BEFORE advancing segment {@code xmit / ts / resendts} (T06).
-     * Guarantees KCP never emits a reliable segment that would breach hard packet/byte limits,
-     * global/session {@link RecoveryMemoryBudget}, or UDP socket writability.
+     * Read-only pre-flight check (compatible with legacy callers/tests).
      */
     public boolean canAcceptReliable(int estimatedWireBytes, long nowMillis) {
-        if (closed) {
+        if (closed || !udpPath.isActive()) {
             return false;
         }
         int need = Math.max(1, estimatedWireBytes);
         boolean writable = udpPath.isWritable();
         if (writable && controlQueue.isEmpty() && interactiveQueue.isEmpty() && bulkQueue.isEmpty()
-                && sendBudget.availableBulkBytes(nowMillis) >= need) {
+                && reservedReliablePackets == 0 && sendBudget.availableBulkBytes(nowMillis) >= need) {
             return true;
         }
-        if (bulkQueue.size() >= MAX_BULK_HARD_PACKETS) {
+        int projectedPackets = bulkQueue.size() + reservedReliablePackets;
+        int projectedBytes = bulkQueuedBytes + reservedReliableBytes;
+        if (projectedPackets >= MAX_BULK_HARD_PACKETS) {
             return false;
         }
-        if (bulkQueuedBytes + need > MAX_BULK_HARD_BYTES) {
+        if (projectedBytes + need > MAX_BULK_HARD_BYTES) {
             return false;
         }
-        // T09: Bound local pacing-queue dwell to <= 40ms of current pacing rate (min 24 KiB, max 256 KiB)
-        // so KCP keeps excess segments unstamped in snd_queue instead of accumulating hundreds of milliseconds
-        // of local queue dwell that would falsely inflate RTT/RTO and trigger false queue-congestion backoff!
-        long dwellCapBytes = Math.max(24L * 1024L, Math.min(256L * 1024L, (sendBudget.rateBytesPerSec() * 40L) / 1000L));
-        if (bulkQueuedBytes + need > dwellCapBytes && bulkQueue.size() >= 16) {
+        long dwellCapBytes = computeDwellCapBytes();
+        if (projectedBytes + need > dwellCapBytes && projectedPackets >= 3) {
             return false;
         }
         if (memorySlice != null && memorySlice.remainingBytes() < need) {
             return false;
         }
-        // When the physical UDP socket is currently unwritable, allow only bounded short queue headroom.
-        if (!writable && bulkQueue.size() >= MAX_BULK_SOFT_PACKETS) {
+        if (!writable && projectedPackets >= MAX_BULK_SOFT_PACKETS) {
             return false;
         }
         return true;
+    }
+
+    /**
+     * P01b: Atomic single-EventLoop reservation checked by KCP BEFORE advancing segment {@code xmit / ts / resendts}.
+     * Pre-reserves queue/memory budget (reclaiming queued optional parity if needed) so subsequent
+     * {@link #submit(Lane, WireKind, ByteBuf, int, long, boolean)} for {@link WireKind#BULK_DATA} never silently drops.
+     * Caller MUST invoke {@link #releaseUnspentReliableReservations()} in a {@code finally} block after KCP emit.
+     */
+    public boolean tryReserveReliable(int estimatedWireBytes, long nowMillis) {
+        if (closed || !udpPath.isActive()) {
+            return false;
+        }
+        int need = Math.max(1, estimatedWireBytes);
+        boolean writable = udpPath.isWritable();
+        if (writable && controlQueue.isEmpty() && interactiveQueue.isEmpty() && bulkQueue.isEmpty()
+                && reservedReliablePackets == 0 && sendBudget.availableBulkBytes(nowMillis) >= need) {
+            reservedReliablePackets = 1;
+            reservedReliableBytes = need;
+            return true;
+        }
+        if (!writable && (bulkQueue.size() + reservedReliablePackets) >= MAX_BULK_SOFT_PACKETS) {
+            return false;
+        }
+        long dwellCapBytes = computeDwellCapBytes();
+        if ((bulkQueue.size() + reservedReliablePackets) >= MAX_BULK_HARD_PACKETS
+                || (bulkQueuedBytes + reservedReliableBytes + need) > MAX_BULK_HARD_BYTES
+                || ((bulkQueuedBytes + reservedReliableBytes + need) > dwellCapBytes
+                    && (bulkQueue.size() + reservedReliablePackets) >= 3)) {
+            shedQueuedOptionalBulk(need);
+        }
+        int projectedPackets = bulkQueue.size() + reservedReliablePackets;
+        int projectedBytes = bulkQueuedBytes + reservedReliableBytes;
+        if (projectedPackets >= MAX_BULK_HARD_PACKETS || projectedBytes + need > MAX_BULK_HARD_BYTES) {
+            return false;
+        }
+        if (projectedBytes + need > dwellCapBytes && projectedPackets >= 3) {
+            return false;
+        }
+        int sliceReserved = 0;
+        if (memorySlice != null) {
+            if (!memorySlice.tryReserve(need)) {
+                if (!shedQueuedOptionalBulk(need) || !memorySlice.tryReserve(need)) {
+                    return false;
+                }
+            }
+            sliceReserved = need;
+        }
+        reservedReliablePackets++;
+        reservedReliableBytes += need;
+        reservedReliableSliceBytes += sliceReserved;
+        return true;
+    }
+
+    /**
+     * Refunds any unused single-EventLoop reliable reservation (e.g. when KCP coalesced segments or skipped output).
+     */
+    public void releaseUnspentReliableReservations() {
+        if (reservedReliableSliceBytes > 0 && memorySlice != null) {
+            memorySlice.release(reservedReliableSliceBytes);
+        }
+        reservedReliableBytes = 0;
+        reservedReliablePackets = 0;
+        reservedReliableSliceBytes = 0;
     }
 
     /**
@@ -163,12 +238,18 @@ public final class UdpPacingScheduler implements AutoCloseable {
             return false;
         }
         int wireBytes = sealedPacket.readableBytes();
-        boolean udpWritable = udpPath.isWritable();
+        boolean udpWritable = udpPath.isActive() && udpPath.isWritable();
 
         if (lane == Lane.CONTROL) {
             // Fast path: send control immediately when control queue is empty, socket writable, and allowance permits.
             if (udpWritable && controlQueue.isEmpty() && sendBudget.canSendControl(wireBytes, nowMillis)) {
-                return sendNow(Lane.CONTROL, WireKind.CONTROL, sealedPacket, wireBytes, nowMillis);
+                boolean sent = sendNow(Lane.CONTROL, WireKind.CONTROL, sealedPacket, wireBytes, nowMillis);
+                if (sent) {
+                    fastPathSends++;
+                } else {
+                    sendNowRejectedDrops++;
+                }
+                return sent;
             }
             if (controlQueue.size() >= MAX_CONTROL_QUEUE) {
                 if (!evictOldestNonCriticalControl()) {
@@ -217,15 +298,57 @@ public final class UdpPacingScheduler implements AutoCloseable {
             return true;
         }
 
-        // Lane.BULK: fast path when all queues empty, UDP socket writable, and tokens available right now (zero allocation!)
+        // Lane.BULK: consume pre-reservation for reliable BULK_DATA (P01b)
+        int preReservedSlice = 0;
+        boolean hasPreReservation = false;
+        if (kind == WireKind.BULK_DATA && reservedReliablePackets > 0) {
+            hasPreReservation = true;
+            if (reservedReliablePackets == 1) {
+                preReservedSlice = reservedReliableSliceBytes;
+                reservedReliablePackets = 0;
+                reservedReliableBytes = 0;
+                reservedReliableSliceBytes = 0;
+            } else {
+                int takeBytes = Math.min(reservedReliableBytes, wireBytes);
+                preReservedSlice = Math.min(reservedReliableSliceBytes, wireBytes);
+                reservedReliablePackets--;
+                reservedReliableBytes -= takeBytes;
+                reservedReliableSliceBytes -= preReservedSlice;
+            }
+        }
+
+        // Fast path when all queues empty, UDP socket writable, and tokens available right now (zero allocation!)
         if (udpWritable && controlQueue.isEmpty() && interactiveQueue.isEmpty() && bulkQueue.isEmpty()) {
             int avail = sendBudget.availableBulkBytes(nowMillis);
             if (avail >= wireBytes) {
-                return sendNow(Lane.BULK, kind, sealedPacket, wireBytes, nowMillis);
+                if (preReservedSlice > 0 && memorySlice != null) {
+                    memorySlice.release(preReservedSlice);
+                }
+                boolean sent = sendNow(Lane.BULK, kind, sealedPacket, wireBytes, nowMillis);
+                if (sent) {
+                    fastPathSends++;
+                    return true;
+                }
+                sendNowRejectedDrops++;
+                if (kind == WireKind.BULK_DATA) {
+                    reliableRejectedDrops++;
+                }
+                return false;
             }
         }
 
         boolean droppable = (kind == WireKind.PARITY_OR_COPY || ttlMillis > 0);
+        // P01c: Proactive optional parity shedding so parity bursts never inflate reliable dwell or starve BULK_DATA!
+        if (kind == WireKind.PARITY_OR_COPY) {
+            long parityQueueLimit = Math.max(computeDwellCapBytes() * 2L, 32L * 1024L);
+            if (bulkQueue.size() + reservedReliablePackets >= MAX_BULK_SOFT_PACKETS
+                    || bulkQueuedBytes + reservedReliableBytes + wireBytes > parityQueueLimit
+                    || (memorySlice != null && memorySlice.remainingBytes() < Math.max(wireBytes + 16384L, wireBytes * 2L))) {
+                sealedPacket.release();
+                shedParityDrops++;
+                return false;
+            }
+        }
         if (bulkQueue.size() >= MAX_BULK_HARD_PACKETS || bulkQueuedBytes + wireBytes > MAX_BULK_HARD_BYTES) {
             if (droppable) {
                 sealedPacket.release();
@@ -238,23 +361,38 @@ public final class UdpPacingScheduler implements AutoCloseable {
             }
             // Try shedding queued optional parity/TTL packets to make room for already-emitted reliable data.
             if (!shedQueuedOptionalBulk(wireBytes)) {
+                if (preReservedSlice > 0 && memorySlice != null) {
+                    memorySlice.release(preReservedSlice);
+                }
                 sealedPacket.release();
                 budgetRejectedDrops++;
+                reliableRejectedDrops++;
                 return false;
             }
         }
-        if (!reserveQueueBytes(wireBytes, false)) {
-            if (!droppable && shedQueuedOptionalBulk(wireBytes) && reserveQueueBytes(wireBytes, false)) {
-                // Reclaimed budget from optional parity
-            } else {
-                sealedPacket.release();
-                if (kind == WireKind.PARITY_OR_COPY) {
-                    shedParityDrops++;
+        int deltaSlice = wireBytes - preReservedSlice;
+        if (deltaSlice > 0) {
+            if (!reserveQueueBytes(deltaSlice, false)) {
+                if (!droppable && shedQueuedOptionalBulk(deltaSlice) && reserveQueueBytes(deltaSlice, false)) {
+                    // Reclaimed budget from optional parity
                 } else {
-                    budgetRejectedDrops++;
+                    if (preReservedSlice > 0 && memorySlice != null) {
+                        memorySlice.release(preReservedSlice);
+                    }
+                    sealedPacket.release();
+                    if (kind == WireKind.PARITY_OR_COPY) {
+                        shedParityDrops++;
+                    } else {
+                        budgetRejectedDrops++;
+                        if (kind == WireKind.BULK_DATA) {
+                            reliableRejectedDrops++;
+                        }
+                    }
+                    return false;
                 }
-                return false;
             }
+        } else if (deltaSlice < 0 && memorySlice != null) {
+            memorySlice.release(-deltaSlice);
         }
         pacedBulkEnqueues++;
         bulkQueue.addLast(new QueuedPacket(sealedPacket, kind, nowMillis, ttlMillis, wireBytes, false, false));
@@ -270,16 +408,18 @@ public final class UdpPacingScheduler implements AutoCloseable {
         if (closed) {
             return;
         }
+        drainCalls++;
         sendBudget.refill(nowMillis);
         pruneExpired(interactiveQueue, true, nowMillis);
         pruneExpired(bulkQueue, false, nowMillis);
 
-        if (!udpPath.isWritable()) {
+        if (!udpPath.isActive() || !udpPath.isWritable()) {
             return;
         }
 
+        boolean anySent = false;
         // 1. Drain CONTROL first
-        while (!controlQueue.isEmpty() && udpPath.isWritable()) {
+        while (!controlQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
             QueuedPacket head = controlQueue.peekFirst();
             int len = head.sealed.readableBytes();
             if (!sendBudget.canSendControl(len, nowMillis)) {
@@ -288,11 +428,18 @@ public final class UdpPacingScheduler implements AutoCloseable {
             controlQueue.pollFirst();
             controlQueuedBytes -= len;
             releaseReservationOnly(head);
-            sendNow(Lane.CONTROL, head.kind, head.sealed, len, nowMillis);
+            if (sendNow(Lane.CONTROL, head.kind, head.sealed, len, nowMillis)) {
+                anySent = true;
+            } else {
+                sendNowRejectedDrops++;
+                if (!udpPath.isActive()) {
+                    break;
+                }
+            }
         }
 
         // 2. Drain INTERACTIVE second (ahead of bulk, respecting hard rate floor & TTL expiry)
-        while (!interactiveQueue.isEmpty() && udpPath.isWritable()) {
+        while (!interactiveQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
             QueuedPacket head = interactiveQueue.peekFirst();
             if (head.ttlMillis > 0 && (nowMillis - head.enqueuedMillis) > head.ttlMillis) {
                 interactiveQueue.pollFirst();
@@ -308,11 +455,18 @@ public final class UdpPacingScheduler implements AutoCloseable {
             interactiveQueue.pollFirst();
             interactiveQueuedBytes -= len;
             releaseReservationOnly(head);
-            sendNow(Lane.INTERACTIVE, head.kind, head.sealed, len, nowMillis);
+            if (sendNow(Lane.INTERACTIVE, head.kind, head.sealed, len, nowMillis)) {
+                anySent = true;
+            } else {
+                sendNowRejectedDrops++;
+                if (!udpPath.isActive()) {
+                    break;
+                }
+            }
         }
 
         // 3. Drain BULK smoothly within SendBudget line-rate tokens (pruning expired optional/TTL packets inline)
-        while (!bulkQueue.isEmpty() && udpPath.isWritable()) {
+        while (!bulkQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()) {
             QueuedPacket head = bulkQueue.peekFirst();
             if (head.ttlMillis > 0 && (nowMillis - head.enqueuedMillis) > head.ttlMillis) {
                 bulkQueue.pollFirst();
@@ -329,7 +483,26 @@ public final class UdpPacingScheduler implements AutoCloseable {
             bulkQueue.pollFirst();
             bulkQueuedBytes -= len;
             releaseReservationOnly(head);
-            sendNow(Lane.BULK, head.kind, head.sealed, len, nowMillis);
+            long dwell = Math.max(0L, nowMillis - head.enqueuedMillis);
+            bulkQueueDwellSamples++;
+            bulkQueueDwellSumMillis += dwell;
+            if (dwell > maxBulkQueueDwellMillis) {
+                maxBulkQueueDwellMillis = dwell;
+            }
+            if (sendNow(Lane.BULK, head.kind, head.sealed, len, nowMillis)) {
+                anySent = true;
+            } else {
+                sendNowRejectedDrops++;
+                if (head.kind == WireKind.BULK_DATA) {
+                    reliableRejectedDrops++;
+                }
+                if (!udpPath.isActive()) {
+                    break;
+                }
+            }
+        }
+        if (anySent) {
+            udpPath.flushUdp();
         }
     }
 
@@ -528,8 +701,41 @@ public final class UdpPacingScheduler implements AutoCloseable {
         return pacedBulkEnqueues;
     }
 
+    public long reliableRejectedDrops() {
+        return reliableRejectedDrops;
+    }
+
+    public long sendNowRejectedDrops() {
+        return sendNowRejectedDrops;
+    }
+
+    public long drainCalls() {
+        return drainCalls;
+    }
+
+    public long fastPathSends() {
+        return fastPathSends;
+    }
+
+    public long bulkQueueDwellSamples() {
+        return bulkQueueDwellSamples;
+    }
+
+    public long maxBulkQueueDwellMillis() {
+        return maxBulkQueueDwellMillis;
+    }
+
+    public double avgBulkQueueDwellMillis() {
+        return bulkQueueDwellSamples > 0L ? (double) bulkQueueDwellSumMillis / bulkQueueDwellSamples : 0.0;
+    }
+
+    public int reservedReliablePackets() {
+        return reservedReliablePackets;
+    }
+
     /** Releases all queued packets and refunds reserved budget on epoch switch so stale-epoch packets are never emitted later. */
     public void clear() {
+        releaseUnspentReliableReservations();
         releaseQueue(controlQueue);
         releaseQueue(interactiveQueue);
         releaseQueue(bulkQueue);

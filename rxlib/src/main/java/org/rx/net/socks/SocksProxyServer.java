@@ -172,6 +172,7 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
         this.udp2rawEntryManager = config.isEnableUdp2raw() && config.getUdp2rawClient() == null
                 ? new Udp2rawServerEntryManager(this) : null;
 
+        List<Channel> boundTcpChannels;
         if (enableMemoryChannel) {
             if (memoryChannel == null) {
                 LocalAddress memoryAddr = config.getMemoryAddress();
@@ -179,14 +180,14 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
                     memoryAddr = new LocalAddress(this.getClass());
                 }
                 bootstrap = createMemoryServer().bootstrap;
-                tcpChannels = Collections.singletonList(bootstrap.attr(SocksContext.SOCKS_SVR, this).bind(memoryAddr).syncUninterruptibly().channel());
+                boundTcpChannels = Collections.singletonList(bootstrap.attr(SocksContext.SOCKS_SVR, this).bind(memoryAddr).syncUninterruptibly().channel());
             } else {
                 if (!memoryChannel.isActive()) {
                     throw new InvalidException("memoryChannel not active");
                 }
                 acceptChannel(memoryChannel);
                 bootstrap = null;
-                tcpChannels = Collections.singletonList(memoryChannel);
+                boundTcpChannels = Collections.singletonList(memoryChannel);
             }
         } else {
             SocketAddress listenAddress = config.getListenAddress();
@@ -195,16 +196,18 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
             }
             if (listenAddress instanceof LocalAddress) {
                 bootstrap = createMemoryServer().bootstrap;
-                tcpChannels = Collections.singletonList(bootstrap.attr(SocksContext.SOCKS_SVR, this).bind(listenAddress).syncUninterruptibly().channel());
+                boundTcpChannels = Collections.singletonList(bootstrap.attr(SocksContext.SOCKS_SVR, this).bind(listenAddress).syncUninterruptibly().channel());
                 if (onBind != null) {
-                    onBind.accept(tcpChannels.get(0));
+                    for (Channel channel : boundTcpChannels) {
+                        onBind.accept(channel);
+                    }
                 }
             } else {
                 bootstrap = Sockets.serverBootstrap(config, this::acceptChannel)
                         .option(ChannelOption.SO_REUSEADDR, true);
-                tcpChannels = Sockets.bindChannels(bootstrap.attr(SocksContext.SOCKS_SVR, this), listenAddress, config);
+                boundTcpChannels = Sockets.bindChannels(bootstrap.attr(SocksContext.SOCKS_SVR, this), listenAddress, config);
                 if (onBind != null) {
-                    for (Channel channel : tcpChannels) {
+                    for (Channel channel : boundTcpChannels) {
                         onBind.accept(channel);
                     }
                 }
@@ -214,17 +217,57 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
         boolean hasUdpFirstAuth = isAuthEnabled()
                 || (config.getRssCoreAuthSecret() != null && !config.getRssCoreAuthSecret().isEmpty());
         if (config.isAdaptiveTcp() && hasUdpFirstAuth && !enableMemoryChannel
-                && tcpChannels.get(0).localAddress() instanceof InetSocketAddress) {
+                && boundTcpChannels.get(0).localAddress() instanceof InetSocketAddress) {
             try {
-                InetSocketAddress listen = (InetSocketAddress) tcpChannels.get(0).localAddress();
+                InetSocketAddress listen = (InetSocketAddress) boundTcpChannels.get(0).localAddress();
                 int first = config.getDailyPortFirst();
                 boolean hop = config.isUdpHop();
-                adaptivePort = (!hop || first == 0) ? org.rx.net.rss.tcp.AdaptiveUdpPort.listen(listen, 0, false, false)
-                        : org.rx.net.rss.tcp.AdaptiveUdpPort.listen(new InetSocketAddress(listen.getAddress(), first),
-                        first + 1, config.isRedirectUdpHops(), true);
+                if (!hop || first == 0) {
+                    try {
+                        adaptivePort = org.rx.net.rss.tcp.AdaptiveUdpPort.listen(listen, 0, false, false);
+                    } catch (Exception bindEx) {
+                        if (config.getListenPort() == 0 && bootstrap != null) {
+                            // Ephemeral TCP port collided with an OS-excluded/in-use UDP port (e.g. Windows Hyper-V);
+                            // bind an available ephemeral UDP port first and rebind TCP to the exact same port!
+                            for (int attempt = 0; attempt < 8 && adaptivePort == null; attempt++) {
+                                org.rx.net.rss.tcp.AdaptiveUdpPort candidateUdp = null;
+                                try {
+                                    candidateUdp = org.rx.net.rss.tcp.AdaptiveUdpPort.listen(
+                                            new InetSocketAddress(listen.getAddress(), 0), 0, false, false);
+                                    InetSocketAddress matched = new InetSocketAddress(listen.getAddress(), candidateUdp.port());
+                                    List<Channel> reboundTcp = Sockets.bindChannels(
+                                            bootstrap.attr(SocksContext.SOCKS_SVR, this), matched, config);
+                                    for (Channel old : boundTcpChannels) {
+                                        old.close();
+                                    }
+                                    boundTcpChannels = reboundTcp;
+                                    if (onBind != null) {
+                                        for (Channel channel : boundTcpChannels) {
+                                            onBind.accept(channel);
+                                        }
+                                    }
+                                    adaptivePort = candidateUdp;
+                                } catch (Exception retryEx) {
+                                    if (candidateUdp != null) {
+                                        candidateUdp.close();
+                                    }
+                                }
+                            }
+                            if (adaptivePort == null) {
+                                throw bindEx;
+                            }
+                        } else {
+                            throw bindEx;
+                        }
+                    }
+                } else {
+                    adaptivePort = org.rx.net.rss.tcp.AdaptiveUdpPort.listen(new InetSocketAddress(listen.getAddress(), first),
+                            first + 1, config.isRedirectUdpHops(), true);
+                }
             } catch (Exception e) {
                 log.warn("Adaptive UDP listener unavailable, continuing over TCP", e);
             }
+            this.tcpChannels = boundTcpChannels;
             nativeHub = new RssNativeHub(this);
             udpFirstHub = new RssUdpFirstHub(this);
             int targetUdpPort = config.getFixedUdpPort() > 0 ? config.getFixedUdpPort()
@@ -233,6 +276,8 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
             carrierManager = org.rx.net.transport.core.carrier.TransportCarrierManager.createServer(
                     config.getManagedUdp2raw(), targetUdpPort,
                     config.getDailyPortFirst(), config.getDailyPortLast(), nativeHub.serverInstanceId());
+        } else {
+            this.tcpChannels = boundTcpChannels;
         }
         if (udp2rawEntryManager != null) {
             udp2rawEntryManager.start();

@@ -1514,6 +1514,7 @@ public final class NativeProtocol {
         private final int factor;
         private long rxBytes;
         private long txBytes;
+        private long reservedTxBytes;
         private boolean addressValidated;
 
         public AntiAmplificationWindow() {
@@ -1532,19 +1533,49 @@ public final class NativeProtocol {
 
         public synchronized void markAddressValidated() {
             this.addressValidated = true;
+            this.reservedTxBytes = 0L;
         }
 
         public synchronized boolean isAddressValidated() {
             return addressValidated;
         }
 
+        public synchronized boolean canConsumeSend(int bytes) {
+            if (bytes <= 0 || addressValidated) {
+                return true;
+            }
+            return txBytes + reservedTxBytes + bytes <= rxBytes * factor;
+        }
+
+        /**
+         * P01b: Atomically reserves anti-amplification budget before KCP advances segment state
+         * (handles buffered KCP output before wire emission). Must be paired with {@link #releaseUnspentReservations()}.
+         */
+        public synchronized boolean tryReserveSend(int bytes) {
+            if (bytes <= 0 || addressValidated) {
+                return true;
+            }
+            if (txBytes + reservedTxBytes + bytes > rxBytes * factor) {
+                return false;
+            }
+            reservedTxBytes += bytes;
+            return true;
+        }
+
+        public synchronized void releaseUnspentReservations() {
+            this.reservedTxBytes = 0L;
+        }
+
         public synchronized boolean tryConsumeSend(int bytes) {
             if (bytes <= 0 || addressValidated) {
                 return true;
             }
-            if (txBytes + bytes > rxBytes * factor) {
+            long fromReserved = Math.min(reservedTxBytes, bytes);
+            long extra = bytes - fromReserved;
+            if (txBytes + reservedTxBytes + extra > rxBytes * factor) {
                 return false;
             }
+            reservedTxBytes -= fromReserved;
             txBytes += bytes;
             return true;
         }
@@ -1553,7 +1584,7 @@ public final class NativeProtocol {
             if (addressValidated) {
                 return Long.MAX_VALUE;
             }
-            return Math.max(0L, rxBytes * factor - txBytes);
+            return Math.max(0L, rxBytes * factor - txBytes - reservedTxBytes);
         }
     }
 

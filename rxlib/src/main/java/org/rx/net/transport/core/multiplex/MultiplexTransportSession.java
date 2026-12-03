@@ -180,6 +180,8 @@ public final class MultiplexTransportSession {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final long TICK_INTERVAL_MILLIS = 10L;
     private static final long OPEN_RETRY_MILLIS = 600L;
+    private static final long[] OPEN_RETRY_SCHEDULE_MILLIS = {300L, 500L, 750L, 1_000L};
+    private static final int MAX_HOT_OPEN_RETRIES = 16;
     private static final long SWITCH_RETRY_MILLIS = 400L;
     private static final int MAX_SWITCH_ATTEMPTS = 12;
     private static final int MAX_TCP_FRAME = 16512;
@@ -269,11 +271,25 @@ public final class MultiplexTransportSession {
     private boolean usedWarmZeroRtt;
     private boolean warmRejectedNotExecuted;
     private long connectStartMillis;
+    private int sessionOpenAttempts;
     private boolean initialTcpDialing;
     private ScheduledFuture<?> openRetryTimer;
+    // Server initial-open sync window & cached result for duplicate SESSION_OPEN idempotency (S01)
+    private long initialOpenId;
+    private boolean deferDirectInitialOpenResult;
+    private volatile NativeProtocol.OpenResult cachedInitialOpenResult;
     private ScheduledFuture<?> tickTimer;
     private long armedTickDeadlineMillis = Long.MAX_VALUE;
     private long dynamicTickCount;
+    // R0/P00 low-overhead layered diagnostic counters (primitive fields, zero per-packet allocation)
+    private long drainCallCount;
+    private long rescheduleTickCallCount;
+    private long nextDelayScanCount;
+    private long sendSealedUdpCount;
+    private long antiAmpDropCount;
+    private long mtuDropCount;
+    private long reliablePacingRejectCount;
+    private long parityShedCount;
     private Runnable onClosedCallback;
     private Runnable onGrantRejectedCallback;
     private long lastActivityMillis;
@@ -326,7 +342,7 @@ public final class MultiplexTransportSession {
     private final class StreamEntry {
         final int streamId;
         final long openId;
-        final NativeProtocol.OpenRequest openRequest;
+        NativeProtocol.OpenRequest openRequest;
         final MultiplexStreamChannel channel;
         final KcpEngine kcpEngine;
         final FecEngine streamFec;
@@ -400,8 +416,28 @@ public final class MultiplexTransportSession {
                 int maxCwnd = Math.max(16, Math.min(kcpParams.maxSndWnd, kcpParams.maxInflightBytes / mss));
                 this.kcpEngine.setCongestionControl(sharedCc.newStreamAdapter(maxCwnd));
             }
-            this.kcpEngine.setSendGate(kcpBytes ->
-                    pacingScheduler.canAcceptReliable(kcpBytes + outerOverhead, clockMillis.getAsLong()));
+            this.kcpEngine.setSendGate(new org.rx.net.transport.core.internal.vendor.kcp.KcpCore.SendGate() {
+                @Override
+                public boolean canEmit(int kcpBytes) {
+                    int estWire = kcpBytes + outerOverhead;
+                    if (!antiAmp.canConsumeSend(estWire)) {
+                        return false;
+                    }
+                    if (!pacingScheduler.tryReserveReliable(estWire, clockMillis.getAsLong())) {
+                        return false;
+                    }
+                    if (!antiAmp.tryReserveSend(estWire)) {
+                        return false;
+                    }
+                    return true;
+                }
+
+                @Override
+                public void onFlushComplete() {
+                    antiAmp.releaseUnspentReservations();
+                    pacingScheduler.releaseUnspentReliableReservations();
+                }
+            });
             this.kcpEngine.setBudgetWakeup(() -> {
                 if (!MultiplexTransportSession.this.closed && !this.closed && sessionLoop != null) {
                     sessionLoop.execute(() -> {
@@ -487,7 +523,7 @@ public final class MultiplexTransportSession {
     private final class DatagramFlowEntry {
         final int flowId;
         final long openId;
-        final NativeProtocol.OpenRequest openRequest;
+        NativeProtocol.OpenRequest openRequest;
         final DatagramFlowHandle handle;
         final FecEngine datagramFec;
         final DatagramWireAdapter wireAdapter;
@@ -500,6 +536,8 @@ public final class MultiplexTransportSession {
         long openSentMillis;
         int openRetries;
         int activeTtlMillis;
+        byte[] bufferedEarlyDatagram;
+        int bufferedEarlyReservedBytes;
 
         DatagramFlowEntry(int flowId, long openId, NativeProtocol.OpenRequest openRequest,
                           int ttlMillis, DatagramWireAdapter wireAdapter, ByteBufAllocator alloc) {
@@ -517,11 +555,20 @@ public final class MultiplexTransportSession {
             this.fecCtrlOut = buf -> sendFlowFecCtrl(this, buf);
         }
 
+        void releaseBufferedEarly() {
+            if (bufferedEarlyReservedBytes > 0) {
+                sessionBudgetSlice.release(bufferedEarlyReservedBytes);
+                bufferedEarlyReservedBytes = 0;
+            }
+            bufferedEarlyDatagram = null;
+        }
+
         void closeResources() {
             if (closed) {
                 return;
             }
             closed = true;
+            releaseBufferedEarly();
             handle.markClosedInternal();
             try {
                 datagramFec.close();
@@ -797,6 +844,53 @@ public final class MultiplexTransportSession {
 
     public long dynamicTickCount() {
         return dynamicTickCount;
+    }
+
+    public UdpPacingScheduler pacingScheduler() {
+        return pacingScheduler;
+    }
+
+    public long drainCallCount() {
+        return drainCallCount;
+    }
+
+    public long rescheduleTickCallCount() {
+        return rescheduleTickCallCount;
+    }
+
+    public long nextDelayScanCount() {
+        return nextDelayScanCount;
+    }
+
+    public long sendSealedUdpCount() {
+        return sendSealedUdpCount;
+    }
+
+    public long antiAmpDropCount() {
+        return antiAmpDropCount;
+    }
+
+    public long mtuDropCount() {
+        return mtuDropCount;
+    }
+
+    public long reliablePacingRejectCount() {
+        return reliablePacingRejectCount;
+    }
+
+    public long parityShedCount() {
+        return parityShedCount;
+    }
+
+    public NativeProtocol.OpenResult initialOpenResult() {
+        return cachedInitialOpenResult;
+    }
+
+    public void recordInitialOpenResult(NativeProtocol.OpenResult res) {
+        if (res != null) {
+            this.initialOpenId = res.openId;
+            this.cachedInitialOpenResult = res;
+        }
     }
 
     public boolean hasArmedTickTimer() {
@@ -1241,12 +1335,18 @@ public final class MultiplexTransportSession {
                 maxStreams, maxFlows, sessionId, 1, clientNonce, peerId, ticket, pendingInitialOpen);
     }
 
+    private static long openRetryDelayMillis(int retryIndex) {
+        int idx = Math.min(Math.max(0, retryIndex), OPEN_RETRY_SCHEDULE_MILLIS.length - 1);
+        return OPEN_RETRY_SCHEDULE_MILLIS[idx];
+    }
+
     private void sendClientSessionOpenOverUdp() {
         Channel ch = udpPrimaryChannel;
         InetSocketAddress dst = udpPeerPrimary;
         if (closed || lifecycleState != LifecycleState.CONNECTING || ch == null || !ch.isActive() || dst == null) {
             return;
         }
+        sessionOpenAttempts++;
         byte[] earlySecret = usedWarmZeroRtt && initialGrant != null ? initialGrant.effectiveEarlySecret() : null;
         ByteBuf wire = NativeProtocol.encodeSessionOpen(ch.alloc(), buildClientSessionOpen(), authSecret, earlySecret);
         ch.writeAndFlush(new DatagramPacket(wire, dst));
@@ -1256,19 +1356,23 @@ public final class MultiplexTransportSession {
         if (openRetryTimer != null || closed || lifecycleState != LifecycleState.CONNECTING) {
             return;
         }
-        openRetryTimer = sessionLoop.scheduleAtFixedRate(() -> {
-            if (closed || lifecycleState != LifecycleState.CONNECTING) {
-                cancelOpenRetryTimer();
-                return;
-            }
-            long now = clockMillis.getAsLong();
-            long deadTimeout = configuredDeadTimeoutMillis();
-            if (!initialTcpDialing && (now - connectStartMillis) >= deadTimeout) {
-                dialInitialTcpFallback();
-                return;
-            }
-            sendClientSessionOpenOverUdp();
-        }, OPEN_RETRY_MILLIS, OPEN_RETRY_MILLIS, TimeUnit.MILLISECONDS);
+        long delayMs = openRetryDelayMillis(sessionOpenAttempts - 1);
+        openRetryTimer = sessionLoop.schedule(this::onOpenRetryTick, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void onOpenRetryTick() {
+        openRetryTimer = null;
+        if (closed || lifecycleState != LifecycleState.CONNECTING) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        long deadTimeout = configuredDeadTimeoutMillis();
+        if (!initialTcpDialing && (now - connectStartMillis) >= deadTimeout) {
+            dialInitialTcpFallback();
+            return;
+        }
+        sendClientSessionOpenOverUdp();
+        armOpenRetryTimer();
     }
 
     private void cancelOpenRetryTimer() {
@@ -1362,13 +1466,45 @@ public final class MultiplexTransportSession {
                         pendingInitialOpen.targetId, pendingInitialOpen.openId,
                         pendingInitialOpen.openFlags & ~NativeProtocol.OPEN_FLAG_HAS_EARLY_DATA,
                         pendingInitialOpen.metadata, null);
+                if (resub.isDatagram()) {
+                    DatagramFlowEntry fe = flows.get(resub.targetId);
+                    if (fe != null && !fe.closed && !fe.openConfirmed) {
+                        fe.openRequest = resub;
+                        fe.openSentMillis = now;
+                        fe.openRetries = 0;
+                    }
+                } else {
+                    StreamEntry se = streams.get(resub.targetId);
+                    if (se != null && !se.closed && !se.openConfirmed) {
+                        se.openRequest = resub;
+                        se.openSentMillis = now;
+                        se.openRetries = 0;
+                    }
+                }
                 sendHotOpenRequest(resub, resub.isDatagram());
             }
         } else if (ack.initialOpenResult != null) {
             handleOpenResultOnLoop(ack.initialOpenResult);
-        } else if (!viaInitialTcp) {
-            // Send 1 lightweight authenticated probe so server confirms address validation & releases any buffered early data!
-            sendProbe(health.recordOutstandingProbe(now));
+        } else {
+            if (!viaInitialTcp) {
+                // Send 1 lightweight authenticated probe so server confirms address validation & releases any buffered early data!
+                sendProbe(health.recordOutstandingProbe(now));
+            }
+            // S01: Arm idempotent hot-OPEN retry on pendingInitialOpen in case server's initial PKT_OPEN_RESULT
+            // was lost on UDP or arrived before SESSION_ACK (before packetAuth was derived)!
+            if (pendingInitialOpen != null) {
+                if (pendingInitialOpen.isDatagram()) {
+                    DatagramFlowEntry fe = flows.get(pendingInitialOpen.targetId);
+                    if (fe != null && !fe.closed && !fe.openConfirmed && fe.openSentMillis == 0L) {
+                        fe.openSentMillis = now;
+                    }
+                } else {
+                    StreamEntry se = streams.get(pendingInitialOpen.targetId);
+                    if (se != null && !se.closed && !se.openConfirmed && se.openSentMillis == 0L) {
+                        se.openSentMillis = now;
+                    }
+                }
+            }
         }
 
         // Flush any sibling streams/flows that queued during single-flight connect!
@@ -1435,12 +1571,47 @@ public final class MultiplexTransportSession {
         if (req == null || closed) {
             return;
         }
-        Runnable task = () -> handleServerOpenRequestOnLoop(req, warmDecrypted);
+        Runnable task = () -> {
+            this.initialOpenId = req.openId;
+            handleServerOpenRequestOnLoop(req, warmDecrypted);
+        };
         if (sessionLoop.inEventLoop()) {
             task.run();
         } else {
             sessionLoop.execute(task);
         }
+    }
+
+    /**
+     * S01: Executes an embedded initial {@code OpenRequest} synchronously on {@code sessionLoop} while
+     * suppressing a premature out-of-order {@code PKT_OPEN_RESULT} before {@code SESSION_ACK}.
+     * Must be paired with {@link #finishInitialOpenSyncWindow()}.
+     */
+    public void processServerInitialOpenSyncWindow(NativeProtocol.OpenRequest req, boolean warmDecrypted) {
+        if (req == null || closed) {
+            return;
+        }
+        this.initialOpenId = req.openId;
+        this.deferDirectInitialOpenResult = true;
+        handleServerOpenRequestOnLoop(req, warmDecrypted);
+    }
+
+    public NativeProtocol.OpenResult finishInitialOpenSyncWindow() {
+        this.deferDirectInitialOpenResult = false;
+        return this.cachedInitialOpenResult;
+    }
+
+    private void emitServerOpenResult(NativeProtocol.OpenResult res) {
+        if (res == null) {
+            return;
+        }
+        if (res.openId != 0L && res.openId == initialOpenId) {
+            this.cachedInitialOpenResult = res;
+            if (deferDirectInitialOpenResult) {
+                return;
+            }
+        }
+        sendOpenResultControl(res);
     }
 
     private void handleServerOpenRequestOnLoop(NativeProtocol.OpenRequest req, boolean fromWarmEarly) {
@@ -1461,18 +1632,18 @@ public final class MultiplexTransportSession {
             if (attempt.outcome == OpenClaimTable.Outcome.DUPLICATE_IDENTICAL) {
                 if (attempt.record != null && attempt.record.state() != OpenClaimTable.State.CLAIMED
                         && attempt.record.state() != OpenClaimTable.State.CONNECTING) {
-                    sendOpenResultControl(attempt.record.toOpenResult());
+                    emitServerOpenResult(attempt.record.toOpenResult());
                 }
                 return;
             }
             if (attempt.outcome == OpenClaimTable.Outcome.CONFLICT_DIGEST_MISMATCH) {
-                sendOpenResultControl(new NativeProtocol.OpenResult(
+                emitServerOpenResult(new NativeProtocol.OpenResult(
                         req.targetId, req.openId, isDg, NativeProtocol.OPEN_STATUS_CONFLICT,
                         NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
                 return;
             }
             if (attempt.outcome == OpenClaimTable.Outcome.CAPACITY_FULL) {
-                sendOpenResultControl(new NativeProtocol.OpenResult(
+                emitServerOpenResult(new NativeProtocol.OpenResult(
                         req.targetId, req.openId, isDg, NativeProtocol.OPEN_STATUS_CAPACITY_EXCEEDED,
                         NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
                 return;
@@ -1485,7 +1656,7 @@ public final class MultiplexTransportSession {
                 claim.transition(OpenClaimTable.State.REJECTED, NativeProtocol.OPEN_STATUS_NOT_EXECUTED,
                         NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
             }
-            sendOpenResultControl(new NativeProtocol.OpenResult(
+            emitServerOpenResult(new NativeProtocol.OpenResult(
                     req.targetId, req.openId, isDg, NativeProtocol.OPEN_STATUS_NOT_EXECUTED,
                     NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
             return;
@@ -1497,7 +1668,7 @@ public final class MultiplexTransportSession {
                     claim.transition(OpenClaimTable.State.REJECTED, NativeProtocol.OPEN_STATUS_CAPACITY_EXCEEDED,
                             NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
                 }
-                sendOpenResultControl(new NativeProtocol.OpenResult(
+                emitServerOpenResult(new NativeProtocol.OpenResult(
                         req.targetId, req.openId, true, NativeProtocol.OPEN_STATUS_CAPACITY_EXCEEDED,
                         NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
                 return;
@@ -1516,16 +1687,37 @@ public final class MultiplexTransportSession {
                 Runnable complete = () -> {
                     if (result.status == NativeProtocol.OPEN_STATUS_OK) {
                         entry.openConfirmed = true;
+                        int earlyStatus = result.earlyStatus;
+                        long committedEarly = result.committedEarlyOffset;
+                        if (req.earlyData.length > 0) {
+                            if (fromWarmEarly && !clientConfirmed && !req.allowEarlyForward()) {
+                                if (sessionBudgetSlice.tryReserve(req.earlyData.length)) {
+                                    entry.bufferedEarlyDatagram = Arrays.copyOf(req.earlyData, req.earlyData.length);
+                                    entry.bufferedEarlyReservedBytes = req.earlyData.length;
+                                    earlyBytesBuffered += req.earlyData.length;
+                                    earlyStatus = NativeProtocol.EARLY_ACCEPTED_BUFFERED;
+                                    committedEarly = req.earlyData.length;
+                                } else {
+                                    earlyStatus = NativeProtocol.EARLY_REJECTED_NOT_EXECUTED;
+                                    committedEarly = 0L;
+                                }
+                            } else {
+                                ByteBuf earlyBuf = ByteBufAllocator.DEFAULT.ioBuffer(req.earlyData.length);
+                                earlyBuf.writeBytes(req.earlyData);
+                                earlyBytesForwarded += req.earlyData.length;
+                                entry.handle.deliverInbound(earlyBuf);
+                                earlyStatus = NativeProtocol.EARLY_ACCEPTED_FORWARDED;
+                                committedEarly = req.earlyData.length;
+                            }
+                        }
+                        NativeProtocol.OpenResult finalRes = new NativeProtocol.OpenResult(
+                                result.targetId, result.openId, true, NativeProtocol.OPEN_STATUS_OK,
+                                earlyStatus, committedEarly);
                         if (finalClaim != null) {
-                            finalClaim.transition(OpenClaimTable.State.ACCEPTED, result.status,
-                                    result.earlyStatus, result.committedEarlyOffset);
+                            finalClaim.transition(OpenClaimTable.State.ACCEPTED, finalRes.status,
+                                    finalRes.earlyStatus, finalRes.committedEarlyOffset);
                         }
-                        if (req.earlyData.length > 0 && (!fromWarmEarly || clientConfirmed || req.allowEarlyForward())) {
-                            ByteBuf earlyBuf = ByteBufAllocator.DEFAULT.ioBuffer(req.earlyData.length);
-                            earlyBuf.writeBytes(req.earlyData);
-                            earlyBytesForwarded += req.earlyData.length;
-                            entry.handle.deliverInbound(earlyBuf);
-                        }
+                        emitServerOpenResult(finalRes);
                     } else {
                         flows.remove(req.targetId);
                         entry.closeResources();
@@ -1533,8 +1725,8 @@ public final class MultiplexTransportSession {
                             finalClaim.transition(OpenClaimTable.State.REJECTED, result.status,
                                     result.earlyStatus, 0L);
                         }
+                        emitServerOpenResult(result);
                     }
-                    sendOpenResultControl(result);
                 };
                 if (sessionLoop.inEventLoop()) {
                     complete.run();
@@ -1551,7 +1743,7 @@ public final class MultiplexTransportSession {
                 claim.transition(OpenClaimTable.State.REJECTED, NativeProtocol.OPEN_STATUS_CAPACITY_EXCEEDED,
                         NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
             }
-            sendOpenResultControl(new NativeProtocol.OpenResult(
+            emitServerOpenResult(new NativeProtocol.OpenResult(
                     req.targetId, req.openId, false, NativeProtocol.OPEN_STATUS_CAPACITY_EXCEEDED,
                     NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
             return;
@@ -1605,7 +1797,7 @@ public final class MultiplexTransportSession {
                         finalClaim.transition(OpenClaimTable.State.ACCEPTED, NativeProtocol.OPEN_STATUS_OK,
                                 computedEarlyStatus, computedEarlyOffset);
                     }
-                    sendOpenResultControl(new NativeProtocol.OpenResult(
+                    emitServerOpenResult(new NativeProtocol.OpenResult(
                             req.targetId, req.openId, false, NativeProtocol.OPEN_STATUS_OK,
                             computedEarlyStatus, computedEarlyOffset));
                     // Deliver early data once confirmed (or immediately if already confirmed / forwarded)!
@@ -1622,7 +1814,7 @@ public final class MultiplexTransportSession {
                         finalClaim.transition(OpenClaimTable.State.REJECTED, result.status,
                                 NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
                     }
-                    sendOpenResultControl(result);
+                    emitServerOpenResult(result);
                 }
             };
             if (sessionLoop.inEventLoop()) {
@@ -1643,6 +1835,18 @@ public final class MultiplexTransportSession {
         buf.writeBytes(early);
         earlyBytesForwarded += early.length;
         entry.channel.deliverInbound(buf);
+    }
+
+    private void deliverBufferedEarlyDatagram(DatagramFlowEntry flow) {
+        byte[] early = flow.bufferedEarlyDatagram;
+        if (early == null || flow.closed || !flow.openConfirmed) {
+            return;
+        }
+        flow.releaseBufferedEarly();
+        ByteBuf buf = ByteBufAllocator.DEFAULT.ioBuffer(early.length);
+        buf.writeBytes(early);
+        earlyBytesForwarded += early.length;
+        flow.handle.deliverInbound(buf);
     }
 
     private KcpProfileParams streamKcpParams() {
@@ -2256,24 +2460,35 @@ public final class MultiplexTransportSession {
         }
     }
 
-    private void sendSealedUdp(int pktType, int epoch, ByteBuf payload,
-                               UdpPacingScheduler.Lane lane, UdpPacingScheduler.WireKind kind,
-                               int ttlMillis, boolean critical) {
+    private boolean sendSealedUdp(int pktType, int epoch, ByteBuf payload,
+                                  UdpPacingScheduler.Lane lane, UdpPacingScheduler.WireKind kind,
+                                  int ttlMillis, boolean critical) {
         if (closed || packetAuth == null) {
-            return;
+            return false;
         }
+        sendSealedUdpCount++;
         ByteBuf sealed = packetAuth.seal(ByteBufAllocator.DEFAULT, pktType, epoch, payload);
         if (!antiAmp.tryConsumeSend(sealed.readableBytes())) {
+            antiAmpDropCount++;
             sealed.release();
-            return;
+            return false;
         }
         long now = clockMillis.getAsLong();
-        pacingScheduler.submit(lane, kind, sealed, ttlMillis, now, critical);
+        boolean accepted = pacingScheduler.submit(lane, kind, sealed, ttlMillis, now, critical);
+        if (!accepted) {
+            if (kind == UdpPacingScheduler.WireKind.PARITY_OR_COPY) {
+                parityShedCount++;
+            } else if (kind == UdpPacingScheduler.WireKind.BULK_DATA) {
+                reliablePacingRejectCount++;
+            }
+        }
         drainPacingAndNotify(now);
         rescheduleTick();
+        return accepted;
     }
 
     private void drainPacingAndNotify(long now) {
+        drainCallCount++;
         pacingScheduler.drain(now);
         boolean nowBp = pacingScheduler.isBulkBackpressured();
         if (lastNotifiedBulkBackpressured && !nowBp) {
@@ -2350,6 +2565,11 @@ public final class MultiplexTransportSession {
                 for (StreamEntry s : streams.values()) {
                     if (s.bufferedEarlyData != null && s.openConfirmed) {
                         deliverBufferedEarlyData(s);
+                    }
+                }
+                for (DatagramFlowEntry f : flows.values()) {
+                    if (f.bufferedEarlyDatagram != null && f.openConfirmed) {
+                        deliverBufferedEarlyDatagram(f);
                     }
                 }
             }
@@ -2636,6 +2856,11 @@ public final class MultiplexTransportSession {
         if (closed || serverRole || pathState.isSwitching()) {
             return;
         }
+        // S01d: Check TCP dial guard BEFORE mutating switchPhase/pathState/pacingScheduler!
+        if (targetPath == UdpFirstProtocol.PATH_TCP && !tcpPath.isConnected()
+                && (tcpConnecting || now < nextTcpDialAllowedMillis)) {
+            return;
+        }
         int nextEpoch = activeEpoch + 1;
         this.pendingEpoch = nextEpoch;
         this.pendingTargetPath = targetPath;
@@ -2648,9 +2873,6 @@ public final class MultiplexTransportSession {
         notifyAllStreamsWritability();
 
         if (targetPath == UdpFirstProtocol.PATH_TCP && !tcpPath.isConnected()) {
-            if (tcpConnecting || now < nextTcpDialAllowedMillis) {
-                return;
-            }
             tcpConnecting = true;
             tcpPath.connect(new TcpPath.ConnectCallback() {
                 @Override
@@ -3021,6 +3243,7 @@ public final class MultiplexTransportSession {
         if (closed || lifecycleState != LifecycleState.ACTIVE) {
             return -1L;
         }
+        nextDelayScanCount++;
         long min = Long.MAX_VALUE;
         if (pathState.isUdpDataPath()) {
             for (StreamEntry e : streams.values()) {
@@ -3035,8 +3258,8 @@ public final class MultiplexTransportSession {
                 if (fd >= 0L) {
                     min = Math.min(min, fd);
                 }
-                if (!serverRole && !e.openConfirmed && e.openSentMillis > 0L && e.openRetries < 10) {
-                    long rem = (e.openSentMillis + OPEN_RETRY_MILLIS) - now;
+                if (!serverRole && !e.openConfirmed && e.openSentMillis > 0L && e.openRetries < MAX_HOT_OPEN_RETRIES) {
+                    long rem = (e.openSentMillis + openRetryDelayMillis(e.openRetries)) - now;
                     min = Math.min(min, Math.max(0L, rem));
                 }
             }
@@ -3054,8 +3277,8 @@ public final class MultiplexTransportSession {
                         min = Math.min(min, fragDelay);
                     }
                 }
-                if (!serverRole && !f.openConfirmed && f.openSentMillis > 0L && f.openRetries < 10) {
-                    long rem = (f.openSentMillis + OPEN_RETRY_MILLIS) - now;
+                if (!serverRole && !f.openConfirmed && f.openSentMillis > 0L && f.openRetries < MAX_HOT_OPEN_RETRIES) {
+                    long rem = (f.openSentMillis + openRetryDelayMillis(f.openRetries)) - now;
                     min = Math.min(min, Math.max(0L, rem));
                 }
             }
@@ -3120,6 +3343,7 @@ public final class MultiplexTransportSession {
      * arm ZERO timers while active KCP/FEC/pacing deadlines fire accurately without churn.
      */
     private void rescheduleTick() {
+        rescheduleTickCallCount++;
         if (closed || lifecycleState != LifecycleState.ACTIVE) {
             cancelTickTimer();
             return;
@@ -3224,7 +3448,8 @@ public final class MultiplexTransportSession {
         if (!serverRole && lifecycleState == LifecycleState.ACTIVE) {
             for (StreamEntry e : streams.values()) {
                 if (!e.closed && !e.openConfirmed && e.openSentMillis > 0L
-                        && (now - e.openSentMillis) >= OPEN_RETRY_MILLIS && e.openRetries < 10) {
+                        && (now - e.openSentMillis) >= openRetryDelayMillis(e.openRetries)
+                        && e.openRetries < MAX_HOT_OPEN_RETRIES) {
                     e.openSentMillis = now;
                     e.openRetries++;
                     sendHotOpenRequest(e.openRequest, false);
@@ -3232,7 +3457,8 @@ public final class MultiplexTransportSession {
             }
             for (DatagramFlowEntry f : flows.values()) {
                 if (!f.closed && !f.openConfirmed && f.openSentMillis > 0L
-                        && (now - f.openSentMillis) >= OPEN_RETRY_MILLIS && f.openRetries < 10) {
+                        && (now - f.openSentMillis) >= openRetryDelayMillis(f.openRetries)
+                        && f.openRetries < MAX_HOT_OPEN_RETRIES) {
                     f.openSentMillis = now;
                     f.openRetries++;
                     sendHotOpenRequest(f.openRequest, true);
@@ -3494,6 +3720,15 @@ public final class MultiplexTransportSession {
         }
 
         @Override
+        public boolean isActive() {
+            if (closed) {
+                return false;
+            }
+            Channel out = serverRole ? serverUdpReturnChannel : udpPrimaryChannel;
+            return out != null && out.isActive();
+        }
+
+        @Override
         public boolean isWritable() {
             if (closed) {
                 return false;
@@ -3504,7 +3739,12 @@ public final class MultiplexTransportSession {
 
         @Override
         public boolean sendUdp(ByteBuf packet) {
-            if (closed || packet.readableBytes() > negotiatedMtu) {
+            if (closed) {
+                packet.release();
+                return false;
+            }
+            if (packet.readableBytes() > negotiatedMtu) {
+                mtuDropCount++;
                 packet.release();
                 return false;
             }

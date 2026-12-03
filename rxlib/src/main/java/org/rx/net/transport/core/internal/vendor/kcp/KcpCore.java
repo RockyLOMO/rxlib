@@ -123,9 +123,16 @@ public final class KcpCore {
          * Returns {@code true} if the outer transport scheduler/memory budget can accept
          * a KCP segment of {@code kcpBytes} wire bytes right now. Checked strictly BEFORE
          * advancing {@code segment.xmit / ts / resendts} so blocked sends never inflate RTO
-         * or drop reliable segments (T06).
+         * or drop reliable segments (T06 / P01b).
          */
         boolean canEmit(int kcpBytes);
+
+        /**
+         * Invoked in {@code finally} after {@link #flush()} finishes so any unused atomic
+         * pre-reservations (e.g. due to segment coalescing) are refunded cleanly.
+         */
+        default void onFlushComplete() {
+        }
     }
 
     private KcpCongestionControl cc;
@@ -1132,6 +1139,9 @@ public final class KcpCore {
             if (out != null) {
                 out.release();
             }
+            if (sendGate != null) {
+                sendGate.onFlushComplete();
+            }
         }
     }
 
@@ -1191,6 +1201,9 @@ public final class KcpCore {
         } finally {
             if (out != null) {
                 out.release();
+            }
+            if (sendGate != null) {
+                sendGate.onFlushComplete();
             }
         }
     }
@@ -1404,6 +1417,9 @@ public final class KcpCore {
         } finally {
             if (out != null) {
                 out.release();
+            }
+            if (sendGate != null) {
+                sendGate.onFlushComplete();
             }
         }
 

@@ -317,8 +317,17 @@ public final class TransportPathManager implements AutoCloseable {
         }
         this.pacingScheduler = new UdpPacingScheduler(this.udpPath, this.sendBudget, this.kcpEngine.memorySlice());
         final int outerOverhead = UdpFirstProtocol.ENVELOPE_OVERHEAD_BYTES + this.streamFec.maxOverheadBytes();
-        this.kcpEngine.setSendGate(kcpBytes ->
-                this.pacingScheduler.canAcceptReliable(kcpBytes + outerOverhead, this.clockMillis.getAsLong()));
+        this.kcpEngine.setSendGate(new org.rx.net.transport.core.internal.vendor.kcp.KcpCore.SendGate() {
+            @Override
+            public boolean canEmit(int kcpBytes) {
+                return pacingScheduler.tryReserveReliable(kcpBytes + outerOverhead, clockMillis.getAsLong());
+            }
+
+            @Override
+            public void onFlushComplete() {
+                pacingScheduler.releaseUnspentReliableReservations();
+            }
+        });
 
         long now = this.clockMillis.getAsLong();
         this.health.initAt(now);
