@@ -178,7 +178,7 @@ public class DnsServer extends DnsResolverSupport {
             return awaitInFlightOrServeStale(inFlight, cached, query, isTcp, cfg);
         }
         try {
-            long waitMs = Math.max(1500L, cfg.getServeExpiredClientTimeoutMillis() > 0
+            long waitMs = Math.max(5000L, cfg.getServeExpiredClientTimeoutMillis() > 0
                     ? cfg.getServeExpiredClientTimeoutMillis() * 2L : 5000L);
             byte[] shared = inFlight.get(waitMs, TimeUnit.MILLISECONDS);
             return shared != null ? stampWireId(shared, query.id()) : null;
@@ -251,7 +251,7 @@ public class DnsServer extends DnsResolverSupport {
         if (!Sockets.scheduler().tryExecute(() -> {
             try {
                 runWireRefreshInternal(cacheKey, domain, qType, qClass, refreshContext, previous, refresher, promise,
-                        System.currentTimeMillis());
+                        System.currentTimeMillis(), false);
             } finally {
                 responseRefreshPromises.remove(cacheKey, promise);
             }
@@ -265,10 +265,13 @@ public class DnsServer extends DnsResolverSupport {
                                         Object refreshContext, DnsResponseCacheEntry previous,
                                         BackgroundWireRefresher refresher,
                                         io.netty.util.concurrent.Promise<DnsResponseCacheEntry> promise,
-                                        long tickNowMillis) {
+                                        long tickNowMillis, boolean releaseBgInFlight) {
         RxConfig.DnsCacheConfig cfg = effectiveCacheConfig();
         try {
             if (!refresher.isValid(refreshContext)) {
+                if (releaseBgInFlight) {
+                    backgroundRefreshInFlight.set(false);
+                }
                 if (promise != null) {
                     promise.trySuccess(null);
                 }
@@ -276,10 +279,13 @@ public class DnsServer extends DnsResolverSupport {
             }
             byte[] wire = refresher.refresh(domain, qType, qClass, refreshContext);
             if (wire == null || wire.length < 12 || !refresher.isValid(refreshContext)) {
-                responseCachePrefetchFailure.incrementAndGet();
                 if (previous != null) {
                     previous.markRefreshFailed(tickNowMillis, cfg.getBackgroundFailureCooldownMillis());
                 }
+                if (releaseBgInFlight) {
+                    backgroundRefreshInFlight.set(false);
+                }
+                responseCachePrefetchFailure.incrementAndGet();
                 if (promise != null) {
                     promise.trySuccess(null);
                 }
@@ -287,27 +293,37 @@ public class DnsServer extends DnsResolverSupport {
             }
             DnsResponseCacheEntry updated = cacheRawWireResponse(
                     cacheKey, domain, qType, qClass, false, wire, refreshContext, previous, cfg, true);
+            if (releaseBgInFlight) {
+                backgroundRefreshInFlight.set(false);
+            }
             if (updated != null) {
                 responseCachePrefetchSuccess.incrementAndGet();
                 responseCacheBgRefreshSuccess.incrementAndGet();
             } else {
-                responseCachePrefetchFailure.incrementAndGet();
                 if (previous != null) {
                     previous.markRefreshFailed(tickNowMillis, cfg.getBackgroundFailureCooldownMillis());
                 }
+                responseCachePrefetchFailure.incrementAndGet();
             }
             if (promise != null) {
                 promise.trySuccess(updated);
             }
         } catch (Throwable err) {
-            responseCachePrefetchFailure.incrementAndGet();
             if (previous != null) {
                 previous.markRefreshFailed(tickNowMillis, cfg.getBackgroundFailureCooldownMillis());
             }
+            if (releaseBgInFlight) {
+                backgroundRefreshInFlight.set(false);
+            }
+            responseCachePrefetchFailure.incrementAndGet();
             if (promise != null) {
                 promise.tryFailure(err);
             }
             log.debug("dns background wire refresh failed domain={} type={}: {}", domain, qType, err.toString());
+        } finally {
+            if (releaseBgInFlight) {
+                backgroundRefreshInFlight.set(false);
+            }
         }
     }
 
@@ -344,7 +360,8 @@ public class DnsServer extends DnsResolverSupport {
                 if (entry == null || !entry.isHotEligibleForBackgroundRefresh(cfg, nowMillis)) {
                     return;
                 }
-                if (foregroundWireInFlight.containsKey(key) || responseRefreshPromises.containsKey(key)) {
+                if (foregroundWireInFlight.containsKey(key) || foregroundUpstreamInFlight.containsKey(key)
+                        || responseRefreshPromises.containsKey(key)) {
                     return;
                 }
                 if (entry.refreshContext != null && (refresher == null || !refresher.isValid(entry.refreshContext))) {
@@ -373,7 +390,7 @@ public class DnsServer extends DnsResolverSupport {
                 dispatched = Sockets.scheduler().tryExecute(() -> {
                     try {
                         runWireRefreshInternal(chosenKey, chosen.queryDomain, chosen.queryType, chosen.queryClass,
-                                chosen.refreshContext, chosen, activeRefresher, null, nowMillis);
+                                chosen.refreshContext, chosen, activeRefresher, null, nowMillis, true);
                     } finally {
                         backgroundRefreshInFlight.set(false);
                     }

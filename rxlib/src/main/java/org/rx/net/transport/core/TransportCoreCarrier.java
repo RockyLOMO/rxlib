@@ -342,7 +342,8 @@ public final class TransportCoreCarrier {
     /** Bounded anti-replay cache for 20-byte client handshake nonces (O(1) insert/evict, zero background threads). */
     public static final class NonceReplayCache {
         private static final int DEFAULT_MAX_ENTRIES = 16_384;
-        private static final long DEFAULT_TTL_MILLIS = 120_000L;
+        // S05: Align replay window >= RssNativeHub.GRANT_TTL_SECONDS (300s) so valid grants cannot be replayed after cache expiry.
+        private static final long DEFAULT_TTL_MILLIS = 300_000L;
 
         private final int maxEntries;
         private final long ttlMillis;

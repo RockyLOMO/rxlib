@@ -172,6 +172,7 @@ abstract class DnsResolverSupport extends Disposable {
     final Map<String, Promise<List<InetAddress>>> resolvingPromises = new ConcurrentHashMap<>();
     final Map<String, Promise<DnsResponseCacheEntry>> responseRefreshPromises = new ConcurrentHashMap<>();
     final Map<String, java.util.concurrent.CompletableFuture<byte[]>> foregroundWireInFlight = new ConcurrentHashMap<>();
+    final Map<String, java.util.concurrent.CompletableFuture<DnsResolveCore.UpstreamQueryOutcome>> foregroundUpstreamInFlight = new ConcurrentHashMap<>();
     final Map<DnsResolveInterceptor, Long> interceptorBreakerUntil = new ConcurrentHashMap<>();
     final AtomicLong responseCacheFreshHits = new AtomicLong();
     final AtomicLong responseCacheStaleHits = new AtomicLong();

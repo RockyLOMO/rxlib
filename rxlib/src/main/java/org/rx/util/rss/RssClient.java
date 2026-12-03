@@ -416,7 +416,7 @@ public final class RssClient {
                 log.warn("RSS UDP encryption for user {} requires RSS_UDP_AES_KEY", user.getUsername());
                 return false;
             }
-            if (!normalizeAndValidateUserSocksServers(user, conf.socksServers, conf.udpMtu)) {
+            if (!normalizeAndValidateUserSocksServers(user, conf.socksServers, conf.udpMtu, conf.managedUdp2raw)) {
                 return false;
             }
             if (!normalizeAndValidateUserRoute(user)) {
@@ -661,7 +661,9 @@ public final class RssClient {
         return addr != null && addr.getPort() > 0 && !addr.getHostString().trim().isEmpty();
     }
 
-    private static boolean normalizeAndValidateUserSocksServers(ShadowUser user, List<RssClientConf.SocksServer> specs, Integer globalMtu) {
+    private static boolean normalizeAndValidateUserSocksServers(ShadowUser user, List<RssClientConf.SocksServer> specs,
+                                                                Integer globalMtu,
+                                                                org.rx.net.transport.core.carrier.ManagedUdp2rawConfig globalManagedUdp2raw) {
         Map<String, RssClientConf.SocksServer> index = indexSocksServers(specs);
         LinkedHashSet<String> selected = new LinkedHashSet<>();
         boolean explicit = !CollectionUtils.isEmpty(user.getSocksServers());
@@ -689,14 +691,18 @@ public final class RssClient {
             log.warn("User {} udp2raw carrier requires an explicit net RSS frame udpMtu", user.getUsername());
             return false;
         }
+        boolean globalManaged = globalManagedUdp2raw != null && globalManagedUdp2raw.isEnabled();
         boolean enabled = false;
         for (String id : selected) {
             RssClientConf.SocksServer spec = index.get(id);
             if (weightOf(spec) == 0) {
                 continue;
             }
-            if (wantUdp2raw && spec.type != RssClientConf.UpstreamType.UDPCLIENT) {
-                log.warn("User {} with udp2raw=true requires UDPCLIENT mapping upstream; rejecting upstream {}", user.getUsername(), id);
+            boolean specManaged = spec.type == RssClientConf.UpstreamType.RSS
+                    && (Boolean.TRUE.equals(spec.managedUdp2raw) || (spec.managedUdp2raw == null && globalManaged));
+            if (wantUdp2raw && spec.type != RssClientConf.UpstreamType.UDPCLIENT && !specManaged) {
+                log.warn("User {} with udp2raw=true requires UDPCLIENT mapping or managedUdp2raw RSS upstream; rejecting upstream {}",
+                        user.getUsername(), id);
                 return false;
             }
             if (spec.type == RssClientConf.UpstreamType.UDPCLIENT && (mtu == null || mtu <= 0)) {

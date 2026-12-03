@@ -106,6 +106,7 @@ public final class MultiplexTransportSession {
         private final int flowId;
         private final int ttlMillis;
         private volatile Consumer<ByteBuf> inboundListener;
+        private volatile Runnable closeListener;
         private volatile boolean closed;
 
         DatagramFlowHandle(MultiplexTransportSession session, int flowId, int ttlMillis) {
@@ -126,6 +127,25 @@ public final class MultiplexTransportSession {
             this.inboundListener = listener;
         }
 
+        /** S05: Registers a one-shot cleanup callback invoked when this flow or its owning session closes. */
+        public void setCloseListener(Runnable listener) {
+            this.closeListener = listener;
+            if (closed) {
+                fireCloseListener();
+            }
+        }
+
+        private void fireCloseListener() {
+            Runnable l = closeListener;
+            if (l != null) {
+                closeListener = null;
+                try {
+                    l.run();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
         public boolean sendDatagram(ByteBuf payload) {
             return sendDatagram(payload, ttlMillis);
         }
@@ -142,6 +162,7 @@ public final class MultiplexTransportSession {
                 return;
             }
             closed = true;
+            fireCloseListener();
             session.closeDatagramFlow(flowId, 0, true);
         }
 
@@ -160,6 +181,7 @@ public final class MultiplexTransportSession {
 
         void markClosedInternal() {
             closed = true;
+            fireCloseListener();
         }
     }
 
@@ -992,6 +1014,10 @@ public final class MultiplexTransportSession {
 
     public boolean isAead() {
         return aead;
+    }
+
+    public InetSocketAddress udpPeerPrimary() {
+        return udpPeerPrimary;
     }
 
     public LifecycleState lifecycleState() {

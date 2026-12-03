@@ -208,6 +208,8 @@ public class RssClientConf {
     public NodeRegistryConfig nodeRegistry = new NodeRegistryConfig();
     /** Opt-in public node coordination & on-demand RRP RAW Relay service (default disabled). */
     public NodeServiceConf nodeService = new NodeServiceConf();
+    /** Opt-in managed client-side wangyu-/udp2raw carrier config (default disabled: zero child processes when off). */
+    public org.rx.net.transport.core.carrier.ManagedUdp2rawConfig managedUdp2raw;
     public int trafficRetentionDays = 60;
     public int memoryRetentionHours = RssAuthenticator.DEFAULT_MEMORY_RETENTION_HOURS;
 
@@ -344,6 +346,8 @@ public class RssClientConf {
         public Integer udpPort;
         // 可选单路由物理 TCP 出口包装策略（默认继承顶层 egress，标准第三方 SOCKS5 仅允许 none）。
         public Egress egress;
+        // S03: 可选开启本路由受管 udp2raw（向服务端申请 authenticated EXTERNAL_UDP2RAW lease 并自动拉起本地共享客户端进程）。
+        public Boolean managedUdp2raw;
 
         public SocksServer() {
         }

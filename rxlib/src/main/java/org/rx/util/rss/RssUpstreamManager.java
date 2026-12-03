@@ -52,6 +52,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.rx.core.Extends.eachQuietly;
 import static org.rx.core.Extends.tryClose;
@@ -67,6 +68,7 @@ final class RssUpstreamManager {
     static final long UPSTREAM_CLOSE_MAX_WAIT_MILLIS = 60L * 1000L;
     static final int DEFAULT_HEALTH_CHECK_SECONDS = 5;
     static final int DEFAULT_HEALTH_FAILURE_THRESHOLD = 3;
+    private static final AtomicLong CONFIG_GENERATION_SEQ = new AtomicLong(0L);
 
     final RssSocks5DnsTransport socks5Dns = new RssSocks5DnsTransport();
     final RandomList<UpstreamSupport> socksServers;
@@ -76,11 +78,31 @@ final class RssUpstreamManager {
     final boolean hasRestrictedUpstreams;
     final ConcurrentHashMap<String, RandomList<UpstreamSupport>> filteredSocksServers = new ConcurrentHashMap<>();
     final AtomicInteger inFlightDnsQueries = new AtomicInteger();
+    // S03: Client-side managed udp2raw carrier lifecycle (null when disabled -> zero child processes/threads)
+    volatile org.rx.net.transport.core.carrier.TransportCarrierManager clientCarrierManager;
+    final ConcurrentHashMap<UpstreamSupport, ManagedCarrierBinding> managedCarrierBindings = new ConcurrentHashMap<>();
     volatile ScheduledFuture<?> healthTask;
     volatile long closeCheckMillis;
     volatile long closeDeadlineMillis;
     volatile boolean closing;
     volatile boolean closed;
+
+    static final class ManagedCarrierBinding {
+        final SocksRpcContract facade;
+        final String remoteHost;
+        volatile String leaseId;
+        volatile long expiresAtEpochSec;
+        volatile org.rx.net.transport.core.carrier.TransportCarrierManager.ClientCarrierHandle handle;
+
+        ManagedCarrierBinding(SocksRpcContract facade, String remoteHost, String leaseId, long expiresAtEpochSec,
+                              org.rx.net.transport.core.carrier.TransportCarrierManager.ClientCarrierHandle handle) {
+            this.facade = facade;
+            this.remoteHost = remoteHost;
+            this.leaseId = leaseId;
+            this.expiresAtEpochSec = expiresAtEpochSec;
+            this.handle = handle;
+        }
+    }
 
     RssUpstreamManager(RandomList<UpstreamSupport> socksServers, RandomList<DnsResolveInterceptor> dnsInterceptors,
                        Map<String, RandomList<UpstreamSupport>> userSocksServers,
@@ -98,6 +120,9 @@ final class RssUpstreamManager {
         List<SocksRpcContract> createdFacades = new ArrayList<>();
         Map<String, SocksRpcContract> facadeByRpcEndpoint = new LinkedHashMap<>();
         Map<String, UpstreamSupport> supportByServerId = new LinkedHashMap<>();
+        long configGeneration = CONFIG_GENERATION_SEQ.incrementAndGet();
+        boolean globalManagedUdp2raw = conf.managedUdp2raw != null && conf.managedUdp2raw.isEnabled();
+        boolean anyManagedUdp2raw = false;
         try {
             EgressConfig defaultEgress = conf.egress == null
                     ? EgressConfig.none() : conf.egress.toClientEgressConfig();
@@ -126,11 +151,18 @@ final class RssUpstreamManager {
                 UpstreamSupport support = outer != null || routeEgressSpec != null
                         ? new BoundRoute(dial, facade, outer, routeEgressSpec) : new UpstreamSupport(dial, facade);
                 support.setRouteId(spec.id);
+                support.setConfigGeneration(configGeneration);
                 support.setStandardSocks5(standard);
                 support.setEgressConfig(routeEgress);
                 support.setConfiguredWeight(weight);
                 support.setUdpClient(spec.udpClient);
                 support.setAdaptiveUdpClient(spec.adaptiveUdpClient);
+                boolean specManaged = !standard && spec.type == RssClientConf.UpstreamType.RSS
+                        && (Boolean.TRUE.equals(spec.managedUdp2raw) || (spec.managedUdp2raw == null && globalManagedUdp2raw));
+                if (specManaged) {
+                    support.setUdp2raw(true);
+                    anyManagedUdp2raw = true;
+                }
                 if (spec.udpPort != null && spec.udpPort > 0) {
                     support.setUdpPort(spec.udpPort);
                 }
@@ -138,8 +170,15 @@ final class RssUpstreamManager {
                 supportByServerId.put(spec.id, support);
                 addDnsInterceptorWeight(dnsInterceptors, facade, weight);
             }
-            return new RssUpstreamManager(socksServers, dnsInterceptors,
+            RssUpstreamManager mgr = new RssUpstreamManager(socksServers, dnsInterceptors,
                     buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers);
+            if (anyManagedUdp2raw) {
+                org.rx.net.transport.core.carrier.ManagedUdp2rawConfig u2rCfg = conf.managedUdp2raw != null
+                        ? conf.managedUdp2raw.copy().setEnabled(true)
+                        : new org.rx.net.transport.core.carrier.ManagedUdp2rawConfig().setEnabled(true);
+                mgr.clientCarrierManager = org.rx.net.transport.core.carrier.TransportCarrierManager.createClient(u2rCfg);
+            }
+            return mgr;
         } catch (Throwable e) {
             for (SocksRpcContract facade : createdFacades) {
                 tryClose(facade);
@@ -238,11 +277,136 @@ final class RssUpstreamManager {
                 // Standard SOCKS5 peers have no RPC control plane; they rely on passive capability health.
                 continue;
             }
-            boolean healthy = pingUpstream(support);
-            updateHealth(socksServers, support, healthy, true);
-            if (healthy && !support.isClosed()) {
+            boolean rpcHealthy = pingUpstream(support);
+            // S02: Decouple RPC control-plane health from plain TCP/Native data-plane weight.
+            // RPC failure degrades Capability.RPC and DNS RPC interceptors ONLY, never zeroing plain TCP weights!
+            updateRpcHealth(support, rpcHealthy);
+            if (rpcHealthy && !support.isClosed()) {
                 prefetchNativeCapabilitiesAndGrant(support);
+                ensureManagedUdp2rawCarrier(support);
             }
+        }
+    }
+
+    /**
+     * S03: Acquires or renews server EXTERNAL_UDP2RAW lease over authenticated FAST RPC and starts the shared
+     * per-remote client udp2raw carrier off-EventLoop when managedUdp2raw is enabled on this route.
+     */
+    void ensureManagedUdp2rawCarrier(UpstreamSupport support) {
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = this.clientCarrierManager;
+        if (cm == null || closed || closing || support == null || support.isClosed()
+                || !support.isUdp2raw() || support.getFacade() == null) {
+            return;
+        }
+        SocksRpcCapabilities caps = support.getCachedCapabilities();
+        if (caps == null || !caps.has(SocksRpcCapabilities.EXTERNAL_RAW_CARRIER)) {
+            return;
+        }
+        SocksRpcContract facade = support.getFacade();
+        String token = SocksRpcContract.rpcToken();
+        long nowSec = System.currentTimeMillis() / 1000L;
+        ManagedCarrierBinding existing = managedCarrierBindings.get(support);
+        if (existing != null && existing.handle != null
+                && existing.handle.state() == org.rx.net.transport.core.carrier.CarrierLifecycleState.READY) {
+            if (nowSec + 60L >= existing.expiresAtEpochSec) {
+                try {
+                    org.rx.net.transport.core.carrier.CarrierLease renewed =
+                            facade.renewCarrierLease(existing.leaseId, token);
+                    if (renewed != null) {
+                        existing.expiresAtEpochSec = renewed.getExpiresAtEpochSec();
+                        return;
+                    }
+                } catch (Throwable err) {
+                    log.warn("Failed to renew managed udp2raw lease {} for {}", existing.leaseId, support.getRouteId(), err);
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        String peerId = support.getEndpoint() != null && support.getEndpoint().getUsername() != null
+                ? support.getEndpoint().getUsername() : "";
+        String remoteHost = support.getEndpoint() != null && support.getEndpoint().getEndpoint() != null
+                ? support.getEndpoint().requireEndpoint().getHostString() : null;
+        if (remoteHost == null || remoteHost.trim().isEmpty()) {
+            return;
+        }
+        org.rx.net.transport.core.carrier.CarrierLease lease = null;
+        try {
+            lease = facade.acquireCarrierLease(
+                    org.rx.net.transport.core.carrier.CarrierType.EXTERNAL_UDP2RAW.wireName, peerId, token);
+            if (lease == null) {
+                return;
+            }
+            org.rx.net.transport.core.carrier.TransportCarrierManager.ClientCarrierHandle handle =
+                    cm.acquireClientUdp2raw(remoteHost, lease);
+            // S03: If reused an existing local client carrier, release our duplicate server lease immediately!
+            if (handle.isReusedExisting() && handle.leaseId() != null
+                    && !handle.leaseId().equals(lease.getLeaseId())) {
+                try {
+                    facade.releaseCarrierLease(lease.getLeaseId(), token);
+                } catch (Throwable ignored) {
+                }
+            }
+            ManagedCarrierBinding binding = new ManagedCarrierBinding(
+                    facade, remoteHost, handle.leaseId(), lease.getExpiresAtEpochSec(), handle);
+            ManagedCarrierBinding prev = managedCarrierBindings.put(support, binding);
+            if (prev != null && prev.handle != null && prev.handle != handle) {
+                prev.handle.close();
+            }
+            support.setAdaptiveUdpClient(handle.localUdpEndpoint());
+            support.setUdpClient(handle.localUdpEndpoint());
+            log.info("Activated managed client udp2raw carrier route={} local={} remote={}:{}",
+                    support.getRouteId(), handle.localUdpEndpoint(), remoteHost, lease.getRemotePort());
+        } catch (Throwable err) {
+            if (lease != null && lease.getLeaseId() != null) {
+                try {
+                    facade.releaseCarrierLease(lease.getLeaseId(), token);
+                } catch (Throwable ignored) {
+                }
+            }
+            log.warn("Failed to acquire managed udp2raw carrier for route={}: {}", support.getRouteId(), err.toString());
+        }
+    }
+
+    /**
+     * S02: Updates RPC capability and DNS interceptor health independently from data-plane TCP weights.
+     * Plain TCP routes remain online even when the optional RPC control plane is unreachable or timing out.
+     */
+    void updateRpcHealth(UpstreamSupport support, boolean rpcHealthy) {
+        if (support == null || support.getFacade() == null) {
+            return;
+        }
+        boolean wasRpcHealthy = support.isCapabilityHealthy(UpstreamSupport.Capability.RPC);
+        int failureThreshold = healthFailureThreshold();
+        long rpcCooldownMillis = Math.max(healthCheckPeriodMillis(RssClient.rssConf) * 2L,
+                UpstreamSupport.DEFAULT_PASSIVE_COOLDOWN_MILLIS);
+        int failureCount;
+        if (rpcHealthy) {
+            support.setHealthFailureCount(0);
+            support.recordSuccess(UpstreamSupport.Capability.RPC);
+            failureCount = 0;
+        } else {
+            failureCount = support.getHealthFailureCount() + 1;
+            support.setHealthFailureCount(failureCount);
+            support.recordFailure(UpstreamSupport.Capability.RPC, failureThreshold, rpcCooldownMillis);
+        }
+        boolean nowRpcHealthy = support.isCapabilityHealthy(UpstreamSupport.Capability.RPC);
+        setWeightIfPresent(dnsInterceptors, support.getFacade(), healthyDnsInterceptorWeight(support.getFacade()));
+        DiagnosticMetrics.record("rss.upstream.rpc.health", nowRpcHealthy ? 1D : 0D,
+                "endpoint=" + support.getEndpoint().getEndpoint());
+        DiagnosticMetrics.record("rss.upstream.health.failures", failureCount,
+                "endpoint=" + support.getEndpoint().getEndpoint());
+        if (!rpcHealthy && nowRpcHealthy) {
+            log.warn("rss upstream {} RPC health check failed {}/{} (plain TCP unaffected)",
+                    support.getEndpoint().getEndpoint(), failureCount, failureThreshold);
+        }
+        if (wasRpcHealthy != nowRpcHealthy) {
+            if (support.getFacade() instanceof ForwardingSocksRpcContract) {
+                ((ForwardingSocksRpcContract) support.getFacade()).invalidateCapabilities();
+            }
+            log.info("rss upstream {} RPC health {} (plain TCP unaffected)",
+                    support.getEndpoint().getEndpoint(), nowRpcHealthy ? "UP" : "DOWN");
         }
     }
 
@@ -352,7 +516,8 @@ final class RssUpstreamManager {
         }
         int weight = 0;
         for (UpstreamSupport support : socksServers.readOnlySnapshot()) {
-            if (support != null && support.getFacade() == facade && support.isHealthy()) {
+            if (support != null && support.getFacade() == facade
+                    && support.isHealthy() && support.isCapabilityHealthy(UpstreamSupport.Capability.RPC)) {
                 weight += Math.max(0, support.getConfiguredWeight());
             }
         }
@@ -405,6 +570,27 @@ final class RssUpstreamManager {
         closing = true;
         cancelHealthCheck();
         socks5Dns.close();
+        String token = SocksRpcContract.rpcToken();
+        for (ManagedCarrierBinding binding : managedCarrierBindings.values()) {
+            try {
+                if (binding.handle != null) {
+                    binding.handle.close();
+                }
+            } catch (Throwable ignored) {
+            }
+            if (binding.facade != null && binding.leaseId != null) {
+                try {
+                    binding.facade.releaseCarrierLease(binding.leaseId, token);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        managedCarrierBindings.clear();
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = this.clientCarrierManager;
+        this.clientCarrierManager = null;
+        if (cm != null) {
+            tryClose(cm);
+        }
         Set<SocksRpcContract> facades = Collections.newSetFromMap(new IdentityHashMap<SocksRpcContract, Boolean>());
         if (socksServers != null) {
             for (UpstreamSupport support : socksServers.readOnlySnapshot()) {
@@ -602,7 +788,8 @@ final class RssUpstreamManager {
             if (profile.isUdp2raw()) {
                 boolean hasExplicitMapping = support.getUdpClient() != null;
                 SocksRpcCapabilities caps = support.getCachedCapabilities();
-                boolean hasManagedCarrier = caps != null && caps.has(SocksRpcCapabilities.EXTERNAL_RAW_CARRIER);
+                boolean hasManagedCarrier = support.isUdp2raw()
+                        || (caps != null && caps.has(SocksRpcCapabilities.EXTERNAL_RAW_CARRIER));
                 return (hasExplicitMapping || hasManagedCarrier)
                         && ((tcp && profile.isAdaptiveTcp()) || (!tcp && profile.isDailyUdp()));
             }

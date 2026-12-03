@@ -214,7 +214,7 @@ public final class RssTransport implements Serializable {
     }
 
     static int[] alreadyEncryptedPorts() {
-        return new int[]{22, 443, 465, 636, 853, 990, 993, 995, 8883};
+        return new int[]{22, 443, 465, 636, 853, 989, 990, 993, 995, 3389, 8443, 8883, 9443};
     }
 
     static int[] udpCipherPorts() {
