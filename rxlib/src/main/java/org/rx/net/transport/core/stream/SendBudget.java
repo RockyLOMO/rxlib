@@ -27,6 +27,7 @@ public final class SendBudget {
     private final long minRateBytesPerSec;
     private long maxRateBytesPerSec;
     private final int maxBurstMillis;
+    private final double maxBurstBytesCap;
 
     private long rateBytesPerSec;
     private double tokensBytes;
@@ -47,16 +48,22 @@ public final class SendBudget {
     private long curWireWindowBytes;
 
     public SendBudget(long initialRateBytesPerSec, long minRateBytesPerSec, long maxRateBytesPerSec, int maxBurstMillis) {
+        this(initialRateBytesPerSec, minRateBytesPerSec, maxRateBytesPerSec, maxBurstMillis, 0L);
+    }
+
+    public SendBudget(long initialRateBytesPerSec, long minRateBytesPerSec, long maxRateBytesPerSec,
+                      int maxBurstMillis, long maxBurstBytesCap) {
         this.minRateBytesPerSec = Math.max(8192L, minRateBytesPerSec);
         this.maxRateBytesPerSec = Math.max(this.minRateBytesPerSec, maxRateBytesPerSec);
-        this.maxBurstMillis = Math.max(5, Math.min(100, maxBurstMillis));
+        this.maxBurstMillis = Math.max(2, Math.min(100, maxBurstMillis));
+        this.maxBurstBytesCap = maxBurstBytesCap > 0L ? Math.max(8192.0, maxBurstBytesCap) : 0.0;
         this.rateBytesPerSec = clampRate(initialRateBytesPerSec);
         this.tokensBytes = maxBurstBytes();
         this.controlTokensBytes = maxControlBurstBytes();
     }
 
     public SendBudget() {
-        this(DEFAULT_INITIAL_RATE_BYTES_PER_SEC, MIN_RATE_BYTES_PER_SEC, DEFAULT_MAX_RATE_BYTES_PER_SEC, 25);
+        this(DEFAULT_INITIAL_RATE_BYTES_PER_SEC, MIN_RATE_BYTES_PER_SEC, DEFAULT_MAX_RATE_BYTES_PER_SEC, 25, 0L);
     }
 
     private long clampRate(long rate) {
@@ -64,7 +71,8 @@ public final class SendBudget {
     }
 
     public double maxBurstBytes() {
-        return Math.max(8192.0, (rateBytesPerSec * (double) maxBurstMillis) / 1000.0);
+        double computed = Math.max(8192.0, (rateBytesPerSec * (double) maxBurstMillis) / 1000.0);
+        return maxBurstBytesCap > 0.0 ? Math.min(maxBurstBytesCap, computed) : computed;
     }
 
     private long controlRateBytesPerSec() {
