@@ -1820,7 +1820,11 @@ public final class Sockets {
      * 优雅恢复 read
      */
     public static void enableAutoRead(Channel ch) {
-        if (ch == null || !ch.isOpen()) {
+        if (ch == null || !ch.isOpen() || !ch.isActive() || !ch.isRegistered()) {
+            return;
+        }
+        if (ch instanceof io.netty.channel.socket.DuplexChannel
+                && ((io.netty.channel.socket.DuplexChannel) ch).isInputShutdown()) {
             return;
         }
         try {

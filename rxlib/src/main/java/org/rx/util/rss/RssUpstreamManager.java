@@ -110,7 +110,7 @@ final class RssUpstreamManager {
 
         long updateLeaseWindow(org.rx.net.transport.core.carrier.CarrierLease lease, long nowNanos) {
             long ttlSec = computeLeaseTtlSeconds(lease);
-            long renewAfterSec = Math.max(1L, Math.min(ttlSec / 2L, Math.max(1L, ttlSec - 60L)));
+            long renewAfterSec = Math.max(1L, ttlSec / 2L);
             this.expiresAtEpochSec = lease.getExpiresAtEpochSec();
             this.localRenewAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(renewAfterSec);
             this.localExpiresAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(ttlSec);

@@ -348,6 +348,23 @@ public class ResourceWatchmanTest {
         }
     }
 
+    @Test
+    void linuxMemAvailableParsingAvoidsFalseCriticalFromPageCache() throws Exception {
+        java.io.File tmp = java.io.File.createTempFile("rx-meminfo-", ".txt");
+        try {
+            java.nio.file.Files.write(tmp.toPath(), (
+                    "MemTotal:       14344096 kB\n"
+                    + "MemFree:          450000 kB\n"
+                    + "MemAvailable:    5852312 kB\n"
+                    + "Buffers:          877516 kB\n"
+                    + "Cached:          2651032 kB\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertEquals(5852312L * 1024L, ResourceWatchman.JvmMetricsProvider.readMemAvailableBytes(tmp));
+        } finally {
+            tmp.delete();
+        }
+        assertEquals(-1L, ResourceWatchman.JvmMetricsProvider.readMemAvailableBytes(new java.io.File(tmp.getPath() + ".missing")));
+    }
+
     static final class StubMetrics implements ResourceWatchman.MetricsProvider {
         volatile double systemCpu = 0.20D;
         volatile double processCpu = 0.20D;
