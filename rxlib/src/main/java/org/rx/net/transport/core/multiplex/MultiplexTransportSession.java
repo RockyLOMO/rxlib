@@ -2402,8 +2402,17 @@ public final class MultiplexTransportSession {
                 return;
             }
             if (isKcpControlOnly(kcpPacket)) {
+                int savedIdx = kcpPacket.readerIndex();
                 sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
                         UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
+                // R4.12: On weak links with asymmetric 20-30% reverse loss, KCP ACK packets are tiny (<=512B,
+                // ~2-4% of data volume) and non-cumulative; sending 1 idempotent duplicate cuts ACK loss p -> p^2
+                // (30% -> 9%) and consecutive ACK starvation 11x with negligible CPU/wire cost.
+                if (profile == RssProfile.WEAK && kcpPacket.readableBytes() <= 512) {
+                    kcpPacket.readerIndex(savedIdx);
+                    sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
+                            UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
+                }
             } else {
                 // P03: Pure KCP retransmissions bypass RS parity (existing FLAG_BYPASS wire format);
                 // first-transmitted and mixed packets retain adaptive RS protection.

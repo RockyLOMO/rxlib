@@ -42,6 +42,11 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     private int minRttObservedAt;
     private int latestSrttMillis;
     private int latestQueueDelayMillis;
+    // R4.12: 2-slot sliding recent-min RTT window isolates standing queue delay from random-loss RS tail RTTs.
+    private int curWindowMinRtt = Integer.MAX_VALUE;
+    private int prevWindowMinRtt = Integer.MAX_VALUE;
+    private int curWindowStartMillis;
+    private boolean hasCurWindow;
 
     private long roundDeliveredBytes;
     private int roundStartMillis;
@@ -175,7 +180,28 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             minRttMillis = rtt;
             minRttObservedAt = now;
         }
-        latestQueueDelayMillis = Math.max(0, latestSrttMillis - minRttMillis);
+        int winMs = Math.max(200, Math.min(500, effectiveMinRtt()));
+        if (!hasCurWindow) {
+            hasCurWindow = true;
+            curWindowStartMillis = now;
+            curWindowMinRtt = rtt;
+            prevWindowMinRtt = Integer.MAX_VALUE;
+        } else {
+            int winElapsed = KcpCore.itimediff(now, curWindowStartMillis);
+            if (winElapsed >= winMs * 2 || winElapsed < 0) {
+                curWindowStartMillis = now;
+                prevWindowMinRtt = Integer.MAX_VALUE;
+                curWindowMinRtt = rtt;
+            } else if (winElapsed >= winMs) {
+                prevWindowMinRtt = curWindowMinRtt;
+                curWindowMinRtt = rtt;
+                curWindowStartMillis = now;
+            } else if (rtt < curWindowMinRtt) {
+                curWindowMinRtt = rtt;
+            }
+        }
+        int recentMin = Math.min(curWindowMinRtt, prevWindowMinRtt);
+        latestQueueDelayMillis = recentMin == Integer.MAX_VALUE ? 0 : Math.max(0, recentMin - minRttMillis);
     }
 
     @Override

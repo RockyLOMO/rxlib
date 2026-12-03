@@ -45,6 +45,12 @@ public final class SharedSessionCongestionControl {
     private long minRttObservedMillis = -1L;
     private int latestSrttMillis;
     private int latestQueueDelayMillis;
+    // R4.12: 2-slot sliding recent-min RTT window (~1 RTT, >=200ms per slot) isolates true standing
+    // router queue buildup (which shifts ALL packets up) from 20-30% random WAN loss + RS FEC recovery
+    // tail RTT spikes (which only delay recovered shards while directly-arrived packets stay near minRtt).
+    private int curWindowMinRtt = Integer.MAX_VALUE;
+    private int prevWindowMinRtt = Integer.MAX_VALUE;
+    private long curWindowStartMillis = -1L;
 
     private long roundDeliveredBytes;
     private long roundStartMillis = -1L;
@@ -92,6 +98,10 @@ public final class SharedSessionCongestionControl {
         return minRttMillis == Integer.MAX_VALUE ? 0 : minRttMillis;
     }
 
+    public int queueDelayMillis() {
+        return latestQueueDelayMillis;
+    }
+
     public long pacingRateBytesPerSec() {
         return sendBudget.rateBytesPerSec();
     }
@@ -133,7 +143,24 @@ public final class SharedSessionCongestionControl {
             minRttMillis = rtt;
             minRttObservedMillis = now;
         }
-        latestQueueDelayMillis = Math.max(0, latestSrttMillis - minRttMillis);
+        long winMs = Math.max(200L, Math.min(500L, effectiveMinRtt()));
+        if (curWindowStartMillis < 0L) {
+            curWindowStartMillis = now;
+            curWindowMinRtt = rtt;
+            prevWindowMinRtt = Integer.MAX_VALUE;
+        } else if ((now - curWindowStartMillis) >= winMs * 2L) {
+            curWindowStartMillis = now;
+            prevWindowMinRtt = Integer.MAX_VALUE;
+            curWindowMinRtt = rtt;
+        } else if ((now - curWindowStartMillis) >= winMs) {
+            prevWindowMinRtt = curWindowMinRtt;
+            curWindowMinRtt = rtt;
+            curWindowStartMillis = now;
+        } else if (rtt < curWindowMinRtt) {
+            curWindowMinRtt = rtt;
+        }
+        int recentMin = Math.min(curWindowMinRtt, prevWindowMinRtt);
+        latestQueueDelayMillis = recentMin == Integer.MAX_VALUE ? 0 : Math.max(0, recentMin - minRttMillis);
     }
 
     private void recordDeliveredBytes(int ackedBytes, int mss, boolean bulkFlight) {
@@ -176,8 +203,8 @@ public final class SharedSessionCongestionControl {
                 if (maxDeliveryRateBytesPerSec < IDLE_REENTER_STARTUP_THRESHOLD_BPS) {
                     inStartup = true;
                     startupStallRounds = 0;
-                    startupBestRate = maxDeliveryRateBytesPerSec;
-                    sendBudget.setRateBytesPerSec(Math.max(sendBudget.rateBytesPerSec(), 1800L * 1024L));
+                    startupBestRate = 0.0;
+                    sendBudget.setRateBytesPerSec(Math.max(sendBudget.rateBytesPerSec(), 2_000L * 1024L));
                 }
             }
             updateSharedPacingRate();

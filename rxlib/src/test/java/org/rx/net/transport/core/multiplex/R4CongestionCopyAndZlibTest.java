@@ -272,4 +272,105 @@ public class R4CongestionCopyAndZlibTest {
             acc.release();
         }
     }
+
+    @Test
+    public void r4_12_recentMinRttIgnoresRsRecoveryTailSpikesAndDetectsStandingQueue() {
+        AtomicLong now = new AtomicLong(50_000L);
+        SendBudget budget = new SendBudget(2L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 12);
+        SharedSessionCongestionControl shared = new SharedSessionCongestionControl(
+                budget, 2.0, 8, 2048, false, now::get, () -> 1);
+        KcpCongestionControl adapter = shared.newStreamAdapter(1024);
+        KcpCore kcp = new KcpCore(11, (buf, core) -> buf.release(), ByteBufAllocator.DEFAULT);
+        try {
+            kcp.setMtu(1180);
+            kcp.wndSize(512, 512);
+            adapter.init(kcp);
+            adapter.onRtt(kcp, 180);
+            adapter.onAck(kcp, 1, 1100, 120);
+
+            // 1. Establish ~2 MiB/s delivery rate under 30% RS-recovery tail spikes (70% direct 182ms, 30% RS-recovered 340ms)
+            for (int w = 0; w < 8; w++) {
+                for (int p = 0; p < 10; p++) {
+                    now.addAndGet(20L);
+                    int sample = (p % 3 == 0) ? 340 : 182;
+                    adapter.onRtt(kcp, sample);
+                }
+                adapter.onAck(kcp, 350, 400 * 1024, 200);
+            }
+            assertTrue(shared.queueDelayMillis() <= 10,
+                    "Random-loss RS tail spikes must NOT inflate recent-min queueDelay, got=" + shared.queueDelayMillis());
+            assertTrue(shared.pacingRateBytesPerSec() >= 1_500_000L,
+                    "Random-loss RS tail spikes must NOT spiral pacing rate down to 256 KiB/s floor, got="
+                            + shared.pacingRateBytesPerSec());
+
+            // 2. Now simulate genuine standing bufferbloat (+120ms on ALL packets for >2 windows)
+            for (int w = 0; w < 4; w++) {
+                for (int p = 0; p < 5; p++) {
+                    now.addAndGet(50L);
+                    adapter.onRtt(kcp, 300);
+                }
+            }
+            assertTrue(shared.queueDelayMillis() >= 100,
+                    "True standing queue (+120ms on all packets) must be detected promptly, got=" + shared.queueDelayMillis());
+        } finally {
+            kcp.release();
+        }
+    }
+
+    @Test
+    public void r4_12_duplicateKcpAckPacketDoesNotDoubleIncrementFastack() {
+        java.util.List<ByteBuf> txA = new java.util.ArrayList<>();
+        java.util.List<ByteBuf> txB = new java.util.ArrayList<>();
+        KcpCore sender = new KcpCore(19, (buf, core) -> txA.add(buf), ByteBufAllocator.DEFAULT);
+        KcpCore receiver = new KcpCore(19, (buf, core) -> txB.add(buf), ByteBufAllocator.DEFAULT);
+        try {
+            sender.nodelay(1, 10, 2, 1);
+            receiver.nodelay(1, 10, 2, 1);
+            sender.wndSize(64, 64);
+            receiver.wndSize(64, 64);
+            sender.setMtu(1200);
+            receiver.setMtu(1200);
+
+            byte[] block = new byte[1000];
+            // Send 2 segments: drop sn=0, deliver sn=1 -> receiver emits ACK(sn=1)
+            sender.send(block, 0, block.length);
+            sender.send(block, 0, block.length);
+            sender.update(100);
+            assertEquals(2, txA.size());
+            // Drop segment 0, deliver segment 1
+            txA.get(0).release();
+            receiver.input(txA.get(1));
+            txA.get(1).release();
+            txA.clear();
+
+            receiver.update(110);
+            assertEquals(1, txB.size(), "Receiver must emit 1 ACK packet for sn=1");
+            ByteBuf ackPkt = txB.remove(0);
+            ByteBuf dupAck = ackPkt.copy();
+            try {
+                // Feed original ACK(sn=1) AND its exact duplicate (as weak 2x KCP CTRL sends)
+                sender.update(200);
+                sender.input(ackPkt);
+                sender.input(dupAck);
+                sender.update(210);
+                // With fastResend=2, a single out-of-order segment (sn=1) must ONLY increment sn=0.fastack to 1,
+                // NEVER 2 (no premature fast-retransmit from the duplicate ACK copy!).
+                assertEquals(0L, sender.txFastRetransmitSegments(),
+                        "Duplicate KCP ACK copy must be idempotent and never trigger false fast-retransmit");
+            } finally {
+                ackPkt.release();
+                dupAck.release();
+            }
+        } finally {
+            for (ByteBuf b : txA) {
+                b.release();
+            }
+            for (ByteBuf b : txB) {
+                b.release();
+            }
+            sender.release();
+            receiver.release();
+        }
+    }
 }
