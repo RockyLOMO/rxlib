@@ -93,7 +93,7 @@ import java.util.function.LongSupplier;
 public final class RssUdpFirstSession {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final long TICK_INTERVAL_MILLIS = 10L;
-    private static final long HELLO_RETRY_MILLIS = 1_500L;
+    private static final long[] HELLO_RETRY_SCHEDULE_MILLIS = {350L, 550L, 850L, 1_200L, 1_500L};
     private static final long HOP_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60L);
     private static final long UDP_REBUILD_INITIAL_BACKOFF_MILLIS = 5_000L;
     private static final long UDP_REBUILD_MAX_BACKOFF_MILLIS = 30_000L;
@@ -1170,8 +1170,9 @@ public final class RssUdpFirstSession {
         if (helloTimer != null || closed || handshakeCompleted) {
             return;
         }
-        helloTimer = sessionLoop.scheduleAtFixedRate(this::onHelloTimerTick,
-                HELLO_RETRY_MILLIS, HELLO_RETRY_MILLIS, TimeUnit.MILLISECONDS);
+        int idx = Math.min(Math.max(0, helloAttempts - 1), HELLO_RETRY_SCHEDULE_MILLIS.length - 1);
+        long delayMs = HELLO_RETRY_SCHEDULE_MILLIS[idx];
+        helloTimer = sessionLoop.schedule(this::onHelloTimerTick, delayMs, TimeUnit.MILLISECONDS);
     }
 
     private void cancelHelloTimer() {
@@ -1183,8 +1184,8 @@ public final class RssUdpFirstSession {
     }
 
     private void onHelloTimerTick() {
+        helloTimer = null;
         if (closed || handshakeCompleted) {
-            cancelHelloTimer();
             return;
         }
         long now = clockMillis.getAsLong();
@@ -1196,6 +1197,7 @@ public final class RssUdpFirstSession {
         if (udpSocketBound && udpPrimaryChannel != null && udpPrimaryChannel.isActive()) {
             sendClientHelloOverUdp();
         }
+        armHelloTimerIfNeeded();
     }
 
     private void sendClientHelloOverUdp() {
@@ -1701,6 +1703,8 @@ public final class RssUdpFirstSession {
     // ---- Inner Path adapters ----
 
     private final class SessionUdpPath implements UdpPath {
+        private Channel pendingFlushChannel;
+
         @Override
         public UdpCarrierMode carrierMode() {
             return carrierMode;
@@ -1709,6 +1713,15 @@ public final class RssUdpFirstSession {
         @Override
         public int wireMtu() {
             return negotiatedMtu;
+        }
+
+        @Override
+        public boolean isActive() {
+            if (closed) {
+                return false;
+            }
+            Channel out = serverRole ? serverUdpReturnChannel : udpPrimaryChannel;
+            return out != null && out.isActive();
         }
 
         @Override
@@ -1748,8 +1761,34 @@ public final class RssUdpFirstSession {
                 packet.release();
                 return false;
             }
-            out.writeAndFlush(new DatagramPacket(packet, dst));
+            if (pathManager != null && pathManager.pacingScheduler().isDraining()) {
+                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
+                    pendingFlushChannel.flush();
+                }
+                out.write(new DatagramPacket(packet, dst), out.voidPromise());
+                pendingFlushChannel = out;
+            } else {
+                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
+                    pendingFlushChannel.flush();
+                    pendingFlushChannel = null;
+                }
+                out.writeAndFlush(new DatagramPacket(packet, dst), out.voidPromise());
+                if (pendingFlushChannel == out) {
+                    pendingFlushChannel = null;
+                }
+            }
             return true;
+        }
+
+        @Override
+        public void flushUdp() {
+            Channel ch = pendingFlushChannel;
+            if (ch != null) {
+                pendingFlushChannel = null;
+                if (ch.isActive()) {
+                    ch.flush();
+                }
+            }
         }
 
         @Override

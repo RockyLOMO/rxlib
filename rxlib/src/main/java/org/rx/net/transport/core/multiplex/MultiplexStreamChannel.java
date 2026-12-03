@@ -324,43 +324,48 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
             return;
         }
         boolean wroteAny = false;
-        for (; ; ) {
-            Object msg = in.current();
-            if (msg == null) {
-                break;
-            }
-            if (!(msg instanceof ByteBuf)) {
-                in.remove(new UnsupportedOperationException("Unsupported message type: " + msg.getClass().getName()));
-                continue;
-            }
-            ByteBuf buf = (ByteBuf) msg;
-            int readable = buf.readableBytes();
-            if (readable == 0) {
-                in.remove();
-                continue;
-            }
-            int accepted = session.writeStream(streamId, buf);
-            if (accepted > 0) {
-                wroteAny = true;
-                in.progress(accepted);
-                if (!buf.isReadable()) {
+        session.beginEventBatch();
+        try {
+            for (; ; ) {
+                Object msg = in.current();
+                if (msg == null) {
+                    break;
+                }
+                if (!(msg instanceof ByteBuf)) {
+                    in.remove(new UnsupportedOperationException("Unsupported message type: " + msg.getClass().getName()));
+                    continue;
+                }
+                ByteBuf buf = (ByteBuf) msg;
+                int readable = buf.readableBytes();
+                if (readable == 0) {
                     in.remove();
+                    continue;
+                }
+                int accepted = session.writeStream(streamId, buf);
+                if (accepted > 0) {
+                    wroteAny = true;
+                    in.progress(accepted);
+                    if (!buf.isReadable()) {
+                        in.remove();
+                    } else {
+                        updateWritabilityFlag(false);
+                        break;
+                    }
                 } else {
                     updateWritabilityFlag(false);
                     break;
                 }
-            } else {
-                updateWritabilityFlag(false);
-                break;
             }
-        }
-        if (wroteAny) {
-            session.flushStreamNow(streamId);
-        }
-        if ((closingGracefully || pendingOutputShutdown) && in.isEmpty() && !outputShutdown) {
-            pendingOutputShutdown = false;
-            outputShutdown = true;
-            session.shutdownStreamOutput(streamId);
+            if (wroteAny) {
+                session.flushStreamNow(streamId);
+            }
+            if ((closingGracefully || pendingOutputShutdown) && in.isEmpty() && !outputShutdown) {
+                pendingOutputShutdown = false;
+                outputShutdown = true;
+                session.shutdownStreamOutput(streamId);
+            }
+        } finally {
+            session.endEventBatch();
         }
         updateWritabilityFlag(session.isStreamWritable(streamId));
         checkCloseDrain();

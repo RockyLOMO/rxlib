@@ -690,7 +690,7 @@ public final class TransportCoreCarrier {
                     if (ackCompress) {
                         pipeline.addBefore(selfName, Sockets.ZIP_DECODER, newBoundedZlibDecoder(opts.maxInflateBytes));
                         pipeline.addBefore(selfName, Sockets.ZIP_ENCODER,
-                                ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, opts.compressionLevel));
+                                TransportPipeline.newStreamZlibEncoder(opts.compressionLevel));
                         if (firstPostHandler == null) {
                             firstPostHandler = Sockets.ZIP_DECODER;
                         }
@@ -1009,7 +1009,7 @@ public final class TransportCoreCarrier {
                     if (enableCompress) {
                         pipeline.addBefore(selfName, Sockets.ZIP_DECODER, newBoundedZlibDecoder(opts.maxInflateBytes));
                         pipeline.addBefore(selfName, Sockets.ZIP_ENCODER,
-                                ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, compLevel));
+                                TransportPipeline.newStreamZlibEncoder(compLevel));
                         if (firstPostHandler == null) {
                             firstPostHandler = Sockets.ZIP_DECODER;
                         }
@@ -1050,7 +1050,7 @@ public final class TransportCoreCarrier {
             }
             if (opts.fallbackCompressWrite) {
                 pipeline.addBefore(selfName, Sockets.ZIP_ENCODER,
-                        ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, opts.serverCompressionLevel));
+                        TransportPipeline.newStreamZlibEncoder(opts.serverCompressionLevel));
             }
             if (firstPost == null) {
                 ByteBuf leftover = in.readRetainedSlice(in.readableBytes());
@@ -1254,7 +1254,7 @@ public final class TransportCoreCarrier {
 
     private static String installBusinessZlibAtCanonicalAnchor(ChannelPipeline pipeline, int compLevel, int maxInflateBytes) {
         ChannelHandler decoder = newBoundedZlibDecoder(maxInflateBytes);
-        ChannelHandler encoder = ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, compLevel);
+        ChannelHandler encoder = TransportPipeline.newStreamZlibEncoder(compLevel);
         if (pipeline.context("rssAdaptive") != null) {
             pipeline.addAfter("rssAdaptive", Sockets.ZIP_DECODER, decoder);
             pipeline.addAfter(Sockets.ZIP_DECODER, Sockets.ZIP_ENCODER, encoder);

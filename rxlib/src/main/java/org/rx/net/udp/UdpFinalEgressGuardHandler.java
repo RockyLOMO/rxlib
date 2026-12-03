@@ -119,6 +119,11 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
             return;
         }
 
+        if (!unresolved && !decision.tracked && !process.tracked && promise.isVoid()) {
+            writeToTransport(ctx, packet, promise, forceFlush);
+            return;
+        }
+
         ChannelPromise writePromise = promise.isVoid() ? ctx.newPromise() : promise;
         if (!writePromise.setUncancellable()) {
             if (process.tracked) {
@@ -130,20 +135,10 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
             ReferenceCountUtil.release(packet);
             return;
         }
-        writePromise.addListener((ChannelFutureListener) f -> {
-            if (process.tracked) {
-                udpPolicy.releaseProcess(bytes, limits);
-            }
-            if (decision.tracked) {
-                udpPolicy.release(bytes, pendingBytes, pendingPackets, limitPackets);
-            }
-            if (!f.isSuccess()) {
-                Sockets.recordUdpMetric(metricPrefix, "drop.count",
-                        Sockets.appendUdpMetricTags(tags,
-                                "reason=final-write-fail,limitBucket=" + Sockets.udpLimitBucket(limitBytes)));
-                log.warn("UDP final write fail channel={} recipient={}", channel, packet.recipient(), f.cause());
-            }
-        });
+        writePromise.addListener(new WriteReleaseListener(
+                udpPolicy, limits, decision.tracked, process.tracked,
+                bytes, pendingBytes, pendingPackets, limitPackets,
+                channel, packet.recipient(), metricPrefix, tags, limitBytes));
         try {
             if (unresolved) {
                 Sockets.resolveUdpEndpointAsync(recipient, effectiveConfig)
@@ -276,6 +271,58 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
             log.info("UDP final egress drop reason={} channel={} recipient={} bytes={} queuedBytes={} limitBytes={} queuedPackets={} limitPackets={} writable={} active={}",
                     reason, channel, packet == null ? null : packet.recipient(), bytes, queuedBytes, limitBytes,
                     queuedPackets, limitPackets, channel != null && channel.isWritable(), channel != null && channel.isActive());
+        }
+    }
+
+    private static final class WriteReleaseListener implements ChannelFutureListener {
+        private final UdpBackpressurePolicy udpPolicy;
+        private final NetworkTrafficConfig limits;
+        private final boolean decisionTracked;
+        private final boolean processTracked;
+        private final int bytes;
+        private final AtomicInteger pendingBytes;
+        private final AtomicInteger pendingPackets;
+        private final int limitPackets;
+        private final Channel channel;
+        private final InetSocketAddress recipient;
+        private final String metricPrefix;
+        private final String tags;
+        private final int limitBytes;
+
+        WriteReleaseListener(UdpBackpressurePolicy udpPolicy, NetworkTrafficConfig limits,
+                             boolean decisionTracked, boolean processTracked,
+                             int bytes, AtomicInteger pendingBytes, AtomicInteger pendingPackets,
+                             int limitPackets, Channel channel, InetSocketAddress recipient,
+                             String metricPrefix, String tags, int limitBytes) {
+            this.udpPolicy = udpPolicy;
+            this.limits = limits;
+            this.decisionTracked = decisionTracked;
+            this.processTracked = processTracked;
+            this.bytes = bytes;
+            this.pendingBytes = pendingBytes;
+            this.pendingPackets = pendingPackets;
+            this.limitPackets = limitPackets;
+            this.channel = channel;
+            this.recipient = recipient;
+            this.metricPrefix = metricPrefix;
+            this.tags = tags;
+            this.limitBytes = limitBytes;
+        }
+
+        @Override
+        public void operationComplete(io.netty.channel.ChannelFuture f) {
+            if (processTracked) {
+                udpPolicy.releaseProcess(bytes, limits);
+            }
+            if (decisionTracked) {
+                udpPolicy.release(bytes, pendingBytes, pendingPackets, limitPackets);
+            }
+            if (!f.isSuccess()) {
+                Sockets.recordUdpMetric(metricPrefix, "drop.count",
+                        Sockets.appendUdpMetricTags(tags,
+                                "reason=final-write-fail,limitBucket=" + Sockets.udpLimitBucket(limitBytes)));
+                log.warn("UDP final write fail channel={} recipient={}", channel, recipient, f.cause());
+            }
         }
     }
 }

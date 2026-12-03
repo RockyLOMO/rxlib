@@ -1343,6 +1343,19 @@ public final class NativeProtocol {
         }
 
         public ByteBuf seal(ByteBufAllocator alloc, int pktType, int epoch, ByteBuf payload) {
+            return sealInternal(alloc, pktType, epoch, false, 0, payload);
+        }
+
+        /**
+         * P05a: Seals a 4-byte tagged payload ({@code [tag:4B][payload]}) directly into scratch without
+         * allocating or copying an intermediate tagged {@link ByteBuf}. Wire-identical to {@link #seal}.
+         */
+        public ByteBuf sealTagged(ByteBufAllocator alloc, int pktType, int epoch, int tag, ByteBuf payload) {
+            return sealInternal(alloc, pktType, epoch, true, tag, payload);
+        }
+
+        private ByteBuf sealInternal(ByteBufAllocator alloc, int pktType, int epoch,
+                                     boolean hasTag, int tag, ByteBuf payload) {
             if (epoch < 1) {
                 throw new IllegalArgumentException("epoch must be >= 1");
             }
@@ -1354,7 +1367,8 @@ public final class NativeProtocol {
                 throw new IllegalStateException("Native v4 SessionPacketAuth txSeq exhausted (fail-closed)");
             }
             long seq = ++txSeq;
-            int payloadLen = payload == null ? 0 : payload.readableBytes();
+            int bodyLen = payload == null ? 0 : payload.readableBytes();
+            int payloadLen = (hasTag ? 4 : 0) + bodyLen;
             int verFlags = ((VERSION & 0x0F) << 4) | (aead ? FLAG_AEAD : 0);
 
             ByteBuf out = alloc.ioBuffer(ENVELOPE_HEADER_BYTES + payloadLen + AUTH_TAG_BYTES);
@@ -1367,7 +1381,14 @@ public final class NativeProtocol {
             out.getBytes(out.readerIndex(), aadScratch, 0, ENVELOPE_HEADER_BYTES);
             if (payloadLen > 0) {
                 txPlainScratch = ensureCap(txPlainScratch, payloadLen);
-                payload.getBytes(payload.readerIndex(), txPlainScratch, 0, payloadLen);
+                int off = 0;
+                if (hasTag) {
+                    putInt(txPlainScratch, 0, tag);
+                    off = 4;
+                }
+                if (bodyLen > 0) {
+                    payload.getBytes(payload.readerIndex(), txPlainScratch, off, bodyLen);
+                }
             }
 
             if (aead) {
@@ -1514,6 +1535,7 @@ public final class NativeProtocol {
         private final int factor;
         private long rxBytes;
         private long txBytes;
+        private long reservedTxBytes;
         private boolean addressValidated;
 
         public AntiAmplificationWindow() {
@@ -1532,19 +1554,49 @@ public final class NativeProtocol {
 
         public synchronized void markAddressValidated() {
             this.addressValidated = true;
+            this.reservedTxBytes = 0L;
         }
 
         public synchronized boolean isAddressValidated() {
             return addressValidated;
         }
 
+        public synchronized boolean canConsumeSend(int bytes) {
+            if (bytes <= 0 || addressValidated) {
+                return true;
+            }
+            return txBytes + reservedTxBytes + bytes <= rxBytes * factor;
+        }
+
+        /**
+         * P01b: Atomically reserves anti-amplification budget before KCP advances segment state
+         * (handles buffered KCP output before wire emission). Must be paired with {@link #releaseUnspentReservations()}.
+         */
+        public synchronized boolean tryReserveSend(int bytes) {
+            if (bytes <= 0 || addressValidated) {
+                return true;
+            }
+            if (txBytes + reservedTxBytes + bytes > rxBytes * factor) {
+                return false;
+            }
+            reservedTxBytes += bytes;
+            return true;
+        }
+
+        public synchronized void releaseUnspentReservations() {
+            this.reservedTxBytes = 0L;
+        }
+
         public synchronized boolean tryConsumeSend(int bytes) {
             if (bytes <= 0 || addressValidated) {
                 return true;
             }
-            if (txBytes + bytes > rxBytes * factor) {
+            long fromReserved = Math.min(reservedTxBytes, bytes);
+            long extra = bytes - fromReserved;
+            if (txBytes + reservedTxBytes + extra > rxBytes * factor) {
                 return false;
             }
+            reservedTxBytes -= fromReserved;
             txBytes += bytes;
             return true;
         }
@@ -1553,7 +1605,7 @@ public final class NativeProtocol {
             if (addressValidated) {
                 return Long.MAX_VALUE;
             }
-            return Math.max(0L, rxBytes * factor - txBytes);
+            return Math.max(0L, rxBytes * factor - txBytes - reservedTxBytes);
         }
     }
 

@@ -14,16 +14,28 @@ package org.rx.net.transport.core.internal.vendor.rs;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Reed-Solomon Coding over GF(256). Thread-safe and immutable after construction.
  */
 public final class ReedSolomon {
     private static final int MAX_CACHED_CODECS = 64;
+    private static final int FAST_DIM = 32;
+    private static final AtomicReferenceArray<ReedSolomon> FAST_CACHE = new AtomicReferenceArray<>(FAST_DIM * FAST_DIM);
     private static final Map<Integer, ReedSolomon> CACHE = new LinkedHashMap<Integer, ReedSolomon>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<Integer, ReedSolomon> eldest) {
-            return size() > MAX_CACHED_CODECS;
+            if (size() > MAX_CACHED_CODECS) {
+                int key = eldest.getKey();
+                int ek = key >>> 8;
+                int em = key & 0xFF;
+                if (ek < FAST_DIM && em < FAST_DIM) {
+                    FAST_CACHE.lazySet((ek << 5) | em, null);
+                }
+                return true;
+            }
+            return false;
         }
     };
 
@@ -40,10 +52,18 @@ public final class ReedSolomon {
 
     /**
      * Returns a cached immutable {@link ReedSolomon} instance for {@code (dataShardCount, parityShardCount)}.
+     * P03: Hot path ({@code k < 32, m < 32}) is lock-free and allocation-free while keeping the total cache strictly
+     * bounded at {@value #MAX_CACHED_CODECS} entries.
      */
     public static ReedSolomon cached(int dataShardCount, int parityShardCount) {
         if (dataShardCount <= 0 || parityShardCount <= 0 || dataShardCount + parityShardCount > 256) {
             throw new IllegalArgumentException("Invalid RS shards: k=" + dataShardCount + ", m=" + parityShardCount);
+        }
+        if (dataShardCount < FAST_DIM && parityShardCount < FAST_DIM) {
+            ReedSolomon fast = FAST_CACHE.get((dataShardCount << 5) | parityShardCount);
+            if (fast != null) {
+                return fast;
+            }
         }
         int key = (dataShardCount << 8) | parityShardCount;
         synchronized (CACHE) {
@@ -51,6 +71,9 @@ public final class ReedSolomon {
             if (rs == null) {
                 rs = create(dataShardCount, parityShardCount);
                 CACHE.put(key, rs);
+            }
+            if (dataShardCount < FAST_DIM && parityShardCount < FAST_DIM) {
+                FAST_CACHE.set((dataShardCount << 5) | parityShardCount, rs);
             }
             return rs;
         }

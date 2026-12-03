@@ -64,7 +64,7 @@ public final class FecEngineFactory {
             case WEAK:
                 RsFecProfile weakProfile = datagramLane
                         ? RsFecProfile.weakDatagramAdaptive()
-                        : RsFecProfile.weakAdaptive();
+                        : RsFecProfile.weakStreamFromSystemProperty();
                 return new ReedSolomonFecEngine(safeAlloc, weakProfile, msClock, effectiveBudget);
             case GAME_FEC:
                 return new ReedSolomonFecEngine(safeAlloc, RsFecProfile.gameFec2x4(), msClock, effectiveBudget);

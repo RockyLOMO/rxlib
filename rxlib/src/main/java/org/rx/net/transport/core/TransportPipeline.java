@@ -87,9 +87,7 @@ public final class TransportPipeline {
     }
 
     public static ChannelHandler newStreamZlibEncoder(int level) {
-        return level < 0
-                ? ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB)
-                : ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, Math.max(1, Math.min(9, level)));
+        return new AdaptiveZlibEncoder(level);
     }
 
     public static ChannelHandler newStreamZlibEncoder(Channel channel, int level, boolean lazyUntilActive) {
@@ -300,8 +298,12 @@ public final class TransportPipeline {
         }
     }
 
+    public static boolean isLazyStreamZlibEncoder(ChannelHandler handler) {
+        return handler instanceof LazyStreamZlibEncoder;
+    }
+
     /**
-     * Defers installing JdkZlibEncoder until channelActive so connect/DNS failure before activation
+     * Defers installing stream ZlibEncoder until channelActive so connect/DNS failure before activation
      * never flushes an unwanted zlib trailer.
      */
     static final class LazyStreamZlibEncoder extends ChannelInboundHandlerAdapter {

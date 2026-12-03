@@ -113,16 +113,17 @@ public final class ReedSolomonFecEngine implements FecEngine {
     }
 
     /**
-     * Unified adaptive RS redundancy control for {@code weak} (Item 06):
+     * Unified adaptive RS redundancy control for {@code weak} (Item 06 &amp; P03):
      * <ul>
-     *   <li>Stream lane (KCP ARQ underneath): scales across 10:0 (with bypass probe seq tracking so loss
-     *       immediately re-engages parity) / 10:2 / 10:3 / 20:6 / 20:10.</li>
+     *   <li>Stream lane (KCP ARQ underneath): light-overhead tiers 10:0 (clean bypass with probe seq) /
+     *       20:1 / 20:2 / 20:3 / 20:4 / 20:6 / 20:10 (extreme >=28% loss or >6 burst).</li>
      *   <li>Normal UDP lane (no KCP ARQ): higher step-down hysteresis and min sample size, scales up to
-     *       20:16 / 20:20 under severe burst or >=25% loss, and steps down cleanly when link recovers.</li>
+     *       20:16 / 20:20 under severe burst or >=28% loss, and steps down cleanly when link recovers.</li>
      * </ul>
      */
     private void adaptWeakRedundancy(double lossRate, int rawExpected, int recovered, int maxBurst) {
-        if (lossRate <= 0.002 && recovered == 0) {
+        double cleanThreshold = profile.isDatagramLane() ? 0.002 : 0.005;
+        if (lossRate <= cleanThreshold && recovered == 0) {
             if (rawExpected >= profile.minSampleForStepDown()) {
                 cleanWindows++;
                 if (cleanWindows >= profile.cleanWindowsToBypass()) {
@@ -134,7 +135,7 @@ public final class ReedSolomonFecEngine implements FecEngine {
                         profile.setTarget(10, 2);
                     }
                 } else if (cleanWindows >= 2) {
-                    profile.setTarget(10, 2);
+                    profile.setTarget(20, 1);
                 }
             }
             return;
@@ -157,13 +158,15 @@ public final class ReedSolomonFecEngine implements FecEngine {
             return;
         }
         if (lossRate < 0.03 && maxBurst <= 2) {
-            profile.setTarget(10, 2);
+            profile.setTarget(20, 2);
         } else if (lossRate < 0.08 && maxBurst <= 3) {
-            profile.setTarget(10, 3);
-        } else if (lossRate < 0.14 && maxBurst <= 4) {
+            profile.setTarget(20, 3);
+        } else if (lossRate < 0.13 && maxBurst <= 4) {
+            profile.setTarget(20, 4);
+        } else if (lossRate < 0.18 && maxBurst <= 5) {
             profile.setTarget(20, 6);
-        } else if (lossRate < 0.22) {
-            profile.setTarget(20, 10);
+        } else if (lossRate < 0.24 && maxBurst <= 6) {
+            profile.setTarget(20, 8);
         } else {
             profile.setTarget(profile.maxK(), profile.maxM());
         }

@@ -302,7 +302,8 @@ public final class RssNativeHub implements AutoCloseable {
                     && existing.matchesClientNonce(dec.open.clientNonce)) {
                 int earlyDecision = dec.warmGrantRejected ? NativeProtocol.EARLY_REJECTED_NOT_EXECUTED
                         : (dec.earlyDecrypted ? NativeProtocol.EARLY_ACCEPTED_BUFFERED : NativeProtocol.EARLY_NONE);
-                ByteBuf ack = existing.buildServerSessionAck(ingressChannel.alloc(), earlyDecision, null);
+                NativeProtocol.OpenResult cachedInitRes = existing.initialOpenResult();
+                ByteBuf ack = existing.buildServerSessionAck(ingressChannel.alloc(), earlyDecision, cachedInitRes);
                 if (existing.tryConsumeAntiAmp(rxBytes, ack.readableBytes())) {
                     ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
                 } else {
@@ -312,9 +313,6 @@ public final class RssNativeHub implements AutoCloseable {
             return;
         }
         if (sessions.size() >= MAX_SESSIONS) {
-            return;
-        }
-        if (!server.getCoreReplayCache().recordIfAbsent(dec.open.clientNonce)) {
             return;
         }
 
@@ -329,6 +327,24 @@ public final class RssNativeHub implements AutoCloseable {
             }
             MultiplexTransportSession race = sessions.get(dec.open.sessionId);
             if (race != null) {
+                if (!race.isClosed() && !race.isClientConfirmed()
+                        && race.peerId().equals(dec.open.peerId)
+                        && race.matchesClientNonce(dec.open.clientNonce)) {
+                    int ed = dec.warmGrantRejected ? NativeProtocol.EARLY_REJECTED_NOT_EXECUTED
+                            : (dec.earlyDecrypted ? NativeProtocol.EARLY_ACCEPTED_BUFFERED : NativeProtocol.EARLY_NONE);
+                    ByteBuf ack = race.buildServerSessionAck(ingressChannel.alloc(), ed, race.initialOpenResult());
+                    if (race.tryConsumeAntiAmp(rxBytes, ack.readableBytes())) {
+                        ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
+                    } else {
+                        ack.release();
+                    }
+                }
+                return;
+            }
+            if (sessions.size() >= MAX_SESSIONS) {
+                return;
+            }
+            if (!server.getCoreReplayCache().recordIfAbsent(dec.open.clientNonce)) {
                 return;
             }
             MultiplexTransportSession session = createServerSession(
@@ -345,6 +361,7 @@ public final class RssNativeHub implements AutoCloseable {
                             dec.open.initialOpen.targetId, dec.open.initialOpen.openId,
                             dec.open.initialOpen.isDatagram(), NativeProtocol.OPEN_STATUS_NOT_EXECUTED,
                             NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
+                    session.recordInitialOpenResult(initRes);
                 }
             } else if (dec.earlyDecrypted) {
                 earlyDecision = NativeProtocol.EARLY_ACCEPTED_BUFFERED;
@@ -352,14 +369,16 @@ public final class RssNativeHub implements AutoCloseable {
                 earlyDecision = NativeProtocol.EARLY_NONE;
             }
 
+            if (!dec.warmGrantRejected && dec.open.initialOpen != null) {
+                session.processServerInitialOpenSyncWindow(dec.open.initialOpen, dec.earlyDecrypted);
+                initRes = session.finishInitialOpenSyncWindow();
+            }
+
             ByteBuf ack = session.buildServerSessionAck(ingressChannel.alloc(), earlyDecision, initRes);
             if (session.tryConsumeAntiAmp(rxBytes, ack.readableBytes())) {
                 ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
             } else {
                 ack.release();
-            }
-            if (!dec.warmGrantRejected && dec.open.initialOpen != null) {
-                session.processServerInitialOpen(dec.open.initialOpen, dec.earlyDecrypted);
             }
         };
         if (loop.inEventLoop()) {
@@ -378,7 +397,6 @@ public final class RssNativeHub implements AutoCloseable {
                                                           int aliasPort,
                                                           Channel initialTcp) {
         long sid = dec.open.sessionId;
-        sessionAuths.put(sid, authInfo);
         MultiplexTransportSession session = MultiplexTransportSession.createServer(
                 loop, config, dec, authInfo.secret, initialUdp, clientUdpAddr,
                 primaryPort, aliasPort, initialTcp,
@@ -393,6 +411,7 @@ public final class RssNativeHub implements AutoCloseable {
             session.close();
             return prev;
         }
+        sessionAuths.put(sid, authInfo);
         return session;
     }
 
@@ -843,7 +862,18 @@ public final class RssNativeHub implements AutoCloseable {
                 }
                 int earlyDecision = dec.warmGrantRejected ? NativeProtocol.EARLY_REJECTED_NOT_EXECUTED
                         : (dec.earlyDecrypted ? NativeProtocol.EARLY_ACCEPTED_FORWARDED : NativeProtocol.EARLY_NONE);
-                ByteBuf ack = session.buildServerSessionAck(tcp.alloc(), earlyDecision, null);
+                NativeProtocol.OpenResult initRes = null;
+                if (dec.warmGrantRejected && dec.open.initialOpen != null) {
+                    initRes = new NativeProtocol.OpenResult(
+                            dec.open.initialOpen.targetId, dec.open.initialOpen.openId,
+                            dec.open.initialOpen.isDatagram(), NativeProtocol.OPEN_STATUS_NOT_EXECUTED,
+                            NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
+                    session.recordInitialOpenResult(initRes);
+                } else if (!dec.warmGrantRejected && dec.open.initialOpen != null) {
+                    session.processServerInitialOpenSyncWindow(dec.open.initialOpen, dec.earlyDecrypted);
+                    initRes = session.finishInitialOpenSyncWindow();
+                }
+                ByteBuf ack = session.buildServerSessionAck(tcp.alloc(), earlyDecision, initRes);
                 int len = ack.readableBytes();
                 ByteBuf framed = tcp.alloc().ioBuffer(2 + len, 2 + len);
                 framed.writeShort(len);
@@ -851,9 +881,6 @@ public final class RssNativeHub implements AutoCloseable {
                 ack.release();
                 tcp.writeAndFlush(framed);
                 tcp.pipeline().remove(this);
-                if (!dec.warmGrantRejected && dec.open.initialOpen != null) {
-                    session.processServerInitialOpen(dec.open.initialOpen, dec.earlyDecrypted);
-                }
                 return;
             }
             ctx.close();
