@@ -449,6 +449,7 @@ public final class MultiplexTransportSession {
                 int maxCwnd = Math.max(16, Math.min(kcpParams.maxSndWnd, kcpParams.maxInflightBytes / mss));
                 this.kcpEngine.setCongestionControl(sharedCc.newStreamAdapter(maxCwnd));
             }
+            seedStreamInitialRtt(this.kcpEngine.kcp());
             this.kcpEngine.setSendGate(new org.rx.net.transport.core.internal.vendor.kcp.KcpCore.SendGate() {
                 @Override
                 public boolean canEmit(int kcpBytes) {
@@ -887,6 +888,23 @@ public final class MultiplexTransportSession {
 
     public org.rx.net.transport.core.stream.SharedSessionCongestionControl sharedCongestionControl() {
         return sharedCc;
+    }
+
+    private void seedStreamInitialRtt(KcpCore kcp) {
+        if (kcp == null || kcp.srtt() > 0) {
+            return;
+        }
+        int seedRtt = sharedCc != null ? sharedCc.effectiveSrttMillis() : 0;
+        if (seedRtt <= 0 && health.lastProbeRttMillis() > 0L) {
+            seedRtt = (int) Math.min(Integer.MAX_VALUE, health.lastProbeRttMillis());
+        }
+        if (seedRtt > 0) {
+            kcp.seedInitialRtt(seedRtt);
+        } else if (profile == RssProfile.WEAK) {
+            // Cold-start weak streams before first probe/session RTT: guard against 200ms spurious initial RTO
+            // on 180-350ms WAN links while leaving rxSrtt=0 so the very first real ACK snaps SRTT immediately.
+            kcp.setInitialRto(400);
+        }
     }
 
     public long dynamicTickCount() {
@@ -2783,6 +2801,14 @@ public final class MultiplexTransportSession {
                     if (payload.readableBytes() >= 8) {
                         long ch = payload.getLong(payload.readerIndex());
                         boolean matched = health.onAuthenticatedProbeAck(now, ch, pathState);
+                        if (matched && health.lastProbeRttMillis() > 0L) {
+                            int probeRtt = (int) Math.min(Integer.MAX_VALUE, health.lastProbeRttMillis());
+                            for (StreamEntry e : streams.values()) {
+                                if (!e.closed && e.kcpEngine.kcp().srtt() == 0) {
+                                    e.kcpEngine.kcp().seedInitialRtt(probeRtt);
+                                }
+                            }
+                        }
                         if (matched && pathState.isUdpDataPath() && !hasLocalPendingWork(now)
                                 && lastActiveProbeSentAtMillis >= 0L
                                 && lastBusinessActivityMillis <= lastActiveProbeSentAtMillis) {
