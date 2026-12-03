@@ -174,8 +174,12 @@ public final class RssUdpFirstChannel extends AbstractChannel implements DuplexC
         }
         pipeline().fireUserEventTriggered(ChannelInputShutdownEvent.INSTANCE);
         pipeline().fireUserEventTriggered(ChannelInputShutdownReadComplete.INSTANCE);
-        if (outputShutdown && session != null && session.isOutputDrained()) {
-            forceCloseNow(newPromise());
+        if (!closed && outputShutdown && session != null) {
+            if (isOutboundQueueEmpty() && session.isOutputDrained()) {
+                forceCloseNow(newPromise());
+            } else {
+                armCloseDrainTimerIfNeeded();
+            }
         }
     }
 
@@ -211,7 +215,8 @@ public final class RssUdpFirstChannel extends AbstractChannel implements DuplexC
                 flushBarriers.pollFirst().promise.tryFailure(new ClosedChannelException());
             }
         }
-        if (closingGracefully && !closed && session != null && session.isOutputDrained() && isOutboundQueueEmpty()) {
+        if ((closingGracefully || (inputShutdown && outputShutdown))
+                && !closed && session != null && session.isOutputDrained() && isOutboundQueueEmpty()) {
             ChannelPromise p = gracefulClosePromise;
             gracefulClosePromise = null;
             forceCloseNow(p != null ? p : newPromise());
@@ -457,8 +462,12 @@ public final class RssUdpFirstChannel extends AbstractChannel implements DuplexC
                 }
             }
             promise.trySuccess();
-            if (inputShutdown && session != null && session.isOutputDrained()) {
-                forceCloseNow(newPromise());
+            if (inputShutdown && !closed && session != null) {
+                if (isOutboundQueueEmpty() && session.isOutputDrained()) {
+                    forceCloseNow(newPromise());
+                } else {
+                    armCloseDrainTimerIfNeeded();
+                }
             }
         };
         if (eventLoop().inEventLoop()) {
@@ -533,14 +542,7 @@ public final class RssUdpFirstChannel extends AbstractChannel implements DuplexC
                 closeImmediate(promise);
                 return;
             }
-            long timeoutMs = Math.max(500L, Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis",
-                    AdaptiveTcpStream.configuredDeadTimeoutMillis() + 5_000L));
-            closeDrainTimer = eventLoop().schedule(() -> {
-                closeDrainTimer = null;
-                ChannelPromise p = gracefulClosePromise;
-                gracefulClosePromise = null;
-                closeImmediate(p != null ? p : newPromise());
-            }, timeoutMs, TimeUnit.MILLISECONDS);
+            armCloseDrainTimerIfNeeded();
         }
 
         void closeImmediate(ChannelPromise promise) {
@@ -548,5 +550,19 @@ public final class RssUdpFirstChannel extends AbstractChannel implements DuplexC
             closingGracefully = false;
             super.close(promise);
         }
+    }
+
+    private void armCloseDrainTimerIfNeeded() {
+        if (closed || closeDrainTimer != null || !isRegistered()) {
+            return;
+        }
+        long timeoutMs = Math.max(500L, Long.getLong("app.rss.adaptive.closeDrainTimeoutMillis",
+                AdaptiveTcpStream.configuredDeadTimeoutMillis() + 5_000L));
+        closeDrainTimer = eventLoop().schedule(() -> {
+            closeDrainTimer = null;
+            ChannelPromise p = gracefulClosePromise;
+            gracefulClosePromise = null;
+            forceCloseNow(p != null ? p : newPromise());
+        }, timeoutMs, TimeUnit.MILLISECONDS);
     }
 }

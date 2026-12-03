@@ -1799,9 +1799,20 @@ public final class Sockets {
      * 优雅暂停 read（避免重复调用 setAutoRead）
      */
     public static void disableAutoRead(Channel ch) {
-        ChannelConfig config = ch.config();
-        if (config.isAutoRead()) {
-            config.setAutoRead(false);
+        if (ch == null || !ch.isOpen()) {
+            return;
+        }
+        try {
+            ChannelConfig config = ch.config();
+            if (config.isAutoRead()) {
+                config.setAutoRead(false);
+            }
+        } catch (RuntimeException e) {
+            if (isBenignAutoReadCloseError(ch, e)) {
+                log.debug("Ignore disableAutoRead on closing channel {}: {}", ch, e.toString());
+                return;
+            }
+            throw e;
         }
     }
 
@@ -1809,12 +1820,41 @@ public final class Sockets {
      * 优雅恢复 read
      */
     public static void enableAutoRead(Channel ch) {
-        ChannelConfig config = ch.config();
-        if (!config.isAutoRead()) {
-            config.setAutoRead(true);
-            // 如果之前有积压的 read，可以立即拉数据，减少一个 EventLoop 轮次延迟
-            ch.read();
+        if (ch == null || !ch.isOpen()) {
+            return;
         }
+        try {
+            ChannelConfig config = ch.config();
+            if (!config.isAutoRead()) {
+                config.setAutoRead(true);
+                // 如果之前有积压的 read，可以立即拉数据，减少一个 EventLoop 轮次延迟
+                ch.read();
+            }
+        } catch (RuntimeException e) {
+            if (isBenignAutoReadCloseError(ch, e)) {
+                log.debug("Ignore enableAutoRead on closing channel {}: {}", ch, e.toString());
+                return;
+            }
+            throw e;
+        }
+    }
+
+    private static boolean isBenignAutoReadCloseError(Channel ch, Throwable err) {
+        if (ch == null || !ch.isOpen() || !ch.isActive() || !ch.isRegistered()) {
+            return true;
+        }
+        for (Throwable c = err; c != null; c = c.getCause()) {
+            if (c instanceof java.nio.channels.ClosedChannelException) {
+                return true;
+            }
+            String msg = c.getMessage();
+            if (msg != null && (msg.contains("epoll_ctl")
+                    || msg.contains("No such file or directory")
+                    || msg.contains("Bad file descriptor"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

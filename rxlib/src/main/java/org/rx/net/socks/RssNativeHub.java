@@ -67,6 +67,11 @@ public final class RssNativeHub implements AutoCloseable {
         }
     }
 
+    private static final long SERVER_IDLE_REAPER_INTERVAL_MILLIS = 15_000L;
+    private static final long DEFAULT_SERVER_SESSION_IDLE_MILLIS = 120_000L;
+    private static final long DEFAULT_SERVER_FLOW_IDLE_MILLIS = 120_000L;
+    private static final long DEFAULT_SERVER_DEAD_CARRIER_IDLE_MILLIS = 30_000L;
+
     private final SocksProxyServer server;
     private final SocksConfig config;
     private final long serverInstanceId;
@@ -76,6 +81,8 @@ public final class RssNativeHub implements AutoCloseable {
     private final OpenClaimTable claimTable;
     private final ConcurrentHashMap<Long, MultiplexTransportSession> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, AuthLookupResult> sessionAuths = new ConcurrentHashMap<>();
+    private final Object reaperLock = new Object();
+    private volatile java.util.concurrent.ScheduledFuture<?> reaperTask;
     private volatile boolean closed;
 
     RssNativeHub(SocksProxyServer server) {
@@ -412,7 +419,46 @@ public final class RssNativeHub implements AutoCloseable {
             return prev;
         }
         sessionAuths.put(sid, authInfo);
+        ensureReaperStarted();
         return session;
+    }
+
+    private void ensureReaperStarted() {
+        if (reaperTask != null || closed) {
+            return;
+        }
+        synchronized (reaperLock) {
+            if (reaperTask == null && !closed) {
+                reaperTask = org.rx.core.Tasks.schedulePeriod(this::reapIdleSessions, SERVER_IDLE_REAPER_INTERVAL_MILLIS);
+            }
+        }
+    }
+
+    void reapIdleSessions() {
+        if (closed || sessions.isEmpty()) {
+            return;
+        }
+        long now = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+        long sessionIdleMs = Math.max(5_000L, Long.getLong("app.rss.native.serverIdleSessionTimeoutMillis", DEFAULT_SERVER_SESSION_IDLE_MILLIS));
+        long flowIdleMs = Math.max(5_000L, Long.getLong("app.rss.native.datagramFlowIdleTimeoutMillis", DEFAULT_SERVER_FLOW_IDLE_MILLIS));
+        for (Map.Entry<Long, MultiplexTransportSession> e : sessions.entrySet()) {
+            MultiplexTransportSession s = e.getValue();
+            if (s == null || s.isClosed()) {
+                sessions.remove(e.getKey(), s);
+                sessionAuths.remove(e.getKey());
+                continue;
+            }
+            if (s.activeFlowCount() > 0) {
+                s.reapIdleDatagramFlows(now, flowIdleMs);
+            }
+            if (s.activeStreamCount() == 0 && s.activeFlowCount() == 0) {
+                long idleAge = now - s.lastActivityMillis();
+                long limit = s.isDeadCarrier() ? DEFAULT_SERVER_DEAD_CARRIER_IDLE_MILLIS : sessionIdleMs;
+                if (idleAge >= limit) {
+                    s.close();
+                }
+            }
+        }
     }
 
     private boolean validateServerPolicy(NativeProtocol.SessionOpen open) {
@@ -965,6 +1011,11 @@ public final class RssNativeHub implements AutoCloseable {
             return;
         }
         closed = true;
+        java.util.concurrent.ScheduledFuture<?> task = reaperTask;
+        reaperTask = null;
+        if (task != null) {
+            task.cancel(false);
+        }
         for (MultiplexTransportSession s : sessions.values().toArray(new MultiplexTransportSession[0])) {
             s.closeAndWait(2_000L);
         }

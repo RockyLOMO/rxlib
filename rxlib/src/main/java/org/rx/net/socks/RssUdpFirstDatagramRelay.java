@@ -69,7 +69,9 @@ final class RssUdpFirstDatagramRelay {
         this.loop = session.eventLoop();
         this.ttlMillis = RssUdpFirstSession.defaultDatagramTtlMillis(session.profile());
         this.encrypted = (session.securityFlags() & UdpFirstProtocol.FLAG_AEAD) != 0;
-        int idleSec = config.getUdpReadTimeoutSeconds() > 0 ? config.getUdpReadTimeoutSeconds() : DEFAULT_IDLE_SECONDS;
+        int cfgIdle = config.getUdpReadTimeoutSeconds();
+        int idleSec = (cfgIdle <= 0 || cfgIdle == SocksConfig.DEF_UDP_READ_TIMEOUT_SECONDS)
+                ? DEFAULT_IDLE_SECONDS : cfgIdle;
         this.idleTimeoutNanos = TimeUnit.SECONDS.toNanos(idleSec);
 
         session.setNativeDatagramListener(this::onClientDatagram);

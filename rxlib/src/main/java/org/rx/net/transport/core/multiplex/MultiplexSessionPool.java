@@ -111,6 +111,10 @@ public final class MultiplexSessionPool implements AutoCloseable {
             return null;
         }
         MultiplexSessionConfig.SessionPoolKey key = config.poolKey();
+        long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+        long stuckConnectMs = Math.max(20_000L, config.connectTimeoutMillis + 15_000L);
+        List<MultiplexTransportSession> evicted = null;
+        MultiplexTransportSession chosen;
         synchronized (poolLock) {
             if (closed) {
                 return null;
@@ -121,8 +125,18 @@ public final class MultiplexSessionPool implements AutoCloseable {
                 int bestLoad = Integer.MAX_VALUE;
                 for (int i = list.size() - 1; i >= 0; i--) {
                     MultiplexTransportSession s = list.get(i);
-                    if (s.isClosed() || s.lifecycleState() == MultiplexTransportSession.LifecycleState.DRAINING) {
+                    boolean stuckConnecting = s.lifecycleState() == MultiplexTransportSession.LifecycleState.CONNECTING
+                            && s.connectStartMillis() > 0L
+                            && (now - s.connectStartMillis()) >= stuckConnectMs;
+                    if (s.isClosed() || s.lifecycleState() == MultiplexTransportSession.LifecycleState.DRAINING
+                            || s.isDeadCarrier() || stuckConnecting) {
                         list.remove(i);
+                        if (!s.isClosed()) {
+                            if (evicted == null) {
+                                evicted = new ArrayList<>();
+                            }
+                            evicted.add(s);
+                        }
                         continue;
                     }
                     boolean hasCap = forDatagram ? s.canAcceptMoreFlows() : s.canAcceptMoreStreams();
@@ -137,34 +151,46 @@ public final class MultiplexSessionPool implements AutoCloseable {
                 }
                 if (best != null) {
                     sessionReuseHits.incrementAndGet();
-                    return best;
-                }
-                if (list.size() >= maxSessionsPerKey) {
-                    return null;
+                    chosen = best;
+                    list = null;
+                } else if (list.size() >= maxSessionsPerKey) {
+                    chosen = null;
+                    list = null;
+                } else {
+                    chosen = null;
                 }
             } else {
                 list = new ArrayList<>(maxSessionsPerKey);
                 pools.put(key, list);
+                chosen = null;
             }
 
-            NativeProtocol.NativeGrant grant = (config.zeroRttEnabled && grantSupplier != null)
-                    ? grantSupplier.get() : null;
-            final List<MultiplexTransportSession> bucket = list;
-            final MultiplexTransportSession[] holder = new MultiplexTransportSession[1];
-            MultiplexTransportSession created = MultiplexTransportSession.createClient(
-                    preferredLoop, config, rawSocksConfig, grant, memoryBudget, onGrantRejected,
-                    () -> removeSession(key, bucket, holder[0]));
-            holder[0] = created;
-            bucket.add(created);
-            sessionCreates.incrementAndGet();
-            if (grant != null && !grant.isExpired(System.currentTimeMillis() / 1000L)) {
-                warmZeroRttCreates.incrementAndGet();
-            } else {
-                coldCreates.incrementAndGet();
+            if (chosen == null && list != null) {
+                NativeProtocol.NativeGrant grant = (config.zeroRttEnabled && grantSupplier != null)
+                        ? grantSupplier.get() : null;
+                final List<MultiplexTransportSession> bucket = list;
+                final MultiplexTransportSession[] holder = new MultiplexTransportSession[1];
+                MultiplexTransportSession created = MultiplexTransportSession.createClient(
+                        preferredLoop, config, rawSocksConfig, grant, memoryBudget, onGrantRejected,
+                        () -> removeSession(key, bucket, holder[0]));
+                holder[0] = created;
+                bucket.add(created);
+                sessionCreates.incrementAndGet();
+                if (grant != null && !grant.isExpired(System.currentTimeMillis() / 1000L)) {
+                    warmZeroRttCreates.incrementAndGet();
+                } else {
+                    coldCreates.incrementAndGet();
+                }
+                ensureReaperStarted();
+                chosen = created;
             }
-            ensureReaperStarted();
-            return created;
         }
+        if (evicted != null) {
+            for (MultiplexTransportSession dead : evicted) {
+                dead.close();
+            }
+        }
+        return chosen;
     }
 
     private void removeSession(MultiplexSessionConfig.SessionPoolKey key,
@@ -201,9 +227,10 @@ public final class MultiplexSessionPool implements AutoCloseable {
                     MultiplexTransportSession s = list.get(i);
                     if (s.isClosed()) {
                         list.remove(i);
-                    } else if (s.activeStreamCount() == 0 && s.activeFlowCount() == 0
-                            && s.lifecycleState() == MultiplexTransportSession.LifecycleState.ACTIVE
-                            && (now - s.lastActivityMillis()) >= DEFAULT_IDLE_TIMEOUT_MILLIS) {
+                    } else if (s.isDeadCarrier()
+                            || (s.activeStreamCount() == 0 && s.activeFlowCount() == 0
+                                && s.lifecycleState() == MultiplexTransportSession.LifecycleState.ACTIVE
+                                && (now - s.lastActivityMillis()) >= DEFAULT_IDLE_TIMEOUT_MILLIS)) {
                         list.remove(i);
                         toClose.add(s);
                     }

@@ -57,6 +57,7 @@ public final class UdpFirstProtocol {
     public static final int PKT_HEALTH_ADVISORY = 17;
     public static final int PKT_TCP_BIND = 18;
     public static final int PKT_TCP_BIND_ACK = 19;
+    public static final int PKT_SESSION_CLOSE = 20;
 
     public static final int HEALTH_ADVISORY_PEER_RX_DEAD = 1;
 
