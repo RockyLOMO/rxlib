@@ -93,14 +93,17 @@ if [[ $role == server ]]; then
         sleep 1
     done
     [[ $sockets == *'"java"'* ]]
-    nft -j list map inet rxrss_hop_20000_20511 hops >"$stage/hops.json"
-    python3 - "$stage/hops.json" <<'PY'
+    if nft -j list map inet rxrss_hop_20000_20511 hops >"$stage/hops.json" 2>/dev/null; then
+        python3 - "$stage/hops.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     mapping, = [v["map"] for v in json.load(f)["nftables"] if "map" in v]
 assert dict(mapping["elem"]) == {p: p-1 for p in range(20001, 20512, 2)}
 PY
-    echo 'Server primary UDP socket and all 256 nft port pairs verified.'
+        echo 'Server primary UDP socket and all 256 nft port pairs verified.'
+    else
+        echo 'Server primary UDP socket verified. Hop nft map is created on demand.'
+    fi
 else
     export REUSEPORT_MIGRATION_FALLBACK=$fallback
     run_private bash start.sh publish "$mode"
