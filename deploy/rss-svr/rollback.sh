@@ -258,6 +258,6 @@ FIXED_UDP_ARG=""
 if [ -n "${FIXED_UDP_PORT}" ]; then
   FIXED_UDP_ARG="-fixedUdpPort=${FIXED_UDP_PORT}"
 fi
-nohup java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${FIXED_UDP_ARG} -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20511" >>"${APP_LOG_FILE}" 2>&1 &
+nohup java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${FIXED_UDP_ARG} -managedUdp2raw=1 -udp2rawBin=/home/udp2raw/udp2raw -udp2rawRawMode=faketcp -udp2rawAuthMode=hmac_sha1 -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20511" >>"${APP_LOG_FILE}" 2>&1 &
 APP_PID=$!
 wait_for_startup "${APP_PID}" || exit 1
