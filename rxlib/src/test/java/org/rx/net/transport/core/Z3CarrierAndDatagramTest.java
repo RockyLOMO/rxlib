@@ -357,6 +357,24 @@ public class Z3CarrierAndDatagramTest {
             assertTrue(ci >= 0 && "none".equals(argv.get(ci + 1)), "Must force --cipher-mode none");
             assertFalse(argv.contains("-k"), "Secret MUST NEVER be passed in CLI argv");
             assertTrue(argv.contains("--conf-file"), "Secret MUST be passed via --conf-file");
+            assertEquals("0.0.0.0:29090", argv.get(argv.indexOf("-l") + 1));
+            assertEquals("127.0.0.1:20000", argv.get(argv.indexOf("-r") + 1));
+
+            List<String> ipv6 = TransportCarrierManager.buildUdp2rawArgv(
+                    false, "/usr/local/bin/udp2raw", "127.0.0.1", 4101,
+                    "2607:f130:0:16a::6af5:f8e7", 3491,
+                    "faketcp", "hmac_sha1", true, dummyConf);
+            assertEquals("127.0.0.1:4101", ipv6.get(ipv6.indexOf("-l") + 1));
+            assertEquals("[2607:f130:0:16a::6af5:f8e7]:3491", ipv6.get(ipv6.indexOf("-r") + 1));
+
+            List<String> listenAny = TransportCarrierManager.buildUdp2rawArgv(
+                    true, "/usr/local/bin/udp2raw", "::", 3491, "127.0.0.1", 9910,
+                    "faketcp", "hmac_sha1", true, dummyConf);
+            assertEquals("[::]:3491", listenAny.get(listenAny.indexOf("-l") + 1));
+            List<String> alreadyBracketed = TransportCarrierManager.buildUdp2rawArgv(
+                    true, "/usr/local/bin/udp2raw", "[::]", 3491, "127.0.0.1", 9910,
+                    "faketcp", "hmac_sha1", true, dummyConf);
+            assertEquals("[::]:3491", alreadyBracketed.get(alreadyBracketed.indexOf("-l") + 1));
         } finally {
             Files.deleteIfExists(dummyConf);
         }

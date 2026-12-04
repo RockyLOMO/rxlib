@@ -382,8 +382,14 @@ launch_foreground() {
     if [ -n "${FIXED_UDP_PORT}" ]; then
         fixed_udp_arg="-fixedUdpPort=${FIXED_UDP_PORT}"
     fi
+    # UDP2RAW_LISTEN_HOST is optional. [::] makes the one managed udp2raw process accept IPv6.
+    # Leave it unset on IPv4-only listeners; 0.0.0.0 stays the JVM default.
+    local udp2raw_listen_arg=""
+    if [ -n "${UDP2RAW_LISTEN_HOST:-}" ]; then
+        udp2raw_listen_arg="-udp2rawListenHost=${UDP2RAW_LISTEN_HOST}"
+    fi
     export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
-    exec java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${fixed_udp_arg} -managedUdp2raw=1 -udp2rawBin=/home/udp2raw/udp2raw -udp2rawRawMode=faketcp -udp2rawAuthMode=hmac_sha1 "-tcpEgressCodec=${TCP_EGRESS_CODEC}" -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20511" >>"${APP_LOG_FILE}" 2>&1
+    exec java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${fixed_udp_arg} -managedUdp2raw=1 -udp2rawBin=/home/udp2raw/udp2raw -udp2rawRawMode=faketcp -udp2rawAuthMode=hmac_sha1 ${udp2raw_listen_arg:+"$udp2raw_listen_arg"} "-tcpEgressCodec=${TCP_EGRESS_CODEC}" -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20511" >>"${APP_LOG_FILE}" 2>&1
     echo "无法前台启动 java" >&2
     exit 1
 }

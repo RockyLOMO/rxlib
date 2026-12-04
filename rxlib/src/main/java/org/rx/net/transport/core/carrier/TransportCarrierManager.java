@@ -1045,9 +1045,9 @@ public final class TransportCarrierManager implements AutoCloseable {
         argv.add(binaryPath);
         argv.add(serverRole ? "-s" : "-c");
         argv.add("-l");
-        argv.add(listenHost + ":" + listenPort);
+        argv.add(formatUdp2rawHostPort(listenHost, listenPort));
         argv.add("-r");
-        argv.add(remoteHost + ":" + remotePort);
+        argv.add(formatUdp2rawHostPort(remoteHost, remotePort));
         argv.add("--raw-mode");
         argv.add(rawMode == null ? "faketcp" : rawMode);
         argv.add("--cipher-mode");
@@ -1062,6 +1062,18 @@ public final class TransportCarrierManager implements AutoCloseable {
             argv.add(secretConfFile.toAbsolutePath().toString());
         }
         return argv;
+    }
+
+    /** udp2raw parses host:port on the last colon, so IPv6 literals must be bracketed. */
+    static String formatUdp2rawHostPort(String host, int port) {
+        String value = host == null ? "" : host.trim();
+        if (value.length() >= 2 && value.charAt(0) == '[' && value.charAt(value.length() - 1) == ']') {
+            return value + ":" + port;
+        }
+        if (value.indexOf(':') >= 0) {
+            return "[" + value + "]:" + port;
+        }
+        return value + ":" + port;
     }
 
     private static Path writeUdp2rawSecretConf(String secret) throws IOException {
