@@ -1,8 +1,10 @@
-# RSS weak 上行性能差距归因、低配验收与运行时加固专项计划（2026-12-04）
+# RSS weak 上行性能差距归因、三载体对照、资源预算与运行时加固专项计划 V2（2026-12-04）
 
 > 基线 master d19d2e495cc8604866db95f6ab043902d0d80a31。承接 20261202 统一 V3 总计划及 20261203 R0–R6 性能回归专项；只收口剩余问题，不重做 Native 架构。最新性能 JAR 为 a2a132b5f，60min 稳定性 JAR 为 master@3145aecd8 合入 rss-21@e2e7630d2；两者不是同一制品，最新 IPv6 与部署变更尚需回归。以最终候选同一制品完成验收。
 >
-> 用户既定目标：Server 单核 / 768 MiB 整机；weak 优先稳定吞吐，再省流量、降 CPU，game 优先低延迟。保留 plain、daily、weak、game-fec、game-replication 五档及旧 RSS SOCKS5 增强；Native Scheme B 独立 KCP Stream、0-RTT 安全边界、UDP-first、FAST AES-128-GCM + HMAC-SHA256、普通 UDP 无 ARQ、DNS Core、外部 udp2raw cipher none、Server 单实例、hop 全局 512 端口（20000–20511）、单上游 hop/udp2raw 互斥、1h 验收（不恢复 24h soak）。DNS 24h stale 设计不因长稳时长改变。
+> 用户最新决策（2026-12-04，覆盖旧总计划和 R0–R6 的 768 MiB 设计基线）：RSS Server 仍为 **1 vCPU / 896 MiB OS 整机内存**；RSS Client 不受 Server 单核/低配约束，按 **RSS Client 整体资源 <4 GiB** 设计，以吞吐、延迟、CPU、流量、稳定性和实际内存的边际收益选择预算，而不是默认占满 4 GiB。预算示例：2 GiB 已接近性能平台时，只增加约 128 MiB 安全余量（2176 MiB），不盲目扩大到 4 GiB。MB/GB 在本计划内统一按 MiB/GiB 表述；weak 优先稳定吞吐，再省流量、降 CPU，game 优先低延迟。保留 plain、daily、weak、game-fec、game-replication 五档及旧 RSS SOCKS5 增强；Native Scheme B 独立 KCP Stream、0-RTT 安全边界、UDP-first、FAST AES-128-GCM + HMAC-SHA256、普通 UDP 无 ARQ、DNS Core、外部 udp2raw cipher none、Server 单实例、hop 全局 512 端口（20000–20511）、单上游 hop/udp2raw 互斥、1h 验收（不恢复 24h soak）。DNS 24h stale 设计不因长稳时长改变。
+>
+> V2 新增强制 RSS 与 Hysteria2 双方均使用 128 个端口的 hop 对照（关闭 udp2raw），与裸 UDP 和原 udp2raw C/D 形成三载体矩阵，优先验证上传问题是否由 udp2raw 引起。128 仅为同条件实验范围，生产默认 512 端口不变。实施开始时同步 AGENTS.md、总计划的当前资源设计基线、部署 preset 和验收工具；保留历史测试的真实 768/960 MiB 记录，不把旧测试改写成 896 MiB 实测。本次仅更新本专项计划。
 >
 > 证据等级：M=仓库已有测量（非本次执行），C=直接阅读源码确认的行为，H=待证实假设。性能风险与已验证线上根因严格区分；不能由相关性宣布唯一根因。优先小修、单因素对照、保留现有性能收益。
 
@@ -36,7 +38,7 @@
 - Part B（L0/L1/N1 同窗，但非 Part A 同一组三轮）：旧 R1–R5 / 当前 SOCKS5 增强 / Native 下载 617.9 / 1023.6 / 3138.1 KiB/s，上传 408.7 / 716.0 / 2037.6，4DL 897.9 / 1756.9 / 3632.9。Native 已领先旧增强，保留 Scheme B。Native Part B 上传 IP 2.14x，即高速也可能浪费流量。
 - Part A v5→v6→v7 UL 相对 Hy2 75.0%→59.8%→49.8%，同时调整过 burst、probe gain、flush；测窗不同，不能由趋势证明 R4.16 回归。v5/v6/v7 需同条件复跑。
 - R0 高损测窗 N1-C DL 299.3 KiB/s、3485 s/GiB、3.74x；R3 auto DL 1435.2 KiB/s、423.3 s/GiB、1.71x（另一个高损测窗）。证明优化方向有实测支持，但 R6 正式三轮为较干净线路，不能宣布 weak 高损目标全部通过。
-- 60min 242/242 轮零业务失败，2.364GiB SHA 一致，DL 中位 2597.1、UL 1528.3、2DL 2575.3 KiB/s；短流与空闲混合，不能替代持续饱和上传。平均 VPS JVM+udp2raw 34.4% 单核，非峰值/持续满载能力；宿主 960MiB，JVM RSS 294–300MiB，不是 768MiB 硬限通过。
+- 60min 242/242 轮零业务失败，2.364GiB SHA 一致，DL 中位 2597.1、UL 1528.3、2DL 2575.3 KiB/s；短流与空闲混合，不能替代持续饱和上传。平均 VPS JVM+udp2raw 34.4% 单核，非峰值/持续满载能力；宿主 960MiB，JVM RSS 294–300MiB，不是原 768MiB 或新 896MiB 硬限通过。
 - Part B 热 GET P50 385.4ms、冷 486.2ms；与历史 Hysteria2 约 187–193ms 不同测窗，提示额外约 1 RTT 级控制等待，非严格延迟比。DNS P50 0.88ms 但 P99 421.82ms，应追踪 RPC/cache miss 与调度，不把 DNS 尾延迟当成传输 RTT。
 
 ## 2. 优先级与假设排序
@@ -44,6 +46,7 @@
 | ID | 优先级 | 原因/任务 | 证据 |
 |---|---|---|---|
 | U00 | P0 | 测量口径、线路、版本、资源与阶段耗时 | M/C |
+| U00a | P0 | RSS/Hy2 裸 UDP、udp2raw、128-port hop 三载体对照 | M/H |
 | U01 | P0 | Server socket 接收队列溢出、内核 rmem clamp | M/C，最强线索 |
 | U02 | P0 | udp2raw loopback 二次聚集微突发、pacer/flush | C/H |
 | U03 | P0 | 客户端发送超出单核 Server 接收服务率，CC 未识别接收压力 | H |
@@ -55,17 +58,31 @@
 | U09 | P1 | 冷/热 OPEN、连接 TTFB 与 DNS 尾延迟 | M/H |
 | S06–S11 | P0/P1 | 上轮 Review 遗留、安全/资源/部署 | C/H |
 
-先验证 U00–U05，再由 profile 决定 U06–U09 是否需要改代码。不直接把 Hy2 QUIC/Go 与 Java/KCP 语言差异当归因；Hy2 版本/CC、UDP 收包实现及外部 raw 参数要用实际制品确认。
+先完成 U00/U00a 三载体归因，再验证 U01–U05，再由 profile 决定 U06–U09 是否需要改代码。不直接把 Hy2 QUIC/Go 与 Java/KCP 语言差异当归因；Hy2 版本/CC、UDP 收包实现及外部 raw 参数要用实际制品确认。
 
 ## 3. U00：测量冻结、方向拆分、对照矩阵
 
 - [ ] 固化当前可发布 JAR SHA、代码 SHA、JDK、Netty NIO/epoll、CPU/cgroup/内存、生产 vs bench 参数、udp2raw 二进制及 raw/auth/cipher mode、Hy2 BBR 版本与 MTU。复测最后 3 个 pacing 版本（65372f84/5449223c/a2a132b5）及最新制品，不能将新旧测窗直接归因。记录临时目录/端口/清理，不触碰生产服务。
-- [ ] 保留四组 L0/L1/N1/H1 旧增强/新增强/Native/Hy2；裸 UDP、相同外置 udp2raw 两组分别测试，另做受管与外置一致性。C/D 正式目标仍双方相同 udp2raw、hop off。旧版本不支持的能力标 N/A，不能默默换 wire。
+- [ ] 保留四组 L0/L1/N1/H1 旧增强/新增强/Native/Hy2；优先用 N1/H1 完成 U00a 三载体六组交错对照，L0/L1 保留回归；另做受管与外置 udp2raw 一致性。原 C/D 仍保留为外置 udp2raw 历史及正式对照，新 hop 对照为同等重要的独立验收项；不以 hop 的好结果掩盖 udp2raw 上传不达标。旧版本不支持的能力标 N/A，不能默默换 wire。
 - [ ] 先同一隔离服务器测上/下行分别 6/12MiB（复现旧）、100MiB 或 60–300s 连续流，单流/4并发，再做同时双向满载与 UDP/DNS 混合。暖会话和冷会话分开，明确 throughput 分母是否含 OPEN/HTTP headers/EOF/重试；在客户端和服务端以 monotonic clock 标阶段，不能直接相减不同机器未同步时钟。
 - [ ] 确定性 RTT 20/80/180/300ms，方向分别注入 0/1/3/5/10/15% 损失与 2–5 包突发、乱序；先180ms 的0/5/10% 三档筛选，最终 3–5 固定种子。实网 3–5 轮随机交错，每轮记录方向性探测与 CPU steal/softirq/生产背景流量。避免 100MiB 全排列，先筛再复测。
 - [ ] 每组完整 SHA、实际成功率、P50/P95/P99、吞吐 min/median/max、配对比值与置信范围（样本少不作强统计推断）。不能只选快轮；0% 数据报与失败/超时单列。将环境变化和代码变化分开。
 - [ ] 全路径观测：客户端 KCP→pacer→UDP write→客户端 udp2raw→公网 raw→Server udp2raw→loopback UDP→Netty→认证/FEC/KCP→目标 TCP。分别计包数、时间间隔、p99/最大 burst、实际 payload、排队时延、丢弃与 CPU；只在测试启用抽样抓包/trace，禁止生产逐包日志或记录真实业务明文/secret。
 - [ ] CPU s/GiB 分 JVM、udp2raw、Hy2、kernel/softirq（可分时）、整机，双端分方向；统一有效业务 GiB、双向 IP bytes、排除 lo 重复记账。C/D 外部进程 CPU 不得漏算。保留原历史值并注明原口径。Pacer 只计 outer UDP bytes，不自动等价公网 IP bytes。
+
+### 3.1 U00a：三载体六组对照（P0，优先执行）
+
+| 分组 | RSS Native weak | Hysteria2 BBR | 目的 |
+|---|---|---|---|
+| A / B | 裸 UDP，hop off，udp2raw off | 同样裸 UDP | 协议/Core 基线 |
+| C / D | udp2raw on，hop off | 同版本、同参数外置 udp2raw | 外部载体影响及原历史门槛 |
+| E / F（新增） | hop on，128 UDP 端口，udp2raw off | hop on，128 UDP 端口，udp2raw off | 隔离 udp2raw 并验证原生端口跳跃路径 |
+
+- [ ] E/F 采用同一无冲突临时范围（候选 24000–24127，含首尾共128，实际以隔离检查为准），同一 IP/网络接口/namespace/线路，顺序交错而非并发占用同一池。核对 RSS 配对主/别名映射与 Hysteria2 单监听入口差异，记录真实可达端口、实际使用端口数量、跳跃次数、间隔和真实 socket/FD/nft/conntrack；若 RSS 实际只在一对端口内切换，明确不是128端口全范围等价，不能声称公平同范围测试。先依据固定版本能力配置共同可支持的跳跃周期（30s 为候选；若 RSS 无法对齐则记录差异，另做受控对照）。Hy2 Linux 内置端口范围或合法等效 nft redirect 依据固定版本支持选择，参考 [官方端口跳跃文档](https://v2.hysteria.network/docs/advanced/Port-Hopping/)。128 是测试参数，不改生产 20000–20511 的512默认；保留128/256/512资源对照。
+- [ ] 先用相同 rmem_max、实际 SO_RCVBUF、资源额度、有效 MTU、目标、数据量、安全策略和 JAR/Hy2 版本测试六组（不同协议必要封装差异单列）；先复现系统原始接收缓冲，再用 U01 选定的最小优化缓冲复测。不要在切换载体时同时升级 JAR、改 FEC/CC 或修改 OS 参数。确认 hop on 实际发生跳跃、udp2raw off 无外部进程、裸 UDP 无重定向、各组无意外 TCP fallback；不能把配置布尔值当实际运行证据。
+- [ ] 每组短流复现（12MiB DL/6MiB UL/4×3MiB），另做至少60–300s或100MiB稳定流；hop 组持续时间应覆盖至少3次真实切换（不够则延长单项流量测窗，仍不恢复24h soak），记录切换前后1–5s吞吐、丢包、尾延迟、重传、是否有连接中断及实际目的端口。3–5轮随机交错、同窗高损与无损/低损分开，按 U00 完整统计 CPU、线流量、socket级 drop、burst、SHA/失败。
+- [ ] 归因矩阵：RSS A/E 均正常、仅 C 明显下降，且 C 的本地 drops/burst/外部 CPU 更高 → udp2raw 路径高度可疑，仍需 U01/U02 复现定位；若 A/C/E 都慢而 Hy2 各组快 → 优先 RSS Core/CC/接收服务率；若 RSS 与 Hy2 的 C/D 均比各自 A/B/E/F 慢 → 共同载体或系统瓶颈；若仅 E/F 慢 → 检查跳跃切换/转发/NAT/有效 MTU；若只有 RSS E 慢 → RSS hop 实现差异。计算每协议 C/A、E/A 与 D/B、F/B，及每载体 A/B、C/D、E/F 的 UL/DL/并发比；不能仅以 E/F 高于 C/D 就宣布 udp2raw 是唯一根因。
+- [ ] 优先判别上传未达标是否仅限 udp2raw，再按证据决定 Q1/Q2 调参；每种载体独立保留验收结果，若 hop 达标而 raw 未达标，明确是 raw 路径未闭环，不强行回退已通过的 Core。任何生产 sysctl/转发改动须授权与回滚；测试在隔离临时端口/目录，结束清理。
 
 ## 4. U01：接收缓冲区是首要验证项，不是唯一根因
 
@@ -172,14 +189,23 @@ C：[GlobalChannelHandler.java L96-L125](https://github.com/RockyLOMO/rxlib/blob
 - [ ] 检查最新部署 start/rollback 同步 managed udp2raw、fixedUdpPort 与按需 hop，老 JAR 回滚要核对参数兼容而非仅替换 JAR；云安全组、系统预留与运行规则不同生命周期。IPv6 bracket、自动 carrier 管理 root/capability 权限失败、裸 UDP 与 hop/udp2raw 并存，13 组合与旧增强能力回归。hop 周期调优不作为上传缺陷解决手段。
 - [ ] 外部 udp2raw 保持原包透明 cipher none、不二次压缩/FEC/复制、现有合法外层认证，不引入 JNI。
 
-## 15. S11（P1）：低配整机、部署参数与完整测试
+## 15. S11（P1）：Server 896 MiB 整机、Client 边际收益预算、部署参数与完整测试
 
 ### 15.1 新发现的部署偏差（C）
 
-[start.sh L65-L79](https://github.com/RockyLOMO/rxlib/blob/d19d2e495cc8604866db95f6ab043902d0d80a31/deploy/rss-svr/start.sh#L65-L79) 实际启动默认 Xms/Xmx=256MiB、MaxDirectMemorySize=640MiB、Metaspace/CodeCache各96MiB、reactorThreadAmount=2、ParallelGCThreads=2，可能远高于单核768MiB设计预算；上限不是实际占用，不能直接相加判定必然 OOM，但不能用低配 benchmark 结果证明生产默认满足。另有 DNS prefetch=false、stale retention=3600s、reply TTL=15s、timeout=300ms，与前面 DNS Core RSS 设计默认 true/86400/60/1800 不同。部署可能有意覆盖，先核对历史理由及环境变量；不擅自恢复/修改生产 DNS 行为。
+[start.sh L65-L79](https://github.com/RockyLOMO/rxlib/blob/d19d2e495cc8604866db95f6ab043902d0d80a31/deploy/rss-svr/start.sh#L65-L79) 实际启动默认 Xms/Xmx=256MiB、MaxDirectMemorySize=640MiB、Metaspace/CodeCache各96MiB、reactorThreadAmount=2、ParallelGCThreads=2，可能远高于单核896MiB整机设计预算；上限不是实际占用，不能直接相加判定必然 OOM，但不能用低配 benchmark 结果证明生产默认满足。另有 DNS prefetch=false、stale retention=3600s、reply TTL=15s、timeout=300ms，与前面 DNS Core RSS 设计默认 true/86400/60/1800 不同。部署可能有意覆盖，先核对历史理由及环境变量；不擅自恢复/修改生产 DNS 行为。
 
-- [ ] 制定明确低配部署 preset（不是新 transport profile），例如既有 bench Xms128m/Xmx160m/direct160m/1 reactor 作为起点，实际测 heap/direct、GC、线程栈、metaspace/code cache、OS/socket/slab/udp2raw/其他必要服务；候选非最终值。避免 JVM -XX:+AlwaysPreTouch 与过大池在小内存下耗尽预算。保留大机器可配置，不强制全局降线程/内存。
-- [ ] 以独立 1vCPU/768MiB VM 为整机首选；仅 cgroup 时记录 OS 保留量、memory.max/current/peak/events、swap、CPU quota/throttled，JVM+u2r 同 cgroup；区分 cgroup 服务额度与整机额度，不用 JVM RSS 代替总内存。隔离测试不得压垮生产 VPS。以此环境复跑最终 C/D、100MiB 长流和60min混载。
+- [ ] Server 896 MiB 是 OS 整机物理预算（含 OS、必要服务、JVM、线程栈、native/direct、udp2raw、内核 socket/conntrack），不是 Java heap 或 service cgroup 可独占896MiB。仍按1 vCPU，制定低配部署 preset（不是新 transport profile），以既有 bench Xms128m/Xmx160m/direct160m/1 reactor 作为候选起点，对照适度增加 heap/direct 的配置，按实际吞吐、GC 与整机峰值选择；预留实测 OS/内核及故障恢复余量。避免 JVM -XX:+AlwaysPreTouch 或过大池挤占整机。保留大机器可配置，不强制全局降线程/内存；Server 与 Client 独立配置、不能共享同一内存默认值。
+- [ ] 以独立 1vCPU/896MiB VM 为整机首选；仅 cgroup 时记录 OS 保留量、memory.max/current/peak/events、swap、CPU quota/throttled，JVM+u2r 同 cgroup，服务限额扣除 OS/必要服务预算；区分 cgroup 服务额度与整机额度，不用 JVM RSS 代替总内存。隔离测试不得压垮生产 VPS。以此环境复跑最终三载体矩阵、100MiB 长流和60min混载。原 960MiB 结果仅为业务稳定证据。
+
+### 15.2 Client：4 GiB 以下的边际收益选型（新增）
+
+- [ ] Client 不按 Server 单核或896MiB低配限制；4GiB 是 RSS Client 整体设计上边界而非预分配、默认值或强制目标（不含用户其他应用的内存；包括 Client JVM heap/direct/native/线程栈、进程树内 udp2raw、可归属的 socket/内核缓存等，分别报告 RSS/PSS、实际占用和上限，避免重复计数）。高配 Client 可利用现有 CPU 及内存，但不得用无限队列、无限连接池或扩大缓存掩盖拥塞/泄漏。
+- [ ] 先测当前默认，以512MiB、1GiB、1.5GiB、2GiB、2.5GiB、3GiB、3.5GiB 为粗粒度候选总预算（并非 Xmx 值；已达平台即停止扩大）；固定 Server 896MiB、线路、CPU 可用量和业务负载，分别测试 Native 多流、双向上传下载、短交互、DNS缓存、UDP、载体故障与高并发。记录吞吐、尾延迟、CPU s/GiB、流量、GC、heap/direct/queue/FD/内存峰值。再以128MiB或256MiB步长细化收益拐点；heap、direct、RecoveryMemoryBudget、窗口、cache 等按实际瓶颈独立增减，不默认把余量全部分给某一池。
+- [ ] 平台判据候选：相邻内存档在3–5轮交错重复中吞吐改善低于3–5%且P99、CPU/GiB、失败率无超过波动的实质改善，即选较低档（以实测统计波动为准，不当作硬编码算法）。如2GiB已达到平台，候选2GiB+128MiB=2176MiB的总预算，额外余量用于实际波动/连接恢复，不意味着必须占用或预提交2176MiB；有明显收益可继续增加但总预算保持<4096MiB。若128MiB不足以容纳实测峰值则按128/256MiB步长增加，验证回落；若更低档已足够则无需到2GiB。
+- [ ] 选择 Server/Client 组合的 Pareto 平衡：先保证业务成功、weak吞吐与稳定/尾延迟，再比较流量、CPU与内存，避免为极小吞吐增益付出大内存或CPU代价。只在证据显示 Client 的预算/并发是瓶颈时扩大；Server 资源硬限不因 Client 放宽而改变。输出推荐默认值、可配范围、实际峰值/余量、每档收益与不采用更高档理由；正常空闲不预分配预算，关闭后资源回落；最终 Client 选定配置参与896MiB Server正式对照和1h混载。
+
+### 15.3 稳定性与回归
 - [ ] 1h 负载同上轮 242轮基础 + 受控持续上传/并发阶段 + UDP/DNS/RPC、短连接、载体实际 kill/restart、黑洞恢复；记录有效吞吐和失败、内存/CPU 峰值与趋势、GC、FD、socket、threads、lease/claim/cache/queue、cgroup OOM 与 swap。结束按 60/120/180s 或已配置 idle/grace 后复核基线；不能把预热缓存/保活资源视为泄漏，也不能用 60s FD 回落不完全证明无泄漏。无持续增长、无 OOM、业务无未预期错误，区分注入故障窗。
 - [ ] 现有双 JDK 677 项记录 LEAK=0，但 JDK8 SocksProxyServerIntegrationTest:2049/2108 既有失败、SS 随机 BindException 独立复跑通过；JDK21 另有 DNS/TLS/H2 lock 等。逐项隔离复现、基线对照、区分真正缺陷与环境测试失败，修复或明确批准延期理由；不能用“既有”当全部通过。优先 DNS A/AAAA 行为、dailyPortFirst=0、证书生成与 H2 工作目录隔离。保留 PARANOID、真实 release、无隐式 skip。
 - [ ] DNS Core 仍一套缓存/刷新，复用 Tasks 与 MemoryCache；核实实际配置来源，明确部署覆盖 vs framework 默认；如修改须有兼容评审与用户确认，不随性能优化改变 DNS 24h stale 决策。
@@ -188,24 +214,24 @@ C：[GlobalChannelHandler.java L96-L125](https://github.com/RockyLOMO/rxlib/blob
 
 | 阶段 | 内容 | 验收产出 |
 |---|---|---|
-| Q0 | U00 基线及观测 | 同制品/方向/层级数据，复现上传问题 |
+| Q0 | U00/U00a 基线及三载体对照 | 六组 RSS/Hy2 裸UDP、udp2raw、128端口hop，优先定位上传差距 |
 | Q1 | U01 接收缓冲单因素 | socket级 drop 证据、最小可行 buffer 与 A/B |
 | Q2 | U02/U04 微突发与 U03 CC | 实际路径 burst、发送速率/接收压力因果对照 |
 | Q3 | U05/U06/U07/U08/U09 | profile 驱动，仅落地证实收益或正确性修复 |
 | Q4 | S06/S07/S08/S09 | 安全、异常重启、并发、错误可观测性 |
-| Q5 | S10/S11 | 真实 carrier、部署兼容、768MiB 资源 preset 与回归 |
-| Q6 | 最终验收 | 正式 C/D、L0/L1/N1、确定性高损、1h、双 JDK 与报告 |
+| Q5 | S10/S11 | 真实 carrier、部署兼容、Server896MiB preset、Client<4GiB边际收益选型与回归 |
+| Q6 | 最终验收 | C/D+E/F、A/B诊断、L0/L1/N1、确定性高损、896MiB整机1h、Client选型、双 JDK 与报告 |
 
 Q4 的真实认证/授权缺陷 P0 可与 Q0/Q1 并行处理，不能为等性能优化延迟安全修复。尽量每个因素独立 commit；记录基线/失败/回退原因，性能优化无收益则回退实验（正确性/安全修复不能回退到错误行为）。避免继续无休止调参：先证明瓶颈，再修；若 buffer 调优已满足吞吐且 CPU/流量合格，不强行重构 CC/RS。全部遵循 AGENTS：Java8 master、现有框架公共能力、禁止阻塞 EventLoop、有限内存、测试 -DskipTests=false、master 验证后 merge master 到 rss-21（不 cherry-pick），JDK21 回归与 fat JAR，检查祖先关系。生产发布须经正常流程，本文不授权直接改生产 sysctl/防火墙/部署。
 
 ## 17. 验收硬门槛与候选成本目标
 
-- [ ] 正式 C/D：最终同一个候选 JAR，双方相同外置 udp2raw cipher none/auth/raw/MTU、hop off，3–5 轮交错，下载、上传、四并发各自 >= Hy2 80%，另测持续100MiB/60–300s（不能用冷短流替代），高损 180ms/5–10% 双向及不对称场景重新确认；真实失败不得剔除。若实网未出现高损，隔离确定性测试补足并明确不能称高损公网已验证。
+- [ ] 正式 C/D + E/F：最终同一候选 JAR，C/D 双方相同外置 udp2raw cipher none/auth/raw/MTU、hop off；E/F 双方128端口 hop、udp2raw off、有效跳跃范围/周期尽可能对齐；A/B 裸 UDP 作为归因基线。每载体分别报告下载、上传、四并发相对 Hy2 结果，承接各方向>=80%目标（新 E/F 同样验收，不用通过组替代未通过组）。3–5轮交错，持续100MiB/60–300s且 hop 覆盖至少3次真实切换，高损180ms/5–10%双向及不对称场景重新确认；真实失败不得剔除。若实网未出现高损，隔离确定性测试补足并明确不能称高损公网已验证。
 - [ ] 保持已修复的 L0/L1/N1 >=90% 同窗候选回归门槛；Native 不低于当前 R6 可重复基线 90%（候选，测窗和统计波动需说明）。P99 <= 冻结 weak baseline 110%（同条件原候选），普通 UDP 256B/8KiB 成功率与 P99 独立、无整组冷 init 失败、无 ARQ/重复；game/daily/plain 无性能和兼容明显回归。
 - [ ] CPU/流量：原候选 <800 CPU s/GiB、1.25–1.50x IP；额外候选上行 CPU <= Hy2 1.25×且流量在合理范围（损失较高时按可靠性交换解释），不是擅自硬化用户门槛。双端 JVM/u2r/kernel 与真实线字节统一口径。通过指标不以关闭认证/FEC/加大无界内存为代价。
-- [ ] 1h 严格低配、受管载体、同会话黑洞/回切、真实 kill/OOM/清理、lease/授权/重放/并发/半关闭；所有 P0/P1 真实缺陷闭环、未支持平台/环境限制明确。此前 960MiB 60min 是业务通过、严格资源门槛未完成；不重新要求24h。
+- [ ] 1h 严格低配、受管载体、同会话黑洞/回切、真实 kill/OOM/清理、lease/授权/重放/并发/半关闭；所有 P0/P1 真实缺陷闭环、未支持平台/环境限制明确。此前 960MiB 60min 是业务通过、新896MiB整机硬限尚未验证；Client<4GiB且边际收益选型完成，报告预算与实测峰值；不重新要求24h。
 - [ ] 双 JDK 回归、PARANOID 无泄漏、已知失败与跳过逐项处理，最终代码/制品一致；文档同步 test-benchmarks §13、原计划验收记分卡、transport/DNS reference、roadmap、.memory ADR。旧数据原样保留；不使用“全部完成”覆盖未测/未达标项目。
 
 ## 18. 决策与限制
 
-本轮不要求更换 KCP/FEC/QUIC、不增加 profile/运行时依赖、不修改 FAST/旧 RSS 兼容/标准 SOCKS5 plain、不改变 Egress 默认、DNS 设计或端口池默认、不恢复 GFW。上述 buffer、burst、ACK、CC、JVM preset、CPU 相对目标均为待测候选，而非已证实最优值。现有测试报告来自仓库，本次仅静态分析与计划整理；未独立运行 profiler、网络测试、编译或部署，也没有原始逐包采样与外部 benchmark 脚本完整内容。按 U00 先补证据，不把所有 UdpRcvbufErrors 归到 RSS，不将单核 960MiB 的测试标为768MiB硬验收通过。
+本轮不要求更换 KCP/FEC/QUIC、不增加 profile/运行时依赖、不修改 FAST/旧 RSS 兼容/标准 SOCKS5 plain、不改变 Egress 默认、DNS 设计或端口池默认、不恢复 GFW。上述 buffer、burst、ACK、CC、JVM preset、CPU 相对目标均为待测候选，而非已证实最优值。现有测试报告来自仓库，本次仅静态分析与计划整理；未独立运行 profiler、网络测试、编译或部署，也没有原始逐包采样与外部 benchmark 脚本完整内容。按 U00 先补证据，不把所有 UdpRcvbufErrors 归到 RSS，不将单核960MiB的历史测试标为896MiB整机硬验收通过。128端口 hop 对照及 Client 内存选型均为本次新增待执行测试，不代表已取得结果；3–5%平台判据和128MiB余量为建议候选。
