@@ -102,7 +102,7 @@ public final class RssRpcApp implements SocksRpcContract {
                 return false;
             }
             SocksRpcContract.fakeDict().put(fakeHost, endpoint,
-                    CachePolicy.absolute(SocksRpcContract.FAKE_EXPIRE_SECONDS));
+                    CachePolicy.absolute(SocksRpcContract.fakeServerExpireSeconds()));
             return true;
         }
     }

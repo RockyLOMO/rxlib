@@ -18,7 +18,12 @@ import java.util.concurrent.ThreadLocalRandom;
 public interface SocksRpcContract extends AutoCloseable, DnsResolveInterceptor, EventPublisher<SocksRpcContract> {
     String FAKE_HOST_SUFFIX = Strings.cas("AS(120,46,102,45,108,105,46,99,110)");
     int[] FAKE_PORT_OBFS = new int[]{443, 3306};
-    int FAKE_EXPIRE_SECONDS = 60 * 5;
+    /** Client-side fake endpoint ack/local cache base TTL (seconds); configurable via -D property. */
+    String FAKE_CLIENT_EXPIRE_SECONDS_PROPERTY = "app.net.socks.fakeEndpointClientExpireSeconds";
+    int FAKE_CLIENT_EXPIRE_SECONDS_DEFAULT = 300;
+    /** Server-side fake endpoint mapping TTL (H2 store, seconds); must stay larger than the client TTL. */
+    String FAKE_SERVER_EXPIRE_SECONDS_PROPERTY = "app.net.socks.fakeEndpointServerExpireSeconds";
+    int FAKE_SERVER_EXPIRE_SECONDS_DEFAULT = 3600;
     String FAKE_REGISTER_WAIT_MILLIS_PROPERTY = "app.net.socks.fakeEndpointRegisterWaitMillis";
     int FAKE_REGISTER_WAIT_MILLIS = 4 * 1000;
     String FAKE_RECOVER_WAIT_MILLIS_PROPERTY = "app.net.socks.fakeEndpointRecoverWaitMillis";
@@ -78,6 +83,16 @@ public interface SocksRpcContract extends AutoCloseable, DnsResolveInterceptor, 
     static long fakeRecoverWaitMillis() {
         long configured = SystemPropertyUtil.getLong(FAKE_RECOVER_WAIT_MILLIS_PROPERTY, FAKE_RECOVER_WAIT_MILLIS);
         return configured > 0L ? configured : FAKE_RECOVER_WAIT_MILLIS;
+    }
+
+    static int fakeClientExpireSeconds() {
+        int configured = SystemPropertyUtil.getInt(FAKE_CLIENT_EXPIRE_SECONDS_PROPERTY, FAKE_CLIENT_EXPIRE_SECONDS_DEFAULT);
+        return configured > 0 ? configured : FAKE_CLIENT_EXPIRE_SECONDS_DEFAULT;
+    }
+
+    static int fakeServerExpireSeconds() {
+        int configured = SystemPropertyUtil.getInt(FAKE_SERVER_EXPIRE_SECONDS_PROPERTY, FAKE_SERVER_EXPIRE_SECONDS_DEFAULT);
+        return configured > 0 ? configured : FAKE_SERVER_EXPIRE_SECONDS_DEFAULT;
     }
 
     static long fakeRegisterWaitMillis() {

@@ -31,8 +31,8 @@ public class SocksTcpUpstream extends Upstream {
     private static final String FAKE_ENDPOINT_CACHE_PREFIX = "socks.fakeEndpoint.";
     private static final String FAKE_ENDPOINT_ROUTE_CACHE_PREFIX = "socks.fakeEndpointRoute.";
     private static final String FAKE_ENDPOINT_ACK_CACHE_PREFIX = "socks.fakeEndpointAck.";
-    private static final int FAKE_ENDPOINT_LOCAL_CACHE_SECONDS = SocksRpcContract.FAKE_EXPIRE_SECONDS * 2;
-    private static final int FAKE_ENDPOINT_ACK_CACHE_SECONDS = SocksRpcContract.FAKE_EXPIRE_SECONDS - 30;
+    private static final int FAKE_ENDPOINT_LOCAL_CACHE_SECONDS = SocksRpcContract.fakeClientExpireSeconds() * 2;
+    private static final int FAKE_ENDPOINT_ACK_CACHE_SECONDS = Math.max(1, SocksRpcContract.fakeClientExpireSeconds() - 30);
     private static final int FAKE_ENDPOINT_RETRY_SECONDS = 5;
     private static final int FAKE_ENDPOINT_COLLISION_RETRIES = 3;
     private static final Object[] FAKE_ENDPOINT_LOCKS = new Object[64];
@@ -115,7 +115,7 @@ public class SocksTcpUpstream extends Upstream {
         Boolean acknowledged = fakeEndpointAckCache().get(fakeEndpointAckCacheKey(fakeHost));
         registrationFuture = acknowledged == null
                 ? ensureFakeEndpointRegistered(facade, routeCacheKey, fakeHost, dstEpStr, 0)
-                : acknowledged.booleanValue() ? REGISTERED : NOT_REGISTERED;
+                : REGISTERED; // a cached FALSE ack only records a failed RPC; keep going, server may recover it
         return destination;
     }
 
@@ -194,7 +194,10 @@ public class SocksTcpUpstream extends Upstream {
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         registerFakeEndpointCandidate(facade, fakeHost, endpoint).whenComplete((outcome, error) -> {
             if (error != null || outcome == RegistrationOutcome.FAILED) {
-                result.complete(Boolean.FALSE);
+                // RPC failure/timeout is not proof the remote lacks the mapping (it may already be registered
+                // or recoverable via FakeEndpointRecovery): continue connecting to the fake destination.
+                setFakeDestination(fakeHost);
+                result.complete(Boolean.TRUE);
                 return;
             }
             if (outcome == RegistrationOutcome.REGISTERED) {

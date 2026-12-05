@@ -130,6 +130,20 @@ egress:
 - **Z5 `weak` 性能调优（T07–T09）**：
   - `RssUdpFirstSession` 与 `MultiplexTransportSession` 全面采用 EventLoop 动态 one-shot deadline 调度（零空闲定时唤醒）；`SharedSessionCongestionControl` 提供会话级共享 BDP pacing、每 RTT 退避冷却、`256 KiB/s` 下限、单流 `2 MiB` inflight 预算唤醒与有界 DRR 公平调度；pacing 队列驻留硬限 `<=40ms`、批量 ACK flush 及零分配 scratch-buffer AEAD/HMAC。
 
+## 5.6 Fake endpoint 注册、缓存与失败后继续连接（2026-12-05）
+
+- 作用：RSS Client 对未解析域名或需隐藏目标的 TCP 连接，用 `xxxx.<suffix>:443|3306` 形式的 fakeHost 作为 SOCKS 目的地，并通过 RPC `fakeEndpoint(fakeHost, realEndpoint, token)` 让 Server 保存 fakeHost→真实 endpoint 映射。
+- **注册失败不中断，继续连接**：RPC 报错、借连接超时（`borrow timeout`）或等待注册超过 `fakeEndpointRegisterWaitMillis`，都只记 WARN，仍用 fakeHost 继续建连（远端可能已有映射，或 Server 通过 `FakeEndpointRecovery` 事件向 Client 回问真实地址后自行恢复）。5 秒的失败确认缓存也不再导致请求直接失败。唯一例外：fakeHost 在 Server 已映射到**不同**目标且碰撞重试用尽时仍返回 `FAILURE`，避免连到错误主机。
+- Server 缓存：映射存放在 `H2StoreCache.DEFAULT`（磁盘 H2 文件 `rx.mv.db`，重启后保留），绝对过期，每次成功注册重新计时。
+- Client 缓存：`MemoryCache`，仅内存；确认缓存 = `fakeEndpointClientExpireSeconds - 30` 秒，本地映射/路由缓存 = `fakeEndpointClientExpireSeconds × 2` 秒。必须保证 Server TTL 大于 Client TTL。
+- 配置项（JVM `-D`，已写入 `deploy/rss/start.sh`、`deploy/rss-svr/start.sh`，可用同名环境变量覆盖）：
+
+| 位置 | JVM 属性 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| Client | `app.net.socks.fakeEndpointRegisterWaitMillis` | `FAKE_ENDPOINT_REGISTER_WAIT_MILLIS` | 4000 | 等待注册的最长毫秒，超时后继续连接 |
+| Client | `app.net.socks.fakeEndpointClientExpireSeconds` | `FAKE_ENDPOINT_CLIENT_EXPIRE_SECONDS` | 300 | Client 缓存基准 TTL（秒） |
+| Server | `app.net.socks.fakeEndpointServerExpireSeconds` | `FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS` | 3600 | Server 映射 TTL（秒），原为 300 |
+| Server | `app.net.socks.fakeEndpointRecoverWaitMillis` | `FAKE_ENDPOINT_RECOVER_WAIT_MILLIS` | 1200 | 未知 fakeHost 时等待 Client 恢复回应的毫秒 |
 ## 6. 核心监控指标与堆外内存基线
 
 启用诊断后，建议持续采集以下核心指标（按 1 vCPU / 768 MiB 服务端预算基线对照进程 RSS 与 Netty 堆外内存）：
