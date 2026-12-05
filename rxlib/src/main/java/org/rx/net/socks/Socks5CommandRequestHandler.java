@@ -336,8 +336,8 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Def
                 DiagnosticMetrics.record("socks.fake.endpoint.register.wait.timeout.count", 1D,
                         "port=" + Sockets.getAttr(inbound, SocksContext.SOCKS_SVR).getConfig().getListenPort());
             }
-            log.debug("Fake endpoint registration wait timeout dst={}", e.getFirstDestination());
-            failFakeEndpointRegistration(inbound, dstAddrType, e);
+            log.warn("Fake endpoint registration wait timeout, continue connect dst={}", e.getFirstDestination());
+            resumePreparedConnect(inbound, dstAddrType, e, reconnectionAttempts);
         }, SocksRpcContract.fakeRegisterWaitMillis(), TimeUnit.MILLISECONDS);
 
         registration.whenComplete((registered, error) -> inbound.eventLoop().execute(() -> {
