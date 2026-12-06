@@ -1869,16 +1869,26 @@ public final class Sockets {
 
     private static boolean isBenignAutoReadCloseError(Channel ch, Throwable err) {
         if (ch == null || !ch.isOpen() || !ch.isActive() || !ch.isRegistered()) {
+            org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
+            return true;
+        }
+        if (ch instanceof io.netty.channel.socket.DuplexChannel
+                && ((io.netty.channel.socket.DuplexChannel) ch).isInputShutdown()) {
+            org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
             return true;
         }
         for (Throwable c = err; c != null; c = c.getCause()) {
             if (c instanceof java.nio.channels.ClosedChannelException) {
+                org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
                 return true;
             }
             String msg = c.getMessage();
-            if (msg != null && (msg.contains("epoll_ctl")
-                    || msg.contains("No such file or directory")
-                    || msg.contains("Bad file descriptor"))) {
+            if (msg != null && msg.contains("epoll_ctl")
+                    && (msg.contains("No such file or directory")
+                    || msg.contains("Bad file descriptor")
+                    || msg.contains("error(-2)")
+                    || msg.contains("error(-9)"))) {
+                org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
                 return true;
             }
         }

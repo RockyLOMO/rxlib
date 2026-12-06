@@ -46,5 +46,9 @@ public class GlobalChannelHandlerTest {
         assertTrue(GlobalChannelHandler.isExpectedChannelException(new NotYetConnectedException()));
         assertTrue(GlobalChannelHandler.isExpectedChannelException(new RuntimeException(new NotYetConnectedException())));
         assertFalse(GlobalChannelHandler.isExpectedChannelException(new IllegalStateException("boom")));
+        // S09: IOException with null/empty message must NOT be silently suppressed
+        assertFalse(GlobalChannelHandler.isExpectedChannelException(new java.io.IOException()));
+        assertFalse(GlobalChannelHandler.isExpectedChannelException(new java.io.IOException("")));
+        assertTrue(GlobalChannelHandler.isExpectedChannelException(new java.io.IOException("Connection reset by peer")));
     }
 }
