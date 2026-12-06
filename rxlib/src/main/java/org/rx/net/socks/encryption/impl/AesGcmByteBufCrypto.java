@@ -315,8 +315,7 @@ abstract class AesGcmByteBufCrypto extends AeadCrypto implements AutoCloseable {
 
     private int applyCipher(Cipher cipher, ByteBuffer input, ByteBuffer output) throws GeneralSecurityException {
         int start = output.position();
-        cipher.update(input, output);
-        cipher.doFinal(Bytes.EMPTY_NIO, output);
+        cipher.doFinal(input, output);
         return output.position() - start;
     }
 
@@ -343,19 +342,31 @@ abstract class AesGcmByteBufCrypto extends AeadCrypto implements AutoCloseable {
     private int applyCipher(Cipher cipher, ByteBuf in, int index, int length, ByteBuffer output)
             throws GeneralSecurityException {
         int start = output.position();
-        if (length > 0) {
-            if (in.nioBufferCount() == 1) {
-                cipher.update(in.nioBuffer(index, length), output);
-            } else {
-                ByteBuffer[] buffers = in.nioBuffers(index, length);
-                for (ByteBuffer buffer : buffers) {
-                    if (buffer.hasRemaining()) {
-                        cipher.update(buffer, output);
-                    }
+        if (length == 0) {
+            cipher.doFinal(Bytes.EMPTY_NIO, output);
+        } else if (in.nioBufferCount() == 1) {
+            // Factor 4: Single-pass doFinal(ByteBuffer, ByteBuffer) avoids SunJCE GCM update() staging byte[].
+            cipher.doFinal(in.nioBuffer(index, length), output);
+        } else {
+            ByteBuffer[] buffers = in.nioBuffers(index, length);
+            int lastNonEmpty = -1;
+            for (int i = buffers.length - 1; i >= 0; i--) {
+                if (buffers[i].hasRemaining()) {
+                    lastNonEmpty = i;
+                    break;
                 }
             }
+            if (lastNonEmpty < 0) {
+                cipher.doFinal(Bytes.EMPTY_NIO, output);
+            } else {
+                for (int i = 0; i < lastNonEmpty; i++) {
+                    if (buffers[i].hasRemaining()) {
+                        cipher.update(buffers[i], output);
+                    }
+                }
+                cipher.doFinal(buffers[lastNonEmpty], output);
+            }
         }
-        cipher.doFinal(Bytes.EMPTY_NIO, output);
         return output.position() - start;
     }
 

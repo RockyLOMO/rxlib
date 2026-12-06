@@ -94,6 +94,14 @@ public class TcpBackpressureHandler extends ChannelInboundHandlerAdapter {
         try {
             Channel outbound = ctx.channel();
 
+            // Factor 4: Netty WriteBufferWaterMark and KCP/Pacer writability already enforce high/low hysteresis.
+            // Never stall inbound read resumption for up to 50ms once outbound crosses below its low watermark.
+            if (paused && outbound.isWritable()) {
+                stopTimer();
+                onEvent(outbound, System.nanoTime());
+                return;
+            }
+
             ScheduledFuture<?> t = timer.get();
             if (t != null
             // && !t.isDone()

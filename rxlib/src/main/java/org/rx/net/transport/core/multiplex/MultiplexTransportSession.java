@@ -2502,10 +2502,10 @@ public final class MultiplexTransportSession {
                 int savedIdx = kcpPacket.readerIndex();
                 sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
                         UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
-                // R4.12: On weak links with asymmetric 20-30% reverse loss, KCP ACK packets are tiny (<=512B,
-                // ~2-4% of data volume) and non-cumulative; sending 1 idempotent duplicate cuts ACK loss p -> p^2
-                // (30% -> 9%) and consecutive ACK starvation 11x with negligible CPU/wire cost.
-                if (profile == RssProfile.WEAK && kcpPacket.readableBytes() <= 512) {
+                // R4.12 + Factor 4: On weak links with observed loss (forward FEC recovery or reverse-triggered
+                // retransmits/duplicates), send 1 idempotent duplicate of tiny KCP control packets (<=512B) to cut
+                // ACK loss p -> p^2; skip the extra copy when the link is clean (0% observed loss).
+                if (shouldDuplicateWeakControl(entry) && kcpPacket.readableBytes() <= 512) {
                     kcpPacket.readerIndex(savedIdx);
                     sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
                             UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
@@ -2519,6 +2519,18 @@ public final class MultiplexTransportSession {
         } finally {
             kcpPacket.release();
         }
+    }
+
+    private boolean shouldDuplicateWeakControl(StreamEntry entry) {
+        if (profile != RssProfile.WEAK || entry == null) {
+            return false;
+        }
+        org.rx.net.transport.core.internal.vendor.kcp.KcpCore kcp = entry.kcpEngine.kcp();
+        if (kcp.rxDupSegments() > 0 || kcp.txRetransmitSegments() > 0 || kcp.txFastRetransmitSegments() > 0) {
+            return true;
+        }
+        org.rx.net.transport.core.fec.FecStats fs = entry.streamFec.stats();
+        return fs != null && (fs.recoveredPackets > 0 || fs.unrecoverableGroups > 0);
     }
 
     private void sendStreamFecPacket(StreamEntry entry, ByteBuf fecPayload) {

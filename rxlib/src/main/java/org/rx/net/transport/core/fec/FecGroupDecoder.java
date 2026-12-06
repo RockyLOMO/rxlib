@@ -14,11 +14,14 @@ package org.rx.net.transport.core.fec;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.Unpooled;
 import org.rx.net.transport.core.internal.vendor.rs.ReedSolomon;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 import org.rx.net.udp.UdpSequenceWindow;
 
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -31,6 +34,8 @@ import java.util.function.LongSupplier;
 public final class FecGroupDecoder implements AutoCloseable {
     private static final int FEEDBACK_GROUP_WINDOW = 8;
     private static final int FAST_LOSS_FEEDBACK_GROUPS = 3;
+    /** Factor 4: Bounded per-decoder reusable shard slab pool (~67 KiB max at 1400B MTU) to avoid per-packet byte[] GC churn. */
+    private static final int MAX_POOLED_SHARDS = 48;
 
     private static final class DecodeGroup {
         final int groupId;
@@ -73,6 +78,7 @@ public final class FecGroupDecoder implements AutoCloseable {
     private final FecStats stats;
     private final RecoveryMemoryBudget.Slice memorySlice;
     private final Map<Integer, DecodeGroup> activeGroups = new LinkedHashMap<>();
+    private final Deque<byte[]> shardPool = new ArrayDeque<>(MAX_POOLED_SHARDS);
 
     private UdpSequenceWindow completedGroups = new UdpSequenceWindow(512);
     private int maxPayloadBytes = 1400;
@@ -104,7 +110,33 @@ public final class FecGroupDecoder implements AutoCloseable {
     }
 
     public void updateMaxPayloadBytes(int maxPayloadBytes) {
-        this.maxPayloadBytes = Math.max(64, maxPayloadBytes);
+        int next = Math.max(64, maxPayloadBytes);
+        if (next != this.maxPayloadBytes) {
+            this.maxPayloadBytes = next;
+            shardPool.clear();
+        }
+    }
+
+    private int poolShardSize() {
+        return Math.max(256, maxPayloadBytes + 2);
+    }
+
+    private byte[] borrowShard(int minLen) {
+        int poolSize = poolShardSize();
+        if (minLen <= poolSize) {
+            byte[] recycled = shardPool.pollFirst();
+            if (recycled != null && recycled.length == poolSize) {
+                return recycled;
+            }
+            return new byte[poolSize];
+        }
+        return new byte[minLen];
+    }
+
+    private void recycleShard(byte[] buf) {
+        if (buf != null && buf.length == poolShardSize() && shardPool.size() < MAX_POOLED_SHARDS) {
+            shardPool.addFirst(buf);
+        }
     }
 
     public long bufferedBytes() {
@@ -146,11 +178,11 @@ public final class FecGroupDecoder implements AutoCloseable {
             if (len > maxPayloadBytes) {
                 return false;
             }
-            ByteBuf out = alloc.ioBuffer(len);
             if (len > 0) {
-                out.writeBytes(wirePacket, pos + FecGroupEncoder.HEADER_BYTES, len);
+                deliverDirect(wirePacket, pos + FecGroupEncoder.HEADER_BYTES, len, appOut);
+            } else {
+                appOut.accept(Unpooled.EMPTY_BUFFER);
             }
-            appOut.accept(out);
             if (groupId != 0) {
                 recordBypassProbe(groupId, controlOut);
             }
@@ -246,7 +278,7 @@ public final class FecGroupDecoder implements AutoCloseable {
                 }
                 return true;
             }
-            byte[] buf = new byte[allocLen];
+            byte[] buf = borrowShard(allocLen);
             buf[0] = (byte) ((len >>> 8) & 0xFF);
             buf[1] = (byte) (len & 0xFF);
             wirePacket.getBytes(pos + FecGroupEncoder.HEADER_BYTES, buf, 2, len);
@@ -257,7 +289,7 @@ public final class FecGroupDecoder implements AutoCloseable {
             if (storedLen > group.maxDataShardLen) {
                 group.maxDataShardLen = storedLen;
             }
-            recordReservedGroupBytes(group, buf.length);
+            recordReservedGroupBytes(group, allocLen);
         } else {
             if (memorySlice != null && !memorySlice.tryReserve(len)) {
                 stats.evictedGroups++;
@@ -268,13 +300,13 @@ public final class FecGroupDecoder implements AutoCloseable {
                 }
                 return true;
             }
-            byte[] buf = new byte[len];
+            byte[] buf = borrowShard(len);
             wirePacket.getBytes(pos + FecGroupEncoder.HEADER_BYTES, buf, 0, len);
             group.shards[shardIdx] = buf;
             group.shardLens[shardIdx] = len;
             group.present[shardIdx] = true;
             group.receivedParity++;
-            recordReservedGroupBytes(group, buf.length);
+            recordReservedGroupBytes(group, len);
         }
 
         tryCompleteOrRecover(group, appOut, controlOut);
@@ -313,47 +345,56 @@ public final class FecGroupDecoder implements AutoCloseable {
         boolean[] present = new boolean[total];
         int maxBurst = 0;
         int curBurst = 0;
-        for (int i = 0; i < total; i++) {
-            present[i] = i < g.present.length && g.present[i];
-            if (present[i]) {
-                byte[] existing = g.shards[i];
-                int existingLen = g.shardLens[i];
-                if (existing.length < shardLen) {
-                    existing = Arrays.copyOf(existing, shardLen);
-                } else if (existingLen < shardLen) {
-                    Arrays.fill(existing, existingLen, shardLen, (byte) 0);
-                }
-                rsShards[i] = existing;
-                if (i < k) {
-                    curBurst = 0;
-                }
-            } else if (i < k) {
-                rsShards[i] = new byte[shardLen];
-                curBurst++;
-                if (curBurst > maxBurst) {
-                    maxBurst = curBurst;
-                }
-            } else {
-                rsShards[i] = null; // Not needed by decodeMissingDataOnly!
-            }
-        }
-
-        ReedSolomon rs = ReedSolomon.cached(k, m);
-        int recovered = rs.decodeMissingDataOnly(rsShards, present, 0, shardLen);
-        stats.decodeNanos += Math.max(0L, System.nanoTime() - startNanos);
-
+        int recovered = 0;
         int deliveredRecovered = 0;
-        for (int i = 0; i < k; i++) {
-            if (!present[i]) {
-                byte[] rec = rsShards[i];
-                int origLen = ((rec[0] & 0xFF) << 8) | (rec[1] & 0xFF);
-                if (origLen > 0 && origLen <= shardLen - 2 && origLen <= maxPayloadBytes) {
-                    ByteBuf out = alloc.ioBuffer(origLen);
-                    out.writeBytes(rec, 2, origLen);
-                    stats.recoveredPackets++;
-                    stats.recoveredBytes += origLen;
-                    deliveredRecovered++;
-                    appOut.accept(out);
+        try {
+            for (int i = 0; i < total; i++) {
+                present[i] = i < g.present.length && g.present[i];
+                if (present[i]) {
+                    byte[] existing = g.shards[i];
+                    int existingLen = g.shardLens[i];
+                    if (existing.length < shardLen) {
+                        existing = Arrays.copyOf(existing, shardLen);
+                    } else if (existingLen < shardLen) {
+                        Arrays.fill(existing, existingLen, shardLen, (byte) 0);
+                    }
+                    rsShards[i] = existing;
+                    if (i < k) {
+                        curBurst = 0;
+                    }
+                } else if (i < k) {
+                    rsShards[i] = borrowShard(shardLen);
+                    curBurst++;
+                    if (curBurst > maxBurst) {
+                        maxBurst = curBurst;
+                    }
+                } else {
+                    rsShards[i] = null; // Not needed by decodeMissingDataOnly!
+                }
+            }
+
+            ReedSolomon rs = ReedSolomon.cached(k, m);
+            recovered = rs.decodeMissingDataOnly(rsShards, present, 0, shardLen);
+            stats.decodeNanos += Math.max(0L, System.nanoTime() - startNanos);
+
+            for (int i = 0; i < k; i++) {
+                if (!present[i]) {
+                    byte[] rec = rsShards[i];
+                    int origLen = ((rec[0] & 0xFF) << 8) | (rec[1] & 0xFF);
+                    if (origLen > 0 && origLen <= shardLen - 2 && origLen <= maxPayloadBytes) {
+                        ByteBuf out = alloc.ioBuffer(origLen);
+                        out.writeBytes(rec, 2, origLen);
+                        stats.recoveredPackets++;
+                        stats.recoveredBytes += origLen;
+                        deliveredRecovered++;
+                        appOut.accept(out);
+                    }
+                }
+            }
+        } finally {
+            for (int i = 0; i < k; i++) {
+                if (!present[i] && rsShards[i] != null) {
+                    recycleShard(rsShards[i]);
                 }
             }
         }
@@ -508,6 +549,15 @@ public final class FecGroupDecoder implements AutoCloseable {
     }
 
     private void releaseGroupBytes(DecodeGroup g) {
+        if (g.shards != null) {
+            for (int i = 0; i < g.shards.length; i++) {
+                byte[] shard = g.shards[i];
+                if (shard != null) {
+                    g.shards[i] = null;
+                    recycleShard(shard);
+                }
+            }
+        }
         if (g.memoryBytes > 0) {
             bufferedBytes = Math.max(0L, bufferedBytes - g.memoryBytes);
             if (memorySlice != null) {
@@ -524,6 +574,7 @@ public final class FecGroupDecoder implements AutoCloseable {
             releaseGroupBytes(g);
         }
         activeGroups.clear();
+        shardPool.clear();
         completedGroups = new UdpSequenceWindow(512);
         obsGroups = 0;
         obsRawReceived = 0;

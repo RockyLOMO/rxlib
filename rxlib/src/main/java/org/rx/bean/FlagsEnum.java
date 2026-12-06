@@ -97,12 +97,26 @@ public final class FlagsEnum<T extends Enum<T> & NEnum<T>> implements NEnum<T> {
         return fEnum != null && (flags & fEnum.flags) == fEnum.flags;
     }
 
+    public FlagsEnum<T> add(T nEnum) {
+        if (nEnum != null) {
+            flags |= nEnum.getValue();
+        }
+        return this;
+    }
+
     @SuppressWarnings(NON_UNCHECKED)
     public FlagsEnum<T> add(T... nEnum) {
         if (!Arrays.isEmpty(nEnum)) {
             for (T t : nEnum) {
                 flags |= t.getValue();
             }
+        }
+        return this;
+    }
+
+    public FlagsEnum<T> remove(T nEnum) {
+        if (nEnum != null) {
+            flags &= ~nEnum.getValue();
         }
         return this;
     }
@@ -115,6 +129,14 @@ public final class FlagsEnum<T extends Enum<T> & NEnum<T>> implements NEnum<T> {
             }
         }
         return this;
+    }
+
+    public boolean has(T nEnum) {
+        if (nEnum == null) {
+            return true;
+        }
+        int val = nEnum.getValue();
+        return (flags & val) == val;
     }
 
     @SuppressWarnings(NON_UNCHECKED)
