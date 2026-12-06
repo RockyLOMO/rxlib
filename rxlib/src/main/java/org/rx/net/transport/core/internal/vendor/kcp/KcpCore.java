@@ -973,9 +973,6 @@ public final class KcpCore {
                     if (ackBatchCount >= 4 && gap >= 22) {
                         // Past any maxK=20 RS FEC group: skipped segment is definitely unrecovered; fast-retransmit now.
                         step = fastresend > 0 ? fastresend : 2;
-                    } else if (ackBatchCount >= 8) {
-                        // 8..16 batched ACKs: advance fastack by 2 (waits 1 more batch for RS parity when fastresend=3).
-                        step = 2;
                     } else {
                         step = 1;
                     }
@@ -1668,7 +1665,7 @@ public final class KcpCore {
             }
             flush();
             if (pacedOut && cc != null) {
-                int paceDelay = Math.max(2, cc.nextPacingDelayMillis(this));
+                int paceDelay = Math.max(1, cc.nextPacingDelayMillis(this));
                 if (paceDelay < interval) {
                     tsFlush = current + paceDelay;
                 }

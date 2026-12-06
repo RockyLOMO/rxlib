@@ -225,6 +225,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             return;
         }
         int now = kcp.current();
+        sendBudget.recordDeliveredBytes(ackedBytes, nowMillis(kcp));
         int mss = Math.max(1, kcp.mss());
         boolean bulkFlight = priorInFlight >= Math.max(4, kcp.cwnd() >>> 1) || ackedBytes >= mss * 4;
         if (!hasSeenFirstAck) {
@@ -403,7 +404,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         }
         sendBudget.setRateBytesPerSec(targetRate);
 
-        int rtt = effectiveMinRtt();
+        int rtt = Math.max(20, effectiveMinRtt());
         double bdpBytes = (maxDeliveryRateBytesPerSec * rtt) / 1000.0;
         int targetCwnd = (int) Math.ceil((bdpBytes * cwndGain) / mss) + 4;
         if (inStartup && !isQueueCongested()) {
