@@ -238,7 +238,7 @@ public final class RssDatagramHandler extends ChannelDuplexHandler {
 
     private static void sizeReceiveBuffer(ChannelHandlerContext ctx) {
         // Shared relay sockets also read unfragmented datagrams from local apps or Internet UDP targets up to 64 KiB.
-        ctx.channel().config().setRecvByteBufAllocator(new FixedRecvByteBufAllocator(65536));
+        ctx.channel().config().setRecvByteBufAllocator(Sockets.udpRecvAllocator(65536));
     }
 
     @Override

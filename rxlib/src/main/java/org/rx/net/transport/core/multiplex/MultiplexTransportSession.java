@@ -317,6 +317,8 @@ public final class MultiplexTransportSession {
     private int eventBatchDepth;
     private boolean batchNeedsDrain;
     private boolean batchNeedsReschedule;
+    private boolean serverReadBurstActive;
+    private boolean serverReadBurstQueued;
     private long nettyWriteCount;
     private long nettyFlushCount;
     // P04: Cached active outbound bulk stream count (updated on state transitions/tick to keep per-ACK O(1))
@@ -1468,14 +1470,12 @@ public final class MultiplexTransportSession {
                 ? new InetSocketAddress(target.getAddress(), 0)
                 : new InetSocketAddress(0);
         int recvBufSize = Math.max(2048, negotiatedMtu + 128);
-        Bootstrap b = new Bootstrap()
+        Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
                 .group(sessionLoop)
                 .channel(Sockets.udpChannelClass())
                 .option(ChannelOption.SO_REUSEADDR, false)
                 .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
-                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024)
-                .option(ChannelOption.RCVBUF_ALLOCATOR,
-                        (FixedRecvByteBufAllocator) new FixedRecvByteBufAllocator(recvBufSize).maxMessagesPerRead(64))
+                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
                 .handler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
@@ -2728,11 +2728,27 @@ public final class MultiplexTransportSession {
     // ---- Inbound Packet & Frame Dispatch ----
 
     public void onServerUdpPacket(Channel ingressChannel, InetSocketAddress sender, ByteBuf packetBytes) {
+        onServerUdpPacket(ingressChannel, sender, packetBytes, false);
+    }
+
+    public boolean markReadBurstQueued() {
+        if (serverReadBurstQueued) {
+            return false;
+        }
+        serverReadBurstQueued = true;
+        return true;
+    }
+
+    public void onServerUdpPacket(Channel ingressChannel, InetSocketAddress sender, ByteBuf packetBytes, boolean partOfReadBurst) {
         if (closed) {
             packetBytes.release();
             return;
         }
         if (sessionLoop.inEventLoop()) {
+            if (partOfReadBurst && !serverReadBurstActive) {
+                serverReadBurstActive = true;
+                beginEventBatch();
+            }
             handleUdpPacketOnLoop(ingressChannel, sender, packetBytes);
         } else {
             try {
@@ -2740,6 +2756,17 @@ public final class MultiplexTransportSession {
             } catch (RuntimeException rejected) {
                 packetBytes.release();
             }
+        }
+    }
+
+    public void onServerUdpReadComplete() {
+        if (!sessionLoop.inEventLoop()) {
+            return;
+        }
+        serverReadBurstQueued = false;
+        if (serverReadBurstActive) {
+            serverReadBurstActive = false;
+            endEventBatch();
         }
     }
 
@@ -4256,6 +4283,8 @@ public final class MultiplexTransportSession {
     }
 
     private final class ClientUdpInboundHandler extends SimpleChannelInboundHandler<DatagramPacket> {
+        private boolean readBurstActive;
+
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
             if (closed) {
@@ -4269,7 +4298,29 @@ public final class MultiplexTransportSession {
                 }
                 return;
             }
+            if (!readBurstActive) {
+                readBurstActive = true;
+                beginEventBatch();
+            }
             handleUdpPacketOnLoop(ctx.channel(), packet.sender(), content.retain());
+        }
+
+        @Override
+        public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+            if (readBurstActive) {
+                readBurstActive = false;
+                endEventBatch();
+            }
+            super.channelReadComplete(ctx);
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            if (readBurstActive) {
+                readBurstActive = false;
+                endEventBatch();
+            }
+            super.channelInactive(ctx);
         }
 
         @Override

@@ -45,6 +45,7 @@ public final class AdaptiveUdpPort implements AutoCloseable {
     private volatile boolean closed;
     private volatile BiPredicate<InetSocketAddress, ByteBuf> controlPacketHandler;
     private volatile BiPredicate<Channel, DatagramPacket> rawPacketInterceptor;
+    private volatile Consumer<Channel> rawReadCompleteListener;
     // Both sockets share one UDP EventLoop. Includes authenticated port-hop probes and framing.
     private long txPackets, txBytes, rxPackets, rxBytes;
 
@@ -70,8 +71,22 @@ public final class AdaptiveUdpPort implements AutoCloseable {
             @Override protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
                 receive(ctx.channel(), packet);
             }
-        }); }).option(ChannelOption.SO_REUSEADDR, false)
-                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(MAX_PACKET + (proxy == null ? 1 : 23)));
+            @Override public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+                Consumer<Channel> listener = rawReadCompleteListener;
+                if (listener != null) {
+                    listener.accept(ctx.channel());
+                }
+                super.channelReadComplete(ctx);
+            }
+            @Override public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+                Consumer<Channel> listener = rawReadCompleteListener;
+                if (listener != null) {
+                    listener.accept(ctx.channel());
+                }
+                super.channelInactive(ctx);
+            }
+        }); }).option(ChannelOption.SO_REUSEADDR, false);
+        Sockets.configureUdpRecvBatching(bootstrap, Math.max(2048, MAX_PACKET + (proxy == null ? 1 : 23)));
         bind = bootstrap.bind(local);
         bind.channel().closeFuture().addListener(f -> recordTraffic());
         try {
@@ -194,6 +209,11 @@ public final class AdaptiveUdpPort implements AutoCloseable {
      */
     public void setRawPacketInterceptor(BiPredicate<Channel, DatagramPacket> interceptor) {
         this.rawPacketInterceptor = interceptor;
+    }
+
+    /** Optional EventLoop-thread callback fired at {@code channelReadComplete} to flush coalesced UDP RX bursts. */
+    public void setRawReadCompleteListener(Consumer<Channel> listener) {
+        this.rawReadCompleteListener = listener;
     }
 
     public Channel primaryChannel() {

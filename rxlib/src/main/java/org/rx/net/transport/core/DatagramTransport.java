@@ -50,7 +50,7 @@ public final class DatagramTransport extends Disposable {
     private DatagramTransport(@NonNull DatagramTransportConfig config) {
         this.config = config;
         int recvBytes = Math.max(2048, config.getMaxReceiveBytes());
-        Bootstrap bootstrap = Sockets.udpBootstrap(config, ch -> {
+        Bootstrap bootstrap = Sockets.configureUdpRecvBatching(Sockets.udpBootstrap(config, ch -> {
             ch.pipeline().addLast("coreDatagram", new SimpleChannelInboundHandler<DatagramPacket>() {
                 @Override
                 protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
@@ -65,7 +65,7 @@ public final class DatagramTransport extends Disposable {
                     log.warn("datagram transport error local={}", ctx.channel().localAddress(), cause);
                 }
             });
-        }).option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(recvBytes));
+        }), recvBytes);
 
         InetSocketAddress bindAddress = Sockets.newAnyEndpoint(config.getBindPort());
         this.channels = Collections.unmodifiableList(Sockets.bindChannels(bootstrap, bindAddress, config));

@@ -34,7 +34,7 @@ public class ShadowsocksServer extends Disposable implements EventPublisher<Shad
     final List<Channel> udpChannels;
     final AtomicInteger activeChannels = new AtomicInteger();
     // UDP cannot retrieve the remainder of a truncated datagram on the next read.
-    static final FixedRecvByteBufAllocator UDP_RECV = new FixedRecvByteBufAllocator(65536);
+    static final FixedRecvByteBufAllocator UDP_RECV = Sockets.udpRecvAllocator(65536);
     private static EventExecutorGroup SHARED_CRYPTO_GROUP;
 
     private static synchronized EventExecutorGroup sharedCryptoGroup() {

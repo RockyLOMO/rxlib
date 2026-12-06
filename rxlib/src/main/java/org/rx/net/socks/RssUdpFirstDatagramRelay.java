@@ -86,7 +86,7 @@ final class RssUdpFirstDatagramRelay {
         Bootstrap b = new Bootstrap()
                 .group(loop)
                 .channel(Sockets.udpChannelClass())
-                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(65536))
+                .option(ChannelOption.RCVBUF_ALLOCATOR, Sockets.udpRecvAllocator(65536))
                 .handler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {

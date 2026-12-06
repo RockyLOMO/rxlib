@@ -81,6 +81,13 @@ public final class RssNativeHub implements AutoCloseable {
     private final OpenClaimTable claimTable;
     private final ConcurrentHashMap<Long, MultiplexTransportSession> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, AuthLookupResult> sessionAuths = new ConcurrentHashMap<>();
+    private final io.netty.util.concurrent.FastThreadLocal<java.util.ArrayList<MultiplexTransportSession>> activeReadBurstSessions =
+            new io.netty.util.concurrent.FastThreadLocal<java.util.ArrayList<MultiplexTransportSession>>() {
+                @Override
+                protected java.util.ArrayList<MultiplexTransportSession> initialValue() {
+                    return new java.util.ArrayList<>(8);
+                }
+            };
     private final Object reaperLock = new Object();
     private volatile java.util.concurrent.ScheduledFuture<?> reaperTask;
     private volatile boolean closed;
@@ -264,6 +271,10 @@ public final class RssNativeHub implements AutoCloseable {
      * Returns {@code true} if consumed (caller handles packet release contract just like {@code RssUdpFirstHub}).
      */
     boolean dispatchUdpDatagram(Channel ingressChannel, DatagramPacket packet) {
+        return dispatchUdpDatagram(ingressChannel, packet, false);
+    }
+
+    boolean dispatchUdpDatagram(Channel ingressChannel, DatagramPacket packet, boolean partOfReadBurst) {
         if (closed) {
             return false;
         }
@@ -285,11 +296,33 @@ public final class RssNativeHub implements AutoCloseable {
             long sid = data.getLong(pos + 2);
             MultiplexTransportSession session = sessions.get(sid);
             if (session != null) {
-                session.onServerUdpPacket(ingressChannel, packet.sender(), data.retain());
+                if (partOfReadBurst && session.eventLoop().inEventLoop()) {
+                    if (session.markReadBurstQueued()) {
+                        activeReadBurstSessions.get().add(session);
+                    }
+                    session.onServerUdpPacket(ingressChannel, packet.sender(), data.retain(), true);
+                } else {
+                    session.onServerUdpPacket(ingressChannel, packet.sender(), data.retain(), false);
+                }
                 return true;
             }
         }
         return false;
+    }
+
+    void onIngressReadComplete() {
+        java.util.ArrayList<MultiplexTransportSession> touched = activeReadBurstSessions.getIfExists();
+        if (touched == null || touched.isEmpty()) {
+            return;
+        }
+        try {
+            for (int i = 0, n = touched.size(); i < n; i++) {
+                MultiplexTransportSession session = touched.get(i);
+                session.onServerUdpReadComplete();
+            }
+        } finally {
+            touched.clear();
+        }
     }
 
     private void handleUdpSessionOpen(Channel ingressChannel, InetSocketAddress sender, ByteBuf packet) {
@@ -601,7 +634,7 @@ public final class RssNativeHub implements AutoCloseable {
             Bootstrap b = new Bootstrap()
                     .group(session.eventLoop())
                     .channel(Sockets.udpChannelClass())
-                    .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(65536))
+                    .option(ChannelOption.RCVBUF_ALLOCATOR, Sockets.udpRecvAllocator(65536))
                     .handler(new ChannelInitializer<Channel>() {
                         @Override
                         protected void initChannel(Channel ch) {
