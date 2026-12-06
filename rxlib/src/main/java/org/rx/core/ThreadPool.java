@@ -2148,6 +2148,12 @@ public class ThreadPool extends ThreadPoolExecutor {
                 pendingUnstartedWorkers.remove(w);
                 continue;
             }
+            // JDK 21+ ThreadPoolExecutor starts workers via ThreadContainer.start(t), bypassing PoolWorkerThread.start().
+            // Never reclaim a thread that has already been started by the JVM and is merely racing into run().
+            Thread.State ts = w.getState();
+            if (ts != Thread.State.NEW && ts != Thread.State.TERMINATED) {
+                continue;
+            }
             if (forceShutdown || isShutdown() || (now - w.createdNanos >= UNSTARTED_WORKER_GRACE_NANOS)) {
                 if (w.lifecycleState.compareAndSet(PoolWorkerThread.STATE_ALLOCATED, PoolWorkerThread.STATE_RECLAIMED)) {
                     pendingUnstartedWorkers.remove(w);
@@ -2203,8 +2209,34 @@ public class ThreadPool extends ThreadPoolExecutor {
 
     void onWorkerStarted(PoolWorkerThread worker) {
         pendingUnstartedWorkers.remove(worker);
-        if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_STARTING, PoolWorkerThread.STATE_STARTED)) {
-            startingWorkers.updateAndGet(v -> Math.max(0, v - 1));
+        for (;;) {
+            int st = worker.lifecycleState.get();
+            if (st == PoolWorkerThread.STATE_STARTING) {
+                if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_STARTING, PoolWorkerThread.STATE_STARTED)) {
+                    startingWorkers.updateAndGet(v -> Math.max(0, v - 1));
+                    break;
+                }
+            } else if (st == PoolWorkerThread.STATE_ALLOCATED) {
+                // JDK 21+ ThreadPoolExecutor invokes Thread.start(ThreadContainer), skipping PoolWorkerThread.start().
+                if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_ALLOCATED, PoolWorkerThread.STATE_STARTED)) {
+                    break;
+                }
+            } else if (st == PoolWorkerThread.STATE_RECLAIMED) {
+                ResourceWatchman.BudgetGroup reacquired = tryAcquireWorkerPermit();
+                if (reacquired == PERMIT_DENIED) {
+                    // Leave STATE_RECLAIMED so onWorkerExited/releaseWorkerPermit will not underflow permits.
+                    log.warn("Worker {} entered run() after permit reclamation with budget exhausted in {}", worker.getName(), poolName);
+                    break;
+                }
+                worker.permitGroup = reacquired;
+                if (worker.lifecycleState.compareAndSet(PoolWorkerThread.STATE_RECLAIMED, PoolWorkerThread.STATE_STARTED)) {
+                    break;
+                }
+                worker.permitGroup = null;
+                releaseRawWorkerPermit(reacquired);
+            } else {
+                break;
+            }
         }
         liveWorkers.incrementAndGet();
         workers.add(worker);
@@ -2275,7 +2307,7 @@ public class ThreadPool extends ThreadPoolExecutor {
         }
         int queued = runnableQueuedCount();
         int idle = idleWorkerCount();
-        int starting = startingWorkers.get();
+        int starting = startingWorkerCount();
         boolean priority = task != null && task.flags.has(RunFlag.PRIORITY);
         if (queued > idle + starting
                 || dependencyBlockedWorkers.get() > 0
@@ -2311,7 +2343,8 @@ public class ThreadPool extends ThreadPoolExecutor {
                 int actualPrestarts = 0;
                 if (hasQueued && !isShutdown()) {
                     int queued = runnableQueuedCount();
-                    int needed = Math.min(queued, bounded - (liveWorkers.get() + startingWorkers.get()));
+                    int existingOrStarting = Math.max(liveWorkers.get() + startingWorkerCount(), getPoolSize());
+                    int needed = Math.min(queued, bounded - existingOrStarting);
                     wantedPrestarts = Math.max(0, needed);
                     while (needed-- > 0 && !getQueue().isEmpty() && !isShutdown()) {
                         if (!prestartCoreThread()) {
@@ -2321,7 +2354,7 @@ public class ThreadPool extends ThreadPoolExecutor {
                     }
                 }
                 if (bounded > currentCore && hasQueued && wantedPrestarts > 0 && actualPrestarts == 0
-                        && (liveWorkers.get() + startingWorkers.get()) < bounded) {
+                        && Math.max(liveWorkers.get() + startingWorkerCount(), getPoolSize()) < bounded) {
                     // Growth prestart was completely blocked by worker/group permits: roll back logical core target
                     // so ResourceWatchman releases phantom CPU reservation and retries once permits free up.
                     int fallbackCore = Math.max(minIdleSize, Math.min(currentCore, bounded));
@@ -2375,7 +2408,20 @@ public class ThreadPool extends ThreadPoolExecutor {
     }
 
     int startingWorkerCount() {
-        return startingWorkers.get();
+        int tracked = startingWorkers.get();
+        if (pendingUnstartedWorkers.isEmpty()) {
+            return tracked;
+        }
+        int containerStarting = 0;
+        for (PoolWorkerThread w : pendingUnstartedWorkers) {
+            if (w.lifecycleState.get() == PoolWorkerThread.STATE_ALLOCATED) {
+                Thread.State ts = w.getState();
+                if (ts != Thread.State.NEW && ts != Thread.State.TERMINATED) {
+                    containerStarting++;
+                }
+            }
+        }
+        return tracked + containerStarting;
     }
 
     int effectiveWorkerCount() {

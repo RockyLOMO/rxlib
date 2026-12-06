@@ -504,7 +504,9 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
     }
 
     public org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String token) {
-        return renewCarrierLease(leaseId, null, token);
+        validateRpcToken(token, "renew-carrier-lease");
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = carrierManager;
+        return cm == null ? null : cm.renewLease(leaseId);
     }
 
     public org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String peerId, String token) {
@@ -514,7 +516,9 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
     }
 
     public boolean releaseCarrierLease(String leaseId, String token) {
-        return releaseCarrierLease(leaseId, null, token);
+        validateRpcToken(token, "release-carrier-lease");
+        org.rx.net.transport.core.carrier.TransportCarrierManager cm = carrierManager;
+        return cm != null && cm.releaseLease(leaseId);
     }
 
     public boolean releaseCarrierLease(String leaseId, String peerId, String token) {

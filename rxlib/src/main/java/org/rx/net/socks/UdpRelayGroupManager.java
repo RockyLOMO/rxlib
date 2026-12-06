@@ -69,7 +69,7 @@ final class UdpRelayGroupManager extends Disposable {
             fixedChannel = Sockets.udpBootstrap(dailySocketConfig(config), ch -> ch.pipeline().addLast(fixedEntry))
                     .option(ChannelOption.SO_REUSEADDR, false)
                     .bind(new InetSocketAddress(listen.getAddress(), config.getFixedUdpPort())).syncUninterruptibly().channel();
-            fixedChannel.config().setRecvByteBufAllocator(new io.netty.channel.FixedRecvByteBufAllocator(65536));
+            fixedChannel.config().setRecvByteBufAllocator(Sockets.udpRecvAllocator(65536));
         } else {
             fixedChannel = null;
         }

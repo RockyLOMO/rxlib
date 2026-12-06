@@ -25,9 +25,11 @@ import java.util.function.LongSupplier;
 public final class SharedSessionCongestionControl {
     private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
     private static final int RATE_WINDOW_SLOTS = 8;
-    // R4.15: Smooth BBR 1.25x probe / 0.95x drain cycle sustains >2 MiB/s growth without +50%/+25% micro-bursts.
-    private static final double[] PROBE_GAINS = {1.25, 1.0, 0.95, 1.0, 1.0, 1.0};
-    private static final double MAX_EFFECTIVE_WIRE_OVERHEAD = 1.85;
+    // Balanced BBR probe/drain/cruise cycle: +35%/+15% probe, 0.92x drain, 1.05x cruise headroom under loss.
+    private static final double[] PROBE_GAINS = {1.35, 1.15, 0.92, 1.05, 1.05, 1.0};
+    private static final double MAX_EFFECTIVE_WIRE_OVERHEAD = 2.35;
+    private static final double MAX_CONGESTED_WIRE_OVERHEAD = 1.50;
+    private static final int STARTUP_STALL_ROUNDS_TO_EXIT = 5;
     private static final long SHARED_PACING_FLOOR_BYTES_PER_SEC = 256L * 1024L;
     private static final double IDLE_REENTER_STARTUP_THRESHOLD_BPS = 2.0 * 1024.0 * 1024.0;
 
@@ -170,6 +172,7 @@ public final class SharedSessionCongestionControl {
             return;
         }
         long now = clockMillis.getAsLong();
+        sendBudget.recordDeliveredBytes(ackedBytes, now);
         if (!hasSeenFirstAck) {
             hasSeenFirstAck = true;
             roundStartMillis = now;
@@ -219,6 +222,7 @@ public final class SharedSessionCongestionControl {
             // are strictly app-limited and MUST NEVER overwrite rateSamples[] or collapse sendBudget to the 256 KiB/s floor!
             boolean effectiveAppLimited = roundAppLimited || !roundHadFullFlight
                     || roundDeliveredBytes < (long) mss * 4L;
+            double prevMax = maxDeliveryRateBytesPerSec;
             if (!effectiveAppLimited || measuredRate >= maxDeliveryRateBytesPerSec) {
                 recordRateSample(measuredRate);
             }
@@ -228,10 +232,15 @@ public final class SharedSessionCongestionControl {
                     startupStallRounds = 0;
                 } else if (!effectiveAppLimited) {
                     startupStallRounds++;
-                    if (startupStallRounds >= 3) {
+                    if (startupStallRounds >= STARTUP_STALL_ROUNDS_TO_EXIT) {
                         inStartup = false;
                     }
                 }
+            } else if (!isQueueCongested() && prevMax > 0.0 && measuredRate >= prevMax * 1.25) {
+                // Newly discovered headroom during cruise/probe: re-enter startup cleanly to ramp quickly.
+                inStartup = true;
+                startupBestRate = maxDeliveryRateBytesPerSec;
+                startupStallRounds = 0;
             }
             roundDeliveredBytes = 0L;
             roundStartMillis = now;
@@ -267,17 +276,19 @@ public final class SharedSessionCongestionControl {
         if (maxDeliveryRateBytesPerSec <= 0.0) {
             return;
         }
+        boolean congested = isQueueCongested();
         double pacingGain;
-        if (isQueueCongested()) {
+        if (congested) {
             pacingGain = lowLatencyMode ? 0.72 : 0.82;
         } else if (inStartup) {
             pacingGain = Math.min(2.0, bdpGain);
         } else {
             pacingGain = PROBE_GAINS[probeCycleIndex];
         }
-        double wireMult = Math.min(MAX_EFFECTIVE_WIRE_OVERHEAD, sendBudget.wireOverheadMultiplier());
+        double wireCap = congested ? MAX_CONGESTED_WIRE_OVERHEAD : MAX_EFFECTIVE_WIRE_OVERHEAD;
+        double wireMult = Math.min(wireCap, sendBudget.wireOverheadMultiplier());
         long targetRate = Math.round(maxDeliveryRateBytesPerSec * wireMult * pacingGain);
-        if (inStartup && !isQueueCongested()) {
+        if (inStartup && !congested) {
             targetRate = Math.max(targetRate, sendBudget.rateBytesPerSec());
         }
         sendBudget.setRateBytesPerSec(Math.max(SHARED_PACING_FLOOR_BYTES_PER_SEC, targetRate));
@@ -293,7 +304,8 @@ public final class SharedSessionCongestionControl {
         }
         double cwndGain = isQueueCongested() ? 1.0
                 : ((inStartup || probeCycleIndex == 0) ? Math.min(2.25, bdpGain * 1.125) : bdpGain);
-        int rtt = effectiveMinRtt();
+        // Floor BDP RTT at 20ms so 1ms LAN/loopback links with 8-10ms KCP/ACK batching never collapse cwnd to ~14 segs.
+        int rtt = Math.max(20, effectiveMinRtt());
         double totalBdpBytes = (maxDeliveryRateBytesPerSec * rtt) / 1000.0;
         double totalBdpSegs = (totalBdpBytes * cwndGain) / mss;
         // Fair share per active stream, with headroom (+8 segs) so light/bursty streams stay snappy

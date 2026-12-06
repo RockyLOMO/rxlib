@@ -822,6 +822,11 @@ public final class KcpEngine implements AutoCloseable {
         if (pendingReplayCursor >= 0L) {
             pumpPendingReplay(now);
         }
+        if (kcp.hasFastRetransmitPending()
+                || (kcp.lastInputAckedAny() && !kcp.isPacedOut()
+                && (kcp.nsndQue() > 0 || kcp.hasUnsentInSndBuf()))) {
+            kcp.flushNow((int) now);
+        }
         updateWritability();
         return 0;
     }

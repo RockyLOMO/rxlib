@@ -1494,9 +1494,11 @@ public class ObjectPool<T> extends Disposable {
                 int max = this.maxPoolSize;
                 int curCap = Math.min(this.capacity, max);
                 int desired;
+                int criticalControlFloor = effMin > 0 ? 1 : 0;
                 if (currentDemand == 0 && peakInPeriod == 0) {
                     // Never grow capacity with zero real demand; shrink smoothly toward effectiveMinIdle.
-                    int floor = mem == ResourcePressure.Level.CRITICAL ? 0 : effMin;
+                    // S09: Preserve at least 1 control-plane slot under CRITICAL when effMin > 0 so RPC/health pools don't deadlock.
+                    int floor = mem == ResourcePressure.Level.CRITICAL ? criticalControlFloor : effMin;
                     if (mem == ResourcePressure.Level.HIGH || mem == ResourcePressure.Level.CRITICAL) {
                         desired = floor;
                     } else {
@@ -1509,8 +1511,9 @@ public class ObjectPool<T> extends Disposable {
                 }
 
                 if (mem == ResourcePressure.Level.CRITICAL) {
-                    // Under critical memory pressure, shrink admission window aggressively while never killing borrowed objects.
-                    int floor = Math.min(curCap, borrowedCount.get());
+                    // Under critical memory pressure, shrink admission window aggressively while never killing borrowed objects
+                    // or shrinking a configured non-empty control pool to zero.
+                    int floor = Math.min(curCap, Math.max(borrowedCount.get(), criticalControlFloor));
                     int targetCap = Math.min(curCap, floor);
                     if (curCap > targetCap) {
                         int shrink = Math.max(1, (curCap - targetCap + 1) / 2);

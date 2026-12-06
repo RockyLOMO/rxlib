@@ -1052,11 +1052,12 @@ public final class RssUdpFirstSession {
         int outerMtu = config.getSocksCarrierOuterMtu();
         int recvBufSize = Math.max(2048, negotiatedMtu + (outerProxy == null ? 64 : 128));
 
-        Bootstrap b = new Bootstrap()
+        Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
                 .group(sessionLoop)
                 .channel(Sockets.udpChannelClass())
                 .option(ChannelOption.SO_REUSEADDR, false)
-                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(recvBufSize))
+                .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
+                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
                 .handler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
@@ -1107,11 +1108,12 @@ public final class RssUdpFirstSession {
 
     private void bindClientAliasUdpSocket(InetSocketAddress bindAddr, AuthenticEndpoint outerProxy,
                                           int outerMtu, int recvBufSize) {
-        Bootstrap b = new Bootstrap()
+        Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
                 .group(sessionLoop)
                 .channel(Sockets.udpChannelClass())
                 .option(ChannelOption.SO_REUSEADDR, false)
-                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(recvBufSize))
+                .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
+                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
                 .handler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {

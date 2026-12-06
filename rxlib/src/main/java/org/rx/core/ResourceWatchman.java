@@ -246,29 +246,127 @@ public class ResourceWatchman implements ResourcePressure {
             this.directBufferPool = direct;
             this.jvmMaxDirectBytes = resolveMaxDirectMemory();
 
-            // Probe cgroup v2 then cgroup v1 once (zero cost on Windows).
-            File v2Limit = new File("/sys/fs/cgroup/memory.max");
-            File v2Usage = new File("/sys/fs/cgroup/memory.current");
-            File v2Stat = new File("/sys/fs/cgroup/memory.stat");
-            File v1Limit = new File("/sys/fs/cgroup/memory/memory.limit_in_bytes");
-            File v1Usage = new File("/sys/fs/cgroup/memory/memory.usage_in_bytes");
-            File v1Stat = new File("/sys/fs/cgroup/memory/memory.stat");
-            if (v2Limit.isFile() && v2Usage.isFile()) {
-                this.cgroupLimitFile = v2Limit;
-                this.cgroupUsageFile = v2Usage;
-                this.cgroupStatFile = v2Stat.isFile() ? v2Stat : null;
-                this.cgroupV2 = true;
-            } else if (v1Limit.isFile() && v1Usage.isFile()) {
-                this.cgroupLimitFile = v1Limit;
-                this.cgroupUsageFile = v1Usage;
-                this.cgroupStatFile = v1Stat.isFile() ? v1Stat : null;
-                this.cgroupV2 = false;
-            } else {
-                this.cgroupLimitFile = null;
-                this.cgroupUsageFile = null;
-                this.cgroupStatFile = null;
-                this.cgroupV2 = false;
+            // Probe nested cgroup v2 / v1 via /proc/self/cgroup first, falling back to root cgroup (zero cost on Windows).
+            CgroupMemoryFiles cg = resolveNestedCgroupFiles(new File("/proc/self/cgroup"), new File("/sys/fs/cgroup"));
+            this.cgroupLimitFile = cg.limitFile;
+            this.cgroupUsageFile = cg.usageFile;
+            this.cgroupStatFile = cg.statFile;
+            this.cgroupV2 = cg.v2;
+        }
+
+        static final class CgroupMemoryFiles {
+            final File limitFile;
+            final File usageFile;
+            final File statFile;
+            final boolean v2;
+
+            CgroupMemoryFiles(File limitFile, File usageFile, File statFile, boolean v2) {
+                this.limitFile = limitFile;
+                this.usageFile = usageFile;
+                this.statFile = statFile;
+                this.v2 = v2;
             }
+        }
+
+        static CgroupMemoryFiles resolveNestedCgroupFiles(File procSelfCgroup, File cgroupRoot) {
+            String v2Rel = null;
+            String v1MemRel = null;
+            if (procSelfCgroup != null && procSelfCgroup.isFile()) {
+                try (BufferedReader br = new BufferedReader(new FileReader(procSelfCgroup))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        int firstColon = line.indexOf(':');
+                        if (firstColon < 0) {
+                            continue;
+                        }
+                        int secondColon = line.indexOf(':', firstColon + 1);
+                        if (secondColon < 0) {
+                            continue;
+                        }
+                        String id = line.substring(0, firstColon).trim();
+                        String controllers = line.substring(firstColon + 1, secondColon).trim();
+                        String rel = line.substring(secondColon + 1).trim();
+                        if ("0".equals(id) && controllers.isEmpty()) {
+                            v2Rel = rel;
+                        } else if (!controllers.isEmpty()) {
+                            for (String ctrl : controllers.split(",")) {
+                                if ("memory".equals(ctrl.trim())) {
+                                    v1MemRel = rel;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            // 1. Cgroup v2: walk from nested process cgroup upward to cgroupRoot to pick tightest finite memory.max
+            if (cgroupRoot != null && cgroupRoot.isDirectory()) {
+                File startV2 = resolveSubdir(cgroupRoot, v2Rel);
+                CgroupMemoryFiles foundV2 = walkForFiniteLimit(startV2, cgroupRoot, "memory.max", "memory.current", "memory.stat", true);
+                if (foundV2 != null) {
+                    return foundV2;
+                }
+                // 2. Cgroup v1: walk from nested memory cgroup upward to cgroupRoot/memory
+                File v1Root = new File(cgroupRoot, "memory");
+                if (v1Root.isDirectory()) {
+                    File startV1 = resolveSubdir(v1Root, v1MemRel);
+                    CgroupMemoryFiles foundV1 = walkForFiniteLimit(startV1, v1Root,
+                            "memory.limit_in_bytes", "memory.usage_in_bytes", "memory.stat", false);
+                    if (foundV1 != null) {
+                        return foundV1;
+                    }
+                }
+                // 3. Fallback to root cgroup files if present (even if unlimited, keeps previous probe contract)
+                File rootV2Limit = new File(cgroupRoot, "memory.max");
+                File rootV2Usage = new File(cgroupRoot, "memory.current");
+                if (rootV2Limit.isFile() && rootV2Usage.isFile()) {
+                    File stat = new File(cgroupRoot, "memory.stat");
+                    return new CgroupMemoryFiles(rootV2Limit, rootV2Usage, stat.isFile() ? stat : null, true);
+                }
+                File rootV1Limit = new File(v1Root, "memory.limit_in_bytes");
+                File rootV1Usage = new File(v1Root, "memory.usage_in_bytes");
+                if (rootV1Limit.isFile() && rootV1Usage.isFile()) {
+                    File stat = new File(v1Root, "memory.stat");
+                    return new CgroupMemoryFiles(rootV1Limit, rootV1Usage, stat.isFile() ? stat : null, false);
+                }
+            }
+            return new CgroupMemoryFiles(null, null, null, false);
+        }
+
+        private static File resolveSubdir(File root, String rel) {
+            if (rel == null || rel.isEmpty() || "/".equals(rel)) {
+                return root;
+            }
+            String clean = rel.startsWith("/") ? rel.substring(1) : rel;
+            if (clean.contains("..")) {
+                return root;
+            }
+            File dir = new File(root, clean);
+            return dir.isDirectory() ? dir : root;
+        }
+
+        private static CgroupMemoryFiles walkForFiniteLimit(File startDir, File stopRoot,
+                                                            String limitName, String usageName, String statName,
+                                                            boolean v2) {
+            File cur = startDir;
+            String rootPath = stopRoot.getAbsolutePath();
+            for (int depth = 0; depth < 32 && cur != null; depth++) {
+                File lf = new File(cur, limitName);
+                File uf = new File(cur, usageName);
+                if (lf.isFile() && uf.isFile()) {
+                    long val = readSingleLongFile(lf);
+                    if (val > 0L && val < UNLIMITED_CGROUP_BYTES) {
+                        File sf = new File(cur, statName);
+                        return new CgroupMemoryFiles(lf, uf, sf.isFile() ? sf : null, v2);
+                    }
+                }
+                if (cur.getAbsolutePath().equals(rootPath)) {
+                    break;
+                }
+                cur = cur.getParentFile();
+            }
+            return null;
         }
 
         private static long resolveMaxDirectMemory() {

@@ -61,6 +61,9 @@ public class UpstreamSupport {
     private InetSocketAddress adaptiveUdpClient;
     private int udpPort;
     private boolean udp2raw;
+    private volatile boolean udpHopRequested;
+    private volatile int hopPortFirst;
+    private volatile int hopPortLast;
     private int configuredWeight;
     private volatile boolean healthy = true;
     private volatile boolean closed;

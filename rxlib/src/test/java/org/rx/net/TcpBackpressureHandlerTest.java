@@ -299,4 +299,31 @@ public class TcpBackpressureHandlerTest {
         outbound.finishAndReleaseAll();
         inbound.finishAndReleaseAll();
     }
+
+    @Test
+    public void factor4_recoveryResumesImmediatelyWithoutCooldownStall() {
+        EmbeddedChannel inbound = new EmbeddedChannel();
+        EmbeddedChannel outbound = new EmbeddedChannel();
+        outbound.config().setOption(ChannelOption.WRITE_BUFFER_WATER_MARK, WriteBufferWaterMark.DEFAULT);
+
+        try {
+            TcpBackpressureHandler.install(inbound, outbound);
+            TcpBackpressureHandler handler = outbound.pipeline().get(TcpBackpressureHandler.class);
+
+            outbound.unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+            outbound.pipeline().fireChannelWritabilityChanged();
+            assertTrue(handler.isPaused());
+            assertFalse(inbound.config().isAutoRead());
+
+            // Immediately become writable within COOLDOWN_MILLIS (no sleep) -> must resume immediately
+            outbound.unsafe().outboundBuffer().setUserDefinedWritability(1, true);
+            outbound.pipeline().fireChannelWritabilityChanged();
+            assertFalse(handler.isPaused());
+            assertTrue(inbound.config().isAutoRead());
+            assertNull(handler.timer.get());
+        } finally {
+            outbound.finishAndReleaseAll();
+            inbound.finishAndReleaseAll();
+        }
+    }
 }

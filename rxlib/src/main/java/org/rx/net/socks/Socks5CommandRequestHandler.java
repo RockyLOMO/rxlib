@@ -540,9 +540,18 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Def
                 : (upSupport.getAdaptiveUdpClient() != null ? upSupport.getAdaptiveUdpClient() : upSupport.getUdpClient());
         boolean fixedUdp = (carrier == org.rx.net.transport.core.path.UdpCarrierMode.UDP2RAW
                 || (!sc.isUdpHop() && explicitUdp != null)) && explicitUdp != null;
+        int hopFirst = (carrier == org.rx.net.transport.core.path.UdpCarrierMode.UDP_HOP && upSupport != null)
+                ? upSupport.getHopPortFirst() : 0;
+        int hopLast = (carrier == org.rx.net.transport.core.path.UdpCarrierMode.UDP_HOP && upSupport != null)
+                ? upSupport.getHopPortLast() : 0;
         InetSocketAddress udpTarget;
         if (fixedUdp) {
             udpTarget = explicitUdp;
+        } else if (hopFirst > 0 && hopLast > hopFirst) {
+            InetSocketAddress base = svrEp.requireEndpoint();
+            udpTarget = base.isUnresolved()
+                    ? InetSocketAddress.createUnresolved(base.getHostString(), hopFirst)
+                    : new InetSocketAddress(base.getAddress(), hopFirst);
         } else if (upSupport != null && upSupport.getUdpPort() > 0) {
             InetSocketAddress base = svrEp.requireEndpoint();
             udpTarget = base.isUnresolved()
@@ -576,6 +585,9 @@ public class Socks5CommandRequestHandler extends SimpleChannelInboundHandler<Def
                         org.rx.net.transport.core.multiplex.MultiplexSessionPool.DEFAULT_IDLE_TIMEOUT_MILLIS,
                         sc.getConnectTimeoutMillis(),
                         sc.isNativeZeroRtt());
+        if (hopFirst > 0 && hopLast > hopFirst) {
+            mCfg = mCfg.withUdpHopRange(hopFirst, hopLast, 0L);
+        }
         byte[] meta = RssNativeHub.encodeTargetMetadata(tcpUpstream.getDestination());
         return server.getNativeSessionPool().openStream(
                 sessionLoop,

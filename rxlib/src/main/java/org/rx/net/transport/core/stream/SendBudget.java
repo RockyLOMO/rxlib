@@ -21,7 +21,6 @@ public final class SendBudget {
     public static final long DEFAULT_MAX_RATE_BYTES_PER_SEC = 50L * 1024L * 1024L; // 50 MiB/s hard cap
 
     private static final long BUCKET_ROTATE_MILLIS = 500L;
-    private static final long BUCKET_ROTATE_WIRE_BYTES = 64L * 1024L;
     private static final long MIN_CONTROL_RATE_BYTES_PER_SEC = 32L * 1024L;
 
     private final long minRateBytesPerSec;
@@ -40,12 +39,14 @@ public final class SendBudget {
     private long totalInteractiveChargedBytes;
     private long pacingThrottledEvents;
 
-    // Matched dual-bucket rolling window for wire-to-bulk multiplier (zero asymmetric decay).
+    // Matched dual-bucket rolling window for wire-to-bulk and wire-to-delivered multipliers (zero asymmetric decay).
     private long bucketStartMillis = -1L;
     private long prevBulkWindowBytes;
     private long prevWireWindowBytes;
+    private long prevDeliveredWindowBytes;
     private long curBulkWindowBytes;
     private long curWireWindowBytes;
+    private long curDeliveredWindowBytes;
 
     public SendBudget(long initialRateBytesPerSec, long minRateBytesPerSec, long maxRateBytesPerSec, int maxBurstMillis) {
         this(initialRateBytesPerSec, minRateBytesPerSec, maxRateBytesPerSec, maxBurstMillis, 0L);
@@ -139,13 +140,14 @@ public final class SendBudget {
             bucketStartMillis = nowMillis;
             return;
         }
-        if (curWireWindowBytes >= BUCKET_ROTATE_WIRE_BYTES
-                || (nowMillis - bucketStartMillis) >= BUCKET_ROTATE_MILLIS) {
-            if (curWireWindowBytes > 0L) {
+        if ((nowMillis - bucketStartMillis) >= BUCKET_ROTATE_MILLIS) {
+            if (curWireWindowBytes > 0L || curDeliveredWindowBytes > 0L) {
                 prevBulkWindowBytes = curBulkWindowBytes;
                 prevWireWindowBytes = curWireWindowBytes;
+                prevDeliveredWindowBytes = curDeliveredWindowBytes;
                 curBulkWindowBytes = 0L;
                 curWireWindowBytes = 0L;
+                curDeliveredWindowBytes = 0L;
             }
             bucketStartMillis = nowMillis;
         }
@@ -262,19 +264,39 @@ public final class SendBudget {
     }
 
     /**
-     * Rolling ratio of total outer wire bytes (bulk + FEC parity/copies + interactive + control)
-     * to KCP bulk bytes across matched dual buckets.
-     * Ensures {@link BdpPacingCongestionControl} translates delivered goodput rate to wire pacing rate
-     * accurately without EMA collapse under RS FEC or replication overhead.
+     * Records uniquely delivered (ACKed) inner KCP payload bytes in the matched dual-bucket window so
+     * {@link #wireOverheadMultiplier()} accurately accounts for outer headers, RS parity, control ACKs,
+     * AND loss-induced KCP retransmissions when translating delivered goodput rate to outer wire pacing rate.
+     */
+    public void recordDeliveredBytes(long deliveredBytes, long nowMillis) {
+        if (deliveredBytes <= 0L) {
+            return;
+        }
+        curDeliveredWindowBytes += deliveredBytes;
+        maybeRotateWindow(nowMillis);
+    }
+
+    /**
+     * Rolling ratio of total outer wire bytes (bulk + retransmits + FEC parity/copies + interactive + control)
+     * to uniquely delivered inner payload bytes (or KCP bulk bytes when delivered tracking is unused)
+     * across matched dual buckets.
      */
     public double wireOverheadMultiplier() {
         long bulk = prevBulkWindowBytes + curBulkWindowBytes;
         long wire = prevWireWindowBytes + curWireWindowBytes;
-        if (bulk <= 0L || wire <= 0L) {
-            return 1.1;
+        long delivered = prevDeliveredWindowBytes + curDeliveredWindowBytes;
+        if (wire <= 0L || (bulk <= 0L && delivered <= 0L)) {
+            return 1.15;
         }
-        double ratio = (double) wire / (double) bulk;
-        return Math.max(1.05, Math.min(4.0, ratio));
+        double bulkRatio = bulk > 0L ? ((double) wire / (double) bulk) : 1.15;
+        double effective = bulkRatio;
+        if (delivered >= 16L * 1024L) {
+            double deliveredRatio = (double) wire / (double) delivered;
+            if (deliveredRatio > effective) {
+                effective = Math.min(3.0, deliveredRatio);
+            }
+        }
+        return Math.max(1.05, Math.min(4.0, effective));
     }
 
     public long totalBulkChargedBytes() {

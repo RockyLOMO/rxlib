@@ -52,11 +52,15 @@ import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -252,10 +256,23 @@ public final class MultiplexTransportSession {
 
     // Shared carrier channels & endpoints
     private Channel udpPrimaryChannel;
+    private Channel udpPreviousChannel;
+    private long udpPreviousChannelExpireMillis;
     private Channel serverUdpReturnChannel;
     private volatile InetSocketAddress udpPeerPrimary;
     private final int serverPrimaryUdpPort;
     private final int serverAliasUdpPort;
+    // U00a: Full-range Native v4 UDP port hopping state (client rotation + server monotonic peer migration)
+    private volatile int hopPortFirst;
+    private volatile int hopPortLast;
+    private long hopIntervalMillis = MultiplexSessionConfig.DEFAULT_UDP_HOP_INTERVAL_MILLIS;
+    private long lastHopSwitchMillis;
+    private volatile long hopSwitchCount;
+    private volatile int currentHopPort;
+    private boolean hopSwitchInFlight;
+    private final Set<Integer> observedHopPorts = new LinkedHashSet<>();
+    private int highestMigratedUdpEpoch;
+    private long highestMigratedUdpSeq;
 
     // Shared on-demand fallback TCP socket (1 TCP socket for the entire multiplexed session!)
     private Channel fallbackTcpChannel;
@@ -317,6 +334,8 @@ public final class MultiplexTransportSession {
     private int eventBatchDepth;
     private boolean batchNeedsDrain;
     private boolean batchNeedsReschedule;
+    private boolean serverReadBurstActive;
+    private boolean serverReadBurstQueued;
     private long nettyWriteCount;
     private long nettyFlushCount;
     // P04: Cached active outbound bulk stream count (updated on state transitions/tick to keep per-ACK O(1))
@@ -752,6 +771,15 @@ public final class MultiplexTransportSession {
         this.udpPeerPrimary = config.udpTargetEndpoint;
         this.serverPrimaryUdpPort = 0;
         this.serverAliasUdpPort = 0;
+        this.hopPortFirst = config.hopPortFirst;
+        this.hopPortLast = config.hopPortLast;
+        long propHopInterval = Long.getLong("app.rss.udpHop.intervalMillis", 0L);
+        this.hopIntervalMillis = propHopInterval > 0L
+                ? Math.max(200L, propHopInterval)
+                : Math.max(200L, config.hopIntervalMillis);
+        if (this.udpPeerPrimary != null && this.udpPeerPrimary.getPort() > 0) {
+            this.currentHopPort = this.udpPeerPrimary.getPort();
+        }
         this.initialGrant = config.zeroRttEnabled ? optionalGrant : null;
 
         this.sendBudget = createSessionSendBudget(this.profile);
@@ -849,10 +877,10 @@ public final class MultiplexTransportSession {
 
     private static SendBudget createSessionSendBudget(RssProfile profile) {
         if (profile == RssProfile.WEAK) {
-            // R4.16: 6ms / 16 KiB (~13 pkt, ~30 KiB sk_buff << 208 KiB rmem_max) combined with KcpCore
-            // sub-10ms paced tsFlush (2-4ms refill wakeups) delivers smooth >3.5 MiB/s wire with zero SO_RCVBUF drops.
-            return new SendBudget(2L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
-                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 6, 16L * 1024L);
+            // 15ms / 64 KiB burst (~53 pkts, ~95 KiB sk_buff << 426 KiB kernel rmem on 212 KiB rmem_max) paired
+            // with maxMessagesPerRead=64 & Epoll recvmmsg prevents 1-vCPU scheduling token-discard starvation.
+            return new SendBudget(4L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15, 64L * 1024L);
         }
         if (profile == RssProfile.DAILY) {
             return new SendBudget(8L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
@@ -1140,6 +1168,45 @@ public final class MultiplexTransportSession {
         return connectStartMillis;
     }
 
+    public int hopPortFirst() {
+        return hopPortFirst;
+    }
+
+    public int hopPortLast() {
+        return hopPortLast;
+    }
+
+    public long hopIntervalMillis() {
+        return hopIntervalMillis;
+    }
+
+    public long hopSwitchCount() {
+        return hopSwitchCount;
+    }
+
+    public int currentHopPort() {
+        return currentHopPort;
+    }
+
+    public int observedHopPortCount() {
+        synchronized (observedHopPorts) {
+            return observedHopPorts.size();
+        }
+    }
+
+    public List<Integer> observedHopPortsSnapshot() {
+        synchronized (observedHopPorts) {
+            return new ArrayList<>(observedHopPorts);
+        }
+    }
+
+    private boolean isUdpHopEnabled() {
+        return !serverRole
+                && carrierMode == UdpCarrierMode.UDP_HOP
+                && config != null && !config.fixedUdpTarget
+                && hopPortFirst > 0 && hopPortLast > hopPortFirst;
+    }
+
     public boolean isDeadCarrier() {
         if (closed || lifecycleState == LifecycleState.DRAINING) {
             return true;
@@ -1163,9 +1230,39 @@ public final class MultiplexTransportSession {
                 && nextClientFlowId < STREAM_ID_LIMIT;
     }
 
+    /**
+     * S08: EventLoop-affine idle flow + idle session reaper (never inspects non-thread-safe IntObjectHashMap off-loop).
+     */
+    public void reapIfIdle(long nowMillis, long sessionIdleMillis, long deadCarrierIdleMillis, long flowIdleMillis) {
+        if (closed) {
+            return;
+        }
+        Runnable task = () -> {
+            if (closed) {
+                return;
+            }
+            long now = nowMillis > 0L ? nowMillis : clockMillis.getAsLong();
+            if (!flows.isEmpty() && flowIdleMillis > 0L) {
+                reapIdleDatagramFlows(now, flowIdleMillis);
+            }
+            if (streams.isEmpty() && flows.isEmpty()) {
+                long idleAge = now - lastActivityMillis;
+                long limit = isDeadCarrier() ? deadCarrierIdleMillis : sessionIdleMillis;
+                if (limit > 0L && idleAge >= limit) {
+                    close();
+                }
+            }
+        };
+        if (sessionLoop.inEventLoop()) {
+            task.run();
+        } else {
+            sessionLoop.execute(task);
+        }
+    }
+
     /** Reaps idle datagram flows on this session (invoked by server hub reaper without per-session idle timers). */
     public void reapIdleDatagramFlows(long nowMillis, long idleTimeoutMillis) {
-        if (closed || flows.isEmpty() || idleTimeoutMillis <= 0L) {
+        if (closed || idleTimeoutMillis <= 0L) {
             return;
         }
         Runnable task = () -> {
@@ -1468,14 +1565,12 @@ public final class MultiplexTransportSession {
                 ? new InetSocketAddress(target.getAddress(), 0)
                 : new InetSocketAddress(0);
         int recvBufSize = Math.max(2048, negotiatedMtu + 128);
-        Bootstrap b = new Bootstrap()
+        Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
                 .group(sessionLoop)
                 .channel(Sockets.udpChannelClass())
                 .option(ChannelOption.SO_REUSEADDR, false)
                 .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
-                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024)
-                .option(ChannelOption.RCVBUF_ALLOCATOR,
-                        (FixedRecvByteBufAllocator) new FixedRecvByteBufAllocator(recvBufSize).maxMessagesPerRead(64))
+                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
                 .handler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
@@ -1497,6 +1592,118 @@ public final class MultiplexTransportSession {
             sendClientSessionOpenOverUdp();
             armOpenRetryTimer();
         });
+    }
+
+    /**
+     * U00a: Client-side make-before-break UDP port hopping across {@code [hopPortFirst..hopPortLast]}.
+     * Binds a fresh ephemeral UDP socket per hop to prevent Linux nftables conntrack DNAT tuple collisions,
+     * retains the previous socket in RX-only grace so in-flight packets are never lost, and emits an
+     * authenticated probe to trigger immediate server-side peer migration.
+     */
+    private void maybePerformUdpHop(long now) {
+        if (udpPreviousChannel != null && udpPreviousChannelExpireMillis > 0L && now >= udpPreviousChannelExpireMillis) {
+            closeChannelQuietly(udpPreviousChannel);
+            udpPreviousChannel = null;
+            udpPreviousChannelExpireMillis = 0L;
+        }
+        if (!isUdpHopEnabled() || hopSwitchInFlight || closed
+                || lifecycleState != LifecycleState.ACTIVE || !pathState.isUdpDataPath()) {
+            return;
+        }
+        if (streams.isEmpty() && flows.isEmpty() && !hasActiveTrafficOrUnacked(now)) {
+            return;
+        }
+        if (lastHopSwitchMillis <= 0L) {
+            lastHopSwitchMillis = now;
+            return;
+        }
+        if ((now - lastHopSwitchMillis) < hopIntervalMillis) {
+            return;
+        }
+        InetSocketAddress curTarget = udpPeerPrimary;
+        if (curTarget == null || curTarget.isUnresolved() || curTarget.getAddress() == null) {
+            return;
+        }
+        final int nextPort = selectNextHopPort();
+        if (nextPort <= 0 || nextPort == currentHopPort) {
+            lastHopSwitchMillis = now;
+            return;
+        }
+        hopSwitchInFlight = true;
+        InetAddress peerAddr = curTarget.getAddress();
+        InetSocketAddress bindAddr = peerAddr.isLoopbackAddress()
+                ? new InetSocketAddress(peerAddr, 0) : new InetSocketAddress(0);
+        int recvBufSize = Math.max(2048, negotiatedMtu + 128);
+        Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
+                .group(sessionLoop)
+                .channel(Sockets.udpChannelClass())
+                .option(ChannelOption.SO_REUSEADDR, false)
+                .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
+                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
+                .handler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel ch) {
+                        ch.pipeline().addLast(new ClientUdpInboundHandler());
+                    }
+                });
+        b.bind(bindAddr).addListener((ChannelFutureListener) f -> {
+            hopSwitchInFlight = false;
+            if (closed || !f.isSuccess() || !pathState.isUdpDataPath()) {
+                if (f.channel() != null && f.channel().isOpen()) {
+                    f.channel().close();
+                }
+                lastHopSwitchMillis = clockMillis.getAsLong();
+                rescheduleTick();
+                return;
+            }
+            udpPath.flushUdp();
+            closeChannelQuietly(udpPreviousChannel);
+            udpPreviousChannel = udpPrimaryChannel;
+            long switchedAt = clockMillis.getAsLong();
+            long grace = Math.max(2_000L, Math.min(8_000L, Math.max(200L, effectiveHopSrttMillis()) * 6L));
+            udpPreviousChannelExpireMillis = switchedAt + grace;
+            udpPrimaryChannel = f.channel();
+            udpPeerPrimary = new InetSocketAddress(peerAddr, nextPort);
+            currentHopPort = nextPort;
+            lastHopSwitchMillis = switchedAt;
+            hopSwitchCount++;
+            int distinctCount;
+            synchronized (observedHopPorts) {
+                observedHopPorts.add(nextPort);
+                distinctCount = observedHopPorts.size();
+            }
+            sendProbe(SECURE_RANDOM.nextLong());
+            drainPacingAndNotify(switchedAt);
+            rescheduleTick();
+            log.info("Native v4 session {} UDP hop #{} -> port {} (range={}-{}, distinctPorts={})",
+                    sessionId, hopSwitchCount, nextPort, hopPortFirst, hopPortLast, distinctCount);
+        });
+    }
+
+    private int selectNextHopPort() {
+        int first = hopPortFirst;
+        int last = hopPortLast;
+        if (first <= 0 || last <= first) {
+            return currentHopPort;
+        }
+        int span = last - first + 1;
+        if (span == 2) {
+            return currentHopPort == first ? last : first;
+        }
+        int cur = currentHopPort;
+        int picked = first + ThreadLocalRandom.current().nextInt(span);
+        if (picked == cur) {
+            picked = first + ((picked - first + 1 + ThreadLocalRandom.current().nextInt(span - 1)) % span);
+        }
+        return picked;
+    }
+
+    private long effectiveHopSrttMillis() {
+        if (sharedCc != null && sharedCc.effectiveSrttMillis() > 0) {
+            return sharedCc.effectiveSrttMillis();
+        }
+        long pr = health.lastProbeRttMillis();
+        return pr > 0L ? pr : 200L;
     }
 
     private NativeProtocol.SessionOpen buildClientSessionOpen() {
@@ -1616,7 +1823,28 @@ public final class MultiplexTransportSession {
         this.serverNonce = Arrays.copyOf(ack.serverNonce, ack.serverNonce.length);
 
         if (!config.fixedUdpTarget && udpPeerPrimary != null && !udpPeerPrimary.isUnresolved() && ack.serverUdpPort > 0) {
-            this.udpPeerPrimary = new InetSocketAddress(udpPeerPrimary.getAddress(), ack.serverUdpPort);
+            if (carrierMode == UdpCarrierMode.UDP_HOP) {
+                if (ack.serverUdpAliasPort > ack.serverUdpPort) {
+                    if (hopPortFirst <= 0 || hopPortLast <= hopPortFirst
+                            || ack.serverUdpPort != hopPortFirst || ack.serverUdpAliasPort > hopPortLast) {
+                        hopPortFirst = ack.serverUdpPort;
+                        hopPortLast = ack.serverUdpAliasPort;
+                    }
+                }
+                int curPort = udpPeerPrimary.getPort();
+                if (hopPortFirst > 0 && hopPortLast > hopPortFirst
+                        && curPort >= hopPortFirst && curPort <= hopPortLast) {
+                    this.currentHopPort = curPort;
+                } else {
+                    this.udpPeerPrimary = new InetSocketAddress(udpPeerPrimary.getAddress(), ack.serverUdpPort);
+                    this.currentHopPort = ack.serverUdpPort;
+                }
+                synchronized (observedHopPorts) {
+                    observedHopPorts.add(this.currentHopPort);
+                }
+            } else {
+                this.udpPeerPrimary = new InetSocketAddress(udpPeerPrimary.getAddress(), ack.serverUdpPort);
+            }
         }
 
         this.packetAuth = NativeProtocol.SessionPacketAuth.derive(
@@ -1626,6 +1854,9 @@ public final class MultiplexTransportSession {
         this.pathState = viaInitialTcp ? PathState.TCP_ACTIVE : PathState.UDP_ACTIVE;
         long now = clockMillis.getAsLong();
         this.lastActivityMillis = now;
+        if (isUdpHopEnabled()) {
+            this.lastHopSwitchMillis = now;
+        }
         if (viaInitialTcp) {
             health.enterTcpActive(now);
         } else {
@@ -2502,10 +2733,10 @@ public final class MultiplexTransportSession {
                 int savedIdx = kcpPacket.readerIndex();
                 sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
                         UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
-                // R4.12: On weak links with asymmetric 20-30% reverse loss, KCP ACK packets are tiny (<=512B,
-                // ~2-4% of data volume) and non-cumulative; sending 1 idempotent duplicate cuts ACK loss p -> p^2
-                // (30% -> 9%) and consecutive ACK starvation 11x with negligible CPU/wire cost.
-                if (profile == RssProfile.WEAK && kcpPacket.readableBytes() <= 512) {
+                // R4.12 + Factor 4: On weak links with observed loss (forward FEC recovery or reverse-triggered
+                // retransmits/duplicates), send 1 idempotent duplicate of tiny KCP control packets (<=512B) to cut
+                // ACK loss p -> p^2; skip the extra copy when the link is clean (0% observed loss).
+                if (shouldDuplicateWeakControl(entry) && kcpPacket.readableBytes() <= 512) {
                     kcpPacket.readerIndex(savedIdx);
                     sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
                             UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
@@ -2519,6 +2750,18 @@ public final class MultiplexTransportSession {
         } finally {
             kcpPacket.release();
         }
+    }
+
+    private boolean shouldDuplicateWeakControl(StreamEntry entry) {
+        if (profile != RssProfile.WEAK || entry == null) {
+            return false;
+        }
+        org.rx.net.transport.core.internal.vendor.kcp.KcpCore kcp = entry.kcpEngine.kcp();
+        if (kcp.rxDupSegments() > 0 || kcp.txRetransmitSegments() > 0 || kcp.txFastRetransmitSegments() > 0) {
+            return true;
+        }
+        org.rx.net.transport.core.fec.FecStats fs = entry.streamFec.stats();
+        return fs != null && (fs.recoveredPackets > 0 || fs.unrecoverableGroups > 0);
     }
 
     private void sendStreamFecPacket(StreamEntry entry, ByteBuf fecPayload) {
@@ -2728,11 +2971,27 @@ public final class MultiplexTransportSession {
     // ---- Inbound Packet & Frame Dispatch ----
 
     public void onServerUdpPacket(Channel ingressChannel, InetSocketAddress sender, ByteBuf packetBytes) {
+        onServerUdpPacket(ingressChannel, sender, packetBytes, false);
+    }
+
+    public boolean markReadBurstQueued() {
+        if (serverReadBurstQueued) {
+            return false;
+        }
+        serverReadBurstQueued = true;
+        return true;
+    }
+
+    public void onServerUdpPacket(Channel ingressChannel, InetSocketAddress sender, ByteBuf packetBytes, boolean partOfReadBurst) {
         if (closed) {
             packetBytes.release();
             return;
         }
         if (sessionLoop.inEventLoop()) {
+            if (partOfReadBurst && !serverReadBurstActive) {
+                serverReadBurstActive = true;
+                beginEventBatch();
+            }
             handleUdpPacketOnLoop(ingressChannel, sender, packetBytes);
         } else {
             try {
@@ -2743,27 +3002,39 @@ public final class MultiplexTransportSession {
         }
     }
 
+    public void onServerUdpReadComplete() {
+        if (!sessionLoop.inEventLoop()) {
+            return;
+        }
+        serverReadBurstQueued = false;
+        if (serverReadBurstActive) {
+            serverReadBurstActive = false;
+            endEventBatch();
+        }
+    }
+
     private void handleUdpPacketOnLoop(Channel ingressChannel, InetSocketAddress sender, ByteBuf packetBytes) {
         try {
             if (closed || packetAuth == null) {
                 return;
             }
-            Channel prevReturn = serverUdpReturnChannel;
-            InetSocketAddress prevPeer = udpPeerPrimary;
-            if (serverRole) {
-                serverUdpReturnChannel = ingressChannel;
-                if (prevPeer == null && sender != null) {
-                    udpPeerPrimary = sender;
-                }
-            }
             if (!packetAuth.open(ByteBufAllocator.DEFAULT, packetBytes, false, decodedScratch)) {
-                if (serverRole) {
-                    serverUdpReturnChannel = prevReturn;
-                    if (prevPeer == null) {
-                        udpPeerPrimary = null;
+                return;
+            }
+            if (serverRole) {
+                // U00a: Monotonic authenticated UDP peer migration (prevents unauthenticated spoofing AND
+                // prevents out-of-order old-socket packets from reverting a completed client port-hop switch).
+                boolean monotonicNewer = udpPeerPrimary == null
+                        || decodedScratch.epoch > highestMigratedUdpEpoch
+                        || (decodedScratch.epoch == highestMigratedUdpEpoch && decodedScratch.seq > highestMigratedUdpSeq);
+                if (monotonicNewer) {
+                    highestMigratedUdpEpoch = decodedScratch.epoch;
+                    highestMigratedUdpSeq = decodedScratch.seq;
+                    serverUdpReturnChannel = ingressChannel;
+                    if (sender != null && !sender.equals(udpPeerPrimary)) {
+                        udpPeerPrimary = sender;
                     }
                 }
-                return;
             }
             if (serverRole && !clientConfirmed) {
                 clientConfirmed = true;
@@ -3554,6 +3825,13 @@ public final class MultiplexTransportSession {
                 if (hDelay >= 0L) {
                     min = Math.min(min, hDelay);
                 }
+                if (udpPreviousChannel != null && udpPreviousChannelExpireMillis > 0L) {
+                    min = Math.min(min, Math.max(0L, udpPreviousChannelExpireMillis - now));
+                }
+                if (isUdpHopEnabled() && !hopSwitchInFlight && (active || !streams.isEmpty() || !flows.isEmpty())) {
+                    long hopDue = lastHopSwitchMillis > 0L ? (lastHopSwitchMillis + hopIntervalMillis) : now;
+                    min = Math.min(min, Math.max(0L, hopDue - now));
+                }
             }
         } else if (pathState == PathState.TCP_ACTIVE) {
             if (!serverRole) {
@@ -3678,6 +3956,9 @@ public final class MultiplexTransportSession {
         // 0. Drain shared UDP pacing scheduler first to reclaim budget before pushing new segments
         if (pathState.isUdpDataPath()) {
             drainPacingAndNotify(now);
+            if (!serverRole) {
+                maybePerformUdpHop(now);
+            }
         }
 
         // 1. Bounded DRR fair tick across active reliable streams (T08 + P04 pre-emission byte quota & O(1) active bulk count)
@@ -3989,6 +4270,9 @@ public final class MultiplexTransportSession {
             udpPrimaryChannel.close();
         }
         udpPrimaryChannel = null;
+        closeChannelQuietly(udpPreviousChannel);
+        udpPreviousChannel = null;
+        udpPreviousChannelExpireMillis = 0L;
         closeChannelQuietly(pendingInitialTcpChannel);
         pendingInitialTcpChannel = null;
         closeChannelQuietly(pendingFallbackTcpChannel);
@@ -4256,6 +4540,8 @@ public final class MultiplexTransportSession {
     }
 
     private final class ClientUdpInboundHandler extends SimpleChannelInboundHandler<DatagramPacket> {
+        private boolean readBurstActive;
+
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
             if (closed) {
@@ -4269,7 +4555,29 @@ public final class MultiplexTransportSession {
                 }
                 return;
             }
+            if (!readBurstActive) {
+                readBurstActive = true;
+                beginEventBatch();
+            }
             handleUdpPacketOnLoop(ctx.channel(), packet.sender(), content.retain());
+        }
+
+        @Override
+        public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+            if (readBurstActive) {
+                readBurstActive = false;
+                endEventBatch();
+            }
+            super.channelReadComplete(ctx);
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            if (readBurstActive) {
+                readBurstActive = false;
+                endEventBatch();
+            }
+            super.channelInactive(ctx);
         }
 
         @Override

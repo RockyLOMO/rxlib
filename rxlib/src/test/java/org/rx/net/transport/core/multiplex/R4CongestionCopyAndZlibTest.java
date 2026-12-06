@@ -406,4 +406,44 @@ public class R4CongestionCopyAndZlibTest {
             cold.release();
         }
     }
+
+    @Test
+    public void factor3_wireOverheadMultiplierAccountsForHeadersRetransmitsAndParityWithoutStarvation() {
+        AtomicLong now = new AtomicLong(10_000L);
+        SendBudget budget = new SendBudget(4L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15, 64L * 1024L);
+        SharedSessionCongestionControl shared = new SharedSessionCongestionControl(
+                budget, 2.0, 8, 2048, false, now::get, () -> 1);
+        KcpCongestionControl adapter = shared.newStreamAdapter(2048);
+        KcpCore kcp = new KcpCore(77, (buf, core) -> buf.release(), ByteBufAllocator.DEFAULT);
+        try {
+            kcp.setMtu(1146);
+            kcp.wndSize(2048, 2048);
+            adapter.init(kcp);
+            adapter.onRtt(kcp, 180);
+
+            // Simulate 10% loss + 20% RS parity + 76B outer framing (~1.55x wire/delivered):
+            // 100 unique delivered segments (112,200B inner), 115 bulk wire pkts (138,000B), 25 parity pkts (30,000B), 6 KiB ctrl.
+            adapter.onAck(kcp, 1, 1122, 128);
+            for (int r = 0; r < 6; r++) {
+                long t = now.addAndGet(180L);
+                for (int i = 0; i < 115; i++) {
+                    budget.chargeBulk(1200, t);
+                }
+                for (int p = 0; p < 25; p++) {
+                    budget.chargeParityOrCopy(1200, t);
+                }
+                budget.chargeControl(6000, t);
+                adapter.onAck(kcp, 100, 112_200, 200);
+            }
+            double mult = budget.wireOverheadMultiplier();
+            assertTrue(mult >= 1.45 && mult <= 1.75,
+                    "wireOverheadMultiplier must reflect true wire/delivered (~1.55x), not under-report wire/bulk (~1.25x); got=" + mult);
+            double deliv = shared.deliveryRateBytesPerSec();
+            assertTrue(shared.pacingRateBytesPerSec() >= Math.round(deliv * 1.40),
+                    "Pacing rate (" + shared.pacingRateBytesPerSec() + ") must sustain wire overhead over delivery rate (" + deliv + ")");
+        } finally {
+            kcp.release();
+        }
+    }
 }

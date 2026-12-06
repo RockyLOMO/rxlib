@@ -226,9 +226,33 @@ public final class Sockets {
     public static final String ZIP_ENCODER = "ZIP_ENCODER";
     public static final String ZIP_DECODER = "ZIP_DECODER";
     public static final String UDP_FINAL_EGRESS_GUARD = "UDP_FINAL_EGRESS_GUARD";
-    private static final FixedRecvByteBufAllocator UDP_RECV_ALLOCATOR =
-            (FixedRecvByteBufAllocator) new FixedRecvByteBufAllocator(65536).maxMessagesPerRead(64);
+    public static final int UDP_MAX_MESSAGES_PER_READ = 64;
+    private static final int UDP_RECVMMSG_BATCH_BUFFER_BYTES = 32 * 1024;
+    private static final FixedRecvByteBufAllocator UDP_RECV_ALLOCATOR = udpRecvAllocator(65536);
     private static final int UDP_SOCKET_BUF_BYTES = 2 * 1024 * 1024;
+
+    public static FixedRecvByteBufAllocator udpRecvAllocator(int bufferSize) {
+        return (FixedRecvByteBufAllocator) new FixedRecvByteBufAllocator(bufferSize)
+                .maxMessagesPerRead(UDP_MAX_MESSAGES_PER_READ);
+    }
+
+    /**
+     * Configures multi-packet UDP RX draining ({@code maxMessagesPerRead=64}) and, on Linux Epoll for
+     * bounded-MTU sockets (&lt;= 4096 B), enables native {@code recvmmsg} scattering reads into a
+     * 32 KiB {@code PoolThreadCache}-friendly direct buffer.
+     */
+    public static Bootstrap configureUdpRecvBatching(Bootstrap bootstrap, int maxDatagramSize) {
+        if (Epoll.isAvailable() && maxDatagramSize > 0 && maxDatagramSize <= 4096) {
+            int slot = Math.max(2048, maxDatagramSize);
+            int count = Math.max(2, UDP_RECVMMSG_BATCH_BUFFER_BYTES / slot);
+            bootstrap.option(EpollChannelOption.MAX_DATAGRAM_PAYLOAD_SIZE, slot);
+            bootstrap.option(ChannelOption.RCVBUF_ALLOCATOR, udpRecvAllocator(slot * count));
+        } else {
+            bootstrap.option(ChannelOption.RCVBUF_ALLOCATOR,
+                    udpRecvAllocator(maxDatagramSize > 0 ? maxDatagramSize : 65536));
+        }
+        return bootstrap;
+    }
     public static final LengthFieldPrepender INT_LENGTH_FIELD_ENCODER = new LengthFieldPrepender(4);
     public static final AttributeKey<InetSocketAddress> ATTR_ORIGIN_REMOTE_ADDR = AttributeKey.valueOf("originRemoteAddr");
     static final AttributeKey<SocketAddress> ATTR_CONNECT_HINT = AttributeKey.valueOf("connectHint");
@@ -1845,16 +1869,26 @@ public final class Sockets {
 
     private static boolean isBenignAutoReadCloseError(Channel ch, Throwable err) {
         if (ch == null || !ch.isOpen() || !ch.isActive() || !ch.isRegistered()) {
+            org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
+            return true;
+        }
+        if (ch instanceof io.netty.channel.socket.DuplexChannel
+                && ((io.netty.channel.socket.DuplexChannel) ch).isInputShutdown()) {
+            org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
             return true;
         }
         for (Throwable c = err; c != null; c = c.getCause()) {
             if (c instanceof java.nio.channels.ClosedChannelException) {
+                org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
                 return true;
             }
             String msg = c.getMessage();
-            if (msg != null && (msg.contains("epoll_ctl")
-                    || msg.contains("No such file or directory")
-                    || msg.contains("Bad file descriptor"))) {
+            if (msg != null && msg.contains("epoll_ctl")
+                    && (msg.contains("No such file or directory")
+                    || msg.contains("Bad file descriptor")
+                    || msg.contains("error(-2)")
+                    || msg.contains("error(-9)"))) {
+                org.rx.diagnostic.DiagnosticMetrics.record("net.autoread.benign_close_ignored", 1D);
                 return true;
             }
         }

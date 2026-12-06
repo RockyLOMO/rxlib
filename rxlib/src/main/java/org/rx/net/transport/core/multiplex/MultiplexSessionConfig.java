@@ -19,9 +19,14 @@ import java.util.Objects;
  * egress codecs, or wire versions.</p>
  */
 public final class MultiplexSessionConfig {
+    public static final long DEFAULT_UDP_HOP_INTERVAL_MILLIS = 30_000L;
+
     public final InetSocketAddress tcpServerEndpoint;
     public final InetSocketAddress udpTargetEndpoint;
     public final boolean fixedUdpTarget;
+    public final int hopPortFirst;
+    public final int hopPortLast;
+    public final long hopIntervalMillis;
     public final String peerId;
     public final String routeId;
     public final long configGeneration;
@@ -64,6 +69,36 @@ public final class MultiplexSessionConfig {
                                   long idleTimeoutMillis,
                                   int connectTimeoutMillis,
                                   boolean zeroRttEnabled) {
+        this(tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, authSecret, routeId, configGeneration,
+                profileId, profileName, carrierMode, requestedMtu, securityMode, aead, compressionLevel,
+                maxBusinessInflateBytes, egressConfig, maxStreamsPerSession, maxFlowsPerSession,
+                idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled, 0, 0, DEFAULT_UDP_HOP_INTERVAL_MILLIS);
+    }
+
+    public MultiplexSessionConfig(InetSocketAddress tcpServerEndpoint,
+                                  InetSocketAddress udpTargetEndpoint,
+                                  boolean fixedUdpTarget,
+                                  String peerId,
+                                  byte[] authSecret,
+                                  String routeId,
+                                  long configGeneration,
+                                  int profileId,
+                                  String profileName,
+                                  UdpCarrierMode carrierMode,
+                                  int requestedMtu,
+                                  SecurityMode securityMode,
+                                  boolean aead,
+                                  int compressionLevel,
+                                  int maxBusinessInflateBytes,
+                                  EgressConfig egressConfig,
+                                  int maxStreamsPerSession,
+                                  int maxFlowsPerSession,
+                                  long idleTimeoutMillis,
+                                  int connectTimeoutMillis,
+                                  boolean zeroRttEnabled,
+                                  int hopPortFirst,
+                                  int hopPortLast,
+                                  long hopIntervalMillis) {
         if (tcpServerEndpoint == null || udpTargetEndpoint == null) {
             throw new IllegalArgumentException("tcpServerEndpoint and udpTargetEndpoint are required");
         }
@@ -76,6 +111,9 @@ public final class MultiplexSessionConfig {
         this.tcpServerEndpoint = tcpServerEndpoint;
         this.udpTargetEndpoint = udpTargetEndpoint;
         this.fixedUdpTarget = fixedUdpTarget;
+        this.hopPortFirst = hopPortFirst > 0 && hopPortLast > hopPortFirst ? hopPortFirst : 0;
+        this.hopPortLast = hopPortFirst > 0 && hopPortLast > hopPortFirst ? hopPortLast : 0;
+        this.hopIntervalMillis = hopIntervalMillis > 0L ? Math.max(200L, hopIntervalMillis) : DEFAULT_UDP_HOP_INTERVAL_MILLIS;
         this.peerId = peerId == null ? "" : peerId;
         this.authSecret = Arrays.copyOf(authSecret, authSecret.length);
         this.credentialHash = sha256(this.authSecret);
@@ -102,9 +140,19 @@ public final class MultiplexSessionConfig {
         return Arrays.copyOf(authSecret, authSecret.length);
     }
 
+    public MultiplexSessionConfig withUdpHopRange(int hopFirst, int hopLast, long intervalMillis) {
+        return new MultiplexSessionConfig(
+                tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, authSecret, routeId, configGeneration,
+                profileId, profileName, carrierMode, requestedMtu, securityMode, aead, compressionLevel,
+                maxBusinessInflateBytes, egressConfig, maxStreamsPerSession, maxFlowsPerSession,
+                idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled,
+                hopFirst, hopLast, intervalMillis > 0L ? intervalMillis : hopIntervalMillis);
+    }
+
     public SessionPoolKey poolKey() {
         return new SessionPoolKey(
-                tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, credentialHash,
+                tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, hopPortFirst, hopPortLast,
+                peerId, credentialHash,
                 routeId, configGeneration, profileId, carrierMode, requestedMtu,
                 securityMode, aead, compressionLevel, maxBusinessInflateBytes, egressConfig, wireVersion,
                 maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled);
@@ -123,6 +171,8 @@ public final class MultiplexSessionConfig {
         private final InetSocketAddress tcpServerEndpoint;
         private final InetSocketAddress udpTargetEndpoint;
         private final boolean fixedUdpTarget;
+        private final int hopPortFirst;
+        private final int hopPortLast;
         private final String peerId;
         private final byte[] credentialHash;
         private final String routeId;
@@ -144,7 +194,8 @@ public final class MultiplexSessionConfig {
         private final int hash;
 
         SessionPoolKey(InetSocketAddress tcpServerEndpoint, InetSocketAddress udpTargetEndpoint,
-                       boolean fixedUdpTarget, String peerId, byte[] credentialHash,
+                       boolean fixedUdpTarget, int hopPortFirst, int hopPortLast,
+                       String peerId, byte[] credentialHash,
                        String routeId, long configGeneration, int profileId,
                        UdpCarrierMode carrierMode, int requestedMtu,
                        SecurityMode securityMode, boolean aead, int compressionLevel,
@@ -154,6 +205,8 @@ public final class MultiplexSessionConfig {
             this.tcpServerEndpoint = tcpServerEndpoint;
             this.udpTargetEndpoint = udpTargetEndpoint;
             this.fixedUdpTarget = fixedUdpTarget;
+            this.hopPortFirst = hopPortFirst;
+            this.hopPortLast = hopPortLast;
             this.peerId = peerId;
             this.credentialHash = credentialHash;
             this.routeId = routeId;
@@ -172,7 +225,8 @@ public final class MultiplexSessionConfig {
             this.idleTimeoutMillis = idleTimeoutMillis;
             this.connectTimeoutMillis = connectTimeoutMillis;
             this.zeroRttEnabled = zeroRttEnabled;
-            int h = Objects.hash(tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, routeId,
+            int h = Objects.hash(tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, hopPortFirst, hopPortLast,
+                    peerId, routeId,
                     configGeneration, profileId, carrierMode, requestedMtu, securityMode, aead,
                     compressionLevel, maxBusinessInflateBytes, egressConfig, wireVersion,
                     maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled);
@@ -194,6 +248,8 @@ public final class MultiplexSessionConfig {
             }
             SessionPoolKey k = (SessionPoolKey) o;
             return fixedUdpTarget == k.fixedUdpTarget
+                    && hopPortFirst == k.hopPortFirst
+                    && hopPortLast == k.hopPortLast
                     && configGeneration == k.configGeneration
                     && profileId == k.profileId
                     && requestedMtu == k.requestedMtu

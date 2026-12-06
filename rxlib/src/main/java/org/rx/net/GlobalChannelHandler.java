@@ -107,12 +107,14 @@ public class GlobalChannelHandler extends ChannelDuplexHandler {
             String msg = nativeIoException.getMessage();
             return nativeIoException.expectedErr() == Errors.ERRNO_EPIPE_NEGATIVE
                     || nativeIoException.expectedErr() == Errors.ERRNO_ECONNRESET_NEGATIVE
-                    || (msg != null && (msg.contains("epoll_ctl") || msg.contains("No such file or directory")));
+                    || (msg != null && msg.contains("epoll_ctl")
+                    && (msg.contains("No such file or directory") || msg.contains("Bad file descriptor")
+                    || msg.contains("error(-2)") || msg.contains("error(-9)")));
         }
         if (actualCause instanceof IOException) {
             String message = actualCause.getMessage();
-            if (message == null) {
-                return true;
+            if (message == null || message.isEmpty()) {
+                return false;
             }
             String lowerMessage = message.toLowerCase();
             return lowerMessage.contains("connection reset")

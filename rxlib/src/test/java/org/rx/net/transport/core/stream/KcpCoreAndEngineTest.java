@@ -729,4 +729,104 @@ public class KcpCoreAndEngineTest {
             b.release();
         }
     }
+
+    @Test
+    public void factor2_strictRttSamplingCapturesInOrderBatchedAcksAndFastackBeyondRsGroup() {
+        List<ByteBuf> wireA = new ArrayList<>();
+        List<ByteBuf> wireB = new ArrayList<>();
+        AtomicInteger ccRttSamples = new AtomicInteger();
+        AtomicInteger ccLastRtt = new AtomicInteger(-1);
+        KcpCore a = new KcpCore(0x55AA1234, (pkt, k) -> wireA.add(pkt), ByteBufAllocator.DEFAULT);
+        KcpCore b = new KcpCore(0x55AA1234, (pkt, k) -> wireB.add(pkt), ByteBufAllocator.DEFAULT);
+        try {
+            a.setMtu(1200);
+            b.setMtu(1200);
+            a.wndSize(128, 128);
+            b.wndSize(128, 128);
+            a.nodelay(1, 10, 3, 1);
+            b.nodelay(1, 10, 3, 1);
+            a.setStrictRttSampling(true);
+            a.setCongestionControl(new KcpCongestionControl() {
+                @Override public String name() { return "rtt-spy"; }
+                @Override public boolean init(KcpCore kcp) { kcp.setCwnd(64); return true; }
+                @Override public void onAck(KcpCore kcp, int ackedSegs, int ackedBytes, int priorInFlight) {}
+                @Override public void onPacketAcked(KcpCore kcp, int sn, int sentTs, int payloadBytes, int rttMillis, int xmit) {
+                    if (rttMillis >= 0) {
+                        ccRttSamples.incrementAndGet();
+                        ccLastRtt.set(rttMillis);
+                    }
+                }
+                @Override public void onFastRetransmit(KcpCore kcp, int fastRetrans, int inflight, int priorCwnd) {}
+                @Override public void onTimeout(KcpCore kcp, int priorCwnd) {}
+            });
+
+            a.update(1000);
+            b.update(1000);
+            byte[] payload = new byte[1000];
+            for (int i = 0; i < 16; i++) {
+                assertEquals(payload.length, a.send(payload, 0, payload.length));
+            }
+            a.update(1010);
+            assertEquals(16, wireA.size());
+
+            // Deliver ALL 16 in-order to B at t=1100 (90ms one-way) -> B flushes 1 batched ACK packet with una=16!
+            b.update(1100);
+            for (ByteBuf pkt : wireA) {
+                assertEquals(0, b.input(pkt));
+                pkt.release();
+            }
+            wireA.clear();
+            b.flushAcksNow();
+            assertEquals(1, wireB.size(), "16 ACKs must batch into 1 KCP wire packet");
+
+            // Feed batched in-order ACK packet back to A at t=1190 (RTT = 180ms)
+            a.update(1190);
+            for (ByteBuf ack : wireB) {
+                assertEquals(0, a.input(ack));
+                ack.release();
+            }
+            wireB.clear();
+
+            assertEquals(180, a.srtt(), "strictRttSampling must capture exact 180ms SRTT on in-order batched ACKs (parseAck before parseUna)");
+            assertEquals(180, a.minRtt(), "minRtt must capture exact 180ms on in-order batched ACKs");
+            assertEquals(16, ccRttSamples.get(), "CC must receive exact RTT for all 16 in-order first-tx ACKs");
+            assertEquals(180, ccLastRtt.get());
+
+            // Now send 24 more segments (sn=16..39), drop sn=16, deliver sn=17..39 -> 23 ACKs skipped sn=16 (> maxK=20 RS group)
+            for (int i = 0; i < 24; i++) {
+                assertEquals(payload.length, a.send(payload, 0, payload.length));
+            }
+            a.update(1200);
+            assertEquals(24, wireA.size());
+            wireA.get(0).release(); // drop sn=16
+            b.update(1290);
+            for (int i = 1; i < wireA.size(); i++) {
+                assertEquals(0, b.input(wireA.get(i)));
+                wireA.get(i).release();
+            }
+            wireA.clear();
+            b.flushAcksNow();
+            assertFalse(wireB.isEmpty());
+
+            a.update(1380);
+            for (ByteBuf ack : wireB) {
+                assertEquals(0, a.input(ack));
+                ack.release();
+            }
+            wireB.clear();
+            assertTrue(a.hasFastRetransmitPending(),
+                    "Batched ACKs jumping >=22 segments past lost sn=16 must arm fast retransmit immediately");
+            a.flushNow(1380);
+            assertEquals(1L, a.txFastRetransmitSegments(), "Lost sn=16 must fast-retransmit immediately on flushNow");
+        } finally {
+            for (ByteBuf buf : wireA) {
+                buf.release();
+            }
+            for (ByteBuf buf : wireB) {
+                buf.release();
+            }
+            a.release();
+            b.release();
+        }
+    }
 }

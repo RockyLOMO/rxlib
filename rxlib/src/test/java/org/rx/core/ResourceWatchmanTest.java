@@ -365,6 +365,39 @@ public class ResourceWatchmanTest {
         assertEquals(-1L, ResourceWatchman.JvmMetricsProvider.readMemAvailableBytes(new java.io.File(tmp.getPath() + ".missing")));
     }
 
+    @Test
+    void s09_nestedCgroupV2AndV1ResolutionFindsTightestFiniteLimit() throws Exception {
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("rx-cgroup-test-");
+        try {
+            java.nio.file.Path nested = root.resolve("system.slice/rss-svr.service");
+            java.nio.file.Files.createDirectories(nested);
+            java.nio.file.Files.write(root.resolve("memory.max"), "max\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.write(root.resolve("memory.current"), "1048576\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.write(nested.resolve("memory.max"), "734003200\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.write(nested.resolve("memory.current"), "314572800\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.write(nested.resolve("memory.stat"), "inactive_file 20971520\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+            java.nio.file.Path procCgroup = root.resolve("proc-self-cgroup");
+            java.nio.file.Files.write(procCgroup, "0::/system.slice/rss-svr.service\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+            ResourceWatchman.JvmMetricsProvider.CgroupMemoryFiles res =
+                    ResourceWatchman.JvmMetricsProvider.resolveNestedCgroupFiles(procCgroup.toFile(), root.toFile());
+            assertTrue(res.v2);
+            assertEquals(nested.resolve("memory.max").toFile().getCanonicalFile(), res.limitFile.getCanonicalFile());
+            assertEquals(nested.resolve("memory.current").toFile().getCanonicalFile(), res.usageFile.getCanonicalFile());
+            assertNotNull(res.statFile);
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(root)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (java.io.IOException ignored) {
+                    }
+                });
+            }
+        }
+    }
+
     static final class StubMetrics implements ResourceWatchman.MetricsProvider {
         volatile double systemCpu = 0.20D;
         volatile double processCpu = 0.20D;

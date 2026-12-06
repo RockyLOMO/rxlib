@@ -1048,6 +1048,131 @@ class R5StabilitySecurityAndCarrierTest {
         }
     }
 
+    /**
+     * S06 + S07: Fail-closed owner verification on null/empty expectedPeerId, per-principal lease quotas,
+     * server udp2raw restart generation bump & renewal reconciliation.
+     */
+    @Test
+    @Timeout(15)
+    void s06_s07_carrierLeaseFailClosedOwnerQuotasAndRestartGenerationBump() {
+        ManagedUdp2rawConfig cfg = new ManagedUdp2rawConfig().setEnabled(true).setLeaseTtlSeconds(60).setIdleGraceSeconds(10);
+        AtomicLong clock = new AtomicLong(1_700_000_000_000L);
+        AtomicInteger launchCount = new AtomicInteger();
+        AtomicBoolean currentAlive = new AtomicBoolean(true);
+        TransportCarrierManager.ProcessLauncher launcher = spec -> {
+            int idx = launchCount.incrementAndGet();
+            currentAlive.set(true);
+            return new TransportCarrierManager.ManagedProcess() {
+                @Override public boolean isAlive() { return currentAlive.get(); }
+                @Override public int localBindPort() { return 41000 + idx; }
+                @Override public void close() { currentAlive.set(false); }
+            };
+        };
+        TransportCarrierManager mgr = TransportCarrierManager.createServer(
+                cfg, 20000, 20000, 20511, 8888L, launcher, clock::get);
+        try {
+            CarrierLease l1 = mgr.acquireLease(CarrierType.EXTERNAL_UDP2RAW.wireName, "principal-A");
+            assertEquals(1, l1.getGeneration());
+            assertEquals(41001, l1.getRemotePort());
+
+            // S07: Fail-closed owner check on null, empty, and cross-principal expectedPeerId!
+            assertNull(mgr.renewLease(l1.getLeaseId(), null), "Null expectedPeerId must fail closed");
+            assertNull(mgr.renewLease(l1.getLeaseId(), ""), "Empty expectedPeerId must fail closed");
+            assertNull(mgr.renewLease(l1.getLeaseId(), "principal-B"), "Cross-principal renew must fail closed");
+            assertFalse(mgr.releaseLease(l1.getLeaseId(), null), "Null expectedPeerId release must fail closed");
+            assertFalse(mgr.releaseLease(l1.getLeaseId(), ""), "Empty expectedPeerId release must fail closed");
+            assertFalse(mgr.releaseLease(l1.getLeaseId(), "principal-B"), "Cross-principal release must fail closed");
+
+            // S06: Simulate server udp2raw crash + renew -> must restart, bump generation, and return fresh port & key!
+            currentAlive.set(false);
+            CarrierLease renewed = mgr.renewLease(l1.getLeaseId(), "principal-A");
+            assertNotNull(renewed);
+            assertEquals(2, renewed.getGeneration(), "Server restart must bump generation");
+            assertEquals(41002, renewed.getRemotePort(), "Renew must return restarted bind port");
+            assertNotEquals(l1.getCarrierKey(), renewed.getCarrierKey(), "Renew must return rotated secret");
+
+            // S07: Enforce per-principal lease quota (MAX_PER_PRINCIPAL_LEASES = 16)
+            for (int i = 1; i < TransportCarrierManager.MAX_PER_PRINCIPAL_LEASES; i++) {
+                assertNotNull(mgr.acquireLease(CarrierType.EXTERNAL_UDP2RAW.wireName, "principal-A"));
+            }
+            assertThrows(IllegalStateException.class,
+                    () -> mgr.acquireLease(CarrierType.EXTERNAL_UDP2RAW.wireName, "principal-A"),
+                    "Exceeding per-principal lease quota must fail closed");
+
+            assertTrue(mgr.releaseLease(l1.getLeaseId(), "principal-A"));
+        } finally {
+            mgr.close();
+        }
+    }
+
+    /**
+     * S07: Real FAST encrypted RPC cross-principal carrier lease isolation (Peer B cannot renew or release Peer A's lease).
+     */
+    @Test
+    @Timeout(20)
+    void s07_realFastRpcBindsCarrierLeaseOwnerToAuthenticatedTransportPrincipal() throws Exception {
+        int svrPort = freeTcpUdpPort();
+        int rpcPort = freeTcpUdpPort();
+        SocksConfig sc = new SocksConfig(svrPort);
+        sc.setManagedUdp2raw(new ManagedUdp2rawConfig().setEnabled(true).setLeaseTtlSeconds(60));
+        sc.setDailyPortRange("20000-20511");
+        SocksUser user = new SocksUser("s07u");
+        user.setPassword("S07SecretPass2026!");
+        SocksProxyServer svr = new SocksProxyServer(sc, new org.rx.net.socks.Authenticator() {
+            @Override public SocksUser login(String u, String p) { return "s07u".equals(u) && "S07SecretPass2026!".equals(p) ? user : null; }
+            @Override public String lookupSecret(String u) { return "s07u".equals(u) ? "S07SecretPass2026!" : null; }
+        });
+        // Swap carrier manager to mock-launcher server manager so no external udp2raw binary is needed on Windows
+        org.rx.net.transport.core.carrier.TransportCarrierManager mockCm =
+                org.rx.net.transport.core.carrier.TransportCarrierManager.createServer(
+                        new ManagedUdp2rawConfig().setEnabled(false).setLeaseTtlSeconds(60),
+                        svrPort, 20000, 20511, 9001L, null, System::currentTimeMillis);
+        mockCm.setHopFirewallController((f, l, ownerTag) -> () -> {});
+        org.rx.core.Reflects.writeField(svr, "carrierManager", mockCm);
+
+        org.rx.net.rpc.RpcServerConfig rpcCfg = RssServer.configureRssRpcServerConfig(
+                rpcPort, "s07-rpc-secret-key!", "s07u", "S07SecretPass2026!", EgressConfig.none());
+        AutoCloseable rpcServer = org.rx.net.rpc.Remoting.register(new RssRpcApp(svr, null), rpcCfg);
+        SocksRpcContract cliA = null;
+        SocksRpcContract cliB = null;
+        try {
+            org.rx.net.rpc.RpcClientConfig<SocksRpcContract> cfgA =
+                    org.rx.net.rpc.RpcClientConfig.poolMode(new InetSocketAddress("127.0.0.1", rpcPort), 1, 2);
+            cfgA.getTransportConfig().setEnableAdaptiveUdp(false);
+            cfgA.getTransportConfig().setEnableCompression(false);
+            cfgA.getTransportConfig().setSecurityMode(SecurityMode.FAST);
+            cfgA.getTransportConfig().setEnableEncryption(true);
+            cfgA.getTransportConfig().setAuthSecret("s07-rpc-secret-key!");
+            cfgA.getTransportConfig().setPeerId("rpc-principal-A");
+            cliA = org.rx.net.rpc.Remoting.createFacade(SocksRpcContract.class, cfgA);
+
+            org.rx.net.rpc.RpcClientConfig<SocksRpcContract> cfgB =
+                    org.rx.net.rpc.RpcClientConfig.poolMode(new InetSocketAddress("127.0.0.1", rpcPort), 1, 2);
+            cfgB.getTransportConfig().setEnableAdaptiveUdp(false);
+            cfgB.getTransportConfig().setEnableCompression(false);
+            cfgB.getTransportConfig().setSecurityMode(SecurityMode.FAST);
+            cfgB.getTransportConfig().setEnableEncryption(true);
+            cfgB.getTransportConfig().setAuthSecret("s07-rpc-secret-key!");
+            cfgB.getTransportConfig().setPeerId("rpc-principal-B");
+            cliB = org.rx.net.rpc.Remoting.createFacade(SocksRpcContract.class, cfgB);
+
+            String token = SocksRpcContract.rpcToken();
+            // Even if Peer A passes a forged peerId string, server binds owner strictly to "rpc-principal-A"
+            CarrierLease leaseA = cliA.acquireCarrierLease(CarrierType.PORT_HOPPING.wireName, "forged-name", token);
+            assertNotNull(leaseA);
+            assertNotNull(cliA.renewCarrierLease(leaseA.getLeaseId(), token), "Owner principal A must renew its lease");
+            assertNull(cliB.renewCarrierLease(leaseA.getLeaseId(), token), "Principal B must NOT renew Principal A's lease");
+            assertFalse(cliB.releaseCarrierLease(leaseA.getLeaseId(), token), "Principal B must NOT release Principal A's lease");
+            assertTrue(cliA.releaseCarrierLease(leaseA.getLeaseId(), token), "Owner principal A must release its own lease");
+        } finally {
+            try { if (cliA != null) ((AutoCloseable) cliA).close(); } catch (Throwable ignored) {}
+            try { if (cliB != null) ((AutoCloseable) cliB).close(); } catch (Throwable ignored) {}
+            try { rpcServer.close(); } catch (Throwable ignored) {}
+            mockCm.close();
+            svr.close();
+        }
+    }
+
     private static int freeTcpUdpPort() throws IOException {
         java.util.Random rnd = new java.util.Random();
         for (int attempt = 0; attempt < 64; attempt++) {

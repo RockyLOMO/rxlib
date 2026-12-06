@@ -13,6 +13,9 @@ TimeoutStartSec=180
 TimeoutStopSec=30
 KillMode=mixed
 StartLimitIntervalSec=0
+# S11: Protect 896 MiB whole-OS host headroom (leave >=196 MiB for Linux kernel/OS/sshd).
+MemoryHigh=580M
+MemoryMax=700M
 
 [Install]
 WantedBy=multi-user.target

@@ -9,14 +9,20 @@ import org.rx.net.rss.udp.RssDatagramHandler;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
 
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 
 /** All group relay sockets and their shared ingress use this channel's event loop. */
 final class RssFixedUdpEntry extends ChannelInboundHandlerAdapter {
     private final LongObjectHashMap<RssDatagramHandler> routes = new LongObjectHashMap<>();
     private volatile BiPredicate<ChannelHandlerContext, DatagramPacket> udpFirstInterceptor;
+    private volatile Consumer<ChannelHandlerContext> udpFirstReadCompleteListener;
 
     void setUdpFirstInterceptor(BiPredicate<ChannelHandlerContext, DatagramPacket> interceptor) {
         this.udpFirstInterceptor = interceptor;
+    }
+
+    void setUdpFirstReadCompleteListener(Consumer<ChannelHandlerContext> listener) {
+        this.udpFirstReadCompleteListener = listener;
     }
 
     void register(long prefix, RssDatagramHandler wire) {
@@ -59,5 +65,23 @@ final class RssFixedUdpEntry extends ChannelInboundHandlerAdapter {
         }
         // The full token, sequence and authentication tag are checked before any peer state changes.
         wire.receiveFixed(ctx, packet);
+    }
+
+    @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+        Consumer<ChannelHandlerContext> listener = udpFirstReadCompleteListener;
+        if (listener != null) {
+            listener.accept(ctx);
+        }
+        super.channelReadComplete(ctx);
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        Consumer<ChannelHandlerContext> listener = udpFirstReadCompleteListener;
+        if (listener != null) {
+            listener.accept(ctx);
+        }
+        super.channelInactive(ctx);
     }
 }

@@ -169,4 +169,32 @@ public class R2EventLoopBatchingTest {
             group.shutdownGracefully().syncUninterruptibly();
         }
     }
+
+    @Test
+    @Timeout(20)
+    public void factor1_udpIngressRecvAllocatorPreservesMaxMessagesPerRead64() throws Exception {
+        io.netty.channel.MaxMessagesRecvByteBufAllocator alloc = org.rx.net.Sockets.udpRecvAllocator(2048);
+        assertEquals(64, alloc.maxMessagesPerRead(), "Sockets.udpRecvAllocator must configure maxMessagesPerRead=64");
+
+        SocksConfig cfg = new SocksConfig(0);
+        cfg.setAdaptiveTcp(true);
+        cfg.setAdaptiveProfile(2);
+        cfg.setUdpHop(false);
+        cfg.setUdp2raw(false);
+        cfg.setSecurityMode(SecurityMode.FAST);
+        cfg.setWhiteList(Collections.emptySet());
+        SocksUser u = new SocksUser(USER);
+        u.setPassword(PASS);
+        SocksProxyServer svr = new SocksProxyServer(cfg, new org.rx.net.socks.SocksAuthenticator(Collections.singletonList(u)));
+        try {
+            Channel adaptive = svr.getAdaptivePort().primaryChannel();
+            io.netty.channel.RecvByteBufAllocator rba = adaptive.config().getRecvByteBufAllocator();
+            assertTrue(rba instanceof io.netty.channel.MaxMessagesRecvByteBufAllocator,
+                    "AdaptiveUdpPort must use MaxMessagesRecvByteBufAllocator");
+            assertEquals(64, ((io.netty.channel.MaxMessagesRecvByteBufAllocator) rba).maxMessagesPerRead(),
+                    "AdaptiveUdpPort must NOT revert maxMessagesPerRead to 1");
+        } finally {
+            svr.close();
+        }
+    }
 }

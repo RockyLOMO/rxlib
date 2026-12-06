@@ -114,7 +114,8 @@ public final class TransportCarrierManager implements AutoCloseable {
         String label = "udp2raw-" + (spec.serverRole ? "server" : "client") + "-" + spec.listenPort;
         ShellCommand cmd = new ShellCommand(spec.argv, null, true)
                 .withRedactedLog(label)
-                .withParentDeathSupervisor();
+                .withParentDeathSupervisor()
+                .withCleanupFileOnExit(spec.secretConfFile);
         cmd.onPrintOut.add((s, e) -> {
             if (log.isDebugEnabled() && e.getLine() != null) {
                 log.debug("[{}] {}", label, e.getLine());
@@ -142,6 +143,13 @@ public final class TransportCarrierManager implements AutoCloseable {
         };
     };
 
+    // S07: Bounded lease quotas & per-principal acquire rate limit (fail-closed)
+    public static final int MAX_GLOBAL_LEASES = 256;
+    public static final int MAX_PER_CARRIER_LEASES = 128;
+    public static final int MAX_PER_PRINCIPAL_LEASES = 16;
+    public static final int MAX_ACQUIRES_PER_MINUTE_PER_PRINCIPAL = 60;
+    private static final long ACQUIRE_RATE_WINDOW_MILLIS = 60_000L;
+
     // ---- Shared state ----
 
     private final boolean serverRole;
@@ -153,6 +161,7 @@ public final class TransportCarrierManager implements AutoCloseable {
     private final AtomicInteger generation = new AtomicInteger(1);
     private final ProcessLauncher processLauncher;
     private final LongSupplier clockMillis;
+    private final ConcurrentHashMap<String, java.util.Deque<Long>> acquireRateWindows = new ConcurrentHashMap<>();
 
     // Server-side single shared external udp2raw carrier state
     private final Object serverCarrierLock = new Object();
@@ -480,7 +489,9 @@ public final class TransportCarrierManager implements AutoCloseable {
             throw new IllegalStateException("Server carrier manager unavailable");
         }
         CarrierType type = CarrierType.parse(rawCarrierType);
+        String owner = peerId == null ? "" : peerId.trim();
         long nowMillis = clockMillis.getAsLong();
+        enforceAcquireQuotasAndRateLimit(owner, type, nowMillis);
         long nowSec = nowMillis / 1000L;
         long expSec = nowSec + udp2rawConfig.getLeaseTtlSeconds();
 
@@ -492,10 +503,11 @@ public final class TransportCarrierManager implements AutoCloseable {
                 if (closed) {
                     throw new IllegalStateException("Carrier manager closed");
                 }
+                enforceServerLeaseCapacityLocked(owner, type);
                 ensureServerHopFirewallRunningLocked();
                 String leaseId = randomToken(16);
                 int gen = generation.get();
-                serverLeases.put(leaseId, new LeaseEntry(leaseId, peerId, type, expSec, gen));
+                serverLeases.put(leaseId, new LeaseEntry(leaseId, owner, type, expSec, gen));
                 hopZeroLeaseSinceMillis = -1L;
                 return new CarrierLease(leaseId, type.wireName, null, hopPortFirst,
                         hopPortFirst, hopPortLast, "udp", CarrierLease.FORCED_CIPHER_MODE, "none",
@@ -514,10 +526,11 @@ public final class TransportCarrierManager implements AutoCloseable {
                 if (closed) {
                     throw new IllegalStateException("Carrier manager closed");
                 }
+                enforceServerLeaseCapacityLocked(owner, type);
                 ensureServerUdp2rawRunningLocked();
                 String leaseId = randomToken(16);
                 int gen = generation.get();
-                serverLeases.put(leaseId, new LeaseEntry(leaseId, peerId, type, expSec, gen));
+                serverLeases.put(leaseId, new LeaseEntry(leaseId, owner, type, expSec, gen));
                 serverZeroLeaseSinceMillis = -1L;
                 return new CarrierLease(
                         leaseId,
@@ -544,12 +557,55 @@ public final class TransportCarrierManager implements AutoCloseable {
                 nowSec, expSec, gen, serverInstanceId, null);
     }
 
-    public CarrierLease renewLease(String leaseId) {
-        return renewLease(leaseId, null);
+    private void enforceAcquireQuotasAndRateLimit(String owner, CarrierType type, long nowMillis) {
+        String rateKey = owner.isEmpty() ? "_anon_" : owner;
+        java.util.Deque<Long> window = acquireRateWindows.computeIfAbsent(rateKey, k -> new java.util.ArrayDeque<>());
+        synchronized (window) {
+            long cutoff = nowMillis - ACQUIRE_RATE_WINDOW_MILLIS;
+            while (!window.isEmpty() && window.peekFirst() < cutoff) {
+                window.pollFirst();
+            }
+            if (window.size() >= MAX_ACQUIRES_PER_MINUTE_PER_PRINCIPAL) {
+                throw new IllegalStateException("Carrier lease acquire rate limit exceeded for principal=" + rateKey);
+            }
+            window.addLast(nowMillis);
+        }
     }
 
-    /** S03: Renews lease with owner/peerId verification when caller peer identity is supplied. */
+    private void enforceServerLeaseCapacityLocked(String owner, CarrierType type) {
+        int total = 0;
+        int perCarrier = 0;
+        int perPrincipal = 0;
+        for (LeaseEntry e : serverLeases.values()) {
+            total++;
+            if (e.type == type) {
+                perCarrier++;
+            }
+            if (!owner.isEmpty() && owner.equals(e.peerId)) {
+                perPrincipal++;
+            }
+        }
+        if (total >= MAX_GLOBAL_LEASES) {
+            throw new IllegalStateException("Global carrier lease quota exceeded (" + MAX_GLOBAL_LEASES + ")");
+        }
+        if (perCarrier >= MAX_PER_CARRIER_LEASES) {
+            throw new IllegalStateException("Per-carrier lease quota exceeded for " + type.wireName);
+        }
+        if (!owner.isEmpty() && perPrincipal >= MAX_PER_PRINCIPAL_LEASES) {
+            throw new IllegalStateException("Per-principal carrier lease quota exceeded for " + owner);
+        }
+    }
+
+    public CarrierLease renewLease(String leaseId) {
+        return renewLeaseInternal(leaseId, null, false);
+    }
+
+    /** S03/S07: Fail-closed owner-verified lease renewal for authenticated RPC callers. */
     public CarrierLease renewLease(String leaseId, String expectedPeerId) {
+        return renewLeaseInternal(leaseId, expectedPeerId, true);
+    }
+
+    private CarrierLease renewLeaseInternal(String leaseId, String expectedPeerId, boolean enforceOwner) {
         if (closed || !serverRole || leaseId == null) {
             return null;
         }
@@ -557,52 +613,63 @@ public final class TransportCarrierManager implements AutoCloseable {
         if (entry == null) {
             return null;
         }
-        if (!matchesLeaseOwner(entry.peerId, expectedPeerId)) {
+        if (enforceOwner && !matchesLeaseOwnerStrict(entry.peerId, expectedPeerId)) {
             return null;
         }
-        long nowSec = clockMillis.getAsLong() / 1000L;
-        if (nowSec >= entry.expiresAtEpochSec) {
-            serverLeases.remove(leaseId, entry);
-            markZeroLeaseIfIdle(entry.type, clockMillis.getAsLong());
-            return null;
-        }
-        long nextExp = nowSec + udp2rawConfig.getLeaseTtlSeconds();
-        entry.expiresAtEpochSec = nextExp;
-        if (entry.type == CarrierType.EXTERNAL_UDP2RAW) {
-            synchronized (serverCarrierLock) {
+        long nowMillis = clockMillis.getAsLong();
+        long nowSec = nowMillis / 1000L;
+        synchronized (serverCarrierLock) {
+            if (closed) {
+                return null;
+            }
+            LeaseEntry current = serverLeases.get(leaseId);
+            if (current != entry) {
+                return null;
+            }
+            if (nowSec >= entry.expiresAtEpochSec) {
+                serverLeases.remove(leaseId, entry);
+                markZeroLeaseIfIdle(entry.type, nowMillis);
+                return null;
+            }
+            long nextExp = nowSec + udp2rawConfig.getLeaseTtlSeconds();
+            entry.expiresAtEpochSec = nextExp;
+            if (entry.type == CarrierType.EXTERNAL_UDP2RAW) {
                 if (serverUdp2rawProcess == null || !serverUdp2rawProcess.isAlive()) {
                     ensureServerUdp2rawRunningLocked();
                 }
                 serverZeroLeaseSinceMillis = -1L;
+                int liveGen = generation.get();
                 return new CarrierLease(leaseId, entry.type.wireName, null, serverUdp2rawBoundPort,
                         0, 0, udp2rawConfig.getRawMode(), CarrierLease.FORCED_CIPHER_MODE,
-                        udp2rawConfig.getAuthMode(), nowSec, nextExp, entry.generation,
+                        udp2rawConfig.getAuthMode(), nowSec, nextExp, liveGen,
                         serverInstanceId, serverCarrierSecret);
             }
-        }
-        if (entry.type == CarrierType.PORT_HOPPING) {
-            synchronized (serverCarrierLock) {
+            if (entry.type == CarrierType.PORT_HOPPING) {
                 ensureServerHopFirewallRunningLocked();
                 hopZeroLeaseSinceMillis = -1L;
             }
+            return new CarrierLease(leaseId, entry.type.wireName, null,
+                    entry.type == CarrierType.PORT_HOPPING ? hopPortFirst : serverTargetUdpPort,
+                    hopPortFirst, hopPortLast, "udp", CarrierLease.FORCED_CIPHER_MODE, "none",
+                    nowSec, nextExp, generation.get(), serverInstanceId, null);
         }
-        return new CarrierLease(leaseId, entry.type.wireName, null,
-                entry.type == CarrierType.PORT_HOPPING ? hopPortFirst : serverTargetUdpPort,
-                hopPortFirst, hopPortLast, "udp", CarrierLease.FORCED_CIPHER_MODE, "none",
-                nowSec, nextExp, entry.generation, serverInstanceId, null);
     }
 
     public boolean releaseLease(String leaseId) {
-        return releaseLease(leaseId, null);
+        return releaseLeaseInternal(leaseId, null, false);
     }
 
-    /** S03: Releases lease with owner/peerId verification when caller peer identity is supplied. */
+    /** S03/S07: Fail-closed owner-verified lease release for authenticated RPC callers. */
     public boolean releaseLease(String leaseId, String expectedPeerId) {
+        return releaseLeaseInternal(leaseId, expectedPeerId, true);
+    }
+
+    private boolean releaseLeaseInternal(String leaseId, String expectedPeerId, boolean enforceOwner) {
         if (leaseId == null) {
             return false;
         }
         LeaseEntry existing = serverLeases.get(leaseId);
-        if (existing == null || !matchesLeaseOwner(existing.peerId, expectedPeerId)) {
+        if (existing == null || (enforceOwner && !matchesLeaseOwnerStrict(existing.peerId, expectedPeerId))) {
             return false;
         }
         boolean removed = serverLeases.remove(leaseId, existing);
@@ -612,12 +679,13 @@ public final class TransportCarrierManager implements AutoCloseable {
         return removed;
     }
 
-    private static boolean matchesLeaseOwner(String leasePeerId, String expectedPeerId) {
-        if (expectedPeerId == null || expectedPeerId.isEmpty()
-                || leasePeerId == null || leasePeerId.isEmpty()) {
-            return true;
+    private static boolean matchesLeaseOwnerStrict(String leasePeerId, String expectedPeerId) {
+        String lp = leasePeerId == null ? "" : leasePeerId.trim();
+        String ep = expectedPeerId == null ? "" : expectedPeerId.trim();
+        if (lp.isEmpty() || ep.isEmpty()) {
+            return false;
         }
-        return leasePeerId.equals(expectedPeerId);
+        return lp.equals(ep);
     }
 
     private void markZeroLeaseIfIdle(CarrierType type, long nowMillis) {
@@ -774,15 +842,22 @@ public final class TransportCarrierManager implements AutoCloseable {
                     udp2rawConfig.getRawMode(), CarrierLease.FORCED_CIPHER_MODE, udp2rawConfig.getAuthMode(),
                     udp2rawConfig.isAutoRule(), secretFile, argv);
             proc = processLauncher.launch(spec);
+            if (proc == null || !proc.isAlive()) {
+                throw new IllegalStateException("udp2raw server process exited immediately before becoming ready");
+            }
+            int startCount = this.serverProcessStarts.incrementAndGet();
+            if (startCount > 1) {
+                // S06: Bump generation on restart so renewing clients detect port/key rotation and reconcile.
+                this.generation.incrementAndGet();
+            }
             this.serverUdp2rawProcess = proc;
             this.serverSecretFile = secretFile;
             this.serverCarrierSecret = secret;
             this.serverUdp2rawBoundPort = proc.localBindPort() > 0 ? proc.localBindPort() : listenPort;
             this.serverUdp2rawState = CarrierLifecycleState.READY;
-            this.serverProcessStarts.incrementAndGet();
             this.lastServerError = null;
-            log.info("Started shared server udp2raw carrier listenPort={} targetUdpPort={} rawMode={} cipherMode=none authMode={}",
-                    serverUdp2rawBoundPort, serverTargetUdpPort, udp2rawConfig.getRawMode(), udp2rawConfig.getAuthMode());
+            log.info("Started shared server udp2raw carrier listenPort={} targetUdpPort={} rawMode={} cipherMode=none authMode={} gen={}",
+                    serverUdp2rawBoundPort, serverTargetUdpPort, udp2rawConfig.getRawMode(), udp2rawConfig.getAuthMode(), generation.get());
         } catch (Throwable err) {
             this.lastServerError = err.toString();
             this.serverUdp2rawState = CarrierLifecycleState.RECOVERING;
@@ -1077,8 +1152,18 @@ public final class TransportCarrierManager implements AutoCloseable {
     }
 
     private static Path writeUdp2rawSecretConf(String secret) throws IOException {
+        // S06: Store 0600 temp secret inside private 0700 runtime dir with JVM PID prefix for dead-PID sweep.
+        String user = System.getProperty("user.name", "rx").replaceAll("[^A-Za-z0-9_-]", "_");
+        Path dir = ShellCommand.ensurePrivateRuntimeDir("rx-carrier-" + user, "rx-udp2raw-");
+        String runtimeName = java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
+        String pid = "";
+        if (runtimeName != null) {
+            int at = runtimeName.indexOf('@');
+            pid = (at > 0 ? runtimeName.substring(0, at) : runtimeName).replaceAll("[^0-9]", "");
+        }
+        String prefix = pid.isEmpty() ? "rx-udp2raw-" : ("rx-udp2raw-pid" + pid + "-");
         // wangyu-/udp2raw --conf-file reads "-k <secret>" cleanly without exposing it in ps/proc argv!
-        return ShellCommand.writeRestrictedSecretFile(null, "rx-udp2raw-", "-k " + secret + "\n");
+        return ShellCommand.writeRestrictedSecretFile(dir, prefix, "-k " + secret + "\n");
     }
 
     /**

@@ -70,10 +70,12 @@ final class RssUdpFirstHub implements AutoCloseable {
         AdaptiveUdpPort adaptivePort = server.getAdaptivePort();
         if (adaptivePort != null) {
             adaptivePort.setRawPacketInterceptor(this::onAdaptiveUdpPacket);
+            adaptivePort.setRawReadCompleteListener(ch -> onIngressReadComplete());
         }
         UdpRelayGroupManager groupMgr = server.getUdpRelayGroupManager();
         if (groupMgr != null && groupMgr.getFixedChannel() != null) {
             groupMgr.getFixedEntry().setUdpFirstInterceptor(this::onFixedUdpPacket);
+            groupMgr.getFixedEntry().setUdpFirstReadCompleteListener(ctx -> onIngressReadComplete());
         }
 
         Channel aux = null;
@@ -87,11 +89,12 @@ final class RssUdpFirstHub implements AutoCloseable {
                     && config.getFixedUdpPort() == listenPort;
             if (!coveredByAdaptive && !coveredByFixed && listenPort > 0) {
                 try {
-                    Bootstrap b = new Bootstrap()
+                    Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
                             .group(Sockets.reactor(Sockets.ReactorNames.SHARED_UDP, false))
                             .channel(Sockets.udpChannelClass())
                             .option(ChannelOption.SO_REUSEADDR, false)
-                            .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(2048))
+                            .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
+                            .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), 2048)
                             .handler(new ChannelInitializer<Channel>() {
                                 @Override
                                 protected void initChannel(Channel ch) {
@@ -99,6 +102,18 @@ final class RssUdpFirstHub implements AutoCloseable {
                                         @Override
                                         protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
                                             onAdaptiveUdpPacket(ctx.channel(), packet);
+                                        }
+
+                                        @Override
+                                        public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+                                            onIngressReadComplete();
+                                            super.channelReadComplete(ctx);
+                                        }
+
+                                        @Override
+                                        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+                                            onIngressReadComplete();
+                                            super.channelInactive(ctx);
                                         }
                                     });
                                 }
@@ -173,9 +188,16 @@ final class RssUdpFirstHub implements AutoCloseable {
         return consumed;
     }
 
+    private void onIngressReadComplete() {
+        RssNativeHub nativeHub = server.getNativeHub();
+        if (nativeHub != null) {
+            nativeHub.onIngressReadComplete();
+        }
+    }
+
     private boolean dispatchUdpDatagram(Channel ingressChannel, DatagramPacket packet) {
         RssNativeHub nativeHub = server.getNativeHub();
-        if (nativeHub != null && nativeHub.dispatchUdpDatagram(ingressChannel, packet)) {
+        if (nativeHub != null && nativeHub.dispatchUdpDatagram(ingressChannel, packet, true)) {
             return true;
         }
         ByteBuf data = packet.content();

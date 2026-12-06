@@ -81,6 +81,7 @@ final class RssUpstreamManager {
     // S03: Client-side managed udp2raw carrier lifecycle (null when disabled -> zero child processes/threads)
     volatile org.rx.net.transport.core.carrier.TransportCarrierManager clientCarrierManager;
     final ConcurrentHashMap<UpstreamSupport, ManagedCarrierBinding> managedCarrierBindings = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<UpstreamSupport, ManagedHopBinding> managedHopBindings = new ConcurrentHashMap<>();
     volatile ScheduledFuture<?> healthTask;
     volatile long closeCheckMillis;
     volatile long closeDeadlineMillis;
@@ -94,6 +95,9 @@ final class RssUpstreamManager {
         volatile long expiresAtEpochSec;
         volatile long localRenewAtNanos;
         volatile long localExpiresAtNanos;
+        volatile int generation;
+        volatile int remotePort;
+        volatile String carrierSecret;
         volatile org.rx.net.transport.core.carrier.TransportCarrierManager.ClientCarrierHandle handle;
 
         ManagedCarrierBinding(SocksRpcContract facade, String remoteHost, String leaseId, long expiresAtEpochSec,
@@ -114,7 +118,26 @@ final class RssUpstreamManager {
             this.expiresAtEpochSec = lease.getExpiresAtEpochSec();
             this.localRenewAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(renewAfterSec);
             this.localExpiresAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(ttlSec);
+            this.generation = lease.getGeneration();
+            this.remotePort = lease.getRemotePort();
+            this.carrierSecret = lease.getCarrierKey();
             return ttlSec;
+        }
+
+        boolean needsReconcile(org.rx.net.transport.core.carrier.CarrierLease renewed) {
+            if (renewed == null) {
+                return false;
+            }
+            if (renewed.getGeneration() != this.generation && this.generation > 0) {
+                return true;
+            }
+            if (renewed.getRemotePort() > 0 && this.remotePort > 0 && renewed.getRemotePort() != this.remotePort) {
+                return true;
+            }
+            String nextSecret = renewed.getCarrierKey();
+            return nextSecret != null && !nextSecret.isEmpty()
+                    && this.carrierSecret != null && !this.carrierSecret.isEmpty()
+                    && !nextSecret.equals(this.carrierSecret);
         }
 
         static long computeLeaseTtlSeconds(org.rx.net.transport.core.carrier.CarrierLease lease) {
@@ -125,6 +148,34 @@ final class RssUpstreamManager {
             }
             long nowSec = System.currentTimeMillis() / 1000L;
             return Math.max(15L, expires - nowSec);
+        }
+    }
+
+    static final class ManagedHopBinding {
+        final SocksRpcContract facade;
+        volatile String leaseId;
+        volatile int hopPortFirst;
+        volatile int hopPortLast;
+        volatile long localRenewAtNanos;
+        volatile long localExpiresAtNanos;
+
+        ManagedHopBinding(SocksRpcContract facade, String leaseId, int hopPortFirst, int hopPortLast) {
+            this.facade = facade;
+            this.leaseId = leaseId;
+            this.hopPortFirst = hopPortFirst;
+            this.hopPortLast = hopPortLast;
+        }
+
+        long updateLeaseWindow(org.rx.net.transport.core.carrier.CarrierLease lease, long nowNanos) {
+            long ttlSec = ManagedCarrierBinding.computeLeaseTtlSeconds(lease);
+            long renewAfterSec = Math.max(1L, ttlSec / 2L);
+            if (lease.getHopPortFirst() > 0 && lease.getHopPortLast() > lease.getHopPortFirst()) {
+                this.hopPortFirst = lease.getHopPortFirst();
+                this.hopPortLast = lease.getHopPortLast();
+            }
+            this.localRenewAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(renewAfterSec);
+            this.localExpiresAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(ttlSec);
+            return ttlSec;
         }
     }
 
@@ -194,6 +245,7 @@ final class RssUpstreamManager {
                 supportByServerId.put(spec.id, support);
                 addDnsInterceptorWeight(dnsInterceptors, facade, weight);
             }
+            markUdpHopRequestedRoutes(conf, socksServers, supportByServerId);
             RssUpstreamManager mgr = new RssUpstreamManager(socksServers, dnsInterceptors,
                     buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers);
             if (anyManagedUdp2raw) {
@@ -310,6 +362,7 @@ final class RssUpstreamManager {
                 if (rpcHealthy && !support.isClosed()) {
                     prefetchNativeCapabilitiesAndGrant(support);
                     ensureManagedUdp2rawCarrier(support);
+                    ensureManagedPortHoppingLease(support);
                 }
             } catch (Throwable err) {
                 log.warn("rss upstream health tick error for route={}: {}", support.getRouteId(), err.toString());
@@ -344,9 +397,30 @@ final class RssUpstreamManager {
                 org.rx.net.transport.core.carrier.CarrierLease renewed =
                         facade.renewCarrierLease(existing.leaseId, token);
                 if (renewed != null) {
+                    boolean rotated = existing.needsReconcile(renewed);
                     long ttlSec = existing.updateLeaseWindow(renewed, nowNanos);
-                    log.info("Renewed managed udp2raw lease {} for route={} ttl={}s",
-                            existing.leaseId, support.getRouteId(), ttlSec);
+                    if (rotated) {
+                        // S06: Server udp2raw restarted with new generation/port/key -> reconcile local client carrier!
+                        org.rx.net.transport.core.carrier.TransportCarrierManager.ClientCarrierHandle nextHandle =
+                                cm.acquireClientUdp2raw(existing.remoteHost, renewed);
+                        nextHandle.adoptLeaseId(existing.leaseId);
+                        org.rx.net.transport.core.carrier.TransportCarrierManager.ClientCarrierHandle prevHandle = existing.handle;
+                        existing.handle = nextHandle;
+                        if (prevHandle != null && prevHandle != nextHandle) {
+                            try {
+                                prevHandle.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        support.setAdaptiveUdpClient(nextHandle.localUdpEndpoint());
+                        support.setUdpClient(nextHandle.localUdpEndpoint());
+                        log.info("Reconciled rotated managed udp2raw lease {} for route={} gen={} local={} remote={}:{}",
+                                existing.leaseId, support.getRouteId(), renewed.getGeneration(),
+                                nextHandle.localUdpEndpoint(), existing.remoteHost, renewed.getRemotePort());
+                    } else {
+                        log.info("Renewed managed udp2raw lease {} for route={} ttl={}s",
+                                existing.leaseId, support.getRouteId(), ttlSec);
+                    }
                     return;
                 }
                 log.warn("Managed udp2raw lease {} expired on server for route={}, re-acquiring",
@@ -389,6 +463,9 @@ final class RssUpstreamManager {
                 binding = new ManagedCarrierBinding(
                         facade, remoteHost, otherLive.leaseId, otherLive.expiresAtEpochSec,
                         otherLive.localRenewAtNanos, otherLive.localExpiresAtNanos, handle);
+                binding.generation = otherLive.generation;
+                binding.remotePort = otherLive.remotePort;
+                binding.carrierSecret = otherLive.carrierSecret;
             } else {
                 handle.adoptLeaseId(lease.getLeaseId());
                 binding = new ManagedCarrierBinding(facade, remoteHost, lease.getLeaseId(),
@@ -412,6 +489,93 @@ final class RssUpstreamManager {
                 }
             }
             log.warn("Failed to acquire managed udp2raw carrier for route={}: {}", support.getRouteId(), err.toString());
+        }
+    }
+
+    private static void markUdpHopRequestedRoutes(RssClientConf conf, RandomList<UpstreamSupport> allServers,
+                                                  Map<String, UpstreamSupport> byId) {
+        if (conf == null || conf.shadowUsers == null || allServers == null) {
+            return;
+        }
+        for (ShadowUser u : conf.shadowUsers) {
+            if (u == null || u.transport == null || !u.transport.udpHop()) {
+                continue;
+            }
+            if (u.socksServers == null || u.socksServers.isEmpty()) {
+                for (UpstreamSupport s : allServers.readOnlySnapshot()) {
+                    if (s != null && !s.isStandardSocks5() && !s.isUdp2raw()) {
+                        s.setUdpHopRequested(true);
+                    }
+                }
+            } else {
+                for (String id : u.socksServers) {
+                    UpstreamSupport s = byId.get(id);
+                    if (s != null && !s.isStandardSocks5() && !s.isUdp2raw()) {
+                        s.setUdpHopRequested(true);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * U00a/S04: Acquires and renews server PORT_HOPPING lease over authenticated FAST RPC for routes
+     * configured with {@code udpHop=true}, activating the full 512/128-port Linux redirect range on demand.
+     */
+    void ensureManagedPortHoppingLease(UpstreamSupport support) {
+        if (closed || closing || support == null || support.isClosed()
+                || !support.isUdpHopRequested() || support.isUdp2raw() || support.getFacade() == null) {
+            return;
+        }
+        SocksRpcContract facade = support.getFacade();
+        String token = SocksRpcContract.rpcToken();
+        long nowNanos = System.nanoTime();
+        ManagedHopBinding existing = managedHopBindings.get(support);
+        if (existing != null && existing.leaseId != null) {
+            if (nowNanos - existing.localRenewAtNanos < 0L) {
+                return;
+            }
+            try {
+                org.rx.net.transport.core.carrier.CarrierLease renewed =
+                        facade.renewCarrierLease(existing.leaseId, token);
+                if (renewed != null) {
+                    long ttlSec = existing.updateLeaseWindow(renewed, nowNanos);
+                    if (existing.hopPortFirst > 0 && existing.hopPortLast > existing.hopPortFirst) {
+                        support.setHopPortFirst(existing.hopPortFirst);
+                        support.setHopPortLast(existing.hopPortLast);
+                    }
+                    log.debug("Renewed port-hopping lease {} for route={} range={}-{} ttl={}s",
+                            existing.leaseId, support.getRouteId(), existing.hopPortFirst, existing.hopPortLast, ttlSec);
+                    return;
+                }
+            } catch (Throwable err) {
+                log.warn("Failed to renew port-hopping lease {} for route={}: {}",
+                        existing.leaseId, support.getRouteId(), err.toString());
+                if (nowNanos - existing.localExpiresAtNanos < 0L) {
+                    return;
+                }
+            }
+        }
+        String peerId = support.getEndpoint() != null && support.getEndpoint().getUsername() != null
+                ? support.getEndpoint().getUsername() : "";
+        try {
+            org.rx.net.transport.core.carrier.CarrierLease lease = facade.acquireCarrierLease(
+                    org.rx.net.transport.core.carrier.CarrierType.PORT_HOPPING.wireName, peerId, token);
+            if (lease == null || lease.getLeaseId() == null) {
+                return;
+            }
+            ManagedHopBinding binding = new ManagedHopBinding(
+                    facade, lease.getLeaseId(), lease.getHopPortFirst(), lease.getHopPortLast());
+            binding.updateLeaseWindow(lease, nowNanos);
+            managedHopBindings.put(support, binding);
+            if (lease.getHopPortFirst() > 0 && lease.getHopPortLast() > lease.getHopPortFirst()) {
+                support.setHopPortFirst(lease.getHopPortFirst());
+                support.setHopPortLast(lease.getHopPortLast());
+            }
+            log.info("Activated port-hopping lease {} for route={} range={}-{}",
+                    binding.leaseId, support.getRouteId(), binding.hopPortFirst, binding.hopPortLast);
+        } catch (Throwable err) {
+            log.warn("Failed to acquire port-hopping lease for route={}: {}", support.getRouteId(), err.toString());
         }
     }
 
@@ -635,6 +799,7 @@ final class RssUpstreamManager {
         cancelHealthCheck();
         socks5Dns.close();
         String token = SocksRpcContract.rpcToken();
+        Set<String> releasedLeaseIds = new java.util.HashSet<>();
         for (ManagedCarrierBinding binding : managedCarrierBindings.values()) {
             try {
                 if (binding.handle != null) {
@@ -642,7 +807,7 @@ final class RssUpstreamManager {
                 }
             } catch (Throwable ignored) {
             }
-            if (binding.facade != null && binding.leaseId != null) {
+            if (binding.facade != null && binding.leaseId != null && releasedLeaseIds.add(binding.leaseId)) {
                 try {
                     binding.facade.releaseCarrierLease(binding.leaseId, token);
                 } catch (Throwable ignored) {
@@ -650,6 +815,16 @@ final class RssUpstreamManager {
             }
         }
         managedCarrierBindings.clear();
+        for (ManagedHopBinding hopBinding : managedHopBindings.values()) {
+            if (hopBinding != null && hopBinding.facade != null && hopBinding.leaseId != null
+                    && releasedLeaseIds.add(hopBinding.leaseId)) {
+                try {
+                    hopBinding.facade.releaseCarrierLease(hopBinding.leaseId, token);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        managedHopBindings.clear();
         org.rx.net.transport.core.carrier.TransportCarrierManager cm = this.clientCarrierManager;
         this.clientCarrierManager = null;
         if (cm != null) {
@@ -1265,17 +1440,19 @@ final class RssUpstreamManager {
             return facade;
         }
 
+        String stableClientPeerId = (peer.getUsername() != null && !peer.getUsername().trim().isEmpty()
+                ? peer.getUsername().trim() : "rss-client") + ":" + UUID.randomUUID();
         RpcClientConfig<SocksRpcContract> rpcConf = RpcClientConfig.poolMode(
                 rpcEndpoint, conf.rpcMinSize, conf.rpcMaxSize);
         rpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
         rpcConf.setSensitiveMethods(RssSupport.RSS_RPC_SENSITIVE_METHODS);
-        configureRssRpcClientTransport(rpcConf, outer, rpcAuthSecret, effectiveEgress);
+        configureRssRpcClientTransport(rpcConf, outer, rpcAuthSecret, effectiveEgress, stableClientPeerId);
         SocksRpcContract delegate = Remoting.createFacade(SocksRpcContract.class, rpcConf);
 
         RpcClientConfig<SocksRpcContract> eventRpcConf = RpcClientConfig.statefulMode(rpcEndpoint, SocksRpcContract.RPC_EVENT_VERSION);
         eventRpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
         eventRpcConf.setSensitiveMethods(RssSupport.RSS_RPC_SENSITIVE_METHODS);
-        configureRssRpcClientTransport(eventRpcConf, outer, rpcAuthSecret, effectiveEgress);
+        configureRssRpcClientTransport(eventRpcConf, outer, rpcAuthSecret, effectiveEgress, stableClientPeerId);
         WowEndpointPublisher wowPublisher = outer == null ? WowEndpointPublisher.configure(conf, eventRpcConf) : null;
         SocksRpcContract eventDelegate = Remoting.createFacade(SocksRpcContract.class, eventRpcConf);
         facade = new ForwardingSocksRpcContract(delegate, eventDelegate);
@@ -1286,13 +1463,17 @@ final class RssUpstreamManager {
     }
 
     private static void configureRssRpcClientTransport(RpcClientConfig<?> config, AuthenticEndpoint outer,
-                                                       String rpcAuthSecret, EgressConfig routeEgress) {
+                                                       String rpcAuthSecret, EgressConfig routeEgress,
+                                                       String clientPeerId) {
         org.rx.net.transport.core.TransportConfig tc = config.getTransportConfig();
         tc.setEnableAdaptiveUdp(false);
         tc.setEnableCompression(false);
         tc.setSecurityMode(org.rx.net.SecurityMode.FAST);
         tc.setEnableEncryption(true);
         tc.setAuthSecret(rpcAuthSecret);
+        if (clientPeerId != null && !clientPeerId.isEmpty()) {
+            tc.setPeerId(clientPeerId);
+        }
         tc.setEgressConfig(routeEgress != null ? routeEgress : EgressConfig.none());
         if (outer != null) {
             config.getTcpConfig().setSocksCarrierProxy(outer);

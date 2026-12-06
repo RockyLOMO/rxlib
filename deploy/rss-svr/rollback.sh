@@ -1,4 +1,23 @@
 #!/bin/bash
+# Optional private WoW endpoint capability environment; mirrors start.sh (S10).
+WOW_ENDPOINT_ENV_FILE=/home/rss-svr/wow-endpoint.env
+if [[ -e "${WOW_ENDPOINT_ENV_FILE}" ]]; then
+  if [[ ! -f "${WOW_ENDPOINT_ENV_FILE}" || -L "${WOW_ENDPOINT_ENV_FILE}" || "$(stat -c '%u:%a' "${WOW_ENDPOINT_ENV_FILE}")" != "0:600" ]]; then
+    echo "WoW endpoint environment must be a root-owned regular file with mode 600" >&2
+    exit 1
+  fi
+  set -a
+  # shellcheck source=/dev/null
+  source "${WOW_ENDPOINT_ENV_FILE}" || exit 1
+  set +a
+fi
+if [[ -n "${RSS_WOW_HTTP_CERTIFICATE_PATH:-}" ]]; then
+  if [[ ! -f "${RSS_WOW_HTTP_CERTIFICATE_PATH}" || "${RSS_WOW_HTTP_CERTIFICATE_PATH}" == *'"'* || "${RSS_WOW_HTTP_CERTIFICATE_PATH}" == *$'\n'* || "${RSS_WOW_HTTP_CERTIFICATE_PATH}" == *$'\r'* ]]; then
+    echo "Configured WoW endpoint TLS certificate path is invalid" >&2
+    exit 1
+  fi
+  export JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:+${JDK_JAVA_OPTIONS} }-Dapp.net.http.serverCertificatePath=\"${RSS_WOW_HTTP_CERTIFICATE_PATH}\""
+fi
 # 颜色输出
 if [[ -t 1 ]]; then
   RED='\033[0;31m'
@@ -23,7 +42,8 @@ if [[ -d transport ]]; then
 fi
 
 PORT=${PORT:-9900}
-UDP2RAW_PORT=${UDP2RAW_PORT:-9910}
+FIXED_UDP_PORT=${FIXED_UDP_PORT:-${UDP2RAW_PORT:-9910}}
+TCP_EGRESS_CODEC=${TCP_EGRESS_CODEC:-auto}
 HTTP_SERVER_PORT=${HTTP_SERVER_PORT:-8082}
 REQUIRED_TCP_PORTS=("${PORT}" "${HTTP_SERVER_PORT}")
 # 与 start.sh 保持一致：默认不在 JVM 内排队整形，只保留 TCP/UDP 背压。
@@ -32,14 +52,33 @@ GLOBAL_TRAFFIC_UPLOAD_KBPS=${GLOBAL_TRAFFIC_UPLOAD_KBPS:-6592}
 GLOBAL_TRAFFIC_DOWNLOAD_KBPS=${GLOBAL_TRAFFIC_DOWNLOAD_KBPS:-0}
 GLOBAL_TRAFFIC_CHECK_INTERVAL_MILLIS=${GLOBAL_TRAFFIC_CHECK_INTERVAL_MILLIS:-100}
 FAKE_ENDPOINT_RECOVER_WAIT_MILLIS=${FAKE_ENDPOINT_RECOVER_WAIT_MILLIS:-1200}
+FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS=${FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS:-3600}
 GLOBAL_UDP_MAX_PENDING_BYTES=${GLOBAL_UDP_MAX_PENDING_BYTES:-131072}
 GLOBAL_UDP_MAX_PENDING_PACKETS=${GLOBAL_UDP_MAX_PENDING_PACKETS:-256}
 FLOW_DEBUG_FLAGS=${FLOW_DEBUG_FLAGS:-0}
-MEM_OPTIONS="-Xms256m -Xmx256m -Xss256k -XX:MaxMetaspaceSize=96m -XX:ReservedCodeCacheSize=96m -XX:MaxDirectMemorySize=640m -XX:+UseCompressedClassPointers"
-GC_OPTIONS="-XX:+UseG1GC -XX:MaxGCPauseMillis=30 -XX:ParallelGCThreads=2 -XX:ConcGCThreads=1 -XX:G1ReservePercent=20 -XX:InitiatingHeapOccupancyPercent=30 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -XX:+ExplicitGCInvokesConcurrent -XX:-OmitStackTraceInFastThrow"
+DNS_CACHE_PREFETCH=${DNS_CACHE_PREFETCH:-false}
+DNS_CACHE_ENABLED=${DNS_CACHE_ENABLED:-true}
+DNS_CACHE_SERVE_EXPIRED=${DNS_CACHE_SERVE_EXPIRED:-true}
+DNS_CACHE_STORAGE=${DNS_CACHE_STORAGE:-MEMORY}
+DNS_CACHE_MAXIMUM_SIZE=${DNS_CACHE_MAXIMUM_SIZE:-256}
+DNS_CACHE_MAXIMUM_BYTES=${DNS_CACHE_MAXIMUM_BYTES:-65536}
+DNS_CACHE_SERVE_EXPIRED_TTL_SECONDS=${DNS_CACHE_SERVE_EXPIRED_TTL_SECONDS:-3600}
+DNS_CACHE_SERVE_EXPIRED_REPLY_TTL_SECONDS=${DNS_CACHE_SERVE_EXPIRED_REPLY_TTL_SECONDS:-15}
+DNS_CACHE_SERVE_EXPIRED_CLIENT_TIMEOUT_MILLIS=${DNS_CACHE_SERVE_EXPIRED_CLIENT_TIMEOUT_MILLIS:-300}
+DNS_CACHE_PREFETCH_THRESHOLD_PERCENT=${DNS_CACHE_PREFETCH_THRESHOLD_PERCENT:-10}
+JVM_XMS=${JVM_XMS:-128m}
+JVM_XMX=${JVM_XMX:-160m}
+JVM_MAX_METASPACE=${JVM_MAX_METASPACE:-80m}
+JVM_CODE_CACHE=${JVM_CODE_CACHE:-64m}
+JVM_MAX_DIRECT=${JVM_MAX_DIRECT:-160m}
+REACTOR_THREADS=${REACTOR_THREADS:-1}
+NETTY_MAX_ORDER=${NETTY_MAX_ORDER:-8}
+MEM_OPTIONS="-Xms${JVM_XMS} -Xmx${JVM_XMX} -Xss256k -XX:MaxMetaspaceSize=${JVM_MAX_METASPACE} -XX:ReservedCodeCacheSize=${JVM_CODE_CACHE} -XX:MaxDirectMemorySize=${JVM_MAX_DIRECT} -XX:+UseCompressedClassPointers"
+GC_OPTIONS="-XX:+UseG1GC -XX:MaxGCPauseMillis=30 -XX:ParallelGCThreads=1 -XX:ConcGCThreads=1 -XX:G1ReservePercent=15 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ParallelRefProcEnabled -XX:+ExplicitGCInvokesConcurrent -XX:-OmitStackTraceInFastThrow"
 DIAGNOSTIC_OPTIONS="-Dapp.diagnostic.enabled=false -Dapp.diagnostic.h2.enabled=false -Dapp.diagnostic.disk.scan.enabled=false -Dapp.diagnostic.nmt.enabled=false -Dapp.trace.keepDays=0"
 FLOW_DEBUG_OPTIONS="-Dapp.net.flowDebug.flags=${FLOW_DEBUG_FLAGS}"
-APP_OPTIONS="-Dapp.net.reactorThreadAmount=2 -Dapp.net.connectTimeoutMillis=8000 -Dapp.net.http.serverPort=${HTTP_SERVER_PORT} -Dapp.net.http.serverTls=true -Dapp.net.socks.fakeEndpointRecoverWaitMillis=${FAKE_ENDPOINT_RECOVER_WAIT_MILLIS} -Dapp.net.globalTraffic.enabled=${GLOBAL_TRAFFIC_ENABLED} -Dapp.net.globalTraffic.uploadKilobytesPerSecond=${GLOBAL_TRAFFIC_UPLOAD_KBPS} -Dapp.net.globalTraffic.downloadKilobytesPerSecond=${GLOBAL_TRAFFIC_DOWNLOAD_KBPS} -Dapp.net.globalTraffic.checkIntervalMillis=${GLOBAL_TRAFFIC_CHECK_INTERVAL_MILLIS} -Dapp.net.globalTraffic.tcpBackpressureEnabled=true -Dapp.net.globalTraffic.udpBackpressureEnabled=true -Dapp.net.globalTraffic.udpMaxPendingBytes=${GLOBAL_UDP_MAX_PENDING_BYTES} -Dapp.net.globalTraffic.udpMaxPendingPackets=${GLOBAL_UDP_MAX_PENDING_PACKETS} ${FLOW_DEBUG_OPTIONS} ${DIAGNOSTIC_OPTIONS} -Dio.netty.allocator.type=pooled -Dio.netty.allocator.maxOrder=9 -Dio.netty.tryReflectionSetAccessible=true"
+DNS_CACHE_OPTIONS="-Dapp.net.dns.cacheEnabled=${DNS_CACHE_ENABLED} -Dapp.net.dns.prefetch=${DNS_CACHE_PREFETCH} -Dapp.net.dns.serveExpired=${DNS_CACHE_SERVE_EXPIRED} -Dapp.net.dns.cacheStorage=${DNS_CACHE_STORAGE} -Dapp.net.dns.cacheMaximumSize=${DNS_CACHE_MAXIMUM_SIZE} -Dapp.net.dns.cacheMaximumBytes=${DNS_CACHE_MAXIMUM_BYTES} -Dapp.net.dns.serveExpiredTtlSeconds=${DNS_CACHE_SERVE_EXPIRED_TTL_SECONDS} -Dapp.net.dns.serveExpiredReplyTtlSeconds=${DNS_CACHE_SERVE_EXPIRED_REPLY_TTL_SECONDS} -Dapp.net.dns.serveExpiredClientTimeoutMillis=${DNS_CACHE_SERVE_EXPIRED_CLIENT_TIMEOUT_MILLIS} -Dapp.net.dns.prefetchThresholdPercent=${DNS_CACHE_PREFETCH_THRESHOLD_PERCENT}"
+APP_OPTIONS="-Dapp.net.reactorThreadAmount=${REACTOR_THREADS} -Dapp.net.connectTimeoutMillis=8000 -Dapp.net.http.serverPort=${HTTP_SERVER_PORT} -Dapp.net.http.serverTls=true -Dapp.net.socks.fakeEndpointRecoverWaitMillis=${FAKE_ENDPOINT_RECOVER_WAIT_MILLIS} -Dapp.net.socks.fakeEndpointServerExpireSeconds=${FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS} -Dapp.net.globalTraffic.enabled=${GLOBAL_TRAFFIC_ENABLED} -Dapp.net.globalTraffic.uploadKilobytesPerSecond=${GLOBAL_TRAFFIC_UPLOAD_KBPS} -Dapp.net.globalTraffic.downloadKilobytesPerSecond=${GLOBAL_TRAFFIC_DOWNLOAD_KBPS} -Dapp.net.globalTraffic.checkIntervalMillis=${GLOBAL_TRAFFIC_CHECK_INTERVAL_MILLIS} -Dapp.net.globalTraffic.tcpBackpressureEnabled=true -Dapp.net.globalTraffic.udpBackpressureEnabled=true -Dapp.net.globalTraffic.udpMaxPendingBytes=${GLOBAL_UDP_MAX_PENDING_BYTES} -Dapp.net.globalTraffic.udpMaxPendingPackets=${GLOBAL_UDP_MAX_PENDING_PACKETS} ${FLOW_DEBUG_OPTIONS} ${DNS_CACHE_OPTIONS} ${DIAGNOSTIC_OPTIONS} -Dio.netty.allocator.type=pooled -Dio.netty.allocator.maxOrder=${NETTY_MAX_ORDER} -Dio.netty.tryReflectionSetAccessible=true"
 JDK21_MODULE_OPTS="--add-opens java.base/java.io=ALL-UNNAMED --add-opens java.base/java.net=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/java.lang.reflect=ALL-UNNAMED --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.util.concurrent=ALL-UNNAMED --add-opens java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens java.base/java.nio=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED --add-opens java.base/jdk.internal.misc=ALL-UNNAMED"
 DUMP_OPTS="-Xlog:gc*,gc+age=trace,safepoint:file=./gc.log:time,uptime:filecount=10,filesize=10M -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./heapdump-$(date +%Y%m%d_%H%M%S).hprof -XX:ErrorFile=./hs_err_pid%p.log -XX:+CreateCoredumpOnCrash -XX:+ExitOnOutOfMemoryError --add-exports java.base/jdk.internal.ref=ALL-UNNAMED ${JDK21_MODULE_OPTS}"
 BACKUP_PREFIX="app.jar.backup."
@@ -254,10 +293,43 @@ if [ -f "${APP_LOG_FILE}" ]; then
         : > "${APP_LOG_FILE}"
     fi
 fi
-FIXED_UDP_ARG=""
-if [ -n "${FIXED_UDP_PORT}" ]; then
-  FIXED_UDP_ARG="-fixedUdpPort=${FIXED_UDP_PORT}"
+jar_has_class() {
+    local class_entry="$1"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -Z1 app.jar "${class_entry}" >/dev/null 2>&1
+        return $?
+    fi
+    if command -v jar >/dev/null 2>&1; then
+        jar tf app.jar | grep -Fqx "${class_entry}"
+        return $?
+    fi
+    return 0
+}
+
+if [ -f /etc/systemd/system/rss-svr.service ] && command -v systemctl >/dev/null 2>&1 \
+        && jar_has_class "org/rx/net/transport/core/carrier/TransportCarrierManager.class" \
+        && jar_has_class "org/rx/net/EgressCodec.class"; then
+    echo "${YELLOW}[${LOCAL_TIME}] 检测到 systemd 托管且回滚 JAR 兼容，通过 rss-svr.service 重新拉起..."
+    systemctl reset-failed rss-svr.service >/dev/null 2>&1 || true
+    systemctl start rss-svr.service
+    wait_for_startup "" || { systemctl stop rss-svr.service >/dev/null 2>&1 || true; exit 1; }
+    exit 0
 fi
-nohup java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 ${FIXED_UDP_ARG} -managedUdp2raw=1 -udp2rawBin=/home/udp2raw/udp2raw -udp2rawRawMode=faketcp -udp2rawAuthMode=hmac_sha1 -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20511" >>"${APP_LOG_FILE}" 2>&1 &
+
+EXTRA_ARGS=()
+if [ -n "${FIXED_UDP_PORT}" ]; then
+    EXTRA_ARGS+=("-fixedUdpPort=${FIXED_UDP_PORT}")
+fi
+if jar_has_class "org/rx/net/transport/core/carrier/TransportCarrierManager.class"; then
+    EXTRA_ARGS+=("-managedUdp2raw=1" "-udp2rawBin=/home/udp2raw/udp2raw" "-udp2rawRawMode=faketcp" "-udp2rawAuthMode=hmac_sha1")
+    if [ -n "${UDP2RAW_LISTEN_HOST:-}" ]; then
+        EXTRA_ARGS+=("-udp2rawListenHost=${UDP2RAW_LISTEN_HOST}")
+    fi
+fi
+if jar_has_class "org/rx/net/EgressCodec.class"; then
+    EXTRA_ARGS+=("-tcpEgressCodec=${TCP_EGRESS_CODEC}")
+fi
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
+nohup java ${MEM_OPTIONS} ${GC_OPTIONS} ${APP_OPTIONS} ${DUMP_OPTS} -Dfile.encoding=UTF-8 -jar app.jar -port=${PORT} -shadowMode=1 "${EXTRA_ARGS[@]}" -debug=0 "-shadowUser=${RSS_SHADOW_USER:?missing RSS transport credentials}" "-udpHopPorts=20000-20511" >>"${APP_LOG_FILE}" 2>&1 &
 APP_PID=$!
 wait_for_startup "${APP_PID}" || exit 1
