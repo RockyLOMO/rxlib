@@ -235,3 +235,22 @@ Q4 的真实认证/授权缺陷 P0 可与 Q0/Q1 并行处理，不能为等性�
 ## 18. 决策与限制
 
 本轮不要求更换 KCP/FEC/QUIC、不增加 profile/运行时依赖、不修改 FAST/旧 RSS 兼容/标准 SOCKS5 plain、不改变 Egress 默认、DNS 设计或端口池默认、不恢复 GFW。上述 buffer、burst、ACK、CC、JVM preset、CPU 相对目标均为待测候选，而非已证实最优值。现有测试报告来自仓库，本次仅静态分析与计划整理；未独立运行 profiler、网络测试、编译或部署，也没有原始逐包采样与外部 benchmark 脚本完整内容。按 U00 先补证据，不把所有 UdpRcvbufErrors 归到 RSS，不将单核960MiB的历史测试标为896MiB整机硬验收通过。128端口 hop 对照及 Client 内存选型均为本次新增待执行测试，不代表已取得结果；3–5%平台判据和128MiB余量为建议候选。
+
+---
+
+## 19. 2026-12-06 实施进展与状态追踪（代码已落库，待长时与实网复测）
+
+> 候选制品：`master@56f9e35c5` → 合并至 `rss-21@01945e876`（`git merge-base --is-ancestor master rss-21 == 0`），Fat JAR SHA-256 `E2002775D3654320CD37B86E88AD77C1D4EC80C329FC45717D1E5BFCA0399E80`。详细验证数据见 `docs/test-benchmarks.md §13`，后续长时/实网独立执行清单见 `docs/plan/20261206-rss-weak-post-opt-verification-checklist.md`。
+
+| 模块 | 状态 | 对应提交 | 已验证结果 / 剩余动作 |
+| --- | :---: | --- | --- |
+| **前置三载体基线 & JFR 定位 (U00/U00a)** | **已完成** | 基线 `cf3a971f1` | 完成三载体短/长流（`T:\TEMP\ai\20261206\weak-pretest\`）+ Linux 6.8 Epoll 隔离 JFR 与源码差分；排除 R6 回归与 `udp2raw` 单一归因，确认 7 项核心缺陷 |
+| **Factor 1：UDP 批量收包 & Epoll `recvmmsg` (U01/U06)** | **代码已完成** | `73339a1d6` | 修复全部 11 处 `maxMessagesPerRead=1` 覆盖（恢复 64 批 + Epoll `MAX_DATAGRAM_PAYLOAD_SIZE`）及 `channelReadComplete` 级事件批处理 |
+| **Factor 2：KCP 顺序 RTT / 批 ACK fastack / O(1) 扫描 (U05/U06)** | **代码已完成** | `b42fd49dc` | 修复 `parseUna` 早于 `parseAck` 导致 `minRtt=0/srtt=0/cwnd` 萎缩 3.6×；修复 16-ACK 批下 `fastack` 延迟 16×；增加 ACK 驱动即时 `flushNow` 与 O(1) `sndBuf` 游标 |
+| **Factor 3：BBR 线开销校准 / LAN BDP 地板 / 64 KiB Burst (U03/U04/U07)** | **代码已完成** | `b0c506de0` | `SendBudget` 改为按实际交付载荷分母与纯时间 500ms 轮转（根除 64 KiB 中途截断与高损速率塌陷）；`weak` burst 提升至 64 KiB / 15ms；修复 LAN BDP 20ms 地板 |
+| **Factor 4：零分配热点 / 立即背压恢复 / 自适应弱网 ACK 双发 (U05/U06)** | **代码已完成** | `be3fec416` | `FlagsEnum` 单参重载消除 `95.6 MiB` `RunFlag[]`、`FecGroupDecoder` 零拷贝旁路+有界分片池消除 `37.9 MiB`、`AesGcmByteBufCrypto` 单趟 `doFinal` 消除 `18.3 MiB`、`TcpBackpressureHandler` 立即恢复解除 48ms 停顿、干净链路关闭冗余 ACK 双发 |
+| **U00a：Native v4 全范围 UDP 端口跳跃** | **代码已完成** | `aa3815575` | `rss-udp-hops.sh` 改为多对一范围重定向；客户端 make-before-break 换新本地端口避免 Linux conntrack DNAT 冲突 + 服务端单调 `(epoch, seq)` 认证迁移；单测验证 6 次活切换零丢包 |
+| **S06–S08：受管载体重启/租约身份绑定/限额/Hub 并发安全** | **代码已完成** | `8f9c94e7a` | `0700` 运行目录 + `SIGKILL` 清理 trap；`generation` 代际重建与客户端自动对齐；`RssRpcApp` 强绑 FAST 认证 `remotePeerId`（fail-closed）+ 全局/单载体/单主体限额与限频；Hub 会话竞争与 EventLoop 亲和回收 |
+| **S09–S11：epoll 收紧 / 嵌套 cgroup / JDK21 线程生命周期 / 896 MiB preset / 回滚脚本** | **代码已完成** | `56f9e35c5` | 收紧 `epoll_ctl` 忽略至 `ENOENT/EBADF` + 诊断计数；`/proc/self/cgroup` 嵌套限额解析；修复 JDK 21 `ThreadContainer.start()` 绕过 `PoolWorkerThread.start()` 导致自适应扩容回滚缺陷；更新 `start.sh`/`rss-svr.service`/`rollback.sh`/`rss-remote.sh` |
+| **双 JDK 回归 + Linux Epoll 隔离 JFR 验证** | **已完成** | `56f9e35c5` / `01945e876` | JDK 8 (`1.8.0_504`) `133/133` PASS `LEAK=0`；JDK 21 (`21.0.12.1`) `133/133` PASS `LEAK=0`；Linux Epoll 180ms/10% 隔离复测 UL `+65.7%` (`1457 -> 2414.8 KiB/s`)、SVR epoll CPU `-28.0%` (`85.3 -> 61.4 s/GiB`)、三项热分配归零 |
+| **Q0–Q6 实网三载体复测 / `rmem_max` A/B/A / `netem` / L0-L1-N1 / 896MiB & Client<4GiB / 1h Soak** | **待执行（已交接清单）** | — | 见 `docs/plan/20261206-rss-weak-post-opt-verification-checklist.md`（并已修复 `bench-rss-vps247.py:1380` socket 本地列解析 bug） |

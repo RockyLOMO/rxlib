@@ -627,3 +627,54 @@
 | **4. 安全 / 正确性 / 受管载体 / 512 Hop 池真机 Root / DNS / 兼容** | **PASS** | `R5StabilitySecurityAndCarrierTest` 10/10、Part D1 512 池按需表与预留端口、Part D2 受管 `udp2raw` `0600` 无密钥泄漏 |
 | **5. 双 JDK `PARANOID`（`master` JDK 8 → `git merge` `rss-21` JDK 21 + Fat JAR）** | **PASS** *(既有非本轮失败单列)* | 双 JDK 677 用例均 **`LEAK=0`**；`git merge-base --is-ancestor master rss-21 == 0`；Fat JAR SHA-256 已归档 |
 | **6. 文档 / 计划 / 参考手册 / `.memory` ADR 同步** | **PASS** | §10/§11 零覆盖，§12 完整追加；未达标项与环境边界全部如实记录 |
+
+---
+
+## 13. 2026-12-06 · `weak` 性能瓶颈定位、单因素修复、全范围 Native Hop 与运行时加固
+
+- **代码基线与候选制品**：
+  - `master@56f9e35c5`（7 笔单因素提交，严格 Java 8 `--release 8`）→ `git merge --no-edit master` 合入 `rss-21@01945e876`（`git merge-base --is-ancestor master rss-21 == 0`）。
+  - 候选 Fat JAR SHA-256：`E2002775D3654320CD37B86E88AD77C1D4EC80C329FC45717D1E5BFCA0399E80`。
+
+### 13.1 前置三载体基线（`rss-21@cf3a971f1`，`T:\TEMP\ai\20261206\weak-pretest\`）与根因定位
+- **实网前置发现**：实时链路丢包升至 `6.7%–20%` ICMP / `89%–97%` UDP echo，RSS Native `weak` 相对 Hysteria2 占比在裸 UDP（短流 DL `21.8%` / UL `30.2%` / 并发 `33.2%`，长流 DL `17%` / UL `32%`）、`udp2raw`（`22.5% / 47.5% / 42% / 65% / 42%`）与 `hop`（`16.6% / 34.2% / 25.6% / 16% / 33%`）下均显著落后；裸 UDP 上传 CPU `1219 s/GiB` vs Hy2 `131 s/GiB`，且服务端 `UdpRcvbufErrors` 与 RSS UDP socket `drops` 在全部 7 次实测上传中 **1:1 严格吻合**（`423/423` 至 `14866/14866`）。
+- **已排除假设**：`a2a132b5f..cf3a971f1` 全量 diff 证实无 Transport Core 新回归；`udp2raw` 并非唯一/主因；Linux 隔离空闲态 `0.04s / 0.05s` 排除空转；双端 `/proc/cpuinfo` 均具备 `aes`（AES-NI）。
+- **已确认并逐项独立提交的 7 项修复**：
+  1. `73339a1d6`（Factor 1）：修复服务端/代理全部 11 处 `FixedRecvByteBufAllocator` 默认 `maxMessagesPerRead=1` 覆盖（恢复 `64` + Epoll `MAX_DATAGRAM_PAYLOAD_SIZE` 启用 `recvmmsg`），`RssNativeHub` / `MultiplexTransportSession` 改为 `channelReadComplete` 批提交。
+  2. `b42fd49dc`（Factor 2）：修复 `KcpCore` `parseUna` 早于 `parseAck` 导致顺序流 `minRtt=0/srtt=0/cwnd` 萎缩 3.6×；修复 `weak` 16-ACK 批下 `fastack` 仅 +1（恢复延迟 16×）；增加 ACK 驱动即时 `flushNow` 与 `sndBuf` O(1) 扫描游标。
+  3. `b0c506de0`（Factor 3）：`SendBudget` 改为按实际交付载荷分母与纯 500ms 时间窗轮转（修复 64 KiB 字节轮转截断与高损 BBR 线速塌陷）；`weak` `SendBudget` 提升至 `4 MiB/s, 15ms, 64 KiB`；修复 LAN BDP 20ms 地板。
+  4. `be3fec416`（Factor 4）：`FlagsEnum` 增加零分配单参重载（消除 `95.6 MiB` `RunFlag[]`）；`FecGroupDecoder` 零拷贝旁路 + 有界 48 分片复用池（消除 `37.9 MiB`）；`AesGcmByteBufCrypto` 单 NIO 缓冲单趟 `doFinal`（消除 `18.3 MiB`）；`TcpBackpressureHandler` 可写立即恢复消除 48ms 读停顿；干净链路自适应跳过 `weak` 2× 控制包双发。
+  5. `aa3815575`（U00a）：实现 Native v4 全范围 UDP 端口跳跃（`rss-udp-hops.sh` 多对一范围重定向、客户端按需申请 `PORT_HOPPING` 租约 + make-before-break 换新本地临时端口规避 Linux conntrack DNAT 冲突 + RX-only grace、服务端验证单调 `(epoch, seq)` 后迁移回包通道）；`Z5WeakPerfAndDynamicDeadlineTest` 验证 6 次实时切换零丢包。
+  6. `8f9c94e7a`（S06–S08）：`ShellCommand` `0700` 运行目录与 `SIGKILL` 清理 trap；`TransportCarrierManager` 重启代际 `generation` 递增与客户端自动重建对齐；`RssRpcApp` 租约强制绑定 FAST 认证 `remotePeerId`（fail-closed）+ 全局/单载体/单主体限额（256/128/16）与 60/min 限频；修复 `RssNativeHub` 会话注册竞争与 EventLoop 亲和清理。
+  7. `56f9e35c5`（S09–S11）：收紧 `epoll_ctl` 忽略至 `ENOENT/EBADF` 并加诊断计数；`ResourceWatchman` 支持 `/proc/self/cgroup` 嵌套 cgroup v2/v1 限额解析；`ObjectPool` `CRITICAL` 保留控制面保底容量 `1`；修复 JDK 21 `ThreadPoolExecutor` 通过 `Thread.start(ThreadContainer)` 绕过 `PoolWorkerThread.start()` 导致自适应扩容误回滚的跨 JDK 缺陷；同步 1 vCPU / 896 MiB 整机默认 preset（`start.sh`、`rss-svr.service`、`rollback.sh`、`rss-remote.sh`）。
+
+### 13.2 本地 `WeakLocalProfiler` 逐因素验证汇总（Windows JDK 21）
+
+| 场景 | 基线（修复前） | Factor 1+2 | Factor 1+2+3 | Factor 1+2+3+4 | 净提升 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `loopback-0ms-0pct` DL | `996 KiB/s` | — | `11,278 KiB/s` | `10,063 KiB/s` | **~10.1×** |
+| `loopback-0ms-0pct` UL | `4,713 KiB/s` | — | `19,977 KiB/s` | `20,324 KiB/s` | **4.31×** |
+| `wan-180ms-0pct` DL (`minRtt / cwnd`) | `1,523 KiB/s` (`0 / 259`) | `2,541 KiB/s` (`180 / 1792`) | — | **`3,300.5 KiB/s`** (ACK 线流 `-46.5%`) | **2.17×** |
+| `wan-180ms-0pct` UL | `~1,850 KiB/s` | — | `3,064 KiB/s` | **`3,772.6 KiB/s`** | **2.04×** |
+| `wan-180ms-10pct-comp3` DL / UL | — | — | UL `2,101 KiB/s` | **`1,529` / `2,222.5 KiB/s`** (CPU `-66%`) | — |
+| `wan-180ms-10pct-comp0` DL / UL | — | — | — | **`1,613` / `2,200.5 KiB/s`** | — |
+
+### 13.3 隔离 Linux 6.8 Epoll JDK 21 暖态 JFR 前后对照（`rssClient` 回环隔离端口 `36885–39920`，`180ms RTT + 10%` 双向对称丢包）
+
+| 指标 | 基线（`cf3a971f1`） | 优化后（`01945e876`，JAR `E2002775...`） | 变化 |
+| --- | ---: | ---: | ---: |
+| **WARM-UL-6MiB 吞吐** | `1,457 KiB/s` (`4.22 s`) | **`2,414.8 KiB/s`** (`2.54 s`) | **+65.7% (1.66×)** |
+| **WARM-UL-6MiB SVR `epollEventLoop` CPU** | `0.500 s` (`85.3 s/GiB`, sys `30%`) | **`0.360 s`** (`61.4 s/GiB`) | **-28.0%** |
+| **WARM-DL-8MiB 吞吐** | `1,911 KiB/s` (`4.29 s`) | **`2,109.4 KiB/s`** (`3.88 s`) | **+10.4%** |
+| **WARM-DL-8MiB SVR `epollEventLoop` CPU** | `0.900 s` (`115.2 s/GiB`, sys `21%`) | **`0.730 s`** (`93.4 s/GiB`, sys `19%`) | **-18.9%** |
+| **WARM-UDP-200 送达（普通 UDP）** | `196 / 200` (`98.0%`) | **`195 / 200`** (`97.5%`) | 无回归 |
+| **JFR SVR `[Lorg/rx/core/RunFlag;` 分配** | `95.65 MiB` | **`0 MiB`** | **-100%** |
+| **JFR SVR `FecGroupDecoder.decode` `[B` 分配** | `37.89 MiB` | **`0 MiB`** | **-100%** |
+| **JFR SVR `AesGcmByteBufCrypto` `[B` 分配** | `18.27 MiB` | **`0 MiB`** | **-100%** |
+| **JFR GC 停顿次数（SVR / CLI）** | — | **`3` / `1`** | 低 GC 开销 |
+
+### 13.4 双 JDK `PARANOID` 回归与剩余实网验收状态
+- **Temurin JDK 8 (`1.8.0_504`，`master@56f9e35c5`)**：三模块（`rx`/`rxlib`/`rxlib-x`）严格 `--release 8` 编译通过；15 组核心回归套件（`KcpCoreAndEngineTest`、`R3NormalUdpPathAndFecTest`、`R4PacingAndBdpWindowTest`、`R4CongestionCopyAndZlibTest`、`Z2NativeMultiplexAndZeroRttTest`、`Z3CarrierAndDatagramTest`、`Z5WeakPerfAndDynamicDeadlineTest`、`R5StabilitySecurityAndCarrierTest`、`R5GfwCleanupEgressAndFastRpcTest`、`TcpBackpressureHandlerTest`、`Aes256GcmByteBufCryptoTest`、`GlobalChannelHandlerTest`、`ResourceWatchmanTest`、`AdaptiveThreadPoolV2Test`、`ObjectPoolV5DynamicCapacityTest`）合计 **`133/133` PASS（0 失败，0 跳过，`PARANOID LEAK=0`）**。
+- **Temurin JDK 21 (`21.0.12.1`，`rss-21@01945e876`)**：相同 15 组核心回归套件 **`133/133` PASS（0 失败，0 跳过，`PARANOID LEAK=0`）** + Fat JAR 重打包通过。
+- **尚未执行的实网/长时验收（明确标“未验证”，已生成独立中档模型执行清单）**：
+  - 详见 `docs/plan/20261206-rss-weak-post-opt-verification-checklist.md`：公网三载体六组优化后复测（含 128 端口 hop `>=3` 次真实切换）、`rmem_max` 单因素 A/B/A、隔离 `netem` 矩阵、同窗 `L0/L1/N1`、Server 896 MiB 严格硬限 + Client `<4 GiB` 边际收益选型，以及 1 小时严格预算混合稳定性压测。
