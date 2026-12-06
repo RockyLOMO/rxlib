@@ -4,6 +4,13 @@ first=$1
 last=$2
 owner_raw=${3:-}
 self_udp_ports=${4:-}
+target_port=${5:-$first}
+case "$target_port" in
+    ''|*[!0-9]*) target_port=$first ;;
+esac
+if [ "$target_port" -lt "$first" ] || [ "$target_port" -gt "$last" ]; then
+    target_port=$first
+fi
 owner_tag=$(printf '%s' "$owner_raw" | tr -cd 'A-Za-z0-9_')
 if [ -n "$owner_tag" ]; then
     table="rxrss_hop_${first}_${last}_${owner_tag}"
@@ -61,18 +68,28 @@ for proc in /proc/net/udp /proc/net/udp6 /proc/net/tcp /proc/net/tcp6; do
     done
 done
 # Create atomically. An existing table is never flushed or taken over.
+# U00a: Many-to-one redirect of ALL ports in [first..last] (except target_port) into the bound UDP listener target_port.
+emit_redirect_range() {
+    r_start=$1
+    r_end=$2
+    if [ "$r_start" -gt "$r_end" ]; then
+        return
+    fi
+    if [ "$r_start" -eq "$r_end" ]; then
+        dport_expr="$r_start"
+    else
+        dport_expr="${r_start}-${r_end}"
+    fi
+    if [ -n "$v4" ]; then echo "add rule inet $table ingress ip daddr { $v4 } meta l4proto udp udp dport $dport_expr redirect to :$target_port"; fi
+    if [ -n "$v6" ]; then echo "add rule inet $table ingress ip6 daddr { $v6 } meta l4proto udp udp dport $dport_expr redirect to :$target_port"; fi
+    echo "add rule inet $table localout oifname lo meta l4proto udp udp dport $dport_expr redirect to :$target_port"
+}
 {
     echo "create table inet $table"
     echo "add chain inet $table ingress { type nat hook prerouting priority -100; policy accept; }"
     echo "add chain inet $table localout { type nat hook output priority -100; policy accept; }"
-    awk -v t="$table" -v f="$first" -v l="$last" 'BEGIN {
-        printf "add map inet %s hops { type inet_service : inet_service; elements = { ", t
-        for (p = f; p < l; p += 2) printf "%s%d : %d", p == f ? "" : ", ", p + 1, p
-        print " }; }"
-    }'
-    if [ -n "$v4" ]; then echo "add rule inet $table ingress ip daddr { $v4 } meta l4proto udp redirect to :udp dport map @hops"; fi
-    if [ -n "$v6" ]; then echo "add rule inet $table ingress ip6 daddr { $v6 } meta l4proto udp redirect to :udp dport map @hops"; fi
-    echo "add rule inet $table localout oifname lo meta l4proto udp redirect to :udp dport map @hops"
+    emit_redirect_range "$first" "$((target_port - 1))"
+    emit_redirect_range "$((target_port + 1))" "$last"
 } | nft -f -
 trap 'nft delete table inet "$table" 2>/dev/null || true' EXIT
 trap 'exit 0' HUP TERM INT

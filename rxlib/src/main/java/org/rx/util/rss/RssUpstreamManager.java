@@ -81,6 +81,7 @@ final class RssUpstreamManager {
     // S03: Client-side managed udp2raw carrier lifecycle (null when disabled -> zero child processes/threads)
     volatile org.rx.net.transport.core.carrier.TransportCarrierManager clientCarrierManager;
     final ConcurrentHashMap<UpstreamSupport, ManagedCarrierBinding> managedCarrierBindings = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<UpstreamSupport, ManagedHopBinding> managedHopBindings = new ConcurrentHashMap<>();
     volatile ScheduledFuture<?> healthTask;
     volatile long closeCheckMillis;
     volatile long closeDeadlineMillis;
@@ -125,6 +126,34 @@ final class RssUpstreamManager {
             }
             long nowSec = System.currentTimeMillis() / 1000L;
             return Math.max(15L, expires - nowSec);
+        }
+    }
+
+    static final class ManagedHopBinding {
+        final SocksRpcContract facade;
+        volatile String leaseId;
+        volatile int hopPortFirst;
+        volatile int hopPortLast;
+        volatile long localRenewAtNanos;
+        volatile long localExpiresAtNanos;
+
+        ManagedHopBinding(SocksRpcContract facade, String leaseId, int hopPortFirst, int hopPortLast) {
+            this.facade = facade;
+            this.leaseId = leaseId;
+            this.hopPortFirst = hopPortFirst;
+            this.hopPortLast = hopPortLast;
+        }
+
+        long updateLeaseWindow(org.rx.net.transport.core.carrier.CarrierLease lease, long nowNanos) {
+            long ttlSec = ManagedCarrierBinding.computeLeaseTtlSeconds(lease);
+            long renewAfterSec = Math.max(1L, ttlSec / 2L);
+            if (lease.getHopPortFirst() > 0 && lease.getHopPortLast() > lease.getHopPortFirst()) {
+                this.hopPortFirst = lease.getHopPortFirst();
+                this.hopPortLast = lease.getHopPortLast();
+            }
+            this.localRenewAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(renewAfterSec);
+            this.localExpiresAtNanos = nowNanos + TimeUnit.SECONDS.toNanos(ttlSec);
+            return ttlSec;
         }
     }
 
@@ -194,6 +223,7 @@ final class RssUpstreamManager {
                 supportByServerId.put(spec.id, support);
                 addDnsInterceptorWeight(dnsInterceptors, facade, weight);
             }
+            markUdpHopRequestedRoutes(conf, socksServers, supportByServerId);
             RssUpstreamManager mgr = new RssUpstreamManager(socksServers, dnsInterceptors,
                     buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers);
             if (anyManagedUdp2raw) {
@@ -310,6 +340,7 @@ final class RssUpstreamManager {
                 if (rpcHealthy && !support.isClosed()) {
                     prefetchNativeCapabilitiesAndGrant(support);
                     ensureManagedUdp2rawCarrier(support);
+                    ensureManagedPortHoppingLease(support);
                 }
             } catch (Throwable err) {
                 log.warn("rss upstream health tick error for route={}: {}", support.getRouteId(), err.toString());
@@ -412,6 +443,93 @@ final class RssUpstreamManager {
                 }
             }
             log.warn("Failed to acquire managed udp2raw carrier for route={}: {}", support.getRouteId(), err.toString());
+        }
+    }
+
+    private static void markUdpHopRequestedRoutes(RssClientConf conf, RandomList<UpstreamSupport> allServers,
+                                                  Map<String, UpstreamSupport> byId) {
+        if (conf == null || conf.shadowUsers == null || allServers == null) {
+            return;
+        }
+        for (ShadowUser u : conf.shadowUsers) {
+            if (u == null || u.transport == null || !u.transport.udpHop()) {
+                continue;
+            }
+            if (u.socksServers == null || u.socksServers.isEmpty()) {
+                for (UpstreamSupport s : allServers.readOnlySnapshot()) {
+                    if (s != null && !s.isStandardSocks5() && !s.isUdp2raw()) {
+                        s.setUdpHopRequested(true);
+                    }
+                }
+            } else {
+                for (String id : u.socksServers) {
+                    UpstreamSupport s = byId.get(id);
+                    if (s != null && !s.isStandardSocks5() && !s.isUdp2raw()) {
+                        s.setUdpHopRequested(true);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * U00a/S04: Acquires and renews server PORT_HOPPING lease over authenticated FAST RPC for routes
+     * configured with {@code udpHop=true}, activating the full 512/128-port Linux redirect range on demand.
+     */
+    void ensureManagedPortHoppingLease(UpstreamSupport support) {
+        if (closed || closing || support == null || support.isClosed()
+                || !support.isUdpHopRequested() || support.isUdp2raw() || support.getFacade() == null) {
+            return;
+        }
+        SocksRpcContract facade = support.getFacade();
+        String token = SocksRpcContract.rpcToken();
+        long nowNanos = System.nanoTime();
+        ManagedHopBinding existing = managedHopBindings.get(support);
+        if (existing != null && existing.leaseId != null) {
+            if (nowNanos - existing.localRenewAtNanos < 0L) {
+                return;
+            }
+            try {
+                org.rx.net.transport.core.carrier.CarrierLease renewed =
+                        facade.renewCarrierLease(existing.leaseId, token);
+                if (renewed != null) {
+                    long ttlSec = existing.updateLeaseWindow(renewed, nowNanos);
+                    if (existing.hopPortFirst > 0 && existing.hopPortLast > existing.hopPortFirst) {
+                        support.setHopPortFirst(existing.hopPortFirst);
+                        support.setHopPortLast(existing.hopPortLast);
+                    }
+                    log.debug("Renewed port-hopping lease {} for route={} range={}-{} ttl={}s",
+                            existing.leaseId, support.getRouteId(), existing.hopPortFirst, existing.hopPortLast, ttlSec);
+                    return;
+                }
+            } catch (Throwable err) {
+                log.warn("Failed to renew port-hopping lease {} for route={}: {}",
+                        existing.leaseId, support.getRouteId(), err.toString());
+                if (nowNanos - existing.localExpiresAtNanos < 0L) {
+                    return;
+                }
+            }
+        }
+        String peerId = support.getEndpoint() != null && support.getEndpoint().getUsername() != null
+                ? support.getEndpoint().getUsername() : "";
+        try {
+            org.rx.net.transport.core.carrier.CarrierLease lease = facade.acquireCarrierLease(
+                    org.rx.net.transport.core.carrier.CarrierType.PORT_HOPPING.wireName, peerId, token);
+            if (lease == null || lease.getLeaseId() == null) {
+                return;
+            }
+            ManagedHopBinding binding = new ManagedHopBinding(
+                    facade, lease.getLeaseId(), lease.getHopPortFirst(), lease.getHopPortLast());
+            binding.updateLeaseWindow(lease, nowNanos);
+            managedHopBindings.put(support, binding);
+            if (lease.getHopPortFirst() > 0 && lease.getHopPortLast() > lease.getHopPortFirst()) {
+                support.setHopPortFirst(lease.getHopPortFirst());
+                support.setHopPortLast(lease.getHopPortLast());
+            }
+            log.info("Activated port-hopping lease {} for route={} range={}-{}",
+                    binding.leaseId, support.getRouteId(), binding.hopPortFirst, binding.hopPortLast);
+        } catch (Throwable err) {
+            log.warn("Failed to acquire port-hopping lease for route={}: {}", support.getRouteId(), err.toString());
         }
     }
 
@@ -650,6 +768,15 @@ final class RssUpstreamManager {
             }
         }
         managedCarrierBindings.clear();
+        for (ManagedHopBinding hopBinding : managedHopBindings.values()) {
+            if (hopBinding != null && hopBinding.facade != null && hopBinding.leaseId != null) {
+                try {
+                    hopBinding.facade.releaseCarrierLease(hopBinding.leaseId, token);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        managedHopBindings.clear();
         org.rx.net.transport.core.carrier.TransportCarrierManager cm = this.clientCarrierManager;
         this.clientCarrierManager = null;
         if (cm != null) {

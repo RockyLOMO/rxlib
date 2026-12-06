@@ -193,9 +193,11 @@ public final class RssServer {
             return;
         }
         int first = config.getDailyPortFirst();
-        String selfPorts = config.isRedirectUdpHops() ? Integer.toString(first) : (first + "," + (first + 1));
+        int targetUdpPort = server.getAdaptivePort() != null && server.getAdaptivePort().port() > 0
+                ? server.getAdaptivePort().port() : first;
+        String selfPorts = config.isRedirectUdpHops() ? Integer.toString(targetUdpPort) : (first + "," + (first + 1));
         cm.setHopFirewallController((f, l, ownerTag) -> {
-            RssUdpFirewall.Handle handle = RssUdpFirewall.startHandle(f, l, RssUdpFirewall.buildOwnerTag(ownerTag), selfPorts);
+            RssUdpFirewall.Handle handle = RssUdpFirewall.startHandle(f, l, RssUdpFirewall.buildOwnerTag(ownerTag), selfPorts, targetUdpPort);
             if (handle == null) {
                 throw new java.io.IOException("RSS UDP hop firewall did not report ready for " + f + "-" + l);
             }

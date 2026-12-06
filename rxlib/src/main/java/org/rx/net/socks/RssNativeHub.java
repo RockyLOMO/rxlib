@@ -884,6 +884,11 @@ public final class RssNativeHub implements AutoCloseable {
 
     private int resolveAliasServerUdpPort(UdpCarrierMode mode, int primaryPort) {
         if (mode == UdpCarrierMode.UDP_HOP) {
+            if (config.isUdpHop() && config.isRedirectUdpHops()
+                    && config.getDailyPortFirst() > 0
+                    && config.getDailyPortLast() > config.getDailyPortFirst()) {
+                return config.getDailyPortLast();
+            }
             AdaptiveUdpPort ap = server.getAdaptivePort();
             if (ap != null && ap.aliasPort() > 0) {
                 return ap.aliasPort();

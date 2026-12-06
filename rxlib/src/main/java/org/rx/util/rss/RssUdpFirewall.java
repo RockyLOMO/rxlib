@@ -82,15 +82,21 @@ final class RssUdpFirewall {
     }
 
     static Handle startHandle(int first, int last, String ownerTag, String allowedSelfUdpPorts) throws IOException {
+        return startHandle(first, last, ownerTag, allowedSelfUdpPorts, first);
+    }
+
+    static Handle startHandle(int first, int last, String ownerTag, String allowedSelfUdpPorts, int targetUdpPort) throws IOException {
         String script;
         try (InputStream resource = RssUdpFirewall.class.getResourceAsStream("/rss-udp-hops.sh");
              Scanner scanner = new Scanner(resource, "UTF-8")) {
             script = scanner.useDelimiter("\\A").next().replace("\r", "");
         }
+        int effectiveTarget = targetUdpPort >= first && targetUdpPort <= last ? targetUdpPort : first;
         Process process = new ProcessBuilder("sh", "-c", script, "rss-udp-hops",
                 Integer.toString(first), Integer.toString(last),
                 ownerTag == null ? "" : ownerTag,
-                allowedSelfUdpPorts == null ? "" : allowedSelfUdpPorts)
+                allowedSelfUdpPorts == null ? "" : allowedSelfUdpPorts,
+                Integer.toString(effectiveTarget))
                 .redirectError(ProcessBuilder.Redirect.INHERIT).start();
         boolean ready = false;
         try (BufferedReader output = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII))) {

@@ -678,4 +678,245 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
             }
         }
     }
+
+    /**
+     * U00a: Full-range Native v4 UDP port hopping performs >= 4 real make-before-break port switches
+     * across distinct server ports during an active weak stream with zero drops, monotonic server peer
+     * migration, bit-exact SHA-256 integrity, and many-to-one rss-udp-hops.sh verification.
+     */
+    @Test
+    @Timeout(30)
+    public void u00a_nativeV4FullRangeUdpHopPerformsMultipleLiveSwitchesWithoutDrops() throws Exception {
+        // 1. Verify rss-udp-hops.sh uses many-to-one range redirect into target_port (not odd->even pairwise map)
+        String hopScript;
+        try (java.io.InputStream in = getClass().getResourceAsStream("/rss-udp-hops.sh");
+             java.util.Scanner sc = new java.util.Scanner(in, "UTF-8")) {
+            hopScript = sc.useDelimiter("\\A").next();
+        }
+        assertTrue(hopScript.contains("redirect to :$target_port"), "rss-udp-hops.sh must redirect all hop ports to target_port");
+        assertFalse(hopScript.contains("p + 1, p"), "rss-udp-hops.sh must not use legacy pairwise odd->even map");
+
+        // 2. Bind 8 contiguous UDP sockets on 127.0.0.1:[base..base+7] emulating Linux nftables range redirect
+        NioEventLoopGroup group = new NioEventLoopGroup(2);
+        EventLoop serverLoop = group.next();
+        EventLoop clientLoop = group.next();
+        List<Channel> serverHopChannels = new ArrayList<>();
+        AtomicReference<MultiplexTransportSession> serverSessionRef = new AtomicReference<>();
+        java.util.Set<Integer> serverRxDestPorts = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+        java.util.Set<Integer> serverRxClientSrcPorts = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+        byte[] authSecret = "u00a-hop-secret-key-32bytes-test!".getBytes(StandardCharsets.UTF_8);
+        org.rx.net.transport.core.wire.OpenClaimTable claimTable = new org.rx.net.transport.core.wire.OpenClaimTable();
+
+        try {
+            int basePort = -1;
+            for (int candidate = 42100; candidate < 52000; candidate += 16) {
+                final int baseCandidate = candidate;
+                List<Channel> bound = new ArrayList<>();
+                boolean ok = true;
+                for (int offset = 0; offset < 8; offset++) {
+                    final int dstPort = baseCandidate + offset;
+                    try {
+                        io.netty.bootstrap.Bootstrap ub = new io.netty.bootstrap.Bootstrap()
+                                .group(serverLoop)
+                                .channel(io.netty.channel.socket.nio.NioDatagramChannel.class)
+                                .handler(new SimpleChannelInboundHandler<io.netty.channel.socket.DatagramPacket>() {
+                                    @Override
+                                    protected void channelRead0(ChannelHandlerContext ctx, io.netty.channel.socket.DatagramPacket pkt) {
+                                        serverRxDestPorts.add(dstPort);
+                                        if (pkt.sender() != null) {
+                                            serverRxClientSrcPorts.add(pkt.sender().getPort());
+                                        }
+                                        ByteBuf body = pkt.content();
+                                        MultiplexTransportSession existing = serverSessionRef.get();
+                                        if (existing == null) {
+                                            NativeProtocol.DecodedSessionOpen dec = NativeProtocol.decodeAndVerifySessionOpen(
+                                                    body,
+                                                    peer -> authSecret,
+                                                    null);
+                                            if (dec != null) {
+                                                MultiplexTransportSession s = MultiplexTransportSession.createServer(
+                                                        ctx.channel().eventLoop(),
+                                                        null,
+                                                        dec,
+                                                        authSecret,
+                                                        ctx.channel(),
+                                                        pkt.sender(),
+                                                        baseCandidate,
+                                                        baseCandidate + 7,
+                                                        null,
+                                                        1L,
+                                                        1,
+                                                        claimTable,
+                                                        new MultiplexTransportSession.ServerOpenHandler() {
+                                                            @Override
+                                                            public void onOpenStream(MultiplexTransportSession sess,
+                                                                                     MultiplexStreamChannel sc,
+                                                                                     NativeProtocol.OpenRequest req,
+                                                                                     org.rx.net.transport.core.wire.OpenClaimTable.ClaimRecord claim,
+                                                                                     java.util.function.Consumer<NativeProtocol.OpenResult> cb) {
+                                                                sc.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                                                                    @Override
+                                                                    public void channelRead(ChannelHandlerContext sctx, Object msg) {
+                                                                        // Echo stream bytes right back to client across live port hops
+                                                                        sctx.writeAndFlush(msg);
+                                                                    }
+                                                                });
+                                                                cb.accept(new NativeProtocol.OpenResult(
+                                                                        req.targetId, req.openId, false,
+                                                                        NativeProtocol.OPEN_STATUS_OK, NativeProtocol.EARLY_NONE, 0L));
+                                                            }
+
+                                                            @Override
+                                                            public void onOpenDatagramFlow(MultiplexTransportSession sess,
+                                                                                           MultiplexTransportSession.DatagramFlowHandle fh,
+                                                                                           NativeProtocol.OpenRequest req,
+                                                                                           org.rx.net.transport.core.wire.OpenClaimTable.ClaimRecord claim,
+                                                                                           java.util.function.Consumer<NativeProtocol.OpenResult> cb) {
+                                                                cb.accept(new NativeProtocol.OpenResult(
+                                                                        req.targetId, req.openId, true,
+                                                                        NativeProtocol.OPEN_STATUS_DENIED, NativeProtocol.EARLY_NONE, 0L));
+                                                            }
+                                                        },
+                                                        RecoveryMemoryBudget.GLOBAL,
+                                                        null);
+                                                if (serverSessionRef.compareAndSet(null, s)) {
+                                                    if (dec.open.initialOpen != null) {
+                                                        s.processServerInitialOpenSyncWindow(dec.open.initialOpen, false);
+                                                    }
+                                                    NativeProtocol.OpenResult ir = s.finishInitialOpenSyncWindow();
+                                                    ByteBuf ack = s.buildServerSessionAck(ctx.alloc(), NativeProtocol.EARLY_NONE, ir);
+                                                    ctx.channel().writeAndFlush(new io.netty.channel.socket.DatagramPacket(ack, pkt.sender()));
+                                                } else {
+                                                    s.close();
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        existing.onServerUdpPacket(ctx.channel(), pkt.sender(), body.retain());
+                                    }
+                                });
+                        bound.add(ub.bind("127.0.0.1", dstPort).sync().channel());
+                    } catch (Exception bindErr) {
+                        ok = false;
+                        for (Channel c : bound) {
+                            c.close().syncUninterruptibly();
+                        }
+                        break;
+                    }
+                }
+                if (ok) {
+                    basePort = candidate;
+                    serverHopChannels.addAll(bound);
+                    break;
+                }
+            }
+            assertTrue(basePort > 0, "Failed to bind 8 contiguous test UDP ports");
+
+            MultiplexSessionConfig cfg = new MultiplexSessionConfig(
+                    new InetSocketAddress("127.0.0.1", basePort),
+                    new InetSocketAddress("127.0.0.1", basePort),
+                    false,
+                    "u00a-user",
+                    authSecret,
+                    "u00a-route",
+                    1L,
+                    RssProfile.WEAK.adaptiveId,
+                    RssProfile.WEAK.configName,
+                    UdpCarrierMode.UDP_HOP,
+                    1300,
+                    SecurityMode.FAST,
+                    true,
+                    0,
+                    1024 * 1024,
+                    EgressConfig.none(),
+                    16,
+                    16,
+                    30_000L,
+                    5_000,
+                    false).withUdpHopRange(basePort, basePort + 7, 220L);
+
+            MultiplexTransportSession clientSession = MultiplexTransportSession.createClient(
+                    clientLoop, cfg, null, null, RecoveryMemoryBudget.GLOBAL, null, null);
+            try {
+                final int totalBytes = 192 * 1024;
+                byte[] expected = new byte[totalBytes];
+                new Random(20261206L).nextBytes(expected);
+                ByteArrayOutputStream echoed = new ByteArrayOutputStream(totalBytes);
+                CountDownLatch rxDone = new CountDownLatch(1);
+                AtomicReference<Throwable> streamErr = new AtomicReference<>();
+
+                ChannelFuture openFuture = clientSession.openStreamChannel(
+                        new byte[]{1, 127, 0, 0, 1, 0, 80}, null, false,
+                        ch -> ch.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                            @Override
+                            public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                                ByteBuf b = (ByteBuf) msg;
+                                try {
+                                    byte[] tmp = new byte[b.readableBytes()];
+                                    b.readBytes(tmp);
+                                    synchronized (echoed) {
+                                        echoed.write(tmp, 0, tmp.length);
+                                        if (echoed.size() >= totalBytes) {
+                                            rxDone.countDown();
+                                        }
+                                    }
+                                } finally {
+                                    b.release();
+                                }
+                            }
+
+                            @Override
+                            public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+                                streamErr.set(cause);
+                                rxDone.countDown();
+                            }
+                        }));
+                assertTrue(openFuture.await(5, TimeUnit.SECONDS) && openFuture.isSuccess(),
+                        "UDP_HOP stream open failed: " + openFuture.cause());
+                Channel stream = openFuture.channel();
+
+                // Pace 24 chunks of 8 KiB every 55ms (~1.32s total) so >= 4 live hops occur mid-stream
+                int chunk = 8 * 1024;
+                for (int off = 0; off < totalBytes; off += chunk) {
+                    int len = Math.min(chunk, totalBytes - off);
+                    stream.writeAndFlush(Unpooled.copiedBuffer(expected, off, len));
+                    Thread.sleep(55);
+                }
+
+                assertTrue(rxDone.await(10, TimeUnit.SECONDS),
+                        "Echo did not complete across port hops; received=" + echoed.size() + "/" + totalBytes);
+                assertNull(streamErr.get(), "Unexpected stream error during live port hops: " + streamErr.get());
+
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                assertArrayEquals(md.digest(expected), md.digest(echoed.toByteArray()),
+                        "SHA-256 mismatch across live UDP port hops");
+
+                assertEquals(basePort, clientSession.hopPortFirst());
+                assertEquals(basePort + 7, clientSession.hopPortLast());
+                assertTrue(clientSession.hopSwitchCount() >= 4,
+                        "Expected >= 4 real port switches, got " + clientSession.hopSwitchCount());
+                assertTrue(clientSession.observedHopPortCount() >= 3,
+                        "Expected >= 3 distinct hop ports on client, got " + clientSession.observedHopPortsSnapshot());
+                assertTrue(serverRxDestPorts.size() >= 3,
+                        "Expected server to receive packets on >= 3 distinct hop ports, got " + serverRxDestPorts);
+                assertTrue(serverRxClientSrcPorts.size() >= 4,
+                        "Expected fresh ephemeral client UDP socket per hop (>= 4 distinct src ports), got " + serverRxClientSrcPorts);
+
+                stream.close().syncUninterruptibly();
+            } finally {
+                clientSession.close();
+                MultiplexTransportSession srv = serverSessionRef.get();
+                if (srv != null) {
+                    srv.close();
+                }
+            }
+        } finally {
+            for (Channel c : serverHopChannels) {
+                if (c != null && c.isOpen()) {
+                    c.close().syncUninterruptibly();
+                }
+            }
+            group.shutdownGracefully().syncUninterruptibly();
+        }
+    }
 }
