@@ -106,6 +106,12 @@ public final class KcpCore {
     private final KcpSegment rcvQueue = KcpSegment.newSentinel();
     private final KcpSegment sndBuf = KcpSegment.newSentinel();
     private final KcpSegment rcvBuf = KcpSegment.newSentinel();
+    // O(1) flush hot-path cursors (avoid scanning up to 2048 in-flight segments on every 2ms paced tick)
+    private KcpSegment firstUnsent;
+    private int minResendTs;
+    private boolean hasMinResendTs;
+    private boolean hasFastRetransmitPending;
+    private boolean lastInputAckedAny;
 
     private int[] acklist;
     private int ackcount;
@@ -424,6 +430,18 @@ public final class KcpCore {
 
     public boolean hasOutOfOrderGap() {
         return nrcvBuf > 0;
+    }
+
+    public boolean hasFastRetransmitPending() {
+        return hasFastRetransmitPending;
+    }
+
+    public boolean hasUnsentInSndBuf() {
+        return firstUnsent != null;
+    }
+
+    public boolean lastInputAckedAny() {
+        return lastInputAckedAny;
     }
 
     public boolean hasPendingWork() {
@@ -869,6 +887,19 @@ public final class KcpCore {
         }
     }
 
+    private void onRemoveFromSndBuf(KcpSegment p) {
+        if (p == firstUnsent) {
+            firstUnsent = (p.next != sndBuf && p.next.xmit == 0) ? p.next : null;
+        }
+        p.unlink();
+        nsndBuf--;
+        if (nsndBuf == 0) {
+            firstUnsent = null;
+            hasMinResendTs = false;
+            hasFastRetransmitPending = false;
+        }
+    }
+
     private int parseAck(int sn) {
         if (itimediff(sn, sndUna) < 0 || itimediff(sn, sndNxt) >= 0) {
             return 0;
@@ -886,8 +917,7 @@ public final class KcpCore {
                     }
                     cc.onPacketAcked(this, p.sn, p.ts, segLen, pktRtt, p.xmit);
                 }
-                p.unlink();
-                nsndBuf--;
+                onRemoveFromSndBuf(p);
                 sndBufBytes -= segLen;
                 p.recycle();
                 if (memoryHook != null && segLen > 0) {
@@ -914,8 +944,7 @@ public final class KcpCore {
                 if (cc != null) {
                     cc.onPacketAcked(this, p.sn, p.ts, segLen, -1, p.xmit);
                 }
-                p.unlink();
-                nsndBuf--;
+                onRemoveFromSndBuf(p);
                 sndBufBytes -= segLen;
                 p.recycle();
                 if (memoryHook != null && segLen > 0) {
@@ -929,16 +958,31 @@ public final class KcpCore {
         return removed;
     }
 
-    private void parseFastack(int sn, int ts) {
+    private void parseFastack(int sn, int ts, int ackBatchCount) {
         if (itimediff(sn, sndUna) < 0 || itimediff(sn, sndNxt) >= 0) {
             return;
         }
+        int resent = fastresend > 0 ? fastresend : Integer.MAX_VALUE;
         for (KcpSegment p = sndBuf.next; p != sndBuf; p = p.next) {
-            if (itimediff(sn, p.sn) < 0) {
+            int gap = itimediff(sn, p.sn);
+            if (gap < 0) {
                 break;
-            } else if (sn != p.sn) {
+            } else if (gap > 0) {
                 if (!fastAckConserve || itimediff(ts, p.ts) >= 0) {
-                    p.fastack++;
+                    int step;
+                    if (ackBatchCount >= 4 && gap >= 22) {
+                        // Past any maxK=20 RS FEC group: skipped segment is definitely unrecovered; fast-retransmit now.
+                        step = fastresend > 0 ? fastresend : 2;
+                    } else if (ackBatchCount >= 8) {
+                        // 8..16 batched ACKs: advance fastack by 2 (waits 1 more batch for RS parity when fastresend=3).
+                        step = 2;
+                    } else {
+                        step = 1;
+                    }
+                    p.fastack += step;
+                    if (p.xmit > 0 && p.fastack >= resent && (p.xmit <= fastlimit || fastlimit <= 0)) {
+                        hasFastRetransmitPending = true;
+                    }
                 }
             }
         }
@@ -1034,10 +1078,14 @@ public final class KcpCore {
         int prevUna = sndUna;
         int prevNsndBuf = nsndBuf;
         int newlyAckedSegs = 0;
+        int ackCmdCount = 0;
         int maxack = 0;
         int latestTs = 0;
         boolean flag = false;
+        boolean hasDeferredUna = false;
+        int deferredUna = 0;
         ackedlen = 0;
+        lastInputAckedAny = false;
 
         while (remaining >= IKCP_OVERHEAD) {
             int segConv = packet.getIntLE(pos);
@@ -1064,15 +1112,19 @@ public final class KcpCore {
             }
 
             rmtWnd = wnd;
-            newlyAckedSegs += parseUna(una);
-            shrinkBuf();
 
             if (cmd == IKCP_CMD_ACK) {
+                // Run parseAck(sn) BEFORE parseUna(una) so in-order ACKs preserve exact segment xmit & RTT!
                 int ackedXmit = parseAck(sn);
                 if (ackedXmit > 0) {
                     newlyAckedSegs++;
+                    ackCmdCount++;
                 }
                 shrinkBuf();
+                if (!hasDeferredUna || itimediff(una, deferredUna) > 0) {
+                    hasDeferredUna = true;
+                    deferredUna = una;
+                }
                 // Karn's algorithm when strictRttSampling is enabled: sample only first-transmission ACKs (xmit==1),
                 // except when rxSrtt==0 (first RTT bootstrap on links where RTT > initial 200ms RTO, since KCP echoes exact ts).
                 if ((!strictRttSampling || ackedXmit == 1 || (ackedXmit > 0 && rxSrtt == 0)) && itimediff(current, ts) >= 0) {
@@ -1088,7 +1140,10 @@ public final class KcpCore {
                         latestTs = ts;
                     }
                 }
-            } else if (cmd == IKCP_CMD_PUSH) {
+            } else {
+                newlyAckedSegs += parseUna(una);
+                shrinkBuf();
+                if (cmd == IKCP_CMD_PUSH) {
                 rxDataSegments++;
                 if (itimediff(sn, rcvNxt + rcvWnd) < 0) {
                     if (itimediff(sn, rcvNxt) >= 0) {
@@ -1120,20 +1175,27 @@ public final class KcpCore {
                         rxDupSegments++;
                     }
                 }
-            } else if (cmd == IKCP_CMD_WASK) {
-                probe |= IKCP_ASK_TELL;
+                } else if (cmd == IKCP_CMD_WASK) {
+                    probe |= IKCP_ASK_TELL;
+                }
+                // IKCP_CMD_WINS: rmtWnd already updated above.
             }
-            // IKCP_CMD_WINS: rmtWnd already updated above.
 
             pos += len;
             remaining -= len;
         }
 
+        if (hasDeferredUna) {
+            newlyAckedSegs += parseUna(deferredUna);
+            shrinkBuf();
+        }
+
         if (flag && newlyAckedSegs > 0) {
-            parseFastack(maxack, latestTs);
+            parseFastack(maxack, latestTs, Math.max(ackCmdCount, newlyAckedSegs));
         }
 
         int unaAdvance = itimediff(sndUna, prevUna);
+        lastInputAckedAny = ackedlen > 0 || unaAdvance > 0 || newlyAckedSegs > 0;
         if (cc != null) {
             // Deliver SACKed byte/segment progress immediately even when 1 lost packet temporarily holds sndUna!
             if (ackedlen > 0 || unaAdvance > 0) {
@@ -1314,8 +1376,14 @@ public final class KcpCore {
             boolean outHasInitial = false;
             boolean outHasRetransmit = false;
 
-            for (KcpSegment segment = sndBuf.next; segment != sndBuf; segment = segment.next) {
-                int segLen = segment.dataLength();
+            boolean needFullScan = hasFastRetransmitPending || (hasMinResendTs && itimediff(now, minResendTs) >= 0);
+            KcpSegment startSeg = needFullScan ? sndBuf.next : (firstUnsent != null ? firstUnsent : sndBuf);
+            boolean recomputeMinResend = needFullScan;
+            boolean nextHasMinResend = false;
+            int nextMinResend = 0;
+            boolean nextHasFastPending = false;
+
+            for (KcpSegment segment = startSeg; segment != sndBuf; segment = segment.next) {
                 int sendKind = 0; // 1 = initial, 2 = timeout retransmit, 3 = fast retransmit
                 if (segment.xmit == 0) {
                     sendKind = 1;
@@ -1326,10 +1394,15 @@ public final class KcpCore {
                 }
 
                 if (sendKind != 0) {
+                    int segLen = segment.dataLength();
                     int need = IKCP_OVERHEAD + segLen;
                     if ((pacingBudget >= 0 && pacingBudget < segLen)
                             || (sendGate != null && !sendGate.canEmit(need))) {
                         pacedOut = true;
+                        recomputeMinResend = false; // stopped early; keep existing conservative bounds
+                        if (sendKind == 3) {
+                            nextHasFastPending = true;
+                        }
                         break;
                     }
 
@@ -1337,6 +1410,9 @@ public final class KcpCore {
                         segment.xmit++;
                         segment.rto = rxRto;
                         segment.resendts = now + segment.rto + rtomin;
+                        if (segment == firstUnsent) {
+                            firstUnsent = (segment.next != sndBuf && segment.next.xmit == 0) ? segment.next : null;
+                        }
                     } else if (sendKind == 2) {
                         segment.xmit++;
                         xmit++;
@@ -1358,6 +1434,11 @@ public final class KcpCore {
                         segment.resendts = now + segment.rto;
                         txFastRetransmitSegments++;
                         change++;
+                    }
+
+                    if (!hasMinResendTs || itimediff(segment.resendts, minResendTs) < 0) {
+                        minResendTs = segment.resendts;
+                        hasMinResendTs = true;
                     }
 
                     segment.ts = now;
@@ -1400,6 +1481,22 @@ public final class KcpCore {
                         state = -1;
                     }
                 }
+                if (recomputeMinResend && segment.xmit > 0) {
+                    if (!nextHasMinResend || itimediff(segment.resendts, nextMinResend) < 0) {
+                        nextMinResend = segment.resendts;
+                        nextHasMinResend = true;
+                    }
+                    if (segment.fastack >= resent && (segment.xmit <= fastlimit || fastlimit <= 0)) {
+                        nextHasFastPending = true;
+                    }
+                }
+            }
+            if (recomputeMinResend) {
+                hasMinResendTs = nextHasMinResend;
+                minResendTs = nextMinResend;
+                hasFastRetransmitPending = nextHasFastPending;
+            } else if (nextHasFastPending) {
+                hasFastRetransmitPending = true;
             }
 
             // 8. Flush remaining buffer
@@ -1509,6 +1606,9 @@ public final class KcpCore {
             newseg.rto = rxRto;
             newseg.fastack = 0;
             newseg.xmit = 0;
+            if (firstUnsent == null) {
+                firstUnsent = newseg;
+            }
         }
     }
 
@@ -1648,6 +1748,10 @@ public final class KcpCore {
         releaseQueue(rcvBuf);
         releaseQueue(sndQueue);
         releaseQueue(rcvQueue);
+        firstUnsent = null;
+        hasMinResendTs = false;
+        hasFastRetransmitPending = false;
+        lastInputAckedAny = false;
         nrcvBuf = 0;
         nsndBuf = 0;
         nrcvQue = 0;
