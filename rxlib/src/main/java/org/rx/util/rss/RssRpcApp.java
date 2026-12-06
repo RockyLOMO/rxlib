@@ -114,20 +114,33 @@ public final class RssRpcApp implements SocksRpcContract {
         return DnsClient.remoteClient().resolveAll(host);
     }
 
-    private static void requireAuthenticatedRpcSession(String method) {
+    private static String requireAuthenticatedRpcSession(String method, String localFallbackPeerId) {
         RemotingContext ctx;
         try {
             ctx = RemotingContext.context();
         } catch (IllegalArgumentException e) {
-            return; // Direct in-process invocation outside network RPC
+            // Direct in-process invocation outside network RPC (unit tests / local admin)
+            return localFallbackPeerId != null && !localFallbackPeerId.trim().isEmpty()
+                    ? localFallbackPeerId.trim() : "local-inproc";
         }
         if (ctx == null) {
-            return;
+            throw new SecurityException("RPC method " + method + " requires non-null RemotingContext");
         }
         org.rx.net.transport.core.TransportSession session = ctx.getClient();
         if (session == null || !session.isConnected() || !session.isAuthenticated() || !session.isEncrypted()) {
             throw new SecurityException("RPC method " + method + " requires authenticated FAST encrypted session");
         }
+        String remotePeer = session.remotePeerId();
+        if (remotePeer != null && !remotePeer.trim().isEmpty()) {
+            return remotePeer.trim();
+        }
+        InetSocketAddress ep = session.remoteEndpoint();
+        String host = ep != null && ep.getAddress() != null ? ep.getAddress().getHostAddress() : "unknown";
+        return "session:" + session.sessionId() + "@" + host;
+    }
+
+    private static void requireAuthenticatedRpcSession(String method) {
+        requireAuthenticatedRpcSession(method, null);
     }
 
     @Override
@@ -183,20 +196,20 @@ public final class RssRpcApp implements SocksRpcContract {
 
     @Override
     public org.rx.net.transport.core.carrier.CarrierLease acquireCarrierLease(String carrierType, String peerId, String token) {
-        requireAuthenticatedRpcSession("acquireCarrierLease");
-        return svrSide.get().acquireCarrierLease(carrierType, peerId, token);
+        String principal = requireAuthenticatedRpcSession("acquireCarrierLease", peerId);
+        return svrSide.get().acquireCarrierLease(carrierType, principal, token);
     }
 
     @Override
     public org.rx.net.transport.core.carrier.CarrierLease renewCarrierLease(String leaseId, String token) {
-        requireAuthenticatedRpcSession("renewCarrierLease");
-        return svrSide.get().renewCarrierLease(leaseId, token);
+        String principal = requireAuthenticatedRpcSession("renewCarrierLease", null);
+        return svrSide.get().renewCarrierLease(leaseId, principal, token);
     }
 
     @Override
     public boolean releaseCarrierLease(String leaseId, String token) {
-        requireAuthenticatedRpcSession("releaseCarrierLease");
-        return svrSide.get().releaseCarrierLease(leaseId, token);
+        String principal = requireAuthenticatedRpcSession("releaseCarrierLease", null);
+        return svrSide.get().releaseCarrierLease(leaseId, principal, token);
     }
 
     @Override

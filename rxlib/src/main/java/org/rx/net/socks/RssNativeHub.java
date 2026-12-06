@@ -437,15 +437,22 @@ public final class RssNativeHub implements AutoCloseable {
                                                           int aliasPort,
                                                           Channel initialTcp) {
         long sid = dec.open.sessionId;
+        // S08: Populate auth before publishing session and use conditional remove(sid, created) in close callback
+        // so a losing putIfAbsent race calling session.close() NEVER removes the winning session or its auth!
+        sessionAuths.putIfAbsent(sid, authInfo);
+        final MultiplexTransportSession[] createdRef = new MultiplexTransportSession[1];
         MultiplexTransportSession session = MultiplexTransportSession.createServer(
                 loop, config, dec, authInfo.secret, initialUdp, clientUdpAddr,
                 primaryPort, aliasPort, initialTcp,
                 serverInstanceId, serverGeneration.get(), claimTable,
                 openHandler, RecoveryMemoryBudget.GLOBAL,
                 () -> {
-                    sessions.remove(sid);
-                    sessionAuths.remove(sid);
+                    MultiplexTransportSession self = createdRef[0];
+                    if (self != null && sessions.remove(sid, self)) {
+                        sessionAuths.remove(sid, authInfo);
+                    }
                 });
+        createdRef[0] = session;
         MultiplexTransportSession prev = sessions.putIfAbsent(sid, session);
         if (prev != null) {
             session.close();
@@ -477,20 +484,14 @@ public final class RssNativeHub implements AutoCloseable {
         for (Map.Entry<Long, MultiplexTransportSession> e : sessions.entrySet()) {
             MultiplexTransportSession s = e.getValue();
             if (s == null || s.isClosed()) {
-                sessions.remove(e.getKey(), s);
-                sessionAuths.remove(e.getKey());
+                if (sessions.remove(e.getKey(), s)) {
+                    sessionAuths.remove(e.getKey());
+                }
                 continue;
             }
-            if (s.activeFlowCount() > 0) {
-                s.reapIdleDatagramFlows(now, flowIdleMs);
-            }
-            if (s.activeStreamCount() == 0 && s.activeFlowCount() == 0) {
-                long idleAge = now - s.lastActivityMillis();
-                long limit = s.isDeadCarrier() ? DEFAULT_SERVER_DEAD_CARRIER_IDLE_MILLIS : sessionIdleMs;
-                if (idleAge >= limit) {
-                    s.close();
-                }
-            }
+            // S08: Never read non-thread-safe IntObjectHashMap (streams/flows) off-EventLoop;
+            // schedule flow reaping + idle session re-verification strictly on session.eventLoop().
+            s.reapIfIdle(now, sessionIdleMs, DEFAULT_SERVER_DEAD_CARRIER_IDLE_MILLIS, flowIdleMs);
         }
     }
 

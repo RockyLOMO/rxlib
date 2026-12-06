@@ -1230,9 +1230,39 @@ public final class MultiplexTransportSession {
                 && nextClientFlowId < STREAM_ID_LIMIT;
     }
 
+    /**
+     * S08: EventLoop-affine idle flow + idle session reaper (never inspects non-thread-safe IntObjectHashMap off-loop).
+     */
+    public void reapIfIdle(long nowMillis, long sessionIdleMillis, long deadCarrierIdleMillis, long flowIdleMillis) {
+        if (closed) {
+            return;
+        }
+        Runnable task = () -> {
+            if (closed) {
+                return;
+            }
+            long now = nowMillis > 0L ? nowMillis : clockMillis.getAsLong();
+            if (!flows.isEmpty() && flowIdleMillis > 0L) {
+                reapIdleDatagramFlows(now, flowIdleMillis);
+            }
+            if (streams.isEmpty() && flows.isEmpty()) {
+                long idleAge = now - lastActivityMillis;
+                long limit = isDeadCarrier() ? deadCarrierIdleMillis : sessionIdleMillis;
+                if (limit > 0L && idleAge >= limit) {
+                    close();
+                }
+            }
+        };
+        if (sessionLoop.inEventLoop()) {
+            task.run();
+        } else {
+            sessionLoop.execute(task);
+        }
+    }
+
     /** Reaps idle datagram flows on this session (invoked by server hub reaper without per-session idle timers). */
     public void reapIdleDatagramFlows(long nowMillis, long idleTimeoutMillis) {
-        if (closed || flows.isEmpty() || idleTimeoutMillis <= 0L) {
+        if (closed || idleTimeoutMillis <= 0L) {
             return;
         }
         Runnable task = () -> {

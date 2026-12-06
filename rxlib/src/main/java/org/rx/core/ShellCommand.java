@@ -188,6 +188,7 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
     List<String> argv;
     String logLabel;
     boolean parentDeathSupervised;
+    java.nio.file.Path cleanupFileOnExit;
     File workspace;
     Process process;
     Future<Void> daemonFuture;
@@ -255,6 +256,52 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
         }
     }
 
+    public synchronized ShellCommand withCleanupFileOnExit(java.nio.file.Path file) {
+        this.cleanupFileOnExit = file;
+        return this;
+    }
+
+    /**
+     * S06: Creates/returns a private owner-only (0700 on POSIX) runtime directory under java.io.tmpdir
+     * and sweeps orphaned temp files belonging to dead PIDs (prefix {@code <filePrefix>pid<N>-}).
+     */
+    public static java.nio.file.Path ensurePrivateRuntimeDir(String dirName, String deadPidFilePrefix) throws IOException {
+        java.nio.file.Path base = java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"),
+                dirName == null || dirName.trim().isEmpty() ? "rx-runtime" : dirName.trim());
+        java.nio.file.Files.createDirectories(base);
+        if (!Sys.IS_OS_WINDOWS) {
+            try {
+                java.nio.file.Files.setPosixFilePermissions(base,
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+            } catch (UnsupportedOperationException | IOException ignored) {
+            }
+            if (deadPidFilePrefix != null && !deadPidFilePrefix.isEmpty()) {
+                try (java.nio.file.DirectoryStream<java.nio.file.Path> ds = java.nio.file.Files.newDirectoryStream(base)) {
+                    for (java.nio.file.Path p : ds) {
+                        String name = p.getFileName() != null ? p.getFileName().toString() : "";
+                        if (!name.startsWith(deadPidFilePrefix + "pid")) {
+                            continue;
+                        }
+                        int restStart = (deadPidFilePrefix + "pid").length();
+                        int dash = name.indexOf('-', restStart);
+                        if (dash <= restStart) {
+                            continue;
+                        }
+                        String pidStr = name.substring(restStart, dash);
+                        if (pidStr.matches("[0-9]+") && !java.nio.file.Files.exists(java.nio.file.Paths.get("/proc", pidStr))) {
+                            try {
+                                java.nio.file.Files.deleteIfExists(p);
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return base;
+    }
+
     /**
      * Writes sensitive configuration (e.g. carrier PSK) into a temporary file with owner-only permissions
      * ({@code 0600} on POSIX systems). Caller is responsible for deleting the file on close.
@@ -310,8 +357,11 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
         if (workspace == null && !command.isEmpty() && Files.isPath(command.get(0))) {
             workspace = new File(Files.getFullPathNoEndSeparator(command.get(0)));
         }
-        Process tmp = process = new ProcessBuilder(command).directory(workspace).redirectErrorStream(true)  //combine inputStream and errorStream
-                .start();
+        ProcessBuilder pb = new ProcessBuilder(command).directory(workspace).redirectErrorStream(true);  //combine inputStream and errorStream
+        if (cleanupFileOnExit != null) {
+            pb.environment().put("RX_SUPERVISOR_CLEANUP_FILE", cleanupFileOnExit.toAbsolutePath().toString());
+        }
+        Process tmp = process = pb.start();
         processId = resolveProcessId(tmp, command, currentJvmPid, existingChildPids);
 
         daemonFuture = Tasks.run(() -> {
@@ -410,10 +460,12 @@ public class ShellCommand extends Disposable implements EventPublisher<ShellComm
                 wrapped.add("-c");
                 wrapped.add("exec 3<&0; child=''; watcher=''; "
                         + "cleanup(){ [ -n \"$child\" ] && kill -TERM \"$child\" 2>/dev/null || true; "
-                        + "[ -n \"$watcher\" ] && kill \"$watcher\" 2>/dev/null || true; }; "
+                        + "[ -n \"$watcher\" ] && kill \"$watcher\" 2>/dev/null || true; "
+                        + "[ -n \"${RX_SUPERVISOR_CLEANUP_FILE:-}\" ] && rm -f -- \"$RX_SUPERVISOR_CLEANUP_FILE\" 2>/dev/null || true; }; "
                         + "trap cleanup EXIT HUP INT TERM; "
                         + "\"$@\" </dev/null 3<&- & child=$!; "
-                        + "( cat <&3 >/dev/null 2>&1; kill -TERM \"$child\" 2>/dev/null; sleep 0.2; kill -KILL \"$child\" 2>/dev/null ) & "
+                        + "( cat <&3 >/dev/null 2>&1; kill -TERM \"$child\" 2>/dev/null; sleep 0.2; kill -KILL \"$child\" 2>/dev/null; "
+                        + "[ -n \"${RX_SUPERVISOR_CLEANUP_FILE:-}\" ] && rm -f -- \"$RX_SUPERVISOR_CLEANUP_FILE\" 2>/dev/null || true ) & "
                         + "watcher=$!; wait \"$child\"; rc=$?; kill \"$watcher\" 2>/dev/null || true; exit $rc");
                 wrapped.add("rx-supervisor");
                 wrapped.addAll(argv);
