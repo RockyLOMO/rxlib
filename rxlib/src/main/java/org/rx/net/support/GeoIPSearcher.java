@@ -435,7 +435,7 @@ public class GeoIPSearcher implements Closeable {
                 DbKind detected = detectDbKind(nextReader);
                 if (detected != expectedKind) {
                     throw new IOException("geo " + expectedKind + " rejected incompatible database type "
-                            + nextReader.getMetadata().getDatabaseType() + " (detected=" + detected + ")");
+                            + readDatabaseType(nextReader) + " (detected=" + detected + ")");
                 }
                 probeReader(nextReader, detected);
 
@@ -567,7 +567,7 @@ public class GeoIPSearcher implements Closeable {
     }
 
     static DbKind detectDbKind(DatabaseReader reader) throws IOException {
-        String dbType = reader.getMetadata() == null ? null : reader.getMetadata().getDatabaseType();
+        String dbType = readDatabaseType(reader);
         String lower = dbType == null ? "" : dbType.toLowerCase(Locale.ROOT);
         if (lower.contains("city") || lower.contains("enterprise")) {
             return DbKind.CITY;
@@ -578,12 +578,32 @@ public class GeoIPSearcher implements Closeable {
         throw new IOException("Unsupported GeoIP database type: " + dbType);
     }
 
+    private static String readDatabaseType(DatabaseReader reader) {
+        Object metadata = reader == null ? null : reader.getMetadata();
+        if (metadata == null) {
+            return null;
+        }
+        // Compatible with both maxmind-db 2.x (getDatabaseType) and 3.x/4.x (databaseType)
+        Class<?> cls = metadata.getClass();
+        try {
+            return (String) cls.getMethod("getDatabaseType").invoke(metadata);
+        } catch (NoSuchMethodException ignored) {
+            try {
+                return (String) cls.getMethod("databaseType").invoke(metadata);
+            } catch (Exception e) {
+                return null;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static void validateCandidate(File candidateFile, DbKind expectedKind) throws IOException {
         try (DatabaseReader validationReader = buildReader(candidateFile)) {
             DbKind actualKind = detectDbKind(validationReader);
             if (actualKind != expectedKind) {
                 throw new IOException("GeoIP database type mismatch: expected=" + expectedKind
-                        + " actual=" + actualKind + " (" + validationReader.getMetadata().getDatabaseType() + ")");
+                        + " actual=" + actualKind + " (" + readDatabaseType(validationReader) + ")");
             }
             probeReader(validationReader, actualKind);
         }
