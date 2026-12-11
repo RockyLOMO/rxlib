@@ -102,7 +102,7 @@ public class RssClientHttpHandler implements HttpServer.Handler {
     static volatile GeoLookup geoLookup = new GeoLookup() {
         @Override
         public IpGeolocation resolve(String ip) {
-            return GeoIPSearcher.INSTANCE.lookup(ip);
+            return GeoIPSearcher.INSTANCE.lookupCountry(ip);
         }
     };
 

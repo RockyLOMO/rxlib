@@ -678,3 +678,19 @@
 - **Temurin JDK 21 (`21.0.12.1`，`rss-21@01945e876`)**：相同 15 组核心回归套件 **`133/133` PASS（0 失败，0 跳过，`PARANOID LEAK=0`）** + Fat JAR 重打包通过。
 - **尚未执行的实网/长时验收（明确标“未验证”，已生成独立中档模型执行清单）**：
   - 详见 `docs/plan/20261206-rss-weak-post-opt-verification-checklist.md`：公网三载体六组优化后复测（含 128 端口 hop `>=3` 次真实切换）、`rmem_max` 单因素 A/B/A、隔离 `netem` 矩阵、同窗 `L0/L1/N1`、Server 896 MiB 严格硬限 + Client `<4 GiB` 边际收益选型，以及 1 小时严格预算混合稳定性压测。
+
+
+---
+
+## 14. GeoIPSearcher Country / City 双库隔离与按需加载基准（2026-12-11）
+
+- **测试样本与环境**：Windows 本机 Temurin JDK 8 (`1.8.0`)；真实 `Country.mmdb`（Loyalsoldier，`7,583,569 B`，SHA-256 `507da9bf6396e9f8...`，`GeoLite2-Country`）与 `City.mmdb`（GeoLite2-City，`50,443,225 B`，SHA-256 `4f7eab581408435a...`）；固定随机种子 `20261211L`，热集 256 IP（1,000,000 ops）、冷集 16,384 IP（100,000 ops，超出 4096 缓存）。
+
+| 场景 | 改造前基线 | 改造后（双库隔离 + 固定类型） | 变化 |
+| --- | ---: | ---: | ---: |
+| **Country-only HOT (1T, 1M ops)** | `3,218,683 ops/s` (`avg 310.7 ns`) | **`3,296,390 ops/s`** (`avg 303.4 ns`) | **+2.4%**（缓存命中零原子借用） |
+| **Country-only COLD (1T, 100k ops)** | `39,195 ops/s` (`p50 22.3 µs / p95 50.7 µs / p99 90.8 µs`) | **`193,822 ops/s`** (`p50 3.8 µs / p95 7.8 µs / p99 13.9 µs`) | **4.95× 吞吐 / P99 -84.7%**（消除 miss 时 `tryCity` 异常探测） |
+| **Dual-DB HOT (4T: 2 Country + 2 City, 800k ops)** | — | **`2,439,216 ops/s`** (`328.0 ms`) | 双库并发无跨库锁竞争 |
+| **Country-only City 初始化 / 下载计数** | — | **`0` / `0`** | 严格零 City 资源占用 |
+
+- **专项与回归测试**：`GeoIPSearcherTest`、`GeoIPSearcherDualDatabaseTest`、`GeoIPSearcherDownloadTest`、`GeoIPSearcherConcurrencyTest`、`GeoIPSearcherBenchmarkTest`、`UserRuleMatcherTest`、`V2RayGeoManagerLoadTest`、`V2RayGeoUpdateAndConsistencyTest` 合计 `33/33` PASS；`RssTest` `81/81` PASS（2 skipped）。

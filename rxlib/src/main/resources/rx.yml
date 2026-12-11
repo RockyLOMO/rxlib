@@ -97,6 +97,13 @@ app:
       remoteServers:
         - "1.1.1.1:53"
         - "8.8.8.8:53"
+    geoIp:
+      countryCacheMaximumSize: 4096
+      countryCacheExpireMinutes: 10
+      countryChmCacheSize: 4096
+      cityCacheMaximumSize: 256
+      cityCacheExpireMinutes: 10
+      cityChmCacheSize: 256
   rtoken: 691c887e
   mxSamplingPeriod: 60000
   dateFormat: yyyy-MM-dd HH:mm:ss

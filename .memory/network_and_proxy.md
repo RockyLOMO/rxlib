@@ -4211,3 +4211,13 @@ SOCKS 负责协商和密钥派生，net.rss.profile 根据实际协商 ID 构建
   - **R6 v7 主对照（`N1-C` vs `H1-D`，3 轮交错）**：下载 **`91.0%` PASS**（`1861.0 vs 2044.7 KiB/s`、`1.30x`、`456.5 s/GiB`）、4×3M 并发 **`104.8%` PASS**（`2132.8 vs 2034.6 KiB/s`、`1.33x`、`428.4 s/GiB`），单核 CPU 较 R0（`3485 s/GiB`）降 **`7.6×`**；**Part A 单流 6M 上传 `49.8%`（`987.9 vs 1982.6 KiB/s`）未达 80% 门槛**，实证原因为 `vps247` 默认内核 `net.core.rmem_max=212992` 触发 `1,341–3,085` 次本地 `UdpRcvbufErrors`（不降门槛，如实保留未通过状态）。
   - **同窗 `L0/L1/N1` 与 UDP / 真机 Root 载体全部 PASS**：Part B `N1-C` 下载 `3138.1`（`507.9%` L0 / `306.6%` L1）、上传 `2037.6`（`498.6%` / `284.6%`）、4×3M `3632.9 KiB/s`（`404.6%` / `206.8%`）、冷/热 `ping` 降 `30.1%–34.6%`、`tcp_fallback_bytes=0 B`；普通 UDP 256B/8KiB 均 `100.0%`；Part D1 512 池按需表与 Part D2 受管 `udp2raw`（`0600`、无 `-k` 泄漏、停服清理）真机 Root 全通。
   - **60 分钟连续混载压测 PASS（`soak_60m.json`，宿主 1 vCPU / `960 MiB`）**：连续 `3610s` 完成 **`242/242` 轮 0 失败**（`2.364 GiB` SHA-256、UDP 256B `99.97%`、UDP 8KiB `99.92%`、DNS 242/242 P50 `0.88 ms`、40 次受管 `udp2raw` 续租、`T+1806s` 受控 25s 黑洞 `tcp 0->1->0` 无缝恢复），VPS `VmRSS` 稳态 `294.2–300.4 MiB`（零增长）、FDs `51 -> 42`、Threads `35 -> 33`、CLI `FGC=0`、`0` OOM/LEAK/`epoll_ctl` 错、`vps_intact=true, cli_intact=true`。双 JDK 677 用例回归均为 **`PARANOID LEAK = 0`**，已合并至 `rss-21@e2e7630d2` 并产出 Fat JAR（SHA-256 `1E294E49...`）。
+
+
+## 2026-12-11: GeoIPSearcher Country/City 双库隔离与 6500/rx/ 分发迁移
+
+- **背景与决策**：为在保留代理路由 Country 语义（Loyalsoldier 定制库）和低内存开销的前提下支持业务按需查询城市，`GeoIPSearcher.INSTANCE` 拆分为完全独立的 `COUNTRY` 与 `CITY` 两套 `GeoDatabase`（独立文件、Reader、CHMCache、Caffeine 缓存、下载锁、代际与失败冷却）。
+- **关键实现**：
+  - 加载时依据 `metadata.getDatabaseType()` 固定 `DbKind`，彻底消除 Country cache miss 时先调用 `tryCity` 抛异常再回退的开销（JDK 8 冷查询吞吐 `39k -> 194k ops/s`，P99 `90.8 µs -> 13.9 µs`）。
+  - `DbSnapshot` 在缓存命中时不触碰原子计数，miss 时通过轻量 refcount 保护并发 `DatabaseReader.close()`；`Sockets.isEventLoopThread()` 命中时异步投递 `Tasks` 并立即返回 `NOT_READY`。
+  - `HttpClientConfig` 增加 `maxResponseBytes` 并在 `HttpClient.ClientInboundHandler` 预拒超限 `Content-Length` 与流式截断超限响应体；下载校验 MMDB 尾魔数、`DbKind` 与探针查询，Windows MMAP 锁定时回退至版本文件 + `.active` 原子指针。
+  - `GeoIPSearcher` 与 `V2RayGeoManager` 默认远程 URL 从 `:6501/` 统一迁移至 `:6500/rx/`（`Country.mmdb`、`City.mmdb`、`geoip.dat`、`geosite.dat`），对应 Windows 宿主机计划任务 `RX-GeoIP-Download` 经本机 1080 SOCKS5 代理同步至 `E:\rxdev\webhost\rx\`，并下线 `rssClient` 的 `6501` 端口与 `/home/staticWeb`。
