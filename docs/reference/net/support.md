@@ -11,7 +11,7 @@
   V2Ray `geoip.dat` / `geosite.dat` 与 IP 归属。`match`、`resolve` 一类 API 首次调用只触发后台加载，可能暂时返回 false 或 null；配置期要同步生效时调用 `compile` 或 `waitLoad`。没有 `GeoManager` 这个类。RSS 规则入口是 `org.rx.util.rss.UserRuleMatcher`，默认规则为 `geosite:cn direct`、`geoip:cn direct`、`default proxy`。默认远程下载地址已迁移至 `:6500/rx/geoip.dat` 与 `:6500/rx/geosite.dat`（携带 `rtoken`）。
 
 - **`GeoIPSearcher`**:
-  Country / City 双库隔离与按需懒加载 IP 归属地查询器。`GeoIPSearcher.INSTANCE` 维护完全独立的 `COUNTRY`（默认 `geoip.mmdb`、`:6500/rx/Country.mmdb`，4096 条 10min Caffeine 缓存）与 `CITY`（默认 `geoip-city.mmdb`、`:6500/rx/City.mmdb`，1024 条 30min Caffeine 缓存）两套 `DatabaseReader`、锁、缓存和配置代际：
+  Country / City 双库隔离与按需懒加载 IP 归属地查询器。`GeoIPSearcher.INSTANCE` 维护完全独立的 `COUNTRY`（默认 `geoip.mmdb`、`:6500/rx/Country.mmdb`，热点功能）与 `CITY`（默认 `geoip-city.mmdb`、`:6500/rx/City.mmdb`，非热点业务按需查询）两套 `DatabaseReader`、锁、缓存和配置代际；两库缓存大小、过期时间与 `CHMCache` 容量均由 `RxConfig.net.geoIp`（`rx.yml` `app.net.geoIp.*` / 同名系统属性）统一配置，默认 `countryCacheMaximumSize=4096` / `countryChmCacheSize=4096`、`cityCacheMaximumSize=256` / `cityChmCacheSize=256`、`expireMinutes=10`：
   - `lookup(ip)` / `resolveIp(ip)` / `lookupCountry(ip)` / `waitLoad()` / `refreshCountry()` 仅操作 Country 库，绝不触发 City 初始化或下载；`RssClientHttpHandler` 显式调用 `lookupCountry`。
   - `lookupCity(ip)` / `waitLoadCity()` / `refreshCity()` 仅操作 City 库，无跨库 fallback。
   - 加载时依据 `metadata.getDatabaseType()` 固定库类型，消除 Country miss 时 `tryCity` 异常探测；热路径缓存命中无 Reader 借用原子开销，miss 使用轻量 refcount 保证并发 `close()` 安全。
