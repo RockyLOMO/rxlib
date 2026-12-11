@@ -141,11 +141,12 @@ public class GeoIPSearcher implements Closeable {
 
     final class GeoDatabase {
         final DbKind expectedKind;
-        final int cacheMaxSize;
-        final long cacheExpireMinutes;
         final Object loadLock = new Object();
         final Object configLock = new Object();
 
+        volatile int cacheMaxSize;
+        volatile long cacheExpireMinutes;
+        volatile int chmCacheSize;
         volatile String filePath;
         volatile String fileUrl;
         volatile long maxDownloadBytes;
@@ -163,12 +164,13 @@ public class GeoIPSearcher implements Closeable {
         final AtomicInteger lookupCount = new AtomicInteger();
 
         GeoDatabase(DbKind expectedKind, String defaultFile, String defaultUrl,
-                    int cacheMaxSize, long cacheExpireMinutes, long defaultMaxDownloadBytes) {
+                    int cacheMaxSize, long cacheExpireMinutes, int chmCacheSize, long defaultMaxDownloadBytes) {
             this.expectedKind = expectedKind;
             this.filePath = defaultFile;
             this.fileUrl = defaultUrl;
-            this.cacheMaxSize = cacheMaxSize;
-            this.cacheExpireMinutes = cacheExpireMinutes;
+            this.cacheMaxSize = Math.max(0, cacheMaxSize);
+            this.cacheExpireMinutes = Math.max(1L, cacheExpireMinutes);
+            this.chmCacheSize = Math.max(16, chmCacheSize);
             this.maxDownloadBytes = defaultMaxDownloadBytes;
         }
 
@@ -430,7 +432,7 @@ public class GeoIPSearcher implements Closeable {
         }
 
         private DbSnapshot openAndPublish(File file, long expectedGen) throws IOException {
-            DatabaseReader nextReader = buildReader(file);
+            DatabaseReader nextReader = buildReader(file, chmCacheSize);
             try {
                 DbKind detected = detectDbKind(nextReader);
                 if (detected != expectedKind) {
@@ -520,9 +522,12 @@ public class GeoIPSearcher implements Closeable {
                 tryClose(reader);
                 throw new IllegalArgumentException(e.getMessage(), e);
             }
+            RxConfig.GeoIpConfig geoCfg = RxConfig.INSTANCE.getNet().getGeoIp();
+            int maxSize = kind == DbKind.CITY ? geoCfg.getCityCacheMaximumSize() : geoCfg.getCountryCacheMaximumSize();
+            long expireMin = kind == DbKind.CITY ? geoCfg.getCityCacheExpireMinutes() : geoCfg.getCountryCacheExpireMinutes();
             Cache<String, IpGeolocation> cache = MemoryCache.<String, IpGeolocation>rootBuilder()
-                    .maximumSize(4096)
-                    .expireAfterWrite(10, TimeUnit.MINUTES)
+                    .maximumSize(Math.max(0, maxSize))
+                    .expireAfterWrite(Math.max(1L, expireMin), TimeUnit.MINUTES)
                     .build();
             this.explicitSnapshot = new DbSnapshot(reader, kind, cache, 0L, sourceFile);
         } else {
@@ -534,20 +539,23 @@ public class GeoIPSearcher implements Closeable {
         this.autoLoad = autoLoad;
         String rtoken = RxConfig.INSTANCE.getRtoken();
         String baseUrl = "https://" + Constants.rCloud() + ":6500/rx/";
+        RxConfig.GeoIpConfig geoCfg = RxConfig.INSTANCE.getNet().getGeoIp();
         this.countryDb = new GeoDatabase(
                 DbKind.COUNTRY,
                 "geoip.mmdb",
                 baseUrl + "Country.mmdb?rtoken=" + rtoken,
-                4096,
-                10,
+                geoCfg.getCountryCacheMaximumSize(),
+                geoCfg.getCountryCacheExpireMinutes(),
+                geoCfg.getCountryChmCacheSize(),
                 DEFAULT_COUNTRY_MAX_DOWNLOAD_BYTES
         );
         this.cityDb = new GeoDatabase(
                 DbKind.CITY,
                 "geoip-city.mmdb",
                 baseUrl + "City.mmdb?rtoken=" + rtoken,
-                1024,
-                30,
+                geoCfg.getCityCacheMaximumSize(),
+                geoCfg.getCityCacheExpireMinutes(),
+                geoCfg.getCityChmCacheSize(),
                 DEFAULT_CITY_MAX_DOWNLOAD_BYTES
         );
         this.explicitSnapshot = null;
@@ -555,12 +563,12 @@ public class GeoIPSearcher implements Closeable {
 
     @SneakyThrows
     private static DatabaseReader buildReaderChecked(File database) {
-        return buildReader(database);
+        return buildReader(database, RxConfig.INSTANCE.getNet().getGeoIp().getCountryChmCacheSize());
     }
 
-    private static DatabaseReader buildReader(File database) throws IOException {
+    private static DatabaseReader buildReader(File database, int chmCacheSize) throws IOException {
         return new DatabaseReader.Builder(database)
-                .withCache(new CHMCache())
+                .withCache(new CHMCache(Math.max(16, chmCacheSize)))
                 .locales(Arrays.asList("zh-CN", "en"))
                 .fileMode(Reader.FileMode.MEMORY_MAPPED)
                 .build();
@@ -599,7 +607,7 @@ public class GeoIPSearcher implements Closeable {
     }
 
     private static void validateCandidate(File candidateFile, DbKind expectedKind) throws IOException {
-        try (DatabaseReader validationReader = buildReader(candidateFile)) {
+        try (DatabaseReader validationReader = buildReader(candidateFile, 16)) {
             DbKind actualKind = detectDbKind(validationReader);
             if (actualKind != expectedKind) {
                 throw new IOException("GeoIP database type mismatch: expected=" + expectedKind

@@ -204,4 +204,20 @@ public class GeoIPSearcherDualDatabaseTest {
             assertSame(GeoIPSearcher.UNKNOWN_IP, nullReader.lookupCity("8.8.8.8"));
         }
     }
+
+    @Test
+    public void testCacheConfigDefaultsKeepCitySmallerThanCountry() {
+        org.rx.core.RxConfig.GeoIpConfig cfg = org.rx.core.RxConfig.INSTANCE.getNet().getGeoIp();
+        assertEquals(4096, cfg.getCountryCacheMaximumSize());
+        assertEquals(256, cfg.getCityCacheMaximumSize());
+        assertEquals(4096, cfg.getCountryChmCacheSize());
+        assertEquals(256, cfg.getCityChmCacheSize());
+
+        try (GeoIPSearcher searcher = new GeoIPSearcher(true)) {
+            assertEquals(cfg.getCountryCacheMaximumSize(), searcher.countryDb.cacheMaxSize);
+            assertEquals(cfg.getCityCacheMaximumSize(), searcher.cityDb.cacheMaxSize);
+            assertEquals(cfg.getCountryChmCacheSize(), searcher.countryDb.chmCacheSize);
+            assertEquals(cfg.getCityChmCacheSize(), searcher.cityDb.chmCacheSize);
+        }
+    }
 }

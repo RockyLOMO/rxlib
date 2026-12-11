@@ -201,6 +201,12 @@ public final class RxConfig {
         String DNS_CACHE_STORAGE = "app.net.dns.cacheStorage";
         String DNS_CACHE_MAXIMUM_SIZE = "app.net.dns.cacheMaximumSize";
         String DNS_CACHE_MAXIMUM_BYTES = "app.net.dns.cacheMaximumBytes";
+        String GEOIP_COUNTRY_CACHE_MAXIMUM_SIZE = "app.net.geoIp.countryCacheMaximumSize";
+        String GEOIP_COUNTRY_CACHE_EXPIRE_MINUTES = "app.net.geoIp.countryCacheExpireMinutes";
+        String GEOIP_COUNTRY_CHM_CACHE_SIZE = "app.net.geoIp.countryChmCacheSize";
+        String GEOIP_CITY_CACHE_MAXIMUM_SIZE = "app.net.geoIp.cityCacheMaximumSize";
+        String GEOIP_CITY_CACHE_EXPIRE_MINUTES = "app.net.geoIp.cityCacheExpireMinutes";
+        String GEOIP_CITY_CHM_CACHE_SIZE = "app.net.geoIp.cityChmCacheSize";
         String REST_LOG_MODE = "app.rest.logMode";
         String REST_LOG_NAME_LIST = "app.rest.logNameList";
         String REST_FORWARDS = "app.rest.forwards";
@@ -516,6 +522,40 @@ public final class RxConfig {
         final List<String> ciphers = newConcurrentList(true);
         NtpConfig ntp = new NtpConfig();
         DnsConfig dns = new DnsConfig();
+        GeoIpConfig geoIp = new GeoIpConfig();
+    }
+
+    @Getter
+    @Setter
+    @ToString
+    public static class GeoIpConfig {
+        int countryCacheMaximumSize = 4096;
+        long countryCacheExpireMinutes = 10L;
+        int countryChmCacheSize = 4096;
+        int cityCacheMaximumSize = 256;
+        long cityCacheExpireMinutes = 10L;
+        int cityChmCacheSize = 256;
+
+        public void normalize() {
+            if (countryCacheMaximumSize < 0) {
+                countryCacheMaximumSize = 0;
+            }
+            if (countryCacheExpireMinutes < 1L) {
+                countryCacheExpireMinutes = 1L;
+            }
+            if (countryChmCacheSize < 16) {
+                countryChmCacheSize = 16;
+            }
+            if (cityCacheMaximumSize < 0) {
+                cityCacheMaximumSize = 0;
+            }
+            if (cityCacheExpireMinutes < 1L) {
+                cityCacheExpireMinutes = 1L;
+            }
+            if (cityChmCacheSize < 16) {
+                cityChmCacheSize = 16;
+            }
+        }
     }
 
     @Getter
@@ -1041,6 +1081,19 @@ public final class RxConfig {
         net.dns.cache.maximumSize = SystemPropertyUtil.getInt(ConfigNames.DNS_CACHE_MAXIMUM_SIZE, net.dns.cache.maximumSize);
         net.dns.cache.maximumBytes = SystemPropertyUtil.getLong(ConfigNames.DNS_CACHE_MAXIMUM_BYTES, net.dns.cache.maximumBytes);
         net.dns.cache.normalize();
+        net.geoIp.countryCacheMaximumSize = SystemPropertyUtil.getInt(
+                ConfigNames.GEOIP_COUNTRY_CACHE_MAXIMUM_SIZE, net.geoIp.countryCacheMaximumSize);
+        net.geoIp.countryCacheExpireMinutes = SystemPropertyUtil.getLong(
+                ConfigNames.GEOIP_COUNTRY_CACHE_EXPIRE_MINUTES, net.geoIp.countryCacheExpireMinutes);
+        net.geoIp.countryChmCacheSize = SystemPropertyUtil.getInt(
+                ConfigNames.GEOIP_COUNTRY_CHM_CACHE_SIZE, net.geoIp.countryChmCacheSize);
+        net.geoIp.cityCacheMaximumSize = SystemPropertyUtil.getInt(
+                ConfigNames.GEOIP_CITY_CACHE_MAXIMUM_SIZE, net.geoIp.cityCacheMaximumSize);
+        net.geoIp.cityCacheExpireMinutes = SystemPropertyUtil.getLong(
+                ConfigNames.GEOIP_CITY_CACHE_EXPIRE_MINUTES, net.geoIp.cityCacheExpireMinutes);
+        net.geoIp.cityChmCacheSize = SystemPropertyUtil.getInt(
+                ConfigNames.GEOIP_CITY_CHM_CACHE_SIZE, net.geoIp.cityChmCacheSize);
+        net.geoIp.normalize();
 
         rest.logMode = SystemPropertyUtil.getInt(ConfigNames.REST_LOG_MODE, rest.logMode);
         reset(rest.logNameList, ConfigNames.REST_LOG_NAME_LIST);
