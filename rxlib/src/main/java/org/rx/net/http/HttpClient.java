@@ -1181,6 +1181,7 @@ public class HttpClient implements AutoCloseable {
         final int redirectCount;
         final int readWriteTimeoutMillis;
         final int responseOffloadThreshold;
+        final long maxResponseBytes;
         final int uploadFlushBytes;
         final int uploadChunkBytes;
         final int uploadFlushChunks;
@@ -1223,6 +1224,7 @@ public class HttpClient implements AutoCloseable {
             this.redirectCount = redirectCount;
             this.readWriteTimeoutMillis = readWriteTimeoutMillis;
             this.responseOffloadThreshold = responseOffloadThreshold;
+            this.maxResponseBytes = config.getMaxResponseBytes();
             this.uploadFlushBytes = uploadFlushBytes;
             this.uploadChunkBytes = config.getUploadChunkBytes();
             this.uploadComplete = !content.streaming();
@@ -1301,6 +1303,10 @@ public class HttpClient implements AutoCloseable {
             if (msg instanceof HttpResponse) {
                 state.response = (HttpResponse) msg;
                 Long len = parseLong(state.response.headers().get(HttpHeaderNames.CONTENT_LENGTH));
+                if (state.maxResponseBytes > 0 && len != null && len > state.maxResponseBytes) {
+                    fail(ctx.channel(), new java.io.IOException("Response Content-Length exceeds limit: " + len + " > " + state.maxResponseBytes));
+                    return;
+                }
                 state.body = newResponseStream(state, len);
                 state.responseOffloaded = state.body.isFileBacked();
             }
@@ -1313,6 +1319,10 @@ public class HttpClient implements AutoCloseable {
                 }
                 int readableBytes = content.content().readableBytes();
                 if (readableBytes > 0) {
+                    if (state.maxResponseBytes > 0 && state.responseBytes + readableBytes > state.maxResponseBytes) {
+                        fail(ctx.channel(), new java.io.IOException("Response body exceeds limit: " + (state.responseBytes + readableBytes) + " > " + state.maxResponseBytes));
+                        return;
+                    }
                     boolean offload = state.responseOffloaded || state.responseBytes + readableBytes > state.responseOffloadThreshold;
                     state.responseBytes += readableBytes;
                     if (offload) {

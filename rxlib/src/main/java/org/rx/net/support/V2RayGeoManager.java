@@ -267,9 +267,9 @@ public final class V2RayGeoManager implements Closeable {
     int timeoutMillis = 5 * 60 * 1000;
     long maxFileSizeBytes = DEFAULT_MAX_FILE_SIZE_BYTES;
     AuthenticProxy proxy;
-    String geoIpFileUrl = "https://" + Constants.rCloud() + ":6501/geoip.dat?rtoken=" + RxConfig.INSTANCE.getRtoken();
+    String geoIpFileUrl = "https://" + Constants.rCloud() + ":6500/rx/geoip.dat?rtoken=" + RxConfig.INSTANCE.getRtoken();
     String geoIpFile = "geoip.dat";
-    String geoSiteFileUrl = "https://" + Constants.rCloud() + ":6501/geosite.dat?rtoken=" + RxConfig.INSTANCE.getRtoken();
+    String geoSiteFileUrl = "https://" + Constants.rCloud() + ":6500/rx/geosite.dat?rtoken=" + RxConfig.INSTANCE.getRtoken();
     String geoSiteFile = "geosite.dat";
     String directGeoSiteCode = "cn";
     Set<String> directSiteExtraRules;
