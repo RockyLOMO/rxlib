@@ -21,6 +21,7 @@ public final class HttpClientConfig {
     private int maxConnectionsPerHost;
     private int maxPendingAcquires;
     private int responseOffloadThreshold;
+    private long maxResponseBytes;
     private int responseInitialBufferBytes;
     private int uploadChunkBytes;
     private int uploadFlushBytes;
@@ -48,6 +49,7 @@ public final class HttpClientConfig {
         maxConnectionsPerHost = Math.max(1, conf.getPoolMaxSize());
         maxPendingAcquires = Math.max(16, maxConnectionsPerHost << 2);
         responseOffloadThreshold = Constants.MAX_HEAP_BUF_SIZE;
+        maxResponseBytes = 0L;
         responseInitialBufferBytes = 4096;
         uploadChunkBytes = 16 * 1024;
         uploadFlushBytes = 128 * 1024;
@@ -68,6 +70,7 @@ public final class HttpClientConfig {
         maxConnectionsPerHost = src.maxConnectionsPerHost;
         maxPendingAcquires = src.maxPendingAcquires;
         responseOffloadThreshold = src.responseOffloadThreshold;
+        maxResponseBytes = src.maxResponseBytes;
         responseInitialBufferBytes = src.responseInitialBufferBytes;
         uploadChunkBytes = src.uploadChunkBytes;
         uploadFlushBytes = src.uploadFlushBytes;
@@ -134,6 +137,11 @@ public final class HttpClientConfig {
 
     public HttpClientConfig setResponseOffloadThreshold(int responseOffloadThreshold) {
         this.responseOffloadThreshold = Math.max(0, responseOffloadThreshold);
+        return this;
+    }
+
+    public HttpClientConfig setMaxResponseBytes(long maxResponseBytes) {
+        this.maxResponseBytes = Math.max(0L, maxResponseBytes);
         return this;
     }
 

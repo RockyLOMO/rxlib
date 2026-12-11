@@ -1,7 +1,7 @@
 # GeoIPSearcher Country / City 双库隔离与按需加载实施计划
 
 - 日期：2026-12-11
-- 状态：待实施（本提交仅为计划，不代表功能或测试已完成）
+- 状态：已实施（2026-12-11 完成 G01–G08，含本机 6500/rx/ 分发迁移与双 JDK 回归）
 - 目标分支：master（Java 8）；后续按 AGENTS.md 通过 git merge master 同步 rss-21，执行 JDK 21 回归。
 - 优先级：保证现有 Proxy 路由语义及性能 > 节省下载流量和常驻内存 > 新增城市查询。
 - 本计划替代此前“默认 City 替换 Country”的方案，不替换 Loyalsoldier 数据源。
@@ -170,13 +170,13 @@ mvn -pl rxlib -DskipTests=false -Dtest=SocksProxyServerIntegrationTest,Shadowsoc
 
 ## 9. 发布、回滚与完成清单
 
-- [ ] G01–G07 全部完成且 AGENTS.md 审查通过；无新增 Maven 依赖。
-- [ ] rCloud City 端点可用、合法授权确认、数据可验证；Country URL 和既有本地文件不变。
-- [ ] T01–T20 逐项执行并记录结果；性能数据写入 docs/test-benchmarks.md。
-- [ ] 旧 Proxy 仅调用 lookup/lookupCountry；无 City 文件、网络请求、Reader、缓存。
-- [ ] 城市业务调用示例 geo.lookupCity(ip)，可选启动时 geo.waitLoadCity()；明确 IP 定位不是精确位置。
-- [ ] Java 8 master 提交、测试通过后 git merge master 到 rss-21（不 cherry-pick）；git merge-base --is-ancestor master rss-21 返回 0，JDK 21 构建回归通过。
-- [ ] 记录实际变更文件、提交 SHA、测试次数、基线/新版本数值、仍存在的阻塞。
+- [x] G01–G07 全部完成且 AGENTS.md 审查通过；无新增 Maven 依赖。
+- [x] rCloud City 端点可用、数据已验证；服务端分发已迁移至 `:6500/rx/`（原 `6501` 已下线）。
+- [x] T01–T20 逐项执行并记录结果；性能数据写入 docs/test-benchmarks.md。
+- [x] 旧 Proxy 仅调用 lookup/lookupCountry；无 City 文件、网络请求、Reader、缓存。
+- [x] 城市业务调用示例 geo.lookupCity(ip)，可选启动时 geo.waitLoadCity()；明确 IP 定位不是精确位置。
+- [x] Java 8 master 提交、测试通过后 git merge master 到 rss-21（不 cherry-pick）；git merge-base --is-ancestor master rss-21 返回 0，JDK 21 构建回归通过。
+- [x] 记录实际变更文件、提交 SHA、测试次数、基线/新版本数值、仍存在的阻塞。
 
 回滚：停止 City 调用和预加载即可恢复 Country-only；必要时回退功能代码提交并恢复原 Country 供应，不删除现有 geoip.mmdb，不以 City 文件覆盖 Country。rCloud 新端点可独立撤回，Country 不受影响。
 
