@@ -3,6 +3,7 @@ package org.rx.util.rss;
 import lombok.SneakyThrows;
 import org.rx.core.CachePolicy;
 import org.rx.core.Strings;
+import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.Sockets;
 import org.rx.net.dns.DnsClient;
 import org.rx.net.rpc.RemotingContext;
@@ -156,7 +157,12 @@ public final class RssRpcApp implements SocksRpcContract {
     public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
         requireAuthenticatedRpcSession("queryDnsRecord");
         SocksRpcContract.requireValidRpcToken(token);
-        return org.rx.net.dns.DnsRecordExchange.query(dnsResolverSupplier.get(), domain, type, tcp);
+        long started = DiagnosticMetrics.startNanos();
+        try {
+            return org.rx.net.dns.DnsRecordExchange.query(dnsResolverSupplier.get(), domain, type, tcp);
+        } finally {
+            DiagnosticMetrics.recordElapsedMillis("rx.dns.rpc.resolve.ms", started, "role=server");
+        }
     }
 
     @Override

@@ -44,6 +44,55 @@ public class ObjectPoolV4HardeningTest {
     }
 
     @Test
+    @Timeout(10)
+    void criticalWhileQueuedPreservesControlLeaseThroughCancellationAndRecovery() throws Exception {
+        ObjectPoolV5DynamicCapacityTest.MutablePressure pressure = new ObjectPoolV5DynamicCapacityTest.MutablePressure();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (ObjectPool<Res> pool = new ObjectPool<>(ObjectPool.Config.of(1, 1, () -> new Res(1), r -> !r.closed.get())
+                .resourcePressure(pressure))) {
+            ObjectPool.Lease<Res> held = pool.borrowLease();
+            Res original = held.get();
+            Future<?> cancelled = worker.submit(() -> pool.borrowLeaseUntil(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+            awaitWaitingBorrower(pool);
+            pressure.memoryLevel = ResourcePressure.Level.CRITICAL;
+            pressure.memoryRatio = 0.96D;
+            pool.validNow();
+            assertTrue(held.isValid());
+            assertTrue(cancelled.cancel(true));
+            worker.submit(() -> {}).get(2, TimeUnit.SECONDS); // cancellation cleanup finished
+            assertEquals(0, pool.waitingSize());
+            assertEquals(0, pool.pendingBorrowDemand.get());
+            held.recycle();
+            pool.validNow();
+            assertEquals(1, pool.capacity(), "CRITICAL must preserve a configured control slot");
+            assertEquals(1, pool.idleSize());
+            ObjectPool.Lease<Res> control = pool.borrowLeaseUntil(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200));
+            assertSame(original, control.get());
+            Future<ObjectPool.Lease<Res>> resumed = worker.submit(() ->
+                    pool.borrowLeaseUntil(System.nanoTime() + TimeUnit.SECONDS.toNanos(3)));
+            awaitWaitingBorrower(pool);
+            pressure.memoryLevel = ResourcePressure.Level.NORMAL;
+            pressure.memoryRatio = 0.30D;
+            control.recycle();
+            resumed.get(2, TimeUnit.SECONDS).recycle();
+            assertEquals(1, pool.createdCount());
+            assertEquals(0, pool.borrowedSize());
+            assertEquals(0, pool.waitingSize());
+            assertEquals(1, pool.idleSize());
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    private static void awaitWaitingBorrower(ObjectPool<?> pool) throws InterruptedException {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (pool.waitingSize() == 0 && System.nanoTime() < end) {
+            Thread.sleep(2);
+        }
+        assertEquals(1, pool.waitingSize());
+    }
+
+    @Test
     @Timeout(15)
     void leakThresholdZeroAndCloseOnLeakFalseNeverForceClose() throws Exception {
         AtomicInteger seq = new AtomicInteger();

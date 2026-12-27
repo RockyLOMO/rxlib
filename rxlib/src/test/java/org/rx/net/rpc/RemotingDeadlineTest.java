@@ -2,6 +2,9 @@ package org.rx.net.rpc;
 
 import org.junit.jupiter.api.Test;
 import org.rx.core.ObjectPool;
+import org.rx.core.ResourcePressure;
+import org.rx.core.ResourceWatchman;
+import org.rx.net.NetObjectPool;
 import org.rx.net.transport.core.TransportClient;
 import org.rx.net.transport.core.TransportConfig;
 import org.rx.net.transport.core.TransportServer;
@@ -10,6 +13,7 @@ import java.io.IOException;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -42,11 +46,17 @@ public class RemotingDeadlineTest {
         svrCfg.setAuthSecret("deadline-test-secret-key-v1");
         svrCfg.setServiceId("rpc/1");
         svrCfg.setPeerId("deadline-svr");
+        CountDownLatch late = new CountDownLatch(1);
         EchoContract impl = new EchoContract() {
             @Override
             public String delayedEcho(String msg, long sleepMillis) {
                 try {
                     Thread.sleep(sleepMillis);
+                    if ("slow".equals(msg)) {
+                        late.countDown();
+                    } else if ("ok".equals(msg) && !late.await(3, TimeUnit.SECONDS)) {
+                        throw new AssertionError("First RPC did not finish during lease reuse");
+                    }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -64,12 +74,27 @@ public class RemotingDeadlineTest {
         cliCfg.setAuthSecret("deadline-test-secret-key-v1");
         cliCfg.setServiceId("rpc/1");
         cliCfg.setPeerId("deadline-cli");
-        RpcClientConfig<EchoContract> rpcCli = RpcClientConfig.poolMode(cliCfg, 0, 2);
+        RpcClientConfig<EchoContract> rpcCli = RpcClientConfig.poolMode(cliCfg, 1, 1);
         rpcCli.setRequestTimeoutMillis(5000);
         EchoContract facade = Remoting.createFacade(EchoContract.class, rpcCli);
         try {
             // Legitimate null return must succeed without throwing TimeoutException
             assertNull(facade.returnNull());
+            NetObjectPool<TransportClient> pool = ((RpcTransportClientPoolImpl) Remoting.clientPools.get(rpcCli)).pool;
+            // Hold the only lease. The shorter method limit must still govern a longer outer deadline.
+            try (ObjectPool.Lease<TransportClient> held = pool.borrowLease()) {
+                rpcCli.setRequestTimeoutMillis(200);
+                long start = System.nanoTime();
+                assertThrows(TimeoutException.class, () -> Remoting.withDeadlineNanos(
+                        start + TimeUnit.SECONDS.toNanos(4), facade::returnNull));
+                assertTrue(System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(700));
+                assertTrue(held.isValid());
+                assertEquals(1, pool.borrowTimeoutCount());
+                assertEquals(0, pool.waitingSize());
+                assertEquals(1, pool.borrowedSize());
+            } finally {
+                rpcCli.setRequestTimeoutMillis(5000);
+            }
 
             // Outer tighter deadline (300ms) overrides longer requestTimeoutMillis (5000ms)
             long dl = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300L);
@@ -93,6 +118,14 @@ public class RemotingDeadlineTest {
             assertEquals("echo:ok", facade.delayedEcho("ok", 50L));
             assertNull(facade.returnNull());
             assertTrue(Remoting.ping(facade, 2000));
+            assertEquals(1, pool.createdCount(), "Late replies must not force a fresh connection");
+            assertEquals(0, pool.waitingSize());
+            assertEquals(0, pool.borrowedSize());
+            assertEquals(1, pool.idleSize());
+            ResourcePressure.Snapshot pressure = ResourceWatchman.pressure().snapshot();
+            System.out.printf("[RPC drain] capacity=%d borrowed=%d waiting=%d timeouts=%d idle=%d directBytes=%d source=%s%n",
+                    pool.capacity(), pool.borrowedSize(), pool.waitingSize(), pool.borrowTimeoutCount(), pool.idleSize(),
+                    pressure.directUsedBytes, pressure.memorySource);
         } finally {
             facade.close();
             server.close();

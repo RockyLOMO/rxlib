@@ -1,6 +1,14 @@
 package org.rx.net.dns;
 
+import io.netty.buffer.ByteBufUtil;
+import io.netty.channel.AddressedEnvelope;
 import io.netty.channel.Channel;
+import io.netty.handler.codec.dns.DefaultDnsQuestion;
+import io.netty.handler.codec.dns.DnsRawRecord;
+import io.netty.handler.codec.dns.DnsRecordType;
+import io.netty.handler.codec.dns.DnsResponse;
+import io.netty.handler.codec.dns.DnsResponseCode;
+import io.netty.handler.codec.dns.DnsSection;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Test;
@@ -194,22 +202,27 @@ public class DnsServerIntegrationTest extends AbstractTester {
         int dnsPort = freeDnsPort();
         InetAddress shadow = InetAddress.getByName("198.51.100.77");
         String name = "it-cache-" + UUID.randomUUID() + ".example";
+        String aaaaFirst = "aaaa." + name;
         AtomicInteger resolveCalls = new AtomicInteger();
-        // 空上游列表 -> DnsClient 使用平台 DNS；本用例仅走拦截器 + H2 缓存，不依赖假上游
+        // One interceptor call populates both families. Use distinct cold keys and bypass client resolution caches.
         DnsServer server = new DnsServer(dnsPort, Collections.emptyList());
         try {
             server.setInterceptors(new RandomList<>(Collections.singletonList((srcIp, host) -> {
-                if (name.equals(host)) {
+                if (name.equals(host) || aaaaFirst.equals(host)) {
                     resolveCalls.incrementAndGet();
                     return Collections.singletonList(shadow);
                 }
                 return null;
             })));
-            Thread.sleep(400);
             try (DnsClient client = new DnsClient(Collections.singletonList(new InetSocketAddress("127.0.0.1", dnsPort)))) {
-                assertEquals(shadow, client.resolve(name));
-                assertEquals(2, resolveCalls.get(), "A/AAAA 应分别写入缓存");
-                assertEquals(shadow, client.resolve(name));
+                assertEquals(shadow, queryAddress(client, name, DnsRecordType.A));
+                assertEquals(1, resolveCalls.get());
+                assertNull(queryAddress(client, aaaaFirst, DnsRecordType.AAAA));
+                assertEquals(2, resolveCalls.get(), "A 和 AAAA 各首次查询一个冷域名");
+                for (String host : new String[]{name, aaaaFirst}) {
+                    assertEquals(shadow, queryAddress(client, host, DnsRecordType.A));
+                    assertNull(queryAddress(client, host, DnsRecordType.AAAA));
+                }
                 assertEquals(2, resolveCalls.get(), "缓存命中后不应再次 resolveHost");
                 assertTrue(server.resolvingPromises.isEmpty(), "解析完成后 resolvingPromises 应 remove");
             }
@@ -217,6 +230,26 @@ public class DnsServerIntegrationTest extends AbstractTester {
             server.close();
         }
     }
+
+    private static InetAddress queryAddress(DnsClient client, String name, DnsRecordType type) throws Exception {
+        AddressedEnvelope<DnsResponse, InetSocketAddress> reply = client.query(new DefaultDnsQuestion(name, type)).get();
+        try {
+            DnsResponse response = reply.content();
+            if (type == DnsRecordType.AAAA) {
+                assertEquals(DnsResponseCode.NXDOMAIN, response.code());
+                assertEquals(0, response.count(DnsSection.ANSWER));
+                return null;
+            }
+            assertEquals(DnsResponseCode.NOERROR, response.code());
+            assertEquals(1, response.count(DnsSection.ANSWER));
+            DnsRawRecord answer = response.recordAt(DnsSection.ANSWER);
+            assertEquals(type, answer.type());
+            return InetAddress.getByAddress(ByteBufUtil.getBytes(answer.content()));
+        } finally {
+            reply.release();
+        }
+    }
+
     @SneakyThrows
     @Test
     public void dns() {

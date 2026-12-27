@@ -1387,7 +1387,7 @@ public class ObjectPool<T> extends Disposable {
             boolean localCloseOnLeak = closeObjectOnLeak;
             long localMaxLifetime = maxLifetime;
             ResourcePressure.Snapshot preSnap = resourcePressure.snapshot();
-            int preEffMin = effectiveMinIdle(preSnap, System.nanoTime());
+            int preEffMin = Math.max(controlFloor(), effectiveMinIdle(preSnap, System.nanoTime()));
             List<ObjectConf<T>> snapshot = new ArrayList<>(conf.values());
             for (ObjectConf<T> c : snapshot) {
                 if (c == null || c.isRetired() || conf.get(c.wrapper) != c) {
@@ -1494,11 +1494,9 @@ public class ObjectPool<T> extends Disposable {
                 int max = this.maxPoolSize;
                 int curCap = Math.min(this.capacity, max);
                 int desired;
-                int criticalControlFloor = effMin > 0 ? 1 : 0;
+                int criticalControlFloor = controlFloor();
                 if (currentDemand == 0 && peakInPeriod == 0) {
-                    // Never grow capacity with zero real demand; shrink smoothly toward effectiveMinIdle.
-                    // S09: Preserve at least 1 control-plane slot under CRITICAL when effMin > 0 so RPC/health pools don't deadlock.
-                    int floor = mem == ResourcePressure.Level.CRITICAL ? criticalControlFloor : effMin;
+                    int floor = Math.max(criticalControlFloor, effMin);
                     if (mem == ResourcePressure.Level.HIGH || mem == ResourcePressure.Level.CRITICAL) {
                         desired = floor;
                     } else {
@@ -1551,6 +1549,11 @@ public class ObjectPool<T> extends Disposable {
         } finally {
             validating.set(false);
         }
+    }
+
+    // Pressure suppresses warmup, but must not evict the last healthy object from a non-empty minimum.
+    private int controlFloor() {
+        return minIdleSize > 0 ? 1 : 0;
     }
 
     private void warnLeakRateLimited(ObjectConf<T> c, long borrowedMs, long thresholdMs) {
@@ -2207,7 +2210,12 @@ public class ObjectPool<T> extends Disposable {
                             if (remainingNanos <= 0L) {
                                 break;
                             }
-                            c = doPollNanos(remainingNanos);
+                            long queued = DiagnosticMetrics.startNanos();
+                            try {
+                                c = doPollNanos(remainingNanos);
+                            } finally {
+                                DiagnosticMetrics.recordElapsedMillis("rx.object_pool.wait.ms", queued, null);
+                            }
                         }
                     }
 
@@ -2269,7 +2277,11 @@ public class ObjectPool<T> extends Disposable {
             deadlineSlot.active = hadPrevDeadline;
             deadlineSlot.deadlineNanos = prevDeadlineNanos;
         }
-        String msg = "borrow timeout";
+        ResourcePressure.Snapshot snap = resourcePressure.snapshot();
+        String msg = "borrow timeout capacity=" + capacity() + " borrowed=" + borrowedSize()
+                + " idle=" + idleSize() + " waiting=" + waitingSize() + " creating=" + inFlightCreateCount()
+                + " mem=" + snap.effectiveMemoryLevel(System.nanoTime()) + " source=" + snap.memorySource
+                + " directBytes=" + snap.directUsedBytes;
         if (lastError != null) {
             msg += ": " + lastError.getMessage();
         }

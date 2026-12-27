@@ -136,6 +136,7 @@ public final class Remoting {
         volatile TransportClient ownerClient;
         volatile long ownerGeneration;
         volatile long deadlineNanos;
+        long responseNanos;
         volatile MethodMessage pack;
         volatile boolean idempotent;
         volatile boolean sent;
@@ -163,6 +164,7 @@ public final class Remoting {
                 return false;
             }
             this.pack = msg;
+            responseNanos = DiagnosticMetrics.startNanos();
             releaseResponseWait();
             completion.complete(msg);
             syncRoot.set();
@@ -482,22 +484,20 @@ public final class Remoting {
                     config, callDeadlineNanos, config.getTcpConfig().getConnectTimeoutMillis());
             clientBean.deadlineNanos = effectiveDeadlineNanos;
 
-            final long borrowStartNanos = System.nanoTime();
+            final long borrowStartNanos = DiagnosticMetrics.startNanos();
             final String borrowMode = config.isUsePool() ? "pool" : "stateful";
             ObjectPool.Lease<TransportClient> clientLease;
             try {
                 clientLease = borrowFacadeClientLease(
                         ref, p.getProxyObject(), pool, hasExplicitCallDeadline, effectiveDeadlineNanos);
-                if (DiagnosticMetrics.isEnabled()) {
-                    DiagnosticMetrics.record("rx.rpc.borrow.ms",
-                            Math.max(0D, (System.nanoTime() - borrowStartNanos) / 1_000_000.0D),
+                if (borrowStartNanos != 0L) {
+                    DiagnosticMetrics.recordElapsedMillis("rx.rpc.borrow.ms", borrowStartNanos,
                             "mode=" + borrowMode + ",outcome=ok");
                 }
             } catch (Throwable borrowErr) {
-                if (DiagnosticMetrics.isEnabled()) {
+                if (borrowStartNanos != 0L) {
                     String bOutcome = borrowErr instanceof TimeoutException ? "timeout" : "error";
-                    DiagnosticMetrics.record("rx.rpc.borrow.ms",
-                            Math.max(0D, (System.nanoTime() - borrowStartNanos) / 1_000_000.0D),
+                    DiagnosticMetrics.recordElapsedMillis("rx.rpc.borrow.ms", borrowStartNanos,
                             "mode=" + borrowMode + ",outcome=" + bOutcome);
                 }
                 throw borrowErr;
@@ -509,7 +509,7 @@ public final class Remoting {
             boolean isMethodCall = methodMessage != null;
             int requestId = clientBean.pack == null ? -1 : clientBean.pack.id;
             AtomicBoolean discardOnReturn = new AtomicBoolean(false);
-            final long callStartNanos = isMethodCall ? System.nanoTime() : 0L;
+            final long callStartNanos = isMethodCall ? DiagnosticMetrics.startNanos() : 0L;
             String callOutcome = isMethodCall ? "error" : null;
             try {
                 if (isMethodCall) {
@@ -530,9 +530,12 @@ public final class Remoting {
                                     TransportSession target = activeSession(client, requestSession);
                                     clientBean.trackResponseWait(target);
                                     clientBean.sent = true;
+                                    long writeStart = DiagnosticMetrics.startNanos();
                                     ChannelFuture writeFuture = sendEncodedAsync(target, ref.codec, methodMessage, clientBean.deadlineNanos);
                                     if (writeFuture != null) {
                                         writeFuture.addListener(wf -> {
+                                            DiagnosticMetrics.recordElapsedMillis("rx.rpc.write.ms", writeStart,
+                                                    wf.isSuccess() ? "outcome=ok" : "outcome=error");
                                             if (!wf.isSuccess()) {
                                                 Throwable cause = wf.cause() != null ? wf.cause() : new ClientDisconnectedException(currentRemoteEndpoint(client));
                                                 if (!client.isHealthy()) {
@@ -586,10 +589,15 @@ public final class Remoting {
                 }
                 throw err;
             } finally {
-                if (isMethodCall && DiagnosticMetrics.isEnabled()) {
-                    double callMs = Math.max(0D, (System.nanoTime() - callStartNanos) / 1_000_000.0D);
-                    DiagnosticMetrics.record("rx.rpc.call.ms", callMs, "outcome=" + callOutcome);
-                    DiagnosticMetrics.record("rx.rpc.call.count", 1D, "outcome=" + callOutcome);
+                if (callStartNanos != 0L) {
+                    String tags = "outcome=" + callOutcome;
+                    long received = clientBean.responseNanos;
+                    if (received != 0L) {
+                        DiagnosticMetrics.recordElapsedMillis("rx.rpc.dispatch.ms", received, tags);
+                        DiagnosticMetrics.record("rx.rpc.response.ms", (received - callStartNanos) / 1_000_000D, tags);
+                    }
+                    DiagnosticMetrics.recordElapsedMillis("rx.rpc.call.ms", callStartNanos, tags);
+                    DiagnosticMetrics.record("rx.rpc.call.count", 1D, tags);
                 }
                 clientBean.releaseResponseWait();
                 if (requestId >= 0) {
