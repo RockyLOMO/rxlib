@@ -22,15 +22,15 @@ import java.util.concurrent.atomic.AtomicReference;
 @RequiredArgsConstructor
 public class TcpBackpressureHandler extends ChannelInboundHandlerAdapter {
     static final int MIN_SPAN_MILLIS = 20;
-    // 使用一个抖动阈值，防止高低水位频繁震荡
+    // 只合并同状态的重复通知，水位变化立即处理。
     static final long COOLDOWN_MILLIS = 50;
+    private static final TripleAction<Channel, Channel> PAUSE_READ =
+            (in, out) -> Sockets.pauseRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
+    private static final QuadraAction<Channel, Channel, Throwable> RESUME_READ =
+            (in, out, cause) -> Sockets.resumeRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
 
     public static void install(Channel inbound, Channel outbound) {
-        install(inbound, outbound, (in, out) -> {
-            Sockets.pauseRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
-        }, (in, out, e) -> {
-            Sockets.resumeRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
-        });
+        install(inbound, outbound, PAUSE_READ, RESUME_READ);
     }
 
     public static void installPair(Channel left, Channel right) {
@@ -39,11 +39,7 @@ public class TcpBackpressureHandler extends ChannelInboundHandlerAdapter {
     }
 
     public static boolean installIfAbsent(Channel inbound, Channel outbound) {
-        return install0(inbound, outbound, (in, out) -> {
-            Sockets.pauseRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
-        }, (in, out, e) -> {
-            Sockets.resumeRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
-        }, true);
+        return install0(inbound, outbound, PAUSE_READ, RESUME_READ, true);
     }
 
     public static void install(Channel inbound, Channel outbound, TripleAction<Channel, Channel> onBackpressureStart, QuadraAction<Channel, Channel, Throwable> onBackpressureEnd) {
@@ -94,18 +90,15 @@ public class TcpBackpressureHandler extends ChannelInboundHandlerAdapter {
         try {
             Channel outbound = ctx.channel();
 
-            // Factor 4: Netty WriteBufferWaterMark and KCP/Pacer writability already enforce high/low hysteresis.
-            // Never stall inbound read resumption for up to 50ms once outbound crosses below its low watermark.
-            if (paused && outbound.isWritable()) {
+            // Netty watermarks already provide hysteresis. Delaying a second pause can overrun the queue.
+            boolean shouldPause = !outbound.isWritable();
+            if (paused != shouldPause) {
                 stopTimer();
                 onEvent(outbound, System.nanoTime());
                 return;
             }
 
-            ScheduledFuture<?> t = timer.get();
-            if (t != null
-            // && !t.isDone()
-            ) {
+            if (timer.get() != null) {
                 return;
             }
 
