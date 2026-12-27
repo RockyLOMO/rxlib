@@ -1,6 +1,10 @@
 import json
+import io
 import socket
 import struct
+import threading
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import traffic
@@ -39,6 +43,25 @@ class Driver:
 
 
 class BenchTest(unittest.TestCase):
+    def test_compare_adds_no_historical_dependencies(self):
+        m = dict(manifest(), schedule="compare", profile="weak", upstreams={"direct": ["one"]})
+        del m["artifacts"]["OLD"]
+        self.assertEqual(bench.validate(m, 600), bench.COMPARE)
+        self.assertEqual(bench.validate(manifest(), 600), bench.WAN)
+        for invalid in (dict(m, schedule="other"), dict(m, budget=601),
+                        dict(m, upstreams={"direct": ["one", "two"]})):
+            with self.assertRaises(ValueError):
+                bench.validate(invalid, 600)
+        with tempfile.TemporaryDirectory() as d:
+            driver = Driver()
+            args = (m, 600, driver, Path(d), lambda: driver.now, lambda _: None)
+            bench.run(*args)
+            self.assertEqual(driver.deadlines, [305, 480, 685, 700])
+            events = [json.loads(line) for line in (Path(d)/"events.jsonl").read_text().splitlines()]
+            self.assertEqual([r["version"] for r in events if r["event"] == "start"], ["BASE", "H", "FIX", "drain"])
+            with self.assertRaises(FileExistsError):
+                bench.run(*args)
+
     def test_invalid(self):
         for limit in (0, 601, 1799, 1800, 1801, True):
             with self.assertRaises(ValueError):
@@ -117,3 +140,85 @@ class BenchTest(unittest.TestCase):
             r = traffic.udp_round(8080, None, None, 256, 100, 1)
         self.assertTrue(r["initFailed"])
         self.assertEqual(bench.udp_summary([r]), dict(planned=100, zero=1, success=0))
+
+
+class Stream:
+    """In-memory tunnel that can stall until the deadline watchdog unblocks it."""
+    def __init__(self, data=b"", stall=False):
+        self.data = io.BytesIO(data)
+        self.sent = []
+        self.closed = False
+        self.stall = stall
+        self.stop = threading.Event()
+
+    def settimeout(self, seconds):
+        self.timeout = seconds
+
+    def recv(self, n):
+        data = self.data.read(n)
+        if not data and self.stall:
+            self.stop.wait(3)
+        return data
+
+    def sendall(self, data):
+        if len(self.sent) == 3:
+            raise OSError("disconnected")
+        self.sent.append(data)
+
+    def shutdown(self, how):
+        self.stop.set()
+
+    def close(self):
+        self.closed = True
+
+
+class WindowTest(unittest.TestCase):
+    data = [bytes(traffic.BLOCK)]
+
+    def test_half_open_receiver_window_and_non_repeating_sequence(self):
+        block = self.data[0]
+        stream = Stream(block * 5)
+        with patch.object(traffic, "now", side_effect=[9, 9.99, 10, 10.99, 11]):
+            flow = traffic._WindowFlow("upload", 0, 10, 11, True)
+            for _ in range(4):
+                flow.receive(stream, block)
+            self.assertEqual((flow.warm, flow.measured), (traffic.BLOCK, 2*traffic.BLOCK))
+            with self.assertRaisesRegex(ValueError, "CORRUPT"):
+                flow.receive(stream, traffic._block(self.data, 1))
+
+    def test_upload_sends_server_clock_and_never_uses_receipts(self):
+        stream = Stream()
+        start = traffic.now()
+        with redirect_stdout(io.StringIO()) as out:
+            traffic.window(lambda _: stream, 274, self.data, "upload", start, start+2, 100)
+        self.assertEqual(struct.unpack("!cIIdd", stream.sent[0]), (b"u", 274, 0, start+100, start+102))
+        self.assertEqual(stream.sent[1:], [self.data[0], traffic._block(self.data, 1)])
+        self.assertTrue(stream.closed)
+        self.assertEqual(json.loads(out.getvalue())["kind"], "send_error")
+
+    def test_sink_reports_progress_even_if_next_block_stalls(self):
+        start = traffic.now()
+        header = struct.pack("!cIIdd", b"u", 274, 0, start, start+1.15)
+        stream = Stream(header + self.data[0] + b"partial", stall=True)
+        with redirect_stdout(io.StringIO()) as out:
+            traffic.Sink(stream, None, SimpleNamespace(seed=274, data=self.data))
+        rows = [json.loads(r) for r in out.getvalue().splitlines()]
+        self.assertTrue(stream.stop.is_set())
+        self.assertEqual(stream.sent, [])
+        self.assertEqual([r["kind"] for r in rows], ["progress", "verified"])
+        for row in rows:
+            self.assertEqual(row["bytes"], traffic.BLOCK)
+            self.assertIsNone(row["error"])
+
+    def test_four_reports_each_partial_flow_once_and_missed_window_never_opens(self):
+        def opener(_):
+            return Stream(self.data[0])
+        start = traffic.now()
+        with redirect_stdout(io.StringIO()) as out:
+            traffic.window(opener, 274, self.data, "four", start, start+5, 0)
+            traffic.window(lambda _: self.fail("late open"), 274, self.data, "download", start-2, start-1, 0)
+        rows = [json.loads(r) for r in out.getvalue().splitlines()]
+        self.assertEqual(sorted(r["flow"] for r in rows[:-1]), list(range(4)))
+        self.assertTrue(all(r["kind"] == "verified" and r["bytes"] == traffic.BLOCK
+                            and r["error"] == "EOFError" for r in rows[:-1]))
+        self.assertEqual(rows[-1]["error"], "missed")

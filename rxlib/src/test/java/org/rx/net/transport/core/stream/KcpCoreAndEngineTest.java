@@ -356,6 +356,98 @@ public class KcpCoreAndEngineTest {
         }
     }
 
+    @Test
+    void timeoutConsumesFastAckEvidenceOnlyAfterGateOpens() {
+        try (AckFlights flights = new AckFlights(4)) {
+            KcpCore sender = flights.sender;
+            flights.ack(150, 1);
+            flights.ack(180, 2);
+            flights.ack(300, 3);
+            assertTrue(sender.hasFastRetransmitPending());
+            AtomicBoolean open = new AtomicBoolean();
+            sender.setSendGate(bytes -> open.get());
+            sender.flushNow(300);
+            assertTrue(sender.hasFastRetransmitPending());
+            assertEquals(0, sender.txRetransmitSegments());
+            open.set(true);
+            sender.flushNow(301);
+            assertEquals(1, sender.txRetransmitSegments());
+            sender.flushNow(302);
+            assertEquals(0, sender.txFastRetransmitSegments(), "RTO already repaired the same hole");
+            assertFalse(sender.hasFastRetransmitPending());
+        }
+    }
+
+    @Test
+    void duplicateHighAckCannotPromoteNewLowerAcksPastFecGroup() {
+        try (AckFlights flights = new AckFlights(31)) {
+            KcpCore sender = flights.sender;
+            flights.ack(150, 30);
+            flights.ack(160, 30, 0, 1, 2, 3);
+            assertEquals(26, sender.waitSnd());
+            sender.flushNow(160);
+            assertEquals(0, sender.txFastRetransmitSegments(), "Only the duplicate crossed the hole at sn=4");
+            flights.ack(170, 5, 6, 7, 26);
+            sender.flushNow(170);
+            assertEquals(1, sender.txFastRetransmitSegments(), "Four fresh ACKs with gap 22 must repair sn=4");
+        }
+    }
+
+    @Test
+    void cumulativeCreditCannotTurnOneSackIntoFourGapReports() {
+        try (AckFlights flights = new AckFlights(26)) {
+            KcpCore sender = flights.sender;
+            flights.dropAck = true;
+            flights.ack(140, 0, 1, 2);
+            flights.dropAck = false;
+            flights.ack(150, 25); // UNA=3, sn=25 is the only fresh explicit ACK.
+            assertEquals(4L * sender.mss(), sender.deliveredBytes());
+            assertEquals(22, sender.waitSnd());
+            sender.flushNow(150);
+            assertEquals(0, sender.txFastRetransmitSegments());
+        }
+    }
+
+    private static final class AckFlights implements AutoCloseable {
+        boolean dropAck;
+        final List<ByteBuf> packets = new ArrayList<>();
+        final KcpCore sender = new KcpCore(7, (pkt, k) -> packets.add(pkt), ByteBufAllocator.DEFAULT);
+        final KcpCore peer = new KcpCore(7, (pkt, k) -> {
+            try {
+                if (!dropAck) {
+                    assertEquals(0, sender.input(pkt));
+                }
+            } finally {
+                pkt.release();
+            }
+        }, ByteBufAllocator.DEFAULT);
+
+        AckFlights(int count) {
+            sender.nodelay(1, 10, 3, 1);
+            sender.setStrictRttSampling(true);
+            byte[] block = new byte[sender.mss()];
+            for (int i = 0; i < count; i++) {
+                sender.send(block, 0, block.length);
+            }
+            sender.update(100);
+        }
+
+        void ack(int now, int... sns) {
+            sender.setCurrent(now);
+            for (int sn : sns) {
+                assertEquals(0, peer.input(packets.get(sn)));
+            }
+            peer.flushAcksNow();
+        }
+
+        @Override
+        public void close() {
+            sender.release();
+            peer.release();
+            packets.forEach(ByteBuf::release);
+        }
+    }
+
     private static final class SimPacket {
         final long deliverAt;
         final boolean toServer;

@@ -9,6 +9,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
+import io.netty.handler.flush.FlushConsolidationHandler;
 import io.netty.util.NetUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.net.EgressCodec;
@@ -407,6 +408,9 @@ public final class RssNativeHub implements AutoCloseable {
                 }
                 if (outbound.config() instanceof io.netty.channel.socket.SocketChannelConfig) {
                     ((io.netty.channel.socket.SocketChannelConfig) outbound.config()).setAllowHalfClosure(true);
+                    // Uploads arrive on the virtual stream, outside the target TCP channel's own read cycle.
+                    outbound.pipeline().addLast(new FlushConsolidationHandler(
+                            FlushConsolidationHandler.DEFAULT_EXPLICIT_FLUSH_AFTER_FLUSHES, true));
                 }
                 org.rx.net.TcpBackpressureHandler.installPair(streamChannel, outbound);
                 outbound.closeFuture().addListener(cf -> {

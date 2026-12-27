@@ -13,6 +13,8 @@ from pathlib import Path
 WAN = (("OLD", "direct", 88), ("BASE", "direct", 176), ("FIX", "direct", 264),
        ("H", "direct", 321), ("H", "udp2raw", 378), ("FIX", "udp2raw", 466),
        ("FIX", "mixed", 585), ("drain", "none", 600))
+COMPARE = (("BASE", "direct", 205), ("H", "direct", 380),
+           ("FIX", "direct", 585), ("drain", "none", 600))
 
 
 def percentile(values, p):
@@ -39,6 +41,9 @@ def throughput(flows, seconds, cpu, wire):
 
 
 def validate(m, limit):
+    schedule = {"wan": WAN, "compare": COMPARE}.get(m.get("schedule", "wan"))
+    if schedule is None:
+        raise ValueError("unknown schedule")
     if type(limit) is not int or not 1 <= limit <= 1800 or limit > m["budget"]:
         raise ValueError("outside the run budget")
     if not re.fullmatch(r"[a-z0-9-]{4,64}", m["runId"]) or not m["isolated"]:
@@ -48,7 +53,7 @@ def validate(m, limit):
         if not ports or len(ports) != len(set(ports)) or any(
                 type(p) is not int or not 1024 <= p <= 65535 or p in m["reserved"] for p in ports):
             raise ValueError("invalid or reserved port")
-    for version, link, _ in WAN[:-1]:
+    for version, link, _ in schedule[:-1]:
         pair = m["artifacts"][version]
         for role in ("client", "server"):
             entry = pair[role]
@@ -58,8 +63,9 @@ def validate(m, limit):
             raise ValueError("mismatched endpoints")
         if len(m["upstreams"][link]) != 1:
             raise ValueError("ambiguous upstream")
-    if m["budget"] != WAN[-1][-1]:
+    if m["budget"] != schedule[-1][-1]:
         raise ValueError("schedule does not match budget")
+    return schedule
 
 
 def write(path, value):
@@ -67,7 +73,7 @@ def write(path, value):
 
 
 def run(m, limit, driver, out, clock=time.monotonic, sleep=time.sleep):
-    validate(m, limit)
+    schedule = validate(m, limit)
     out.mkdir(parents=True, exist_ok=True)
     (out / "started").touch(exist_ok=False)
     write(out / "manifest.json", m)
@@ -75,14 +81,14 @@ def run(m, limit, driver, out, clock=time.monotonic, sleep=time.sleep):
     started = None
     with (out / "events.jsonl").open("x") as events, (out / "samples.jsonl").open("x") as samples:
         def record(f, value):
-            item = dict(value, runId=m["runId"], ms=int((clock()-started)*1000) if started else 0)
+            item = dict(value, runId=m["runId"], ms=int((clock()-started)*1000) if started is not None else 0)
             print(json.dumps(item), file=f, flush=True)
             if f is samples:
                 rows.append(item)
         try:
             driver.preflight(m)
             started = clock()
-            for slot, (version, link, end) in enumerate(WAN):
+            for slot, (version, link, end) in enumerate(schedule):
                 if clock() >= started + limit:
                     break
                 deadline = started + min(end, limit)
@@ -130,11 +136,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    validate(manifest, args.max_seconds)
+    schedule = validate(manifest, args.max_seconds)
     if args.driver and hashlib.sha256(args.driver.read_bytes()).hexdigest() != manifest["driverSha256"]:
         parser.error("adapter digest mismatch")
     if args.dry_run:
-        print(WAN)
+        print(schedule)
     elif args.driver:
         spec = importlib.util.spec_from_file_location("lab", args.driver)
         lab = importlib.util.module_from_spec(spec)
