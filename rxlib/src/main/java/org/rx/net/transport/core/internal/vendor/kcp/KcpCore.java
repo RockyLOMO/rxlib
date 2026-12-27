@@ -1112,7 +1112,6 @@ public final class KcpCore {
         int ackCmdCount = 0;
         int maxack = 0;
         int latestTs = 0;
-        boolean flag = false;
         boolean hasDeferredUna = false;
         int deferredUna = 0;
         ackedlen = 0;
@@ -1149,6 +1148,12 @@ public final class KcpCore {
                 int ackedXmit = parseAck(sn);
                 if (ackedXmit > 0) {
                     newlyAckedSegs++;
+                    // Only fresh explicit ACKs provide evidence of a hole. UNA still earns delivery credit.
+                    if (ackCmdCount == 0 || (itimediff(sn, maxack) > 0
+                            && (!fastAckConserve || itimediff(ts, latestTs) >= 0))) {
+                        maxack = sn;
+                        latestTs = ts;
+                    }
                     ackCmdCount++;
                 }
                 shrinkBuf();
@@ -1160,16 +1165,6 @@ public final class KcpCore {
                 // except when rxSrtt==0 (first RTT bootstrap on links where RTT > initial 200ms RTO, since KCP echoes exact ts).
                 if ((!strictRttSampling || ackedXmit == 1 || (ackedXmit > 0 && rxSrtt == 0)) && itimediff(current, ts) >= 0) {
                     updateAck(itimediff(current, ts));
-                }
-                if (!flag) {
-                    flag = true;
-                    maxack = sn;
-                    latestTs = ts;
-                } else if (itimediff(sn, maxack) > 0) {
-                    if (!fastAckConserve || itimediff(ts, latestTs) >= 0) {
-                        maxack = sn;
-                        latestTs = ts;
-                    }
                 }
             } else {
                 newlyAckedSegs += parseUna(una);
@@ -1221,8 +1216,8 @@ public final class KcpCore {
             shrinkBuf();
         }
 
-        if (flag && newlyAckedSegs > 0) {
-            parseFastack(maxack, latestTs, Math.max(ackCmdCount, newlyAckedSegs));
+        if (ackCmdCount > 0) {
+            parseFastack(maxack, latestTs, ackCmdCount);
         }
 
         int unaAdvance = itimediff(sndUna, prevUna);
@@ -1437,15 +1432,16 @@ public final class KcpCore {
                         break;
                     }
 
+                    // Both timeout and fast repair consume prior gap evidence, only after admission.
+                    segment.xmit++;
+                    segment.fastack = 0;
                     if (sendKind == 1) {
-                        segment.xmit++;
                         segment.rto = rxRto;
                         segment.resendts = now + segment.rto + rtomin;
                         if (segment == firstUnsent) {
                             firstUnsent = (segment.next != sndBuf && segment.next.xmit == 0) ? segment.next : null;
                         }
                     } else if (sendKind == 2) {
-                        segment.xmit++;
                         xmit++;
                         txRetransmitSegments++;
                         txRetransmitBytes += segLen;
@@ -1461,8 +1457,6 @@ public final class KcpCore {
                         segment.resendts = now + segment.rto;
                         lost = true;
                     } else {
-                        segment.xmit++;
-                        segment.fastack = 0;
                         segment.resendts = now + segment.rto;
                         txFastRetransmitSegments++;
                         txFastRetransmitBytes += segLen;

@@ -100,6 +100,13 @@ public final class SendBudget {
         setRateBytesPerSec(this.rateBytesPerSec);
     }
 
+    // A timeout must respect a live rate already below the model target or pacing floor.
+    void backoffRateBytesPerSec(long targetRate) {
+        if (targetRate < rateBytesPerSec) {
+            setRateBytesPerSec(targetRate);
+        }
+    }
+
     public void setRateBytesPerSec(long newRateBytesPerSec) {
         this.rateBytesPerSec = clampRate(newRateBytesPerSec);
         double cap = maxBurstBytes();

@@ -276,7 +276,10 @@ public final class SharedSessionCongestionControl {
         if (maxDeliveryRateBytesPerSec <= 0.0) {
             return;
         }
-        boolean congested = isQueueCongested();
+        sendBudget.setRateBytesPerSec(sharedPacingTarget(isQueueCongested()));
+    }
+
+    private long sharedPacingTarget(boolean congested) {
         double pacingGain;
         if (congested) {
             pacingGain = lowLatencyMode ? 0.72 : 0.82;
@@ -291,7 +294,7 @@ public final class SharedSessionCongestionControl {
         if (inStartup && !congested) {
             targetRate = Math.max(targetRate, sendBudget.rateBytesPerSec());
         }
-        sendBudget.setRateBytesPerSec(Math.max(SHARED_PACING_FLOOR_BYTES_PER_SEC, targetRate));
+        return Math.max(SHARED_PACING_FLOOR_BYTES_PER_SEC, targetRate);
     }
 
     private int computeFairStreamCwnd(KcpCore kcp, int streamMaxCap, int ackedSegs) {
@@ -427,9 +430,7 @@ public final class SharedSessionCongestionControl {
                     inStartup = false;
                     probeCycleIndex = 1;
                     if (maxDeliveryRateBytesPerSec > 0.0) {
-                        double wireMult = Math.min(MAX_EFFECTIVE_WIRE_OVERHEAD, sendBudget.wireOverheadMultiplier());
-                        long trimmed = Math.round(maxDeliveryRateBytesPerSec * wireMult * 0.85);
-                        sendBudget.setRateBytesPerSec(Math.max(SHARED_PACING_FLOOR_BYTES_PER_SEC, trimmed));
+                        sendBudget.backoffRateBytesPerSec(sharedPacingTarget(true));
                     }
                 }
             } else {

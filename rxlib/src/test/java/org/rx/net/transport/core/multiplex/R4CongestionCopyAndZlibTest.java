@@ -14,6 +14,7 @@ import org.rx.net.transport.core.internal.vendor.kcp.KcpCongestionControl;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
 import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
+import org.rx.net.transport.core.stream.BdpPacingCongestionControl;
 import org.rx.net.transport.core.stream.SendBudget;
 import org.rx.net.transport.core.stream.SharedSessionCongestionControl;
 import org.rx.net.transport.core.wire.NativeProtocol;
@@ -40,6 +41,85 @@ import static org.junit.jupiter.api.Assertions.*;
  * </ol>
  */
 public class R4CongestionCopyAndZlibTest {
+
+    @Test
+    void sharedTimeoutUsesCongestedAckRateOncePerRttAcrossStreams() {
+        for (boolean lowLatency : new boolean[]{false, true}) {
+            AtomicLong now = new AtomicLong(1000);
+            SendBudget budget = new SendBudget();
+            SharedSessionCongestionControl shared = new SharedSessionCongestionControl(
+                    budget, 2, 8, 512, lowLatency, now::get, () -> 2);
+            KcpCongestionControl first = shared.newStreamAdapter(512);
+            KcpCongestionControl sibling = shared.newStreamAdapter(512);
+            KcpCore kcp = new KcpCore(28, (buf, core) -> buf.release(), ByteBufAllocator.DEFAULT);
+            KcpCore peer = new KcpCore(29, (buf, core) -> buf.release(), ByteBufAllocator.DEFAULT);
+            try {
+                sibling.init(peer);
+                establishStandingQueue(first, kcp, now, budget);
+                long ackRate = Math.round(600_000 * 1.50 * (lowLatency ? 0.72 : 0.82));
+                assertEquals(ackRate, budget.rateBytesPerSec());
+                first.onTimeout(kcp, kcp.cwnd());
+                assertEquals(ackRate, budget.rateBytesPerSec(), "RTO cannot undo congested ACK pacing");
+
+                budget.setRateBytesPerSec(2_000_000);
+                now.addAndGet(299);
+                sibling.onTimeout(peer, peer.cwnd());
+                assertEquals(2_000_000, budget.rateBytesPerSec(), "Sibling must share the 300 ms cooldown");
+                now.incrementAndGet();
+                sibling.onTimeout(peer, peer.cwnd());
+                assertEquals(ackRate, budget.rateBytesPerSec(), "Apply the same ACK target after cooldown");
+                assertLowerRateSurvivesTimeout(first, kcp, now, budget);
+            } finally {
+                kcp.release();
+                peer.release();
+            }
+        }
+    }
+
+    @Test
+    void singleStreamTimeoutCannotRaiseAnAlreadyReducedRate() {
+        for (boolean lowLatency : new boolean[]{false, true}) {
+            AtomicLong now = new AtomicLong(1000);
+            SendBudget budget = new SendBudget();
+            BdpPacingCongestionControl cc = new BdpPacingCongestionControl(budget, 2, 8, 512, lowLatency, now::get);
+            KcpCore kcp = new KcpCore(30, (buf, core) -> buf.release(), ByteBufAllocator.DEFAULT);
+            try {
+                establishStandingQueue(cc, kcp, now, budget);
+                cc.onTimeout(kcp, kcp.cwnd());
+                assertEquals(1_260_000, budget.rateBytesPerSec(), "Preserve the existing single-stream 0.70 backoff");
+                assertLowerRateSurvivesTimeout(cc, kcp, now, budget);
+            } finally {
+                kcp.release();
+            }
+        }
+    }
+
+    private static void establishStandingQueue(KcpCongestionControl cc, KcpCore kcp, AtomicLong now, SendBudget budget) {
+        kcp.setCurrent(now.intValue());
+        kcp.wndSize(512, 512);
+        cc.init(kcp);
+        cc.onRtt(kcp, 300);
+        cc.onAck(kcp, 5, 6000, 128);
+        long initialRate = budget.rateBytesPerSec();
+        cc.onTimeout(kcp, kcp.cwnd());
+        assertEquals(initialRate, budget.rateBytesPerSec(), "No rate cut on random loss");
+        // Advance two min-RTT windows. 360 KB delivered in 600 ms with 3x wire overhead.
+        kcp.setCurrent((int) now.addAndGet(600));
+        cc.onRtt(kcp, 540);
+        budget.chargeBulk(360_000, now.get());
+        budget.chargeParityOrCopy(720_000, now.get());
+        cc.onAck(kcp, 295, 354_000, 320);
+        assertEquals(3.0, budget.wireOverheadMultiplier());
+    }
+
+    private static void assertLowerRateSurvivesTimeout(KcpCongestionControl cc, KcpCore kcp, AtomicLong now,
+                                                       SendBudget budget) {
+        budget.setMaxRateCapBytesPerSec(128 * 1024);
+        budget.setRateBytesPerSec(96 * 1024);
+        kcp.setCurrent((int) now.addAndGet(300));
+        cc.onTimeout(kcp, kcp.cwnd());
+        assertEquals(96 * 1024, budget.rateBytesPerSec(), "Timeout must not raise the rate even below the shared floor");
+    }
 
     @Test
     public void p04_sharedCcAppLimitedAndIdleGapDoNotCollapseDeliveryRate() {

@@ -303,7 +303,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             kcp.setCwnd(backedOff);
             kcp.setIncr(backedOff * Math.max(1, kcp.mss()));
             if (maxDeliveryRateBytesPerSec > 0) {
-                sendBudget.setRateBytesPerSec(Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * 0.70));
+                sendBudget.backoffRateBytesPerSec(Math.round(maxDeliveryRateBytesPerSec * sendBudget.wireOverheadMultiplier() * 0.70));
             }
         } else {
             // Random-loss timeout without standing queue: trim gently, never collapse to 1!
