@@ -43,6 +43,12 @@ class Driver:
 
 
 class BenchTest(unittest.TestCase):
+    def test_four_uses_direct_only_and_reserves_drain(self):
+        m = dict(manifest(), schedule="four", upstreams={"direct": ["one"]})
+        self.assertEqual(bench.validate(m, 600), (
+            ("OLD", "direct", 165), ("BASE", "direct", 330), ("FIX", "direct", 495),
+            ("H", "direct", 585), ("drain", "none", 600)))
+
     def test_compare_adds_no_historical_dependencies(self):
         m = dict(manifest(), schedule="compare", profile="weak", upstreams={"direct": ["one"]})
         del m["artifacts"]["OLD"]
