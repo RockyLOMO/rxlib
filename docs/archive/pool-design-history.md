@@ -2,7 +2,7 @@
 
 本索引归档已经被后续版本替代的计划，不把旧方案作为当前实施要求。完整历史原文均固定在提交 [c5d62dc](https://github.com/RockyLOMO/rxlib/commit/c5d62dcfa79318e7a477284461ecf65c108e06bc)，可从 Git 历史恢复，不丢失原始设计、源码定位、测试与风险记录。
 
-当前入口：[ThreadPool 参考](../reference/ThreadPool.md)；[ObjectPool 参考](../reference/ObjectPool.md)；[R7 待修复](../plan/20261130-pool-r7-review.md)；[Thread/Timer ADR](../../.memory/thread_and_timer.md)、[Memory/Pool ADR](../../.memory/memory_and_pool.md)。V5 合并计划已收进这两份参考和 R7，全文在 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/pool-v5-resource-pressure-hardening-plan.md)。
+当前入口：[ThreadPool 参考](../reference/ThreadPool.md)；[ObjectPool 参考](../reference/ObjectPool.md)；[R7 待修复](../plan/20261130-pool-r7-review.md)；[Thread/Timer ADR](../../.ai-agents/thread_and_timer.md)、[Memory/Pool ADR](../../.ai-agents/memory_and_pool.md)。V5 合并计划已收进这两份参考和 R7，全文在 [`ec80efa1`](https://github.com/RockyLOMO/rxlib/blob/ec80efa19eb37e05e94f3b7dad0f2675d1d02338/docs/pool-v5-resource-pressure-hardening-plan.md)。
 
 | 历史原文（固定 SHA） | 主要决策及现行归属 |
 |---|---|
