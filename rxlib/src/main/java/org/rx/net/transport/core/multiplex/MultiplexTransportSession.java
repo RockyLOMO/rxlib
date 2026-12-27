@@ -392,6 +392,7 @@ public final class MultiplexTransportSession {
 
     // Metrics
     private volatile int tcpFallbackDialCount;
+    private volatile long firstTcpDialNanos;
     private volatile int tcpFallbackCloseCount;
     private volatile long fallbackSwitchCount;
     private volatile long recoverySwitchCount;
@@ -1260,6 +1261,11 @@ public final class MultiplexTransportSession {
         return ch != null && ch.isOpen();
     }
 
+    /** Local monotonic timestamp of the first actual fallback attempt, zero until then. */
+    public long firstTcpDialNanos() {
+        return firstTcpDialNanos;
+    }
+
     public int tcpFallbackDialCount() {
         return tcpFallbackDialCount;
     }
@@ -1779,7 +1785,7 @@ public final class MultiplexTransportSession {
             if (remNanos <= 0L) {
                 return 0L;
             }
-            return (remNanos + 999_999L) / 1_000_000L;
+            return TimeUnit.NANOSECONDS.toMillis(remNanos);
         }
         long elapsed = Math.max(0L, clockMillis.getAsLong() - connectStartMillis);
         long budget = config != null ? config.connectTimeoutMillis : 5_000L;
@@ -2203,7 +2209,6 @@ public final class MultiplexTransportSession {
                 }
             }
         }
-        tcpFallbackDialCount++;
         dialRawTcpChannel(ch -> {
             if (closed || lifecycleState != LifecycleState.CONNECTING) {
                 ch.close();
@@ -4846,7 +4851,7 @@ public final class MultiplexTransportSession {
             onFailed.accept(new java.util.concurrent.TimeoutException("Native v4 TCP dial deadline exceeded"));
             return;
         }
-        final int effectiveConnectTimeoutMs = (int) Math.max(200L, Math.min(config.connectTimeoutMillis, remainingMs));
+        final int effectiveConnectTimeoutMs = (int) Math.max(controlPolicy == null ? 200L : 1L, Math.min(config.connectTimeoutMillis, remainingMs));
         final InetSocketAddress dst = config.tcpServerEndpoint;
         org.rx.net.SocketConfig sc = socketSnapshot.socketConfig;
         Bootstrap b = Sockets.bootstrap(sessionLoop, sc, dst, ch -> {
@@ -4856,6 +4861,10 @@ public final class MultiplexTransportSession {
             }
         });
         b.option(ChannelOption.CONNECT_TIMEOUT_MILLIS, effectiveConnectTimeoutMs);
+        if (tcpFallbackDialCount == 0) {
+            firstTcpDialNanos = System.nanoTime();
+        }
+        tcpFallbackDialCount++;
         b.connect(dst).addListener((ChannelFutureListener) f -> {
             if (!f.isSuccess()) {
                 onFailed.accept(f.cause() != null ? f.cause() : new IOException("Native v4 fallback TCP connect failed"));
@@ -5003,7 +5012,6 @@ public final class MultiplexTransportSession {
                 return;
             }
             tcpDialInFlight = true;
-            tcpFallbackDialCount++;
             dialRawTcpChannel(ch -> {
                 if (closed) {
                     tcpDialInFlight = false;

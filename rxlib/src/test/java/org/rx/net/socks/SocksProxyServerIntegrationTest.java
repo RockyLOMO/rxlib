@@ -2041,16 +2041,54 @@ class SocksProxyServerIntegrationTest {
         }
     }
 
+    private static SocksProxyServer hoppingServer(SocksConfig cfg, SocksUser user) throws Exception {
+        SocksAuthenticator auth = new SocksAuthenticator(Collections.singletonList(user));
+        for (int i = 0; i < 8; i++) {
+            int port = java.util.concurrent.ThreadLocalRandom.current().nextInt(1024, 65535);
+            try (DatagramSocket first = new DatagramSocket(new InetSocketAddress("127.0.0.1", port));
+                 DatagramSocket second = new DatagramSocket(new InetSocketAddress("127.0.0.1", port + 1))) {
+                cfg.setDailyPortRange(first.getLocalPort() + "-" + second.getLocalPort());
+            } catch (java.net.BindException busy) {
+                continue;
+            }
+            SocksProxyServer server = new SocksProxyServer(cfg, auth);
+            if (server.adaptivePort != null) {
+                return server;
+            }
+            // The server logs listener failures and continues over TCP. Retry only a proven conflict.
+            server.close();
+            try (DatagramSocket first = new DatagramSocket(port);
+                 DatagramSocket second = new DatagramSocket(port + 1)) {
+                throw new AssertionError("Adaptive listener unavailable on free UDP pair " + port);
+            } catch (java.net.BindException busy) {
+                // Another process won the bind race.
+            }
+        }
+        throw new java.net.BindException("No available UDP pair after eight attempts");
+    }
+
+    @Test
+    void adaptiveNoHopWithoutPortRange() throws Exception {
+        SocksConfig cfg = new SocksConfig(0);
+        cfg.setAdaptiveTcp(true);
+        cfg.setUdpHop(true);
+        SocksUser user = new SocksUser("warm");
+        user.setPassword("test-pass");
+        try (SocksProxyServer server = new SocksProxyServer(cfg, new SocksAuthenticator(Collections.singletonList(user)))) {
+            assertFalse(server.adaptivePort.isHopping());
+        }
+    }
+
     @Test
     @Timeout(value = 15)
     void adaptiveNoHopStreamCoexistsWithHoppingStreamOnSameServer() throws Exception {
-        SocksConfig cfg = new SocksConfig(15800);
+        SocksConfig cfg = new SocksConfig(0);
         cfg.setAdaptiveTcp(true);
         cfg.setUdpHop(true);
         cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
         SocksUser user = new SocksUser("warm");
         user.setPassword("test-pass");
-        try (SocksProxyServer server = new SocksProxyServer(cfg, new SocksAuthenticator(Collections.singletonList(user)))) {
+        try (SocksProxyServer server = hoppingServer(cfg, user)) {
             assertTrue(server.adaptivePort.isHopping());
             assertNotEquals(server.adaptivePort.port(), server.adaptivePort.aliasPort());
             int port = ((InetSocketAddress) server.tcpChannels.get(0).localAddress()).getPort();
@@ -2095,7 +2133,7 @@ class SocksProxyServerIntegrationTest {
     @Test
     @Timeout(value = 15)
     void adaptiveNoHopHonorsNegotiatedMtuThroughForwarderWhileHoppingCoexists() throws Exception {
-        SocksConfig cfg = new SocksConfig(15810);
+        SocksConfig cfg = new SocksConfig(0);
         cfg.setAdaptiveTcp(true);
         cfg.setUdpHop(true);
         cfg.setTransportFlags(TransportFlags.COMPRESS_BOTH.flags());
@@ -2107,7 +2145,7 @@ class SocksProxyServerIntegrationTest {
         java.util.concurrent.atomic.AtomicInteger rawC2S = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger rawS2C = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
-        try (SocksProxyServer server = new SocksProxyServer(cfg, new SocksAuthenticator(Collections.singletonList(user)));
+        try (SocksProxyServer server = hoppingServer(cfg, user);
              DatagramSocket rawClientSide = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0));
              DatagramSocket rawServerSide = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
             assertTrue(server.adaptivePort.isHopping());

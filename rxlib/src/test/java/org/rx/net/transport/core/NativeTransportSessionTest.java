@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.rx.net.transport.core.multiplex.MultiplexSessionPool;
 import org.rx.net.transport.core.multiplex.MultiplexTransportSession;
 import org.rx.net.transport.core.path.ControlTimingPolicy;
+import org.rx.net.transport.core.wire.NativeProtocol;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
 import java.io.InputStream;
@@ -196,73 +197,73 @@ public class NativeTransportSessionTest {
 
     @Test
     public void coldUdpBlackholeAndOneWayAckLossFallbackToTcpWithinBudget() throws Exception {
+        assertEquals(0, ControlTimingPolicy.RPC_DEFAULT.computeColdUdpWindowMillis(2));
+        assertEquals(1, ControlTimingPolicy.RPC_DEFAULT.computeColdUdpWindowMillis(3));
+        assertEquals(600, ControlTimingPolicy.RPC_DEFAULT.computeColdUdpWindowMillis(3000));
+        coldFallback(false, false);
+        coldFallback(true, false);
+        coldFallback(false, true);
+    }
+
+    private static long remaining(long start) {
+        long left = TimeUnit.SECONDS.toNanos(3) - (System.nanoTime() - start);
+        assertTrue(left > 0L, "Exceeded shared 3s response deadline");
+        return left;
+    }
+
+    private static void assertDial(MultiplexTransportSession session, long start, long limitMs) {
+        long elapsed = session.firstTcpDialNanos() - start;
+        assertTrue(elapsed >= 0 && elapsed <= TimeUnit.MILLISECONDS.toNanos(limitMs),
+                "First TCP dial in " + TimeUnit.NANOSECONDS.toMillis(elapsed) + "ms");
+    }
+
+    private static void coldFallback(boolean ackLoss, boolean disabled) throws Exception {
         int port = freeTcpUdpPort();
-        int relayPort = freeUdpPort();
-        TransportConfig svrCfg = TransportConfig.reliableServer(port);
-        svrCfg.setAuthSecret(SECRET);
-        svrCfg.setServiceId(SERVICE);
-        svrCfg.setPeerId("svr-node");
-        TransportServer server = new TransportServer(svrCfg);
-        server.setReceiveHandler((s, buf) -> {
-            byte[] d = new byte[buf.readableBytes()];
-            buf.readBytes(d);
-            s.send(s.allocator().buffer(d.length).writeBytes(d));
-        });
-        server.start();
-
-        UdpLoopbackRelay relay = new UdpLoopbackRelay(relayPort, new InetSocketAddress("127.0.0.1", port));
-        relay.dropClientToServer.set(true); // total blackhole
-        relay.start();
-
-        MultiplexSessionPool pool = new MultiplexSessionPool(1, RecoveryMemoryBudget.GLOBAL);
-        TransportClient blackholeClient = null;
-        TransportClient oneWayClient = null;
-        TransportClient disabledUdpClient = null;
-        try {
-            InetSocketAddress tcpEp = new InetSocketAddress("127.0.0.1", port);
-            InetSocketAddress udpRelayEp = new InetSocketAddress("127.0.0.1", relayPort);
-
-            // 1. Cold UDP blackhole -> TCP within 600ms + 250ms scheduling tolerance, total < 3s
-            blackholeClient = newClient(tcpEp, udpRelayEp, "peer-blackhole", "pooled", pool, 16384, null, null, false, null);
-            long startMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
-            blackholeClient.connect(tcpEp, 3000);
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) - startMs;
-            assertFalse(blackholeClient.session().isUsingUdp(), "Blackholed cold UDP must land on TCP");
-            assertTrue(elapsedMs < 3000, "Cold fallback must finish within 3s, took " + elapsedMs + "ms");
-            assertEquals("ok-bh", echo(blackholeClient, "ok-bh"));
-            blackholeClient.close();
-            blackholeClient = null;
-
-            // 2. One-way ACK loss: server receives SESSION_OPEN on UDP, all server->client ACKs dropped
-            relay.dropClientToServer.set(false);
-            relay.dropServerToClient.set(true);
-            oneWayClient = newClient(tcpEp, udpRelayEp, "peer-oneway", "pooled", pool, 16384, null, null, false, null);
-            oneWayClient.connect(tcpEp, 3000);
-            assertTrue(relay.c2sCount.get() >= 1, "Server must have received UDP SESSION_OPEN");
-            assertFalse(oneWayClient.session().isUsingUdp(), "One-way ACK loss must re-handshake over TCP");
-            assertEquals("ok-1way", echo(oneWayClient, "ok-1way"));
-            oneWayClient.close();
-            oneWayClient = null;
-
-            // 3. udpCarrierDisabled=true skips UDP immediately
-            disabledUdpClient = newClient(tcpEp, null, "peer-noudp", "pooled", pool, 16384, null, null, true, null);
-            int beforeC2s = relay.c2sCount.get();
-            disabledUdpClient.connect(tcpEp, 2000);
-            assertFalse(disabledUdpClient.session().isUsingUdp());
-            assertEquals(beforeC2s, relay.c2sCount.get(), "udpCarrierDisabled must emit zero UDP packets");
-            assertEquals("ok-noudp", echo(disabledUdpClient, "ok-noudp"));
-        } finally {
-            if (blackholeClient != null) blackholeClient.close();
-            if (oneWayClient != null) oneWayClient.close();
-            if (disabledUdpClient != null) disabledUdpClient.close();
-            pool.close();
-            relay.close();
-            server.close();
+        InetSocketAddress tcp = new InetSocketAddress("127.0.0.1", port);
+        TransportConfig cfg = TransportConfig.reliableServer(port);
+        cfg.setAuthSecret(SECRET);
+        cfg.setServiceId(SERVICE);
+        cfg.setPeerId("svr-node");
+        AtomicInteger executions = new AtomicInteger();
+        try (TransportServer server = new TransportServer(cfg);
+             UdpLoopbackRelay relay = new UdpLoopbackRelay(freeUdpPort(), tcp);
+             MultiplexSessionPool pool = new MultiplexSessionPool(1, RecoveryMemoryBudget.GLOBAL);
+             TransportClient client = newClient(tcp, new InetSocketAddress("127.0.0.1", relay.listenPort),
+                     "cold", "pooled", pool, 16384, null, null, disabled, null)) {
+            server.setReceiveHandler((session, buf) -> {
+                executions.incrementAndGet();
+                session.send(buf.retainedDuplicate());
+            });
+            server.start();
+            relay.dropClientToServer.set(!ackLoss);
+            relay.dropServerToClient.set(ackLoss);
+            relay.start();
+            long start = System.nanoTime();
+            client.connect(tcp, 3000);
+            assertFalse(client.session().isUsingUdp());
+            assertDial(pool.snapshotSessions().get(0), start, 700);
+            String id = disabled ? "disabled" : ackLoss ? "ack-loss" : "blackhole";
+            assertEquals(id, echo(client, id, start));
+            remaining(start);
+            assertEquals(1, executions.get());
+            assertEquals(!disabled, relay.c2sCount.get() > 0);
+            assertEquals(ackLoss, relay.forwarded.get() > 0);
+            // Only the server acceptor can emit SESSION_ACK after accepting this isolated open.
+            assertEquals(ackLoss, relay.accepted.get() > 0);
         }
     }
 
     @Test
     public void activeBlackholeSwitchesToTcpAndRecoversToUdpWhileIdleStaysOnUdp() throws Exception {
+        activeBlackhole(false);
+    }
+
+    @Test
+    public void acceptedRequestSurvivesReplyBlackholeWithDefaultRecovery() throws Exception {
+        activeBlackhole(true);
+    }
+
+    private static void activeBlackhole(boolean acceptedFirst) throws Exception {
         int port = freeTcpUdpPort();
         int relayPort = freeUdpPort();
         // Use shortened recovery initial interval ONLY in this unit test so recovery completes quickly
@@ -274,14 +275,15 @@ public class NativeTransportSessionTest {
         svrCfg.setServiceId(SERVICE);
         svrCfg.setPeerId("svr-node");
         TransportServer server = new TransportServer(svrCfg);
-        AtomicBoolean holdEcho = new AtomicBoolean(false);
-        List<Runnable> heldReplies = Collections.synchronizedList(new ArrayList<Runnable>());
+        CompletableFuture<Runnable> held = new CompletableFuture<>();
+        AtomicInteger executions = new AtomicInteger();
         server.setReceiveHandler((s, buf) -> {
             byte[] d = new byte[buf.readableBytes()];
             buf.readBytes(d);
             Runnable reply = () -> s.send(s.allocator().buffer(d.length).writeBytes(d));
-            if (holdEcho.get()) {
-                heldReplies.add(reply);
+            if ("request-1".equals(new String(d, StandardCharsets.US_ASCII))) {
+                executions.incrementAndGet();
+                held.complete(reply);
             } else {
                 reply.run();
             }
@@ -296,7 +298,7 @@ public class NativeTransportSessionTest {
         try {
             InetSocketAddress tcpEp = new InetSocketAddress("127.0.0.1", port);
             InetSocketAddress udpRelayEp = new InetSocketAddress("127.0.0.1", relayPort);
-            client = newClient(tcpEp, udpRelayEp, "peer-switch", "pooled", pool, 16384, null, null, false, fastRecoveryPolicy);
+            client = newClient(tcpEp, udpRelayEp, "peer-switch", "pooled", pool, 16384, null, null, false, acceptedFirst ? null : fastRecoveryPolicy);
             client.connect(tcpEp, 3000);
             assertTrue(client.session().isUsingUdp());
             long stableSessionId = client.session().sessionId();
@@ -311,45 +313,50 @@ public class NativeTransportSessionTest {
             assertTrue(client.session().isUsingUdp(), "Idle UDP blackout must not trigger TCP fallback");
             assertEquals(0, pool.snapshotSessions().get(0).tcpFallbackDialCount());
 
-            // Active request waiting for peer reply (after KCP ACK) MUST trigger probe -> TCP switch!
-            holdEcho.set(true);
-            CompletableFuture<String> inFlight = new CompletableFuture<String>();
-            client.setReceiveHandler((s, buf) -> {
-                byte[] d = new byte[buf.readableBytes()];
-                buf.readBytes(d);
-                inFlight.complete(new String(d, StandardCharsets.US_ASCII));
-            });
+            if (acceptedFirst) {
+                relay.dropClientToServer.set(false);
+                relay.dropServerToClient.set(false);
+                relay.dropNext.set(true);
+                assertEquals("single-loss", echo(client, "single-loss"));
+                assertEquals(0, pool.snapshotSessions().get(0).tcpFallbackDialCount());
+            }
+            CompletableFuture<String> inFlight = new CompletableFuture<>();
+            client.setReceiveHandler((s, buf) -> inFlight.complete(buf.toString(StandardCharsets.US_ASCII)));
+            long start = System.nanoTime();
             client.session().beginAwaitingResponse();
-            byte[] req = "inflight-during-blackhole".getBytes(StandardCharsets.US_ASCII);
-            client.sendAsync(client.session().allocator().buffer(req.length).writeBytes(req)).get(2, TimeUnit.SECONDS);
-
-            // Wait up to 3s for TCP_ACTIVE switch
-            long switchDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-            while (client.session().isUsingUdp() && System.nanoTime() < switchDeadline) {
-                Thread.sleep(25L);
-            }
-            assertFalse(client.session().isUsingUdp(), "Active blackhole must switch session to TCP");
-            assertEquals(stableSessionId, client.session().sessionId(), "Path switch must preserve logical sessionId");
-
-            // Release held reply: must arrive over TCP_ACTIVE cleanly!
-            holdEcho.set(false);
-            synchronized (heldReplies) {
-                for (Runnable r : heldReplies) {
-                    r.run();
+            try {
+                client.sendAsync(Unpooled.copiedBuffer("request-1", StandardCharsets.US_ASCII))
+                        .get(remaining(start), TimeUnit.NANOSECONDS);
+                if (acceptedFirst) {
+                    held.get(remaining(start), TimeUnit.NANOSECONDS);
+                    Thread.sleep(100); // allow the request ACK, then drop only replies
+                    start = System.nanoTime();
+                    relay.dropServerToClient.set(true);
                 }
-                heldReplies.clear();
+                while (client.session().isUsingUdp()) {
+                    remaining(start);
+                    Thread.sleep(10);
+                }
+                assertDial(pool.snapshotSessions().get(0), start, 850);
+                assertEquals(stableSessionId, client.session().sessionId());
+                held.get(remaining(start), TimeUnit.NANOSECONDS).run();
+                assertEquals("request-1", inFlight.get(remaining(start), TimeUnit.NANOSECONDS));
+                remaining(start);
+            } finally {
+                client.session().endAwaitingResponse();
             }
-            assertEquals("inflight-during-blackhole", inFlight.get(3, TimeUnit.SECONDS));
-            client.session().endAwaitingResponse();
 
             // Restore bidirectional UDP: must recover after 2 independent probes and close fallback TCP
             relay.dropClientToServer.set(false);
             relay.dropServerToClient.set(false);
+            int before = relay.probeAcks.get();
             long recoverDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
             while (!client.session().isUsingUdp() && System.nanoTime() < recoverDeadline) {
                 Thread.sleep(50L);
             }
             assertTrue(client.session().isUsingUdp(), "Session must automatically recover back to UDP");
+            assertTrue(relay.probeAcks.get() - before >= 2);
+            assertEquals(1, executions.get());
             assertTrue(pool.snapshotSessions().get(0).recoverySwitchCount() >= 1);
             assertTrue(pool.snapshotSessions().get(0).tcpFallbackCloseCount() >= 1);
             assertEquals(stableSessionId, client.session().sessionId());
@@ -363,6 +370,10 @@ public class NativeTransportSessionTest {
     }
 
     private static String echo(TransportClient client, String msg) throws Exception {
+        return echo(client, msg, System.nanoTime());
+    }
+
+    private static String echo(TransportClient client, String msg, long start) throws Exception {
         CompletableFuture<String> reply = new CompletableFuture<String>();
         client.setReceiveHandler((s, buf) -> {
             byte[] d = new byte[buf.readableBytes()];
@@ -370,8 +381,8 @@ public class NativeTransportSessionTest {
             reply.complete(new String(d, StandardCharsets.US_ASCII));
         });
         byte[] b = msg.getBytes(StandardCharsets.US_ASCII);
-        client.sendAsync(client.session().allocator().buffer(b.length).writeBytes(b)).get(3, TimeUnit.SECONDS);
-        return reply.get(3, TimeUnit.SECONDS);
+        client.sendAsync(client.session().allocator().buffer(b.length).writeBytes(b)).get(remaining(start), TimeUnit.NANOSECONDS);
+        return reply.get(remaining(start), TimeUnit.NANOSECONDS);
     }
 
     private static TransportClient newClient(InetSocketAddress tcpEp,
@@ -407,6 +418,10 @@ public class NativeTransportSessionTest {
         final InetSocketAddress serverAddr;
         final AtomicBoolean dropClientToServer = new AtomicBoolean();
         final AtomicBoolean dropServerToClient = new AtomicBoolean();
+        final AtomicInteger forwarded = new AtomicInteger();
+        final AtomicInteger accepted = new AtomicInteger();
+        final AtomicInteger probeAcks = new AtomicInteger();
+        final AtomicBoolean dropNext = new AtomicBoolean();
         final AtomicInteger c2sCount = new AtomicInteger();
         final AtomicBoolean running = new AtomicBoolean();
         private DatagramSocket frontSocket;
@@ -432,8 +447,9 @@ public class NativeTransportSessionTest {
                         frontSocket.receive(p);
                         clientAddr = (InetSocketAddress) p.getSocketAddress();
                         c2sCount.incrementAndGet();
-                        if (!dropClientToServer.get()) {
+                        if (!dropClientToServer.get() && !dropNext.getAndSet(false)) {
                             backSocket.send(new DatagramPacket(p.getData(), p.getLength(), serverAddr));
+                            forwarded.incrementAndGet();
                         }
                     } catch (Exception e) {
                         if (running.get()) break;
@@ -446,8 +462,15 @@ public class NativeTransportSessionTest {
                     try {
                         DatagramPacket p = new DatagramPacket(buf, buf.length);
                         backSocket.receive(p);
+                        if (p.getLength() >= 6 && buf[5] == NativeProtocol.PKT_SESSION_ACK
+                                && java.nio.ByteBuffer.wrap(buf).getInt() == NativeProtocol.MAGIC) {
+                            accepted.incrementAndGet();
+                        }
                         InetSocketAddress cli = clientAddr;
                         if (cli != null && !dropServerToClient.get()) {
+                            if (p.getLength() >= 2 && buf[1] == NativeProtocol.PKT_PROBE_ACK) {
+                                probeAcks.incrementAndGet();
+                            }
                             frontSocket.send(new DatagramPacket(p.getData(), p.getLength(), cli));
                         }
                     } catch (Exception e) {
