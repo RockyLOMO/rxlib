@@ -435,8 +435,7 @@ public final class MultiplexTransportSession {
         int bufferedEarlyReservedBytes;
 
         StreamEntry(int streamId, long openId, NativeProtocol.OpenRequest openRequest,
-                    MultiplexStreamChannel channel, KcpProfileParams kcpParams, int kcpMtu,
-                    ByteBufAllocator alloc) {
+                    MultiplexStreamChannel channel, KcpProfileParams kcpParams, ByteBufAllocator alloc) {
             this.streamId = streamId;
             this.openId = openId;
             this.openRequest = openRequest;
@@ -444,8 +443,7 @@ public final class MultiplexTransportSession {
             int nativeOuterOverhead = NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
             this.streamFec = FecEngineFactory.create(profile, false, alloc, clockMillis, false, memoryBudget,
                     nativeOuterOverhead, null);
-            int effectiveKcpMtu = computeStreamKcpMtu(effectiveWireMtu(), this.streamFec.maxOverheadBytes());
-            this.streamFec.updateMaxPayloadBytes(effectiveKcpMtu);
+            int effectiveKcpMtu = configureFecPayloadLimit(streamFec, false);
             this.fecWireOut = buf -> sendStreamFecPacket(this, buf);
             this.fecAppOut = buf -> deliverStreamKcpInput(this, buf);
             this.fecCtrlOut = buf -> sendStreamFecCtrl(this, buf);
@@ -612,6 +610,7 @@ public final class MultiplexTransportSession {
         long lastActivityMillis;
         int openRetries;
         int activeTtlMillis;
+        int maxUdpPayload;
         byte[] bufferedEarlyDatagram;
         int bufferedEarlyReservedBytes;
 
@@ -628,7 +627,7 @@ public final class MultiplexTransportSession {
             int nativeOuterOverhead = NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
             this.datagramFec = FecEngineFactory.create(profile, true, alloc, clockMillis, false, memoryBudget,
                     nativeOuterOverhead, null);
-            this.datagramFec.updateMaxPayloadBytes(computeDatagramPayloadLimit(effectiveWireMtu(), this.datagramFec.maxOverheadBytes()));
+            this.maxUdpPayload = configureFecPayloadLimit(datagramFec, true);
             this.fecWireOut = buf -> sendFlowFecPacket(this, buf);
             this.fecAppOut = buf -> deliverFlowDatagram(this, buf);
             this.fecCtrlOut = buf -> sendFlowFecCtrl(this, buf);
@@ -2251,7 +2250,17 @@ public final class MultiplexTransportSession {
                 losing.close();
             }
         }
-        this.negotiatedMtu = ack.negotiatedMtu;
+        // The first OPEN already owns codecs sized for the requested MTU. Shrink them before
+        // completing its promise, which can synchronously write the first full-sized segment.
+        if (negotiatedMtu != ack.negotiatedMtu) {
+            negotiatedMtu = ack.negotiatedMtu;
+            for (StreamEntry stream : streams.values()) {
+                stream.kcpEngine.updateMtu(configureFecPayloadLimit(stream.streamFec, false));
+            }
+            for (DatagramFlowEntry flow : flows.values()) {
+                flow.maxUdpPayload = configureFecPayloadLimit(flow.datagramFec, true);
+            }
+        }
         this.maxStreams = Math.min(maxStreams, ack.maxStreams);
         this.maxFlows = Math.min(maxFlows, ack.maxFlows);
         this.serverNonce = Arrays.copyOf(ack.serverNonce, ack.serverNonce.length);
@@ -2731,7 +2740,7 @@ public final class MultiplexTransportSession {
                                                   NativeProtocol.OpenRequest req,
                                                   ChannelPromise promise) {
         KcpProfileParams kcpParams = streamKcpParams();
-        StreamEntry entry = new StreamEntry(req.targetId, req.openId, req, ch, kcpParams, negotiatedMtu, ch.alloc());
+        StreamEntry entry = new StreamEntry(req.targetId, req.openId, req, ch, kcpParams, ch.alloc());
         entry.openPromise = promise;
         streams.put(req.targetId, entry);
         totalStreamsOpened++;
@@ -2744,7 +2753,7 @@ public final class MultiplexTransportSession {
 
     private StreamEntry registerServerStreamEntry(MultiplexStreamChannel ch, NativeProtocol.OpenRequest req) {
         KcpProfileParams kcpParams = streamKcpParams();
-        StreamEntry entry = new StreamEntry(req.targetId, req.openId, req, ch, kcpParams, negotiatedMtu, ch.alloc());
+        StreamEntry entry = new StreamEntry(req.targetId, req.openId, req, ch, kcpParams, ch.alloc());
         streams.put(req.targetId, entry);
         totalStreamsOpened++;
         if (DiagnosticMetrics.isEnabled()) {
@@ -3096,8 +3105,7 @@ public final class MultiplexTransportSession {
             beginEventBatch();
             try {
                 if (flow.wireAdapter != null) {
-                    int maxUnit = computeDatagramPayloadLimit(negotiatedMtu, flow.datagramFec.maxOverheadBytes());
-                    flow.wireAdapter.encodeForUdp(payload, maxUnit, unit -> {
+                    flow.wireAdapter.encodeForUdp(payload, flow.maxUdpPayload, unit -> {
                         try {
                             flow.datagramFec.encode(unit, false, flow.fecWireOut);
                         } finally {
@@ -5262,13 +5270,13 @@ public final class MultiplexTransportSession {
         return negotiatedMtu;
     }
 
-    private static int computeStreamKcpMtu(int wireMtu, int fecOverhead) {
-        int available = wireMtu - NativeProtocol.ENVELOPE_OVERHEAD_BYTES - NativeProtocol.STREAM_PREFIX_BYTES - fecOverhead;
-        return Math.max(KcpCore.IKCP_OVERHEAD + 64, Math.min(1380, available));
-    }
-
-    private static int computeDatagramPayloadLimit(int wireMtu, int fecOverhead) {
-        return Math.max(128, wireMtu - NativeProtocol.ENVELOPE_OVERHEAD_BYTES - NativeProtocol.STREAM_PREFIX_BYTES - fecOverhead);
+    private int configureFecPayloadLimit(FecEngine fec, boolean datagram) {
+        int available = effectiveWireMtu() - NativeProtocol.ENVELOPE_OVERHEAD_BYTES
+                - NativeProtocol.STREAM_PREFIX_BYTES - fec.maxOverheadBytes();
+        int limit = datagram ? Math.max(128, available)
+                : Math.max(KcpCore.IKCP_OVERHEAD + 64, Math.min(1380, available));
+        fec.updateMaxPayloadBytes(limit);
+        return limit;
     }
 
     private static int defaultDatagramTtlMillis(RssProfile profile) {

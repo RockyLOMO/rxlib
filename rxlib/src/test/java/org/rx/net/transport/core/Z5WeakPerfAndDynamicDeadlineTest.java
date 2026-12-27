@@ -702,6 +702,8 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
         EventLoop clientLoop = group.next();
         List<Channel> serverHopChannels = new ArrayList<>();
         AtomicReference<MultiplexTransportSession> serverSessionRef = new AtomicReference<>();
+        SocksConfig serverConfig = new SocksConfig(0);
+        serverConfig.setUdpMtu(1200); // The first stream is created before the 1300 -> 1200 negotiation.
         java.util.Set<Integer> serverRxDestPorts = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
         java.util.Set<Integer> serverRxClientSrcPorts = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
         byte[] authSecret = "u00a-hop-secret-key-32bytes-test!".getBytes(StandardCharsets.UTF_8);
@@ -736,7 +738,7 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
                                             if (dec != null) {
                                                 MultiplexTransportSession s = MultiplexTransportSession.createServer(
                                                         ctx.channel().eventLoop(),
-                                                        (org.rx.net.socks.SocksConfig) null,
+                                                        serverConfig,
                                                         dec,
                                                         authSecret,
                                                         ctx.channel(),
@@ -873,6 +875,8 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
                         }));
                 assertTrue(openFuture.await(5, TimeUnit.SECONDS) && openFuture.isSuccess(),
                         "UDP_HOP stream open failed: " + openFuture.cause());
+                assertEquals(1200, clientSession.negotiatedMtu());
+                assertEquals(clientSession.negotiatedMtu(), serverSessionRef.get().negotiatedMtu());
                 Channel stream = openFuture.channel();
 
                 // Pace 24 chunks of 8 KiB every 55ms (~1.32s total) so >= 4 live hops occur mid-stream
@@ -884,8 +888,12 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
                 }
 
                 assertTrue(rxDone.await(10, TimeUnit.SECONDS),
-                        "Echo did not complete across port hops; received=" + echoed.size() + "/" + totalBytes);
+                        "Echo did not complete across port hops; received=" + echoed.size() + "/" + totalBytes
+                                + ", client MTU drops=" + clientSession.mtuDropCount()
+                                + ", server MTU drops=" + serverSessionRef.get().mtuDropCount());
                 assertNull(streamErr.get(), "Unexpected stream error during live port hops: " + streamErr.get());
+                assertEquals(0, clientSession.mtuDropCount());
+                assertEquals(0, serverSessionRef.get().mtuDropCount());
 
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
                 assertArrayEquals(md.digest(expected), md.digest(echoed.toByteArray()),
