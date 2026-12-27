@@ -408,6 +408,32 @@ public class KcpCoreAndEngineTest {
         }
     }
 
+    @Test
+    void pacedUnsentTailKeepsResendDeadlinesButNotRepairedHoles() {
+        try (AckFlights flights = new AckFlights(32)) {
+            KcpCore sender = flights.sender;
+            assertEquals(32, flights.packets.size());
+            sender.wndSize(64, 128);
+            assertEquals(sender.mss(), sender.send(new byte[sender.mss()], 0, sender.mss()));
+            flights.ack(130, 1);
+            flights.ack(140, 2);
+            flights.ack(150, 3);
+            assertTrue(sender.hasFastRetransmitPending());
+            AtomicInteger permits = new AtomicInteger(1);
+            sender.setSendGate(bytes -> permits.getAndDecrement() > 0);
+            sender.flushNow(150);
+            assertEquals(1, sender.txFastRetransmitSegments());
+            assertTrue(sender.isPacedOut());
+            assertTrue(sender.hasUnsentInSndBuf());
+            assertFalse(sender.hasFastRetransmitPending(), "Only the never-sent tail was blocked");
+            sender.setSendGate(null);
+            sender.flushNow(300);
+            assertFalse(sender.hasUnsentInSndBuf());
+            assertEquals(28, sender.txRetransmitSegments(), "sn=4..31 retain their original RTO");
+            assertEquals(1, sender.txFastRetransmitSegments());
+        }
+    }
+
     private static final class AckFlights implements AutoCloseable {
         boolean dropAck;
         final List<ByteBuf> packets = new ArrayList<>();
@@ -445,6 +471,76 @@ public class KcpCoreAndEngineTest {
             sender.release();
             peer.release();
             packets.forEach(ByteBuf::release);
+        }
+    }
+
+    @Test
+    void pacedFastRepairIgnoresDuplicateAcksUntilTickWithoutBlockingControl() {
+        AtomicLong now = new AtomicLong(100);
+        RecoveryMemoryBudget memory = new RecoveryMemoryBudget(4 * 1024 * 1024);
+        List<ByteBuf> out = new ArrayList<>();
+        List<ByteBuf> replies = new ArrayList<>();
+        KcpProfileParams weak = KcpProfileParams.weak();
+        try (KcpEngine sender = new KcpEngine(7, 1200, weak, (buf, k) -> out.add(buf),
+                ByteBuf::release, ByteBufAllocator.DEFAULT, memory, now::get);
+             KcpEngine peer = new KcpEngine(7, 1200, weak, (buf, k) -> replies.add(buf),
+                     ByteBuf::release, ByteBufAllocator.DEFAULT, memory, now::get)) {
+            SharedSessionCongestionControl shared = new SharedSessionCongestionControl(
+                    new SendBudget(), weak.bdpGain, 8, weak.maxSndWnd, false, now::get, () -> 4);
+            sender.setCongestionControl(shared.newStreamAdapter(weak.maxSndWnd));
+            sender.kcp().setCwnd(4);
+            writeZeros(sender, 4 * sender.kcp().mss());
+            assertEquals(4, out.size());
+            now.set(150);
+            AtomicInteger attempts = new AtomicInteger();
+            AtomicBoolean open = new AtomicBoolean();
+            for (int sn = 1; sn <= 3; sn++) {
+                assertEquals(0, peer.kcp().input(out.get(sn)));
+                peer.kcp().flushAcksNow();
+                assertEquals(0, sender.inputWire(replies.get(sn - 1)));
+                if (sn == 1) {
+                    assertEquals(5, out.size(), "Fresh ACK must flush queued data immediately");
+                    sender.setSendGate(bytes -> {
+                        attempts.incrementAndGet();
+                        return open.get();
+                    });
+                }
+            }
+            assertTrue(sender.kcp().isPacedOut());
+            assertTrue(sender.kcp().hasFastRetransmitPending());
+            assertEquals(1, attempts.get());
+            for (int i = 0; i < 8; i++) {
+                assertEquals(0, sender.inputWire(replies.get(2)));
+            }
+            assertEquals(1, attempts.get(), "Duplicate ACKs must not retry a paced repair");
+
+            writeZeros(peer, 1);
+            for (int i = 0; i < 16; i++) {
+                assertEquals(0, sender.inputWire(replies.get(3)));
+            }
+            assertEquals(16, sender.kcp().txAckCount(), "Control ACKs bypass the data gate");
+            assertEquals(1, attempts.get());
+            open.set(true);
+            long delay = sender.nextDelayMillis(now.get());
+            assertTrue(delay > 0 && delay <= weak.intervalMillis);
+            sender.tick(now.addAndGet(delay));
+            assertEquals(1, sender.kcp().txFastRetransmitSegments());
+            assertEquals(0, sender.kcp().txRetransmitSegments());
+            assertFalse(sender.kcp().hasFastRetransmitPending());
+            assertEquals(2, attempts.get());
+        } finally {
+            out.forEach(ByteBuf::release);
+            replies.forEach(ByteBuf::release);
+        }
+        assertEquals(0L, memory.usedBytes());
+    }
+
+    private static void writeZeros(KcpEngine engine, int length) {
+        ByteBuf data = Unpooled.buffer(length).writeZero(length);
+        try {
+            assertEquals(length, engine.write(data));
+        } finally {
+            data.release();
         }
     }
 
