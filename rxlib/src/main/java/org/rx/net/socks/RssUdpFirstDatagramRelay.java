@@ -1,14 +1,10 @@
 package org.rx.net.socks;
 
-import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInitializer;
-import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoop;
-import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
 import lombok.extern.slf4j.Slf4j;
@@ -83,17 +79,7 @@ final class RssUdpFirstDatagramRelay {
     }
 
     private void bindOutboundSocket() {
-        Bootstrap b = new Bootstrap()
-                .group(loop)
-                .channel(Sockets.udpChannelClass())
-                .option(ChannelOption.RCVBUF_ALLOCATOR, Sockets.udpRecvAllocator(65536))
-                .handler(new ChannelInitializer<Channel>() {
-                    @Override
-                    protected void initChannel(Channel ch) {
-                        ch.pipeline().addLast(new NativeOutboundResponseHandler());
-                    }
-                });
-        b.bind(0).addListener((ChannelFutureListener) f -> {
+        server.bindDatagramRelay(loop, new NativeOutboundResponseHandler()).addListener((ChannelFutureListener) f -> {
             if (closed) {
                 if (f.channel() != null && f.channel().isOpen()) {
                     f.channel().close();

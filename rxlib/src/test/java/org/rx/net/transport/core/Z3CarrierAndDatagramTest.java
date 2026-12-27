@@ -3,13 +3,9 @@ package org.rx.net.transport.core;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
-import io.netty.channel.EventLoop;
-import io.netty.channel.nio.NioEventLoopGroup;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.rx.net.EgressConfig;
-import org.rx.net.SecurityMode;
-import org.rx.net.socks.RssNativeHub;
+import org.rx.net.socks.NativeDatagramFixture;
 import org.rx.net.socks.SocksAuthenticator;
 import org.rx.net.socks.SocksConfig;
 import org.rx.net.socks.SocksProxyServer;
@@ -24,11 +20,8 @@ import org.rx.net.transport.core.carrier.TransportCarrierManager;
 import org.rx.net.transport.core.datagram.CoreDatagramCodec;
 import org.rx.net.transport.core.datagram.CoreDatagramFragmenter;
 import org.rx.net.transport.core.datagram.CoreDatagramWireAdapter;
-import org.rx.net.transport.core.multiplex.MultiplexSessionConfig;
-import org.rx.net.transport.core.multiplex.MultiplexSessionPool;
 import org.rx.net.transport.core.multiplex.MultiplexTransportSession;
 import org.rx.net.transport.core.path.PathState;
-import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
 import java.io.IOException;
@@ -45,8 +38,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -227,65 +218,13 @@ public class Z3CarrierAndDatagramTest {
     @Test
     @Timeout(30)
     void nativeV4DatagramFlowLargeDatagramsOverUdpAndTcpFallback() throws Exception {
-        NioEventLoopGroup group = new NioEventLoopGroup(2);
-        SocksConfig cfg = new SocksConfig(0);
-        cfg.setAdaptiveTcp(true);
-        cfg.setAdaptiveProfile(2); // weak
-        cfg.setUdpHop(false);
-        cfg.setUdp2raw(false);
-        cfg.setSecurityMode(SecurityMode.FAST);
-        cfg.setEgressConfig(EgressConfig.serverAutoAll());
-        cfg.setWhiteList(Collections.emptySet());
-        SocksUser u = new SocksUser("z3user");
-        u.setPassword("Z3SecretPass2026!");
-        SocksProxyServer svr = new SocksProxyServer(cfg, new SocksAuthenticator(Collections.singletonList(u)));
-
-        DatagramSocket udpEcho = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
-        AtomicBoolean running = new AtomicBoolean(true);
-        Thread echoThread = new Thread(() -> {
-            byte[] buf = new byte[65535];
-            while (running.get()) {
-                try {
-                    DatagramPacket p = new DatagramPacket(buf, buf.length);
-                    udpEcho.receive(p);
-                    udpEcho.send(new DatagramPacket(p.getData(), p.getOffset(), p.getLength(), p.getSocketAddress()));
-                } catch (Exception ignored) {
-                    break;
-                }
-            }
-        }, "z3-udp-echo");
-        echoThread.setDaemon(true);
-        echoThread.start();
-
-        MultiplexSessionPool pool = new MultiplexSessionPool(2, RecoveryMemoryBudget.GLOBAL);
-        try {
-            int port = svr.getAdaptivePort().port();
-            MultiplexSessionConfig mcfg = new MultiplexSessionConfig(
-                    new InetSocketAddress("127.0.0.1", port),
-                    new InetSocketAddress("127.0.0.1", port),
-                    false,
-                    "z3user",
-                    "Z3SecretPass2026!".getBytes(StandardCharsets.UTF_8),
-                    "z3-dg",
-                    1L,
-                    2, "weak",
-                    UdpCarrierMode.DIRECT,
-                    1200,
-                    SecurityMode.FAST,
-                    true, 0,
-                    4 * 1024 * 1024,
-                    EgressConfig.none(),
-                    64, 64, 60_000L, 5_000, false);
-            EventLoop loop = group.next();
-            CompletableFuture<MultiplexTransportSession.DatagramFlowHandle> f = pool.openDatagramFlow(
-                    loop, mcfg, new SocksConfig(0), null, null, new byte[0], null, 1000, null);
-            MultiplexTransportSession.DatagramFlowHandle flow = f.get(10, TimeUnit.SECONDS);
-
-            InetSocketAddress echoDst = new InetSocketAddress("127.0.0.1", udpEcho.getLocalPort());
+        try (SocksProxyServer svr = new SocksProxyServer(NativeDatagramFixture.serverConfig(), NativeDatagramFixture.auth());
+             NativeDatagramFixture fixture = new NativeDatagramFixture(svr)) {
+            MultiplexTransportSession.DatagramFlowHandle flow = fixture.open().get(10, TimeUnit.SECONDS);
             // Phase 1: 256B, 8KiB compressible, and 16KiB random over UDP_ACTIVE
-            verifyDatagramEcho(flow, echoDst, randomBytes(256, 11L));
-            verifyDatagramEcho(flow, echoDst, compressibleBytes(8192));
-            verifyDatagramEcho(flow, echoDst, randomBytes(16384, 22L));
+            fixture.verifyDatagramEcho(flow, randomBytes(256, 11L));
+            fixture.verifyDatagramEcho(flow, compressibleBytes(8192));
+            fixture.verifyDatagramEcho(flow, randomBytes(16384, 22L));
 
             // Phase 2: switch SAME session to TCP_ACTIVE -> 24KiB random datagram fragments cleanly over TCP!
             MultiplexTransportSession sess = flow.session();
@@ -295,46 +234,9 @@ public class Z3CarrierAndDatagramTest {
                 Thread.sleep(25);
             }
             assertEquals(PathState.TCP_ACTIVE, sess.pathState());
-            verifyDatagramEcho(flow, echoDst, randomBytes(24576, 33L));
+            fixture.verifyDatagramEcho(flow, randomBytes(24576, 33L));
             flow.close();
-        } finally {
-            running.set(false);
-            udpEcho.close();
-            pool.close();
-            svr.close();
-            group.shutdownGracefully().syncUninterruptibly();
         }
-    }
-
-    private static void verifyDatagramEcho(MultiplexTransportSession.DatagramFlowHandle flow,
-                                           InetSocketAddress dst, byte[] payload) throws Exception {
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<byte[]> received = new AtomicReference<>();
-        flow.setInboundListener(buf -> {
-            try {
-                // Skip 10B RFC1928 IPv4 header
-                if (buf.readableBytes() >= 10) {
-                    byte[] body = new byte[buf.readableBytes() - 10];
-                    buf.getBytes(buf.readerIndex() + 10, body);
-                    received.set(body);
-                    latch.countDown();
-                }
-            } finally {
-                buf.release();
-            }
-        });
-        ByteBuf rfc = Unpooled.buffer(10 + payload.length);
-        try {
-            rfc.writeShort(0).writeByte(0).writeByte(1)
-                    .writeBytes(dst.getAddress().getAddress())
-                    .writeShort(dst.getPort())
-                    .writeBytes(payload);
-            assertTrue(flow.sendDatagram(rfc));
-        } finally {
-            rfc.release();
-        }
-        assertTrue(latch.await(10, TimeUnit.SECONDS), "Timed out waiting for datagram echo len=" + payload.length);
-        assertArrayEquals(sha256(payload), sha256(received.get()), "Datagram echo SHA-256 mismatch len=" + payload.length);
     }
 
     @Test

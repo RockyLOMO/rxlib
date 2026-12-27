@@ -730,7 +730,7 @@ class ShadowsocksServerIntegrationTest {
     }
 
     static byte[] receiveUdpEcho(DatagramSocket socket, ICrypto crypto, int expectedPort) throws Exception {
-        byte[] resp = new byte[1024];
+        byte[] resp = new byte[65535];
         java.net.DatagramPacket packet = new java.net.DatagramPacket(resp, resp.length);
         socket.receive(packet);
         ByteBuf decrypted = crypto.decrypt(Unpooled.wrappedBuffer(resp, 0, packet.getLength()));

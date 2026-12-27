@@ -1,14 +1,11 @@
 package org.rx.net.socks;
 
-import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInitializer;
-import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
@@ -65,6 +62,7 @@ public final class RssNativeHub implements AutoCloseable {
 
     private final SocksProxyServer server;
     private final SocksConfig config;
+    private final SocksConfig datagramExitConfig = new SocksConfig();
     private final long serverInstanceId;
     private final AtomicInteger serverGeneration = new AtomicInteger(1);
     private final AtomicLong ticketIdGen = new AtomicLong(1L);
@@ -76,6 +74,8 @@ public final class RssNativeHub implements AutoCloseable {
     RssNativeHub(SocksProxyServer server) {
         this.server = server;
         this.config = server.getConfig();
+        // The raw exit inherits the DNS policy, never the outer carrier's UDP MTU.
+        datagramExitConfig.setTcpAsyncDnsMode(config.getTcpAsyncDnsMode());
         long iid;
         do {
             iid = SECURE_RANDOM.nextLong();
@@ -437,37 +437,26 @@ public final class RssNativeHub implements AutoCloseable {
                 SocksUserTraffic.attach(flowTrafficCtx, trafficUser, null);
             }
 
-            // Bind dedicated outbound UDP socket on session.eventLoop() for this independent DatagramFlow
-            Bootstrap b = new Bootstrap()
-                    .group(session.eventLoop())
-                    .channel(Sockets.udpChannelClass())
-                    .option(ChannelOption.RCVBUF_ALLOCATOR, Sockets.udpRecvAllocator(65536))
-                    .handler(new ChannelInitializer<Channel>() {
-                        @Override
-                        protected void initChannel(Channel ch) {
-                            ch.pipeline().addLast(new SimpleChannelInboundHandler<DatagramPacket>() {
-                                @Override
-                                protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket msg) {
-                                    if (flowHandle.isClosed()) {
-                                        return;
-                                    }
-                                    // Wrap outbound response with RFC1928 SOCKS5 UDP header so client proxy sees exact sender!
-                                    InetSocketAddress sender = msg.sender();
-                                    ByteBuf content = msg.content();
-                                    int payloadBytes = content.readableBytes();
-                                    ByteBuf wrapped = encodeRfc1928UdpHeader(ctx.alloc(), sender, content);
-                                    try {
-                                        if (flowHandle.sendDatagram(wrapped) && flowTrafficCtx != null && payloadBytes > 0) {
-                                            SocksUserTraffic.recordRead(ctx.channel(), flowTrafficCtx, payloadBytes, 1L);
-                                        }
-                                    } finally {
-                                        wrapped.release();
-                                    }
-                                }
-                            });
+            server.bindDatagramRelay(session.eventLoop(), new SimpleChannelInboundHandler<DatagramPacket>() {
+                @Override
+                protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket msg) {
+                    if (flowHandle.isClosed()) {
+                        return;
+                    }
+                    // Wrap outbound response with RFC1928 SOCKS5 UDP header so client proxy sees exact sender!
+                    InetSocketAddress sender = msg.sender();
+                    ByteBuf content = msg.content();
+                    int payloadBytes = content.readableBytes();
+                    ByteBuf wrapped = UdpManager.socks5Encode(content.retain(), sender);
+                    try {
+                        if (flowHandle.sendDatagram(wrapped) && flowTrafficCtx != null && payloadBytes > 0) {
+                            SocksUserTraffic.recordRead(ctx.channel(), flowTrafficCtx, payloadBytes, 1L);
                         }
-                    });
-            b.bind(0).addListener((ChannelFutureListener) f -> {
+                    } finally {
+                        wrapped.release();
+                    }
+                }
+            }).addListener((ChannelFutureListener) f -> {
                 if (!f.isSuccess()) {
                     resultCallback.accept(new NativeProtocol.OpenResult(
                             request.targetId, request.openId, true,
@@ -475,51 +464,27 @@ public final class RssNativeHub implements AutoCloseable {
                     return;
                 }
                 Channel outUdp = f.channel();
-                // S05: Always close dedicated outUdp socket when flow or session closes (fixes UDP FD leak!).
-                flowHandle.setCloseListener(() -> {
-                    if (outUdp.isOpen()) {
-                        outUdp.close();
-                    }
-                });
+                flowHandle.setCloseListener(outUdp::close);
                 if (flowHandle.isClosed()) {
-                    outUdp.close();
                     return;
                 }
+                Sockets.addUdpFinalEgressGuard(outUdp.pipeline(), datagramExitConfig);
                 flowHandle.setInboundListener(buf -> {
                     try {
-                        if (!outUdp.isActive()) {
+                        if (!outUdp.isActive() || !UdpManager.isValidSocks5UdpPacket(buf)) {
                             return;
                         }
-                        DecodedRfc1928 decoded = decodeRfc1928UdpPacket(buf);
-                        if (decoded == null || decoded.dst == null || !decoded.payload.isReadable()) {
+                        InetSocketAddress dst = UdpManager.socks5Decode(buf);
+                        if (!buf.isReadable() || (config.requiresUdpCipher(dst.getPort()) && !session.isAead())) {
                             return;
                         }
-                        // S05: Enforce protected UDP port encryption and server.onUdpRoute (including raw UDP 53 DNS policy!).
-                        if (config.requiresUdpCipher(decoded.dst.getPort()) && !session.isAead()) {
+                        InetSocketAddress target = routeDatagram(flowSrcAddr, dst, trafficUser);
+                        if (target == null) {
                             return;
                         }
-                        InetSocketAddress targetDst = decoded.dst;
-                        if (!server.onUdpRoute.isEmpty()) {
-                            SocksContext e = SocksContext.getCtx(flowSrcAddr, decoded.dst);
-                            e.setUpstream(new Upstream(decoded.dst, config));
-                            if (trafficUser != null) {
-                                SocksUserTraffic.attach(e, trafficUser, null);
-                            }
-                            try {
-                                server.publishEvent(server.onUdpRoute, e);
-                            } catch (Throwable denied) {
-                                log.debug("Native v4 datagram flow {} denied target {} by onUdpRoute: {}",
-                                        flowHandle.flowId(), decoded.dst, denied.getMessage());
-                                return;
-                            }
-                            if (e.isCancel() || e.getUpstream() == null || e.getUpstream().getDestination() == null) {
-                                return;
-                            }
-                            targetDst = e.getUpstream().getDestination();
-                        }
-                        int bytes = decoded.payload.readableBytes();
-                        outUdp.writeAndFlush(new DatagramPacket(decoded.payload.retain(), targetDst));
-                        if (flowTrafficCtx != null && bytes > 0) {
+                        int bytes = buf.readableBytes();
+                        outUdp.writeAndFlush(new DatagramPacket(buf.retainedSlice(), target));
+                        if (flowTrafficCtx != null) {
                             SocksUserTraffic.recordWrite(outUdp, flowTrafficCtx, bytes, 1L);
                         }
                     } finally {
@@ -533,65 +498,20 @@ public final class RssNativeHub implements AutoCloseable {
         }
     };
 
-    private static final class DecodedRfc1928 {
-        final InetSocketAddress dst;
-        final ByteBuf payload;
-
-        DecodedRfc1928(InetSocketAddress dst, ByteBuf payload) {
-            this.dst = dst;
-            this.payload = payload;
+    private InetSocketAddress routeDatagram(InetSocketAddress source, InetSocketAddress dst, TrafficUser user) {
+        if (server.onUdpRoute.isEmpty()) {
+            return dst;
         }
-    }
-
-    private static DecodedRfc1928 decodeRfc1928UdpPacket(ByteBuf buf) {
-        if (buf == null || buf.readableBytes() < 10) {
+        SocksContext route = SocksContext.getCtx(source, dst);
+        route.setUpstream(new Upstream(dst, config));
+        SocksUserTraffic.attach(route, user, null);
+        try {
+            server.publishEvent(server.onUdpRoute, route);
+        } catch (Throwable denied) {
+            log.debug("Native v4 datagram denied by onUdpRoute: {}", denied.getMessage());
             return null;
         }
-        int ridx = buf.readerIndex();
-        int atyp = buf.getUnsignedByte(ridx + 3);
-        try {
-            if (atyp == 1 && buf.readableBytes() >= 10) {
-                byte[] ip = new byte[4];
-                buf.getBytes(ridx + 4, ip);
-                int port = buf.getUnsignedShort(ridx + 8);
-                return new DecodedRfc1928(new InetSocketAddress(InetAddress.getByAddress(ip), port),
-                        buf.slice(ridx + 10, buf.readableBytes() - 10));
-            }
-            if (atyp == 4 && buf.readableBytes() >= 22) {
-                byte[] ip = new byte[16];
-                buf.getBytes(ridx + 4, ip);
-                int port = buf.getUnsignedShort(ridx + 20);
-                return new DecodedRfc1928(new InetSocketAddress(InetAddress.getByAddress(ip), port),
-                        buf.slice(ridx + 22, buf.readableBytes() - 22));
-            }
-            if (atyp == 3 && buf.readableBytes() >= 7) {
-                int len = buf.getUnsignedByte(ridx + 4);
-                if (buf.readableBytes() < 5 + len + 2) {
-                    return null;
-                }
-                byte[] hb = new byte[len];
-                buf.getBytes(ridx + 5, hb);
-                int port = buf.getUnsignedShort(ridx + 5 + len);
-                String host = new String(hb, StandardCharsets.UTF_8);
-                return new DecodedRfc1928(new InetSocketAddress(host, port),
-                        buf.slice(ridx + 7 + len, buf.readableBytes() - 7 - len));
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
-    }
-
-    private static ByteBuf encodeRfc1928UdpHeader(io.netty.buffer.ByteBufAllocator alloc,
-                                                 InetSocketAddress sender, ByteBuf payload) {
-        byte[] addr = sender.getAddress().getAddress();
-        int hdrLen = 4 + addr.length + 2;
-        ByteBuf out = alloc.ioBuffer(hdrLen + payload.readableBytes());
-        out.writeZero(3);
-        out.writeByte(addr.length == 4 ? 1 : 4);
-        out.writeBytes(addr);
-        out.writeShort(sender.getPort());
-        out.writeBytes(payload, payload.readerIndex(), payload.readableBytes());
-        return out;
+        return route.isCancel() || route.getUpstream() == null ? null : route.getUpstream().getDestination();
     }
 
     // ---- Auth Lookups (Fail-Closed, identical to RssUdpFirstHub T03) ----

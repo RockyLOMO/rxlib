@@ -2791,9 +2791,11 @@ public final class MultiplexTransportSession {
             }
             if (res.status == NativeProtocol.OPEN_STATUS_OK) {
                 flow.openConfirmed = true;
-                if (flow.openFuture != null) {
-                    flow.openFuture.complete(flow.handle);
-                    flow.openFuture = null;
+                CompletableFuture<DatagramFlowHandle> opening = flow.openFuture;
+                flow.openFuture = null;
+                if (opening != null && !opening.complete(flow.handle)) {
+                    // Cancellation won the race with OPEN_RESULT. No caller owns this flow or its peer socket.
+                    flow.handle.close();
                 }
             } else {
                 flows.remove(res.targetId);
