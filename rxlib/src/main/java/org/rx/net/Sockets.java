@@ -1293,6 +1293,20 @@ public final class Sockets {
     }
     // endregion
 
+    private static Bootstrap newUdpBootstrap(EventLoopGroup group, boolean reuseAddress) {
+        return new Bootstrap()
+                .group(group)
+                .channel(udpChannelClass())
+                .option(ChannelOption.SO_REUSEADDR, reuseAddress)
+                .option(ChannelOption.SO_RCVBUF, UDP_SOCKET_BUF_BYTES)
+                .option(ChannelOption.SO_SNDBUF, UDP_SOCKET_BUF_BYTES);
+    }
+
+    /** Exclusive transport socket on the caller's loop. The caller installs its own pipeline before binding. */
+    public static Bootstrap transportUdpBootstrap(EventLoopGroup group, int maxDatagramSize) {
+        return configureUdpRecvBatching(newUdpBootstrap(group, false), maxDatagramSize);
+    }
+
     public static Bootstrap udpBootstrap(SocketConfig config, BiAction<DatagramChannel> initChannel) {
         return udpBootstrap(config, false, initChannel);
     }
@@ -1312,16 +1326,8 @@ public final class Sockets {
         OptimalSettings op = ifNull(config.getOptimalSettings(), OptimalSettings.EMPTY);
         op.calculate();
         // UDP recvfrom truncates any datagram larger than the single-read buffer; pooled 64 KiB is released per tick.
-        FixedRecvByteBufAllocator recvByteBufAllocator = UDP_RECV_ALLOCATOR;
-
-        // writeBufferWaterMark UDP无效
-        Bootstrap b = new Bootstrap()
-                .group(reactor(rn, false))
-                .channel(Sockets.udpChannelClass())
-                .option(ChannelOption.SO_REUSEADDR, true)
-                .option(ChannelOption.SO_RCVBUF, UDP_SOCKET_BUF_BYTES)
-                .option(ChannelOption.SO_SNDBUF, UDP_SOCKET_BUF_BYTES)
-                .option(ChannelOption.RCVBUF_ALLOCATOR, recvByteBufAllocator)
+        Bootstrap b = newUdpBootstrap(reactor(rn, false), true)
+                .option(ChannelOption.RCVBUF_ALLOCATOR, UDP_RECV_ALLOCATOR)
                 .attr(SocketConfig.ATTR_CONF, config);
         if (multicast) {
             NetworkInterface mif = NetworkInterface.getByInetAddress(Sockets.getLocalAddress(true));

@@ -1815,12 +1815,7 @@ public final class MultiplexTransportSession {
         int extraHeader = carrierAdapter != null ? carrierAdapter.outerUdpHeaderBytes(target) : 0;
         int outerMtu = negotiatedMtu + extraHeader;
         int recvBufSize = Math.max(2048, outerMtu + 128);
-        Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
-                .group(sessionLoop)
-                .channel(Sockets.udpChannelClass())
-                .option(ChannelOption.SO_REUSEADDR, false)
-                .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
-                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
+        Bootstrap b = Sockets.transportUdpBootstrap(sessionLoop, recvBufSize)
                 .handler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
@@ -2012,12 +2007,7 @@ public final class MultiplexTransportSession {
         InetSocketAddress bindAddr = peerAddr.isLoopbackAddress()
                 ? new InetSocketAddress(peerAddr, 0) : new InetSocketAddress(0);
         int recvBufSize = Math.max(2048, negotiatedMtu + 128);
-        Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
-                .group(sessionLoop)
-                .channel(Sockets.udpChannelClass())
-                .option(ChannelOption.SO_REUSEADDR, false)
-                .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
-                .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
+        Bootstrap b = Sockets.transportUdpBootstrap(sessionLoop, recvBufSize)
                 .handler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {

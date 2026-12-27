@@ -6,7 +6,6 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
-import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoop;
 import io.netty.channel.FixedRecvByteBufAllocator;
@@ -89,12 +88,8 @@ final class RssUdpFirstHub implements AutoCloseable {
                     && config.getFixedUdpPort() == listenPort;
             if (!coveredByAdaptive && !coveredByFixed && listenPort > 0) {
                 try {
-                    Bootstrap b = Sockets.configureUdpRecvBatching(new Bootstrap()
-                            .group(Sockets.reactor(Sockets.ReactorNames.SHARED_UDP, false))
-                            .channel(Sockets.udpChannelClass())
-                            .option(ChannelOption.SO_REUSEADDR, false)
-                            .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
-                            .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), 2048)
+                    Bootstrap b = Sockets.transportUdpBootstrap(
+                            Sockets.reactor(Sockets.ReactorNames.SHARED_UDP, false), 2048)
                             .handler(new ChannelInitializer<Channel>() {
                                 @Override
                                 protected void initChannel(Channel ch) {

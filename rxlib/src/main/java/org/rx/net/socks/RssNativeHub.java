@@ -317,6 +317,12 @@ public final class RssNativeHub implements AutoCloseable {
 
     // ---- Server Business Adapter (RSS target connect & UDP relay; ZERO SOCKS5 wire bytes!) ----
 
+    private static void consolidateRelayFlushes(Channel sink) {
+        // Relay writes originate in the opposite channel's read cycle. Each sink owns its flush state.
+        sink.pipeline().addLast(new FlushConsolidationHandler(
+                FlushConsolidationHandler.DEFAULT_EXPLICIT_FLUSH_AFTER_FLUSHES, true));
+    }
+
     private final MultiplexTransportSession.ServerOpenHandler openHandler = new MultiplexTransportSession.ServerOpenHandler() {
         @Override
         public void onOpenStream(MultiplexTransportSession session,
@@ -408,9 +414,8 @@ public final class RssNativeHub implements AutoCloseable {
                 }
                 if (outbound.config() instanceof io.netty.channel.socket.SocketChannelConfig) {
                     ((io.netty.channel.socket.SocketChannelConfig) outbound.config()).setAllowHalfClosure(true);
-                    // Uploads arrive on the virtual stream, outside the target TCP channel's own read cycle.
-                    outbound.pipeline().addLast(new FlushConsolidationHandler(
-                            FlushConsolidationHandler.DEFAULT_EXPLICIT_FLUSH_AFTER_FLUSHES, true));
+                    consolidateRelayFlushes(outbound);
+                    consolidateRelayFlushes(streamChannel);
                 }
                 org.rx.net.TcpBackpressureHandler.installPair(streamChannel, outbound);
                 outbound.closeFuture().addListener(cf -> {

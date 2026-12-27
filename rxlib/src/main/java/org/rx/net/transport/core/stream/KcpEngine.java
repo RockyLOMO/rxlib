@@ -840,9 +840,9 @@ public final class KcpEngine implements AutoCloseable {
         if (pendingReplayCursor >= 0L) {
             pumpPendingReplay(now);
         }
-        if (kcp.hasFastRetransmitPending()
-                || (kcp.lastInputAckedAny() && !kcp.isPacedOut()
-                && (kcp.nsndQue() > 0 || kcp.hasUnsentInSndBuf()))) {
+        // Duplicate ACKs must not retry a blocked repair or move its scheduled tick.
+        if (kcp.lastInputAckedAny() && (kcp.hasFastRetransmitPending()
+                || (!kcp.isPacedOut() && (kcp.nsndQue() > 0 || kcp.hasUnsentInSndBuf())))) {
             kcp.flushNow((int) now);
         }
         updateWritability();

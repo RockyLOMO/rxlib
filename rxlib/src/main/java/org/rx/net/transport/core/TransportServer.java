@@ -370,12 +370,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
 
             EventLoopGroup udpGroup = Sockets.reactor(tcpConf.getReactorName(), true);
             int recvBufSize = Math.max(2048, config.getUdpMtu() + 128);
-            Bootstrap udpBootstrap = Sockets.configureUdpRecvBatching(new Bootstrap()
-                    .group(udpGroup)
-                    .channel(Sockets.udpChannelClass())
-                    .option(ChannelOption.SO_REUSEADDR, false)
-                    .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
-                    .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
+            Bootstrap udpBootstrap = Sockets.transportUdpBootstrap(udpGroup, recvBufSize)
                     .handler(new ChannelInitializer<Channel>() {
                         @Override
                         protected void initChannel(Channel ch) {

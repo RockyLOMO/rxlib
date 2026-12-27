@@ -1425,7 +1425,8 @@ public final class KcpCore {
                     if ((pacingBudget >= 0 && pacingBudget < segLen)
                             || (sendGate != null && !sendGate.canEmit(need))) {
                         pacedOut = true;
-                        recomputeMinResend = false; // stopped early; keep existing conservative bounds
+                        // At firstUnsent the full scan has covered every transmitted segment.
+                        recomputeMinResend &= segment == firstUnsent;
                         if (sendKind == 3) {
                             nextHasFastPending = true;
                         }

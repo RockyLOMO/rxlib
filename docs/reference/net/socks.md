@@ -226,7 +226,7 @@ proxies = [
 
 ## 性能优化要点
 
-- Native TCP 上传由 `org/rx/net/socks/RssNativeHub.java` 在目标连接建立后复用 Netty `FlushConsolidationHandler`。虚拟流写入不在目标通道的读循环内，开启循环外合并，保留默认刷新上限和现有背压与半关闭处理。仅作用于目标 TCP 通道。见 `RssNativeUploadTest`。
+- `org/rx/net/socks/RssNativeHub.java` 的 `consolidateRelayFlushes` 在目标 TCP 连接建立后为目标通道和虚拟流分别安装 Netty `FlushConsolidationHandler`。转发写入来自对端的读循环，允许合并当前事件循环内连续的刷新，保留不可写、半关闭及关闭时的尾包处理。仅用于 Native TCP 转发。见 `RssNativeUploadTest` 双向用例。
 
 1. **零拷贝**：`LocalChannel` 内存通道避免内核态切换
 2. **对象池**：`PooledByteBufAllocator` 复用 ByteBuf

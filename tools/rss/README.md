@@ -17,6 +17,10 @@ python.exe -B tools/rss/bench30.py --manifest manifest.json --driver lab.py --dr
 - `traffic.serve` 只在回环处理 64 KiB 序号块。历史 `transfer` 使用适配器现有的 SOCKS5 或 Shadowsocks 流，上传只计截止前客户端收到校验回执的块。混载 `udp_round` 使用每轮独立 socket、轮号和包序号，无预发。适配器负责验证封装及回包来源，`test_bench30.py` 覆盖分母、时限、异常退出与内容校验。
 - 输出目录为清单同级的 `runId`，包含 `started` 标记和五份记录。启动标记存在时禁止重跑。
 
+## 四流专项
+
+清单设置 `"schedule": "four"`，仅使用 `upstreams.direct`。单次 600 秒窗口按 OLD [0, 165)、BASE [165, 330)、FIX [330, 495)、Hy2 [495, 585) 串行执行，最后 [585, 600) 停发排空。沿用下文的 `traffic.window`，每组适配器只调用一次 `direction="four"`。四路下载各自复用同一连接，统一预热 12 秒后正式测量 60 秒。启动过慢、预热或测量时间不足、任一流缺失终态均标记为无效，保留原始记录，不顺延或补跑。
+
 ## 优化前后与 Hy2 对照
 
 清单设置 `"schedule": "compare"`，传输档位仍由独立的 `profile` 指定。该模式只需 BASE、H、FIX 三组双端制品和单一 `upstreams.direct`。与历史时间表共用摘要校验、隔离检查、一次性启动标记和绝对截止。
