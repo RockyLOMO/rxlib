@@ -1,5 +1,6 @@
 package org.rx.net.transport.core;
 
+import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -8,6 +9,7 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.MaxMessagesRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.epoll.EpollChannelOption;
@@ -18,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.rx.net.EgressConfig;
 import org.rx.net.SecurityMode;
+import org.rx.net.Sockets;
 import org.rx.net.socks.RssNativeHub;
 import org.rx.net.socks.SocksConfig;
 import org.rx.net.socks.SocksProxyServer;
@@ -35,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -211,7 +215,7 @@ public class R2EventLoopBatchingTest {
     @Test
     @Timeout(20)
     public void factor1_udpIngressRecvAllocatorPreservesMaxMessagesPerRead64() throws Exception {
-        io.netty.channel.MaxMessagesRecvByteBufAllocator alloc = org.rx.net.Sockets.udpRecvAllocator(2048);
+        MaxMessagesRecvByteBufAllocator alloc = Sockets.udpRecvAllocator(2048);
         assertEquals(64, alloc.maxMessagesPerRead(), "Sockets.udpRecvAllocator must configure maxMessagesPerRead=64");
 
         SocksConfig cfg = new SocksConfig(0);
@@ -226,6 +230,15 @@ public class R2EventLoopBatchingTest {
         SocksProxyServer svr = new SocksProxyServer(cfg, new org.rx.net.socks.SocksAuthenticator(Collections.singletonList(u)));
         try {
             Channel adaptive = svr.getAdaptivePort().primaryChannel();
+            Bootstrap transport = Sockets.transportUdpBootstrap(adaptive.eventLoop(), 8192);
+            assertSame(adaptive.eventLoop(), transport.config().group());
+            Map<ChannelOption<?>, Object> options = transport.config().options();
+            assertEquals(Boolean.FALSE, options.get(ChannelOption.SO_REUSEADDR));
+            assertEquals(2 * 1024 * 1024, options.get(ChannelOption.SO_RCVBUF));
+            assertEquals(2 * 1024 * 1024, options.get(ChannelOption.SO_SNDBUF));
+            MaxMessagesRecvByteBufAllocator large = (MaxMessagesRecvByteBufAllocator) options.get(ChannelOption.RCVBUF_ALLOCATOR);
+            assertEquals(8192, large.newHandle().guess());
+            assertEquals(64, large.maxMessagesPerRead());
             io.netty.channel.RecvByteBufAllocator rba = adaptive.config().getRecvByteBufAllocator();
             assertTrue(rba instanceof MaxMessagesRecvByteBufAllocator,
                     "AdaptiveUdpPort must use MaxMessagesRecvByteBufAllocator");

@@ -7,6 +7,8 @@
 - **`Sockets`**:
   底层 Socket 操作和网络参数提取的核心工具类。提供了端口检查、IP 解析、Netty `EventLoopGroup` 分配、`isEventLoopThread()` 线程守卫（V5 R6-05 优先通过 `ThreadExecutorMap.currentExecutor() instanceof EventLoop` 同时覆盖 `Sockets` 管理的及外部 Netty `EventLoop`）、快速获取本地/远程地址以及全局 `Sockets.scheduler()` 网络业务池入口等静态工具方法。
 
+  - **UDP 传输入口**。`org/rx/net/Sockets.java` 的 `transportUdpBootstrap(group, maxDatagramSize)` 绑定调用方事件循环，关闭地址复用，沿用 `configureUdpRecvBatching` 的批读规则。调用方安装 pipeline 后自行 bind。供 `TransportServer`、`RssUdpFirstHub`、`MultiplexTransportSession`、`RssUdpFirstSession` 使用。与普通 `udpBootstrap` 共用通道选择及收发缓冲请求，普通入口仍保留地址复用和 64 KiB 读取分配器。内核实际接收缓冲需读回 `SO_RCVBUF`，与读批大小分开计量。见 `R2EventLoopBatchingTest`。
+
 - **`NetObjectPool<T>`**:
   位于 `org.rx.net` 的薄网络对象池层（V4 新增，V5 强化），以组合方式委托给核心零网络依赖的 `org.rx.core.ObjectPool<T>`：
   - 默认以 `Sockets.scheduler()` 作为维护执行器、默认开启 `cpuAwareWarmup(true)`（高 CPU 压力抑制主动预热但不阻塞按需借用），并在静态初始化中向 `ResourceWatchman` 注册基于 Netty `PlatformDependent` 的 `DirectMemoryProvider`（保持 `org.rx.core` 零 Netty 依赖）。
