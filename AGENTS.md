@@ -11,7 +11,8 @@
 
 ## 验证与分支
 
-- Maven 默认跳过测试，显式加 `-DskipTests=false`。优先用已授权的 Actions，本机串行构建和测试。网络改动验证双端 TransportFlags、编解码、背压、连接生命周期、线程、堆外内存、吞吐与延迟。大改同时覆盖单元和集成测试。
+- Maven 显式加 `-DskipTests=false`，本机串行构建和测试。用 `-Dapp.storage.h2DbPath=<临时库路径>` 隔离测试库。默认发现会命中 `TestCore.codec` 的 2 亿次写库，常规回归排除该独立压测。
+- 网络改动验证双端 TransportFlags、编解码、背压、连接生命周期、线程、堆外内存、吞吐与延迟。大改同时覆盖单元和集成测试。
 - 开发、修复和测试先在 `master` 验证并提交。核对工作树和远端后，在 `rss-21` 执行 `git merge master`，保留 JDK 21、Spring Boot 打包与部署配置。禁止直接开发、复制覆盖或 cherry-pick。通用问题回 `master` 修复。
 - 发布前确认 `git merge-base --is-ancestor master rss-21` 成功，在 `rss-21` 完成 JDK 21 回归和部署包验证。RSS 双端沿用现有 GitHub Actions 发布。工作流文件名用小写连字符和功能前缀，名称用对应方括号前缀，改名同步引用与徽章。
 
