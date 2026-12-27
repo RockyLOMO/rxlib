@@ -1770,15 +1770,22 @@ public class RssTest extends AbstractTester {
 
     @Test
     public void fixedAndHoppingUsersShareOneRssPeerWithIndependentDatagramRoutes() throws Exception {
-        verifySharedRssPeer(false);
+        verifySharedRssPeer(false, null);
     }
 
     @Test
     public void nestedSocksCarriesTheRssControlStreamAdaptivePathAndOrdinaryDatagrams() throws Exception {
-        verifySharedRssPeer(true);
+        verifySharedRssPeer(true, null);
     }
 
-    private void verifySharedRssPeer(boolean nested) throws Exception {
+    @Test
+    public void nestedSocksFallsBackToOuterConnectWhenOnlyRpcUdpIsLost() throws Exception {
+        try (java.net.DatagramSocket sink = new java.net.DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
+            verifySharedRssPeer(true, (InetSocketAddress) sink.getLocalSocketAddress());
+        }
+    }
+
+    private void verifySharedRssPeer(boolean nested, InetSocketAddress rpcBlackhole) throws Exception {
         int[] ports = freeTcpUdpPorts(10);
         int outPort = ports[0];
         int udp2rawPort = ports[1];
@@ -1815,8 +1822,9 @@ public class RssTest extends AbstractTester {
                 ctx.setUpstream(new Upstream(ctx.getFirstDestination()));
             });
             outer.onUdpRoute.replace((server, ctx) -> {
-                carrierUdp.add(ctx.getFirstDestination().getPort());
-                ctx.setUpstream(new Upstream(ctx.getFirstDestination()));
+                InetSocketAddress dst = ctx.getFirstDestination();
+                carrierUdp.add(dst.getPort());
+                ctx.setUpstream(new Upstream(dst.getPort() == rpcPort && rpcBlackhole != null ? rpcBlackhole : dst));
             });
         }
         outConf.setFixedUdpPort(udp2rawPort);
@@ -1997,7 +2005,13 @@ public class RssTest extends AbstractTester {
             assertEquals(adaptBefore6898, adaptiveRawC2S.get(), "6898 must not use 6896 adaptive udp2raw tunnel");
             assertEquals(ordBefore6898, ordinaryRawC2S.get(), "6898 must not use 6896 ordinary udp2raw tunnel");
             if (nested) {
-                assertTrue(carrierTcp.contains(rpcPort), "RPC must cross the outer CONNECT");
+                assertNotNull(runtime.upstreamManager.socksServers.get(0).getFacade().capabilities(SocksRpcContract.rpcToken()));
+                assertTrue(carrierUdp.contains(rpcPort), "RPC must first cross the outer UDP ASSOCIATE");
+                if (rpcBlackhole == null) {
+                    assertFalse(carrierTcp.contains(rpcPort), "Healthy RPC must stay on UDP");
+                } else {
+                    assertTrue(carrierTcp.contains(rpcPort), "RPC must cross the outer CONNECT");
+                }
                 assertFalse(carrierTcp.contains(outPort),
                         "Enhanced UDP-first sessions must NOT open a TCP anchor to outPort while UDP is healthy: " + carrierTcp);
                 assertTrue(carrierUdp.contains(outPort),
