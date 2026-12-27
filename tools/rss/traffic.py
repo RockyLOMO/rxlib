@@ -1,6 +1,8 @@
 """Loopback application layer for the WAN adapter. No tunnel or crypto implementation."""
 import concurrent.futures as futures
 import hashlib
+import json
+import math
 import os
 import socket
 import socketserver
@@ -11,6 +13,8 @@ import time
 BLOCK = 65536
 now = time.monotonic
 LOOP = "127.0.0.1"
+WINDOW_MODES = {"download": b"d", "upload": b"u", "four": b"f"}
+_output_lock = threading.Lock()
 
 
 def blocks(seed):
@@ -34,7 +38,15 @@ class Sink(socketserver.BaseRequestHandler):
         conn.settimeout(8)
         try:
             mode, seed, count = struct.unpack("!cII", read(conn, 9))
-            if not 0 < count <= 192 or seed != self.server.seed:
+            if seed != self.server.seed:
+                return
+            if mode in WINDOW_MODES.values():
+                begin, end = struct.unpack("!dd", read(conn, 16))
+                direction = next(k for k, v in WINDOW_MODES.items() if v == mode)
+                flow = _WindowFlow(direction, count, begin, end, receiver=direction == "upload")
+                flow.stream(conn, self.server.data)
+                return
+            if not 0 < count <= 192:
                 return
             for i in range(count):
                 if mode == b"D":
@@ -58,6 +70,128 @@ def serve(seed, port):
     with Server((LOOP, port), Sink) as server:
         server.seed, server.data = seed, blocks(seed)
         server.serve_forever()
+
+
+def _block(data, seq):
+    # Recycle the deterministic payload, never its sequence number.
+    if seq < len(data):
+        return data[seq]
+    block = bytearray(data[seq % len(data)])
+    struct.pack_into("!I", block, 0, seq)
+    return block
+
+
+class _WindowFlow:
+    def __init__(self, direction, index, begin, end, receiver):
+        if not (begin < end <= now() + 600 and end - begin <= 600
+                and 0 <= index < (4 if direction == "four" else 1)):
+            raise ValueError("invalid flow window")
+        self.direction, self.index = direction, index
+        self.begin, self.end, self.receiver = begin, end, receiver
+        self.warm = self.measured = 0
+        self.done = threading.Event()
+
+    def report(self, kind, error=None):
+        stamp = now()
+        row = dict(kind=kind, stamp=stamp, begin=self.begin, end=self.end,
+                   direction=self.direction, flow=self.index, bytes=self.measured,
+                   warmBytes=self.warm, error=error, elapsed=max(0, min(stamp, self.end)-self.begin))
+        with _output_lock:
+            print(json.dumps(row), flush=True)
+
+    def monitor(self, raw):
+        tick = self.begin + max(1, math.floor(now()-self.begin)+1) if self.receiver else self.end
+        while not self.done.wait(max(0, min(tick, self.end) - now())):
+            if now() >= self.end:
+                # An SS frame may require several recv() calls. A per-call timeout
+                # alone cannot stop such a read at the absolute window boundary.
+                try:
+                    raw.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            self.report("progress")
+            tick += 1
+
+    def receive(self, conn, expected):
+        if read(conn, BLOCK) != expected:
+            raise ValueError("CORRUPT")
+        stamp = now()
+        if stamp < self.begin:
+            self.warm += BLOCK
+        elif stamp < self.end:
+            self.measured += BLOCK
+
+    def finish(self, error):
+        if self.receiver:
+            self.report("verified", error)
+        elif error:
+            self.report("send_error", error)
+
+    def stream(self, conn, data, header=None):
+        raw = getattr(conn, "sock", conn)
+        watcher = threading.Thread(target=self.monitor, args=(raw,), daemon=True)
+        watcher.start()
+        error = None
+        try:
+            raw.settimeout(max(.001, self.end-now()))
+            if header and now() < self.end:
+                conn.sendall(header)
+            seq = 0
+            while now() < self.end:
+                block = _block(data, seq)
+                if self.receiver:
+                    self.receive(conn, block)
+                else:
+                    conn.sendall(block)
+                seq += 1
+        except (OSError, EOFError, RuntimeError) as exc:
+            if now() < self.end:
+                error = type(exc).__name__
+        except ValueError:
+            error = "CORRUPT"
+            raise
+        except Exception as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            self.done.set()
+            watcher.join()
+            self.finish(error)
+
+
+def window(open_stream, seed, data, direction, begin, end, server_offset):
+    """Connect immediately, warm the same streams, then count verified bytes in [begin, end).
+
+    Times are absolute client monotonic seconds. server_offset = server clock - client clock.
+    The receiving process emits one JSON line per second and one final record per flow.
+    """
+    mode = WINDOW_MODES[direction]
+    if not math.isfinite(server_offset):
+        raise ValueError("invalid server clock offset")
+
+    def run(index):
+        flow = _WindowFlow(direction, index, begin, end, receiver=direction != "upload")
+        left = end - now()
+        if left <= 0:
+            flow.finish("missed")
+            return
+        try:
+            conn = open_stream(min(5, left))
+        except (OSError, EOFError, RuntimeError) as exc:
+            flow.finish(type(exc).__name__)
+            return
+        try:
+            header = struct.pack("!cIIdd", mode, seed, index, begin+server_offset, end+server_offset)
+            flow.stream(conn, data, header)
+        finally:
+            conn.close()
+
+    if direction == "four":
+        with futures.ThreadPoolExecutor(4) as pool:
+            list(pool.map(run, range(4)))
+    else:
+        run(0)
 
 
 def transfer(open_stream, seed, data, direction, seconds, mb=None):
