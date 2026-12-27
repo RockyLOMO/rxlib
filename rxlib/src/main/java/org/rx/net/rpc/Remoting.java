@@ -348,18 +348,12 @@ public final class Remoting {
         };
         final org.rx.core.TimeoutFuture<?> computeTimeoutFuture = Sockets.setPriorityTimeout(
                 completeComputeTimeout::run, timeoutMillis, null, null, err -> {
-                    Runnable cleanup = () -> eventBean.contextMap.remove(computePack.computeId, publishContext);
-                    if (Tasks.tryExecute(() -> {
-                        cleanup.run();
-                        completeComputeTimeout.run();
-                    })) {
+                    // A queued GLOBAL task may not run until saturation ends. Claim the timeout now.
+                    if (!eventBean.contextMap.remove(computePack.computeId, publishContext)) {
                         return;
                     }
-                    boolean handedOff = Tasks.dispatchCriticalFinalization(
-                            cleanup,
-                            completeComputeTimeout,
-                            "rpc-compute-timeout:" + p.eventName);
-                    if (!handedOff) {
+                    if (!Tasks.tryExecute(completeComputeTimeout)
+                            && !Tasks.dispatchCriticalFinalization(null, completeComputeTimeout, "rpc-compute-timeout:" + p.eventName)) {
                         log.error("serverSide event {} COMPUTE_ARGS timeout finalization exhausted (context cleaned): {}",
                                 p.eventName, err.toString());
                     }
