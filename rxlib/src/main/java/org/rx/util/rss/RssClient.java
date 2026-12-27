@@ -301,8 +301,11 @@ public final class RssClient {
         conf.connectTimeoutSeconds = Math.max(1, conf.connectTimeoutSeconds);
         conf.tcpTimeoutSeconds = Math.max(0, conf.tcpTimeoutSeconds);
         conf.udpTimeoutSeconds = Math.max(0, conf.udpTimeoutSeconds);
-        conf.rpcMinSize = Math.max(0, conf.rpcMinSize);
-        conf.rpcMaxSize = Math.max(Math.max(1, conf.rpcMinSize), conf.rpcMaxSize);
+        if (conf.rpcMinSize < 0 || conf.rpcMaxSize < 1 || conf.rpcMinSize > conf.rpcMaxSize || conf.rpcMaxSize > 64) {
+            log.warn("rssConf invalid RPC pool bounds: rpcMinSize={} rpcMaxSize={} (expected 0 <= min <= max <= 64, max >= 1)",
+                    conf.rpcMinSize, conf.rpcMaxSize);
+            return false;
+        }
         if (conf.rpcPort < 0 || conf.rpcPort > 65535) {
             log.warn("rssConf rpcPort {} invalid", conf.rpcPort);
             return false;
@@ -622,10 +625,14 @@ public final class RssClient {
                     || fixed && (!validEndpoint(spec.tcpClient.getInetEndpoint()) || !validEndpoint(spec.udpClient)
                         || !validEndpoint(spec.adaptiveUdpClient) || spec.udpClient.equals(spec.adaptiveUdpClient))
                     || spec.rpcEndpoint != null && !validEndpoint(spec.rpcEndpoint)
+                    || spec.rpcUdpEndpoint != null && (spec.type != RssClientConf.UpstreamType.UDPCLIENT
+                        || !validEndpoint(spec.rpcUdpEndpoint)
+                        || spec.rpcUdpEndpoint.equals(spec.udpClient)
+                        || spec.rpcUdpEndpoint.equals(spec.adaptiveUdpClient))
                     || spec.type == RssClientConf.UpstreamType.SOCKS5 && spec.rssEndpoint == null && spec.rpcEndpoint != null
                     || spec.rssEndpoint != null && (spec.type != RssClientConf.UpstreamType.SOCKS5
                         || !validEndpoint(spec.rssEndpoint.getInetEndpoint()))) {
-                log.warn("Invalid upstream {}: udpclient requires paired TCP and distinct ordinary/adaptive UDP mappings; nested SOCKS5 requires both a proxy and an RSS endpoint", spec.id);
+                log.warn("Invalid upstream {}: udpclient requires paired TCP and distinct ordinary/adaptive UDP mappings (optional rpcUdpEndpoint must be valid and distinct); nested SOCKS5 requires both a proxy and an RSS endpoint", spec.id);
                 return false;
             }
             boolean standard = spec.type == RssClientConf.UpstreamType.SOCKS5 && spec.rssEndpoint == null;
@@ -634,6 +641,13 @@ public final class RssClient {
                 String explicitSecret = spec.rpcAuthSecret != null ? spec.rpcAuthSecret : conf.rpcAuthSecret;
                 if (!RssSupport.hasRpcAuthMaterial(explicitSecret, peer.getPassword())) {
                     log.warn("Invalid upstream {}: RSS FAST RPC requires non-empty rpcAuthSecret or peer password", spec.id);
+                    return false;
+                }
+                String effectivePeerUser = (peer.getUsername() != null && !peer.getUsername().trim().isEmpty())
+                        ? peer.getUsername().trim() : "rss-client";
+                if (effectivePeerUser.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 37 > 64) {
+                    log.warn("Invalid upstream {}: RSS RPC username '{}' exceeds 27 UTF-8 bytes (peerId with :UUID exceeds 64 bytes)",
+                            spec.id, effectivePeerUser);
                     return false;
                 }
             }

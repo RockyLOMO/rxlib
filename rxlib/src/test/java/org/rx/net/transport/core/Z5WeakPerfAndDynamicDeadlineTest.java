@@ -736,7 +736,7 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
                                             if (dec != null) {
                                                 MultiplexTransportSession s = MultiplexTransportSession.createServer(
                                                         ctx.channel().eventLoop(),
-                                                        null,
+                                                        (org.rx.net.socks.SocksConfig) null,
                                                         dec,
                                                         authSecret,
                                                         ctx.channel(),

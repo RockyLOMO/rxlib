@@ -78,6 +78,11 @@ class SocksProxyServerIntegrationTest {
         }
 
         @Override
+        public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+            throw new UnsupportedOperationException("not used in SocksProxyServerIntegrationTest");
+        }
+
+        @Override
         public boolean claimUdpRelay(int relayPort, InetSocketAddress clientAddr, String token) {
             return server.claimUdpRelay(relayPort, clientAddr, token);
         }
@@ -2268,6 +2273,7 @@ class SocksProxyServerIntegrationTest {
                 @Override public boolean fakeEndpoint(String fakeHost, String realEndpoint, String token) { return true; }
                 @Override public void addWhiteList(InetAddress endpoint, String token) {}
                 @Override public java.util.List<InetAddress> resolveHost(InetAddress srcIp, String host) { return Collections.emptyList(); }
+                @Override public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) { return null; }
                 @Override public SocksRpcCapabilities capabilities(String token) { return serverB.socksRpcCapabilities(token); }
                 @Override public Udp2rawOpenResult openUdp2rawTunnel(Udp2rawOpenRequest request, String token) { return serverB.openUdp2rawTunnel(request, token); }
                 @Override public boolean heartbeatUdp2rawTunnel(String tunnelId, String token) { return serverB.heartbeatUdp2rawTunnel(tunnelId, token); }

@@ -12,6 +12,12 @@
   - 基于 `RXTC` **v2** 二进制握手（首字节 fail-fast 校验 `"RXTC"` 魔数）完成会话 ID、能力位（`FLAG_ADAPTIVE_UDP`、`FLAG_AUTH`、`FLAG_ENCRYPT`、`FLAG_COMPRESS`、`FLAG_RAW_STREAM`、`FLAG_UDP_HOP`、2-bit profile）、`serverUdpAliasPort` 与 MTU 协商，通过 `FRAME_READY` 屏障避免 TCP 粘包与加解密/`AdaptiveTcpHandler` 切入竞争。
   - 当配置非空 `authSecret` 时，握手期强制启用 `FLAG_AUTH` 双向 16 字节 HMAC-SHA256 认证（`Hello` 携带 `clientNonce + clientMac`，服务端通过有界 TTL `NonceReplayCache` 防御 `clientNonce` 重放；`HelloAck` 携带 `serverNonce + serverMac`），在创建会话或进入任何 Fury 反序列化前验证，不通过立即断开。
   - 启用 `enableEncryption`（要求非空 `authSecret`）时，握手成功后立即为每会话/每方向派生独立 AES-128-GCM 密钥并安装 `TransportAeadCodec`（与可选 `zlib` 压缩配合，业务压缩在内、AEAD 加密居中、`EgressCodec` 出口包装位于最外层）。
+  - **通用可靠 Native v4 流入口（2026-12-26）**：`TransportConfig.reliableClient(ep)` / `TransportConfig.reliableServer(port)` 提供面向任意二进制消息的 UDP-first / TCP-fallback 多路可靠流（`RXU4`，服务端同号绑定 UDP+TCP，拒绝旧 `RXTC`、任意目标、datagram 与 0-RTT early data）。
+    - **`NativeSessionAcceptor`**：从 `RssNativeHub` 提取的可复用服务端 `RXU4` 接入层，统一承载认证、nonce 防重放、3× 反放大、`OpenClaimTable`、父会话/逻辑流原子配额、`TCP_BIND` 粘包 `leftover` 保留与未确认会话 5s TTL 回收。
+    - **`MultiplexSocketSnapshot` & `MultiplexCarrierAdapter`**：将 `MultiplexTransportSession` / `MultiplexSessionPool` 与 `SocksConfig` 解耦，提供通用的外层 UDP/TCP 载体回调（`prepareUdp` / `installTcp` / `carrierIdentityKey` / `outerUdpHeaderBytes` 单次扣减），保障冷建与热切一致走同一代理且取消/超时即回收迟到 lease。
+    - **`ControlTimingPolicy.RPC_DEFAULT`**：独立于数据面 `10..30s` 判死阈值的控制流策略（冷 UDP 窗口 `min(600, B/3)` ms、活跃探测 250 ms、判死 750 ms 且至少 2 次未响应、单向 ACK 丢失重换握手代际、恢复探测 5s..30s、未确认会话 TTL 5s）。
+    - **`FrameMemoryBudget` & `CoreFrameDecoder`**：每方向进程级无锁原子帧预算（默认 `16 MiB + 5 B`，含 4B 长度 + 1B 类型），防整数溢出校验 `1 <= bodyLen <= (long) maxFrameBytes + 1L`，发送前/收长度头后预占并在完成、失败或关闭时单次归还。
+    - **`TransportClientFactory`**：统一 `TransportConfig.copy()` 快照（保留瞬态父池、载体适配器与预算句柄）、单截止建连取消与迟到销毁。
   - **虚拟载体支持（`LocalAddress` / `LocalChannel`）**：`TransportServer.startLocal(LocalAddress)`、`TransportClient.connectLocal(LocalAddress)` 与 `Remoting`（`RpcServerConfig.localCarrier` / `RpcClientConfig.localCarrier`）支持在零额外物理 Socket 下将 RRP RAW 中继逻辑流直接桥接为完整的端到端加密 Transport / RPC 会话，并支持 `requestDeferredAdaptive(...)` 延迟挂接外部已验证 UDP 路径。
   - `enableAdaptiveUdp = false` 时纯 TCP，不绑定、不创建任何 UDP Socket（`TransportServer.udpPort() == 0`）。
   - `enableAdaptiveUdp = true` 时在单端口上复用 RSS `daily`（`AdaptiveTcpHandler` + `AdaptiveUdpPort`，不启用端口跳跃与包复制），提供单一层的 FEC + TCP 可靠修复；支持动态 PMTU 探测与 `CHUNK` 收缩，以及通过 `attachVerifiedUdpPath(...)` 接入 `PeerUdpPuncher` 验证后的直连/打洞 UDP 路径。

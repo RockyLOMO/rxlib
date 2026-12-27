@@ -42,6 +42,7 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
 
     private final MultiplexTransportSession session;
     private final int streamId;
+    private volatile long openId;
     private final DefaultChannelConfig config;
     private volatile SocketAddress localAddress;
     private volatile SocketAddress remoteAddress;
@@ -66,9 +67,15 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
 
     MultiplexStreamChannel(MultiplexTransportSession session, int streamId,
                            SocketAddress localAddress, SocketAddress remoteAddress) {
+        this(session, streamId, 0L, localAddress, remoteAddress);
+    }
+
+    MultiplexStreamChannel(MultiplexTransportSession session, int streamId, long openId,
+                           SocketAddress localAddress, SocketAddress remoteAddress) {
         super(null);
         this.session = session;
         this.streamId = streamId;
+        this.openId = openId;
         this.config = new DefaultChannelConfig(this);
         this.config.setWriteBufferWaterMark(new WriteBufferWaterMark(128 * 1024, 256 * 1024));
         this.localAddress = localAddress;
@@ -81,6 +88,17 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
 
     public int streamId() {
         return streamId;
+    }
+
+    public long openId() {
+        return openId;
+    }
+
+    void updateOpenId(long newOpenId) {
+        if (active) {
+            throw new IllegalStateException("Cannot update openId after stream is active");
+        }
+        this.openId = newOpenId;
     }
 
     public boolean usingUdp() {

@@ -1,6 +1,8 @@
 package org.rx.net.transport.core;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.util.AttributeKey;
@@ -77,9 +79,35 @@ public interface TransportSession extends AutoCloseable {
 
     Channel channel();
 
+    /** Allocator for outbound frame encoding without forcing callers to inspect the underlying channel. */
+    default ByteBufAllocator allocator() {
+        Channel ch = channel();
+        return ch != null ? ch.alloc() : PooledByteBufAllocator.DEFAULT;
+    }
+
     void send(ByteBuf payload);
 
     ChannelFuture sendAsync(ByteBuf payload);
+
+    /**
+     * Sends {@code payload} respecting an optional monotonic {@code deadlineNanos} (0 = no deadline).
+     * Always consumes and releases {@code payload}.
+     */
+    default ChannelFuture sendAsync(ByteBuf payload, long deadlineNanos) {
+        return sendAsync(payload);
+    }
+
+    /** Signals that an upper-layer request is waiting for peer data (drives control-stream blackhole probing). */
+    default void beginAwaitingResponse() {
+    }
+
+    default void endAwaitingResponse() {
+    }
+
+    /** Monotonic {@code System.nanoTime()} timestamp of session READY or last valid received frame. */
+    default long lastValidRxNanos() {
+        return 0L;
+    }
 
     ChannelFuture shutdownOutput();
 

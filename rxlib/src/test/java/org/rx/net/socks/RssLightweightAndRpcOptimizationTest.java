@@ -819,6 +819,7 @@ class RssLightweightAndRpcOptimizationTest {
                 @Override public boolean fakeEndpoint(String f, String r, String t) { return realLocal.fakeEndpoint(f, r, t); }
                 @Override public void addWhiteList(java.net.InetAddress e, String t) { realLocal.addWhiteList(e, t); }
                 @Override public List<java.net.InetAddress> resolveHost(java.net.InetAddress s, String h) { return realLocal.resolveHost(s, h); }
+                @Override public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) { return null; }
                 @Override public SocksRpcCapabilities capabilities(String t) {
                     capCalls.incrementAndGet();
                     return realLocal.capabilities(t);

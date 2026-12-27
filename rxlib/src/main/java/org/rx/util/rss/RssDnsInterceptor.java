@@ -7,6 +7,7 @@ import io.netty.handler.codec.dns.DnsRecordType;
 import io.netty.handler.codec.dns.DnsResponseCode;
 import io.netty.handler.codec.dns.DnsSection;
 import lombok.extern.slf4j.Slf4j;
+import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.Sockets;
 import org.rx.net.dns.DnsClient;
 import org.rx.net.dns.DnsMessageUtil;
@@ -14,6 +15,7 @@ import org.rx.net.dns.DnsQueryUpstream;
 import org.rx.net.dns.DnsRecordExchange;
 import org.rx.net.dns.DnsServer;
 import org.rx.net.dns.DoHMessageCodec;
+import org.rx.net.rpc.Remoting;
 import org.rx.net.socks.SocksConfig;
 import org.rx.net.socks.SocksRpcContract;
 import org.rx.net.socks.TrafficUser;
@@ -37,7 +39,6 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
     private static final int MAX_PROXY_UPSTREAM_ATTEMPTS = 3;
     private static final int MIN_TCP_RETRY_BUDGET_MILLIS = 100;
     private static final int MIN_LEGACY_EDNS_RETRY_BUDGET_MILLIS = 50;
-    private static final int LEGACY_RESOLVE_HOST_FALLBACK_TTL_CAP_SECONDS = 300;
 
     /**
      * Context stored transiently on cached entries so the 1000ms hot-L1 background refresher can validate
@@ -308,7 +309,7 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
                 break;
             }
             if (peer.getFacade() != null) {
-                byte[] reply = fetchViaRpc(peer, question, domain, qType, address, ttl, source, query, tcp);
+                byte[] reply = fetchViaRpc(peer, question, domain, qType, query, tcp, deadlineNanos);
                 if (reply != null) {
                     return reply;
                 }
@@ -329,63 +330,55 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
     }
 
     private static byte[] fetchViaRpc(UpstreamSupport peer, DefaultDnsQuestion question,
-                                      String domain, int qType, boolean address, int ttl,
-                                      InetSocketAddress source, DefaultDnsQuery query, boolean tcp) {
+                                      String domain, int qType, DefaultDnsQuery query, boolean tcp,
+                                      long deadlineNanos) {
         SocksRpcContract rpc = peer.getFacade();
         if (rpc == null) {
             return null;
         }
-        // D7: Prefer queryDnsRecord RPC for ALL record types (including A/AAAA) to get real wire TTL, CNAME, SOA, RCODE;
-        // gracefully fall back to resolveHost with conservative TTL when peer/mock does not support queryDnsRecord.
         try {
-            byte[] reply = rpc.queryDnsRecord(domain, qType, tcp, SocksRpcContract.rpcToken());
+            byte[] reply = Remoting.withDeadlineNanos(deadlineNanos,
+                    () -> rpc.queryDnsRecord(domain, qType, tcp, SocksRpcContract.rpcToken()));
             if (reply != null && reply.length >= 12 && reply.length <= 65535) {
+                int replyId = ((reply[0] & 0xFF) << 8) | (reply[1] & 0xFF);
+                DnsRecordExchange.validateWireResponse(
+                        peer.getEndpoint() == null ? null : peer.getEndpoint().getInetEndpoint(),
+                        replyId, domain, qType, question.dnsClass(), reply);
                 peer.recordSuccess(UpstreamSupport.Capability.RPC);
+                if (DiagnosticMetrics.isEnabled()) {
+                    DiagnosticMetrics.record("rx.dns.rpc.query.count", 1D, "outcome=ok,rcode=" + rcodeBucket(reply[3] & 0x0f));
+                }
                 return stampId(reply, query.id());
             }
-            if (!address) {
-                peer.recordFailure(UpstreamSupport.Capability.RPC);
-                return null;
+            peer.recordFailure(UpstreamSupport.Capability.RPC);
+            if (DiagnosticMetrics.isEnabled()) {
+                DiagnosticMetrics.record("rx.dns.rpc.query.count", 1D, "outcome=corrupt,rcode=NONE");
             }
-        } catch (UnsupportedOperationException legacyMock) {
-            if (!address) {
-                peer.recordFailure(UpstreamSupport.Capability.RPC);
-                return null;
-            }
+            return null;
         } catch (Exception e) {
-            if (!address) {
-                peer.recordFailure(UpstreamSupport.Capability.RPC);
-                log.debug("RSS RPC DNS record query failed route={} domain={} type={}",
-                        peer.getRouteId(), domain, qType, e);
-                return null;
+            peer.recordFailure(UpstreamSupport.Capability.RPC);
+            if (DiagnosticMetrics.isEnabled()) {
+                String outcome = (e instanceof java.util.concurrent.TimeoutException) ? "timeout"
+                        : (e instanceof java.io.IOException ? "corrupt" : "error");
+                DiagnosticMetrics.record("rx.dns.rpc.query.count", 1D, "outcome=" + outcome + ",rcode=NONE");
             }
+            log.debug("RSS RPC DNS record query failed route={} domain={} type={}",
+                    peer.getRouteId(), domain, qType, e);
+            return null;
         }
+    }
 
-        // Legacy fallback for A/AAAA when peer/mock only implements resolveHost
-        SocksRpcContract delegate = rpc instanceof RssUpstreamManager.ForwardingSocksRpcContract
-                ? ((RssUpstreamManager.ForwardingSocksRpcContract) rpc).delegate : rpc;
-        List<InetAddress> result;
-        try {
-            result = delegate.resolveHost(source == null ? null : source.getAddress(), domain);
-        } catch (Exception e) {
-            peer.recordFailure(UpstreamSupport.Capability.RPC);
-            log.debug("RSS RPC DNS resolveHost failed route={} domain={}", peer.getRouteId(), domain, e);
-            return null;
+    private static String rcodeBucket(int rcode) {
+        if (rcode == DnsResponseCode.NOERROR.intValue()) {
+            return "NOERROR";
         }
-        if (result == null) {
-            peer.recordFailure(UpstreamSupport.Capability.RPC);
-            return null;
+        if (rcode == DnsResponseCode.NXDOMAIN.intValue()) {
+            return "NXDOMAIN";
         }
-        peer.recordSuccess(UpstreamSupport.Capability.RPC);
-        if (result.isEmpty()) {
-            return error(query, DnsResponseCode.NXDOMAIN);
+        if (rcode == DnsResponseCode.SERVFAIL.intValue()) {
+            return "SERVFAIL";
         }
-        int conservativeTtl = Math.max(1, Math.min(ttl, LEGACY_RESOLVE_HOST_FALLBACK_TTL_CAP_SECONDS));
-        try {
-            return encode(DnsMessageUtil.newAddressResponse(query, true, question, conservativeTtl, result));
-        } catch (Exception e) {
-            return null;
-        }
+        return "OTHER";
     }
 
     private static byte[] fetchViaStandardSocks5(RssRuntime.RuntimeGeneration gen, RssUpstreamManager manager,

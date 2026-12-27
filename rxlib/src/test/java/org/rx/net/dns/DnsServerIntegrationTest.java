@@ -69,6 +69,11 @@ public class DnsServerIntegrationTest extends AbstractTester {
         @Override
         public void addWhiteList(InetAddress endpoint, String token) {
         }
+
+        @Override
+        public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+            throw new UnsupportedOperationException("not used in DnsServerIntegrationTest");
+        }
     }
 
     @Test

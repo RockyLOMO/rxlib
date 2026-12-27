@@ -20,6 +20,7 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 public final class RssRpcApp implements SocksRpcContract {
     private static final Object[] FAKE_ENDPOINT_LOCKS = new Object[64];
@@ -32,6 +33,7 @@ public final class RssRpcApp implements SocksRpcContract {
 
     private final AtomicReference<SocksProxyServer> svrSide;
     private final WowEndpointRegistry wowEndpoints;
+    private final Supplier<List<InetSocketAddress>> dnsResolverSupplier;
 
     @Override
     public boolean observeWowEndpoint(org.rx.net.socks.WowEndpointObservation observation) {
@@ -60,8 +62,14 @@ public final class RssRpcApp implements SocksRpcContract {
     }
 
     public RssRpcApp(SocksProxyServer svrSide, WowEndpointRegistry wowEndpoints) {
+        this(svrSide, wowEndpoints, DnsClient::remoteNameServers);
+    }
+
+    RssRpcApp(SocksProxyServer svrSide, WowEndpointRegistry wowEndpoints,
+              Supplier<List<InetSocketAddress>> dnsResolverSupplier) {
         this.svrSide = new AtomicReference<>(Objects.requireNonNull(svrSide, "svrSide"));
         this.wowEndpoints = wowEndpoints;
+        this.dnsResolverSupplier = dnsResolverSupplier != null ? dnsResolverSupplier : DnsClient::remoteNameServers;
     }
 
     public void setServer(SocksProxyServer svrSide) {
@@ -146,8 +154,9 @@ public final class RssRpcApp implements SocksRpcContract {
     @Override
     @SneakyThrows
     public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+        requireAuthenticatedRpcSession("queryDnsRecord");
         SocksRpcContract.requireValidRpcToken(token);
-        return org.rx.net.dns.DnsRecordExchange.query(DnsClient.remoteNameServers(), domain, type, tcp);
+        return org.rx.net.dns.DnsRecordExchange.query(dnsResolverSupplier.get(), domain, type, tcp);
     }
 
     @Override

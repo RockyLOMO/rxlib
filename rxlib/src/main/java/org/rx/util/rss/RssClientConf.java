@@ -32,7 +32,7 @@ public class RssClientConf {
                     for (String field : obj.keySet()) {
                         switch (field) {
                             case "id": case "weight": case "type": case "endpoint": case "rssEndpoint":
-                            case "rpcEndpoint": case "rpcAuthSecret": case "tcpClient": case "udpClient":
+                            case "rpcEndpoint": case "rpcUdpEndpoint": case "rpcAuthSecret": case "tcpClient": case "udpClient":
                             case "adaptiveUdpClient": case "udpPort": case "egress": case "managedUdp2raw":
                                 break;
                             default:
@@ -46,6 +46,7 @@ public class RssClientConf {
                     }
                     server.rssEndpoint = readSocksServerEndpoint(obj.get("rssEndpoint"));
                     server.rpcEndpoint = readSocketAddress(obj.get("rpcEndpoint"));
+                    server.rpcUdpEndpoint = readSocketAddress(obj.get("rpcUdpEndpoint"));
                     server.rpcAuthSecret = obj.getString("rpcAuthSecret");
                     server.setId(obj.getString("id"));
                     server.setWeight(obj.getInteger("weight"));
@@ -393,6 +394,8 @@ public class RssClientConf {
         public UpstreamType type = UpstreamType.RSS;
         public AuthenticEndpoint rssEndpoint;
         public InetSocketAddress rpcEndpoint;
+        // Optional dedicated UDP mapping for fixed UDPCLIENT RSS RPC control plane (never reuses udpClient/adaptiveUdpClient).
+        public InetSocketAddress rpcUdpEndpoint;
         @JSONField(serialize = false)
         public String rpcAuthSecret;
         public Integer weight;

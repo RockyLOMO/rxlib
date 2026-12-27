@@ -2079,11 +2079,20 @@ public class ObjectPool<T> extends Disposable {
      * Prefer {@link #borrowLease()} for async, cross-thread, or network resource workflows.</p>
      */
     public T borrow() throws TimeoutException {
-        return borrowConf().wrapper.instance;
+        return borrowConf(false, 0L).wrapper.instance;
     }
 
     public Lease<T> borrowLease() throws TimeoutException {
-        ObjectConf<T> c = borrowConf();
+        ObjectConf<T> c = borrowConf(false, 0L);
+        return new PoolLease<>(this, c, c.getGeneration(), c.wrapper.instance);
+    }
+
+    /**
+     * Borrows a generation-safe {@link Lease} bounded by the earliest of this pool's {@code borrowTimeout},
+     * any active outer borrow deadline, and {@code deadlineNanos}.
+     */
+    public Lease<T> borrowLeaseUntil(long deadlineNanos) throws TimeoutException {
+        ObjectConf<T> c = borrowConf(true, deadlineNanos);
         return new PoolLease<>(this, c, c.getGeneration(), c.wrapper.instance);
     }
 
@@ -2149,7 +2158,7 @@ public class ObjectPool<T> extends Disposable {
         return null;
     }
 
-    private ObjectConf<T> borrowConf() throws TimeoutException {
+    private ObjectConf<T> borrowConf(boolean hasExplicitDeadline, long explicitDeadlineNanos) throws TimeoutException {
         checkBorrowable();
         Throwable lastError = null;
         DeadlineSlot deadlineSlot = CURRENT_BORROW_DEADLINE.get();
@@ -2158,6 +2167,9 @@ public class ObjectPool<T> extends Disposable {
         long ownDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(borrowTimeout);
         long deadlineNanos = (hadPrevDeadline && prevDeadlineNanos - ownDeadlineNanos < 0L)
                 ? prevDeadlineNanos : ownDeadlineNanos;
+        if (hasExplicitDeadline && explicitDeadlineNanos - deadlineNanos < 0L) {
+            deadlineNanos = explicitDeadlineNanos;
+        }
         deadlineSlot.active = true;
         deadlineSlot.deadlineNanos = deadlineNanos;
         boolean demandRegistered = false;
@@ -2215,7 +2227,7 @@ public class ObjectPool<T> extends Disposable {
                                 checkBorrowable();
                                 continue;
                             }
-                            if (System.nanoTime() > deadlineNanos) {
+                            if (deadlineNanos - System.nanoTime() <= 0L) {
                                 // Healthy object validated after borrow deadline: return cleanly to idle and fail timeout
                                 recycleLease(c, ObjectConf.genOf(expectedStateAndGen));
                                 break;

@@ -19,7 +19,7 @@ import org.rx.net.socks.SocksConfig;
 import org.rx.net.socks.SocksProxyServer;
 import org.rx.net.socks.SocksRpcContract;
 import org.rx.net.socks.SocksUser;
-import org.rx.net.transport.TcpServerConfig;
+import org.rx.net.transport.core.TransportServer;
 
 import java.util.Map;
 
@@ -142,35 +142,70 @@ public final class RssServer {
                 return eq(u, ssUser.getUsername()) ? ssUser.getPassword() : null;
             }
         };
-        SocksProxyServer outSvr = new SocksProxyServer(outConf, defAuth);
-        attachOnDemandHopFirewall(outSvr);
-        enforceServerDnsPolicy(outSvr);
         int actualRpcPort = rpcPort == null ? port + 1 : rpcPort;
-        RpcServerConfig rpcConf = configureRssRpcServerConfig(
-                actualRpcPort, options.get("rpcAuthSecret"), ssUser.getUsername(), ssUser.getPassword(),
-                outConf.effectiveServerEgressConfig());
-        WowEndpointRegistry wowEndpoints = WowEndpointRegistry.fromEnvironment();
-        RssRpcApp app = new RssRpcApp(outSvr, wowEndpoints);
-        outSvr.setFakeEndpointResolver(app::recoverFakeEndpoint);
-        Remoting.register(app, rpcConf);
-        serverInit();
-        httpServer.requestAsync("/api/wow/endpoint", wowEndpoints);
+        validateRpcPort(actualRpcPort, outConf, RxConfig.INSTANCE.getNet().getHttp().getServerPort());
+        SocksProxyServer outSvr = new SocksProxyServer(outConf, defAuth);
+        TransportServer rpcServer = null;
+        RssRpcApp app;
+        try {
+            attachOnDemandHopFirewall(outSvr);
+            enforceServerDnsPolicy(outSvr);
+            RpcServerConfig rpcConf = configureRssRpcServerConfig(
+                    actualRpcPort, options.get("rpcAuthSecret"), ssUser.getUsername(), ssUser.getPassword(),
+                    outConf.effectiveServerEgressConfig());
+            WowEndpointRegistry wowEndpoints = WowEndpointRegistry.fromEnvironment();
+            app = new RssRpcApp(outSvr, wowEndpoints);
+            outSvr.setFakeEndpointResolver(app::recoverFakeEndpoint);
+            rpcServer = Remoting.register(app, rpcConf);
+            serverInit();
+            httpServer.requestAsync("/api/wow/endpoint", wowEndpoints);
+        } catch (Throwable e) {
+            if (rpcServer != null) {
+                try {
+                    rpcServer.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                outSvr.close();
+            } catch (Throwable ignored) {
+            }
+            throw org.rx.exception.InvalidException.sneaky(e);
+        }
         app.await();
+    }
+
+    public static void validateRpcPort(int actualRpcPort, SocksConfig outConf, int httpServerPort) {
+        if (actualRpcPort < 1 || actualRpcPort > 65535) {
+            throw new IllegalArgumentException("actualRpcPort must be in 1..65535: " + actualRpcPort);
+        }
+        if (outConf != null) {
+            if (actualRpcPort == outConf.getListenPort()) {
+                throw new IllegalArgumentException("actualRpcPort conflicts with server listenPort " + outConf.getListenPort());
+            }
+            if (outConf.getFixedUdpPort() > 0 && actualRpcPort == outConf.getFixedUdpPort()) {
+                throw new IllegalArgumentException("actualRpcPort conflicts with fixedUdpPort " + outConf.getFixedUdpPort());
+            }
+            int first = outConf.getDailyPortFirst();
+            int last = outConf.getDailyPortLast();
+            if (first > 0 && last >= first && actualRpcPort >= first && actualRpcPort <= last) {
+                throw new IllegalArgumentException("actualRpcPort " + actualRpcPort + " conflicts with udpHopPorts " + first + ".." + last);
+            }
+            org.rx.net.transport.core.carrier.ManagedUdp2rawConfig mc = outConf.getManagedUdp2raw();
+            if (mc != null && mc.isEnabled() && mc.getListenPort() > 0 && actualRpcPort == mc.getListenPort()) {
+                throw new IllegalArgumentException("actualRpcPort conflicts with managedUdp2raw listenPort " + mc.getListenPort());
+            }
+        }
+        if (httpServerPort > 0 && actualRpcPort == httpServerPort) {
+            throw new IllegalArgumentException("actualRpcPort conflicts with HTTP serverPort " + httpServerPort);
+        }
     }
 
     public static RpcServerConfig configureRssRpcServerConfig(
             int rpcPort, String explicitRpcAuthSecret, String shadowUsername, String shadowPassword,
             org.rx.net.EgressConfig egressConfig) {
-        org.rx.net.transport.core.TransportConfig tc = org.rx.net.transport.core.TransportConfig.pureTcpServer(rpcPort);
-        tc.setEnableAdaptiveUdp(false);
-        tc.setEnableCompression(false);
-        tc.setSecurityMode(org.rx.net.SecurityMode.FAST);
-        tc.setEnableEncryption(true);
-        tc.setAuthSecret(RssSupport.resolveRpcAuthSecret(explicitRpcAuthSecret, shadowUsername, shadowPassword));
-        tc.setEgressConfig(egressConfig != null ? egressConfig : org.rx.net.EgressConfig.none());
-        tc.getTcpServerConfig().setConnectTimeoutMillis(SocksRpcContract.FAKE_RECOVER_RPC_TIMEOUT_MILLIS);
-        tc.validateSecurity(true, false);
-
+        org.rx.net.transport.core.TransportConfig tc = RssSupport.buildRssRpcServerTransport(
+                rpcPort, explicitRpcAuthSecret, shadowUsername, shadowPassword, egressConfig);
         RpcServerConfig rpcConf = new RpcServerConfig(tc);
         rpcConf.setEventComputeVersion(RpcServerConfig.EVENT_LATEST_COMPUTE);
         rpcConf.getEventBroadcastVersions().add(SocksRpcContract.RPC_EVENT_VERSION);

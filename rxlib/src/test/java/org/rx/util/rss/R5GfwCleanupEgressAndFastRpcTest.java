@@ -46,9 +46,28 @@ import static org.rx.core.Sys.toJsonString;
 public class R5GfwCleanupEgressAndFastRpcTest {
 
     private static int freePort() throws Exception {
-        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            return s.getLocalPort();
+        for (int i = 0; i < 256; i++) {
+            int port = java.util.concurrent.ThreadLocalRandom.current().nextInt(10000, 48000);
+            ServerSocket s = new ServerSocket();
+            java.net.DatagramSocket udp = new java.net.DatagramSocket(null);
+            try {
+                s.bind(new InetSocketAddress(port));
+                udp.setReuseAddress(false);
+                udp.bind(new InetSocketAddress(port));
+                return port;
+            } catch (java.net.SocketException ignored) {
+            } finally {
+                try {
+                    udp.close();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    s.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
+        throw new IllegalStateException("No free TCP+UDP port");
     }
 
     @Test
@@ -298,19 +317,35 @@ public class R5GfwCleanupEgressAndFastRpcTest {
         tapAccept.start();
 
         try {
-            // 1. Authorized FAST client works across NONE, ZLIB_STORED, and HTTP against Server AUTO!
+            // 1. Authorized reliable Native UDP-first client works directly against RPC server
+            TransportConfig directTc = RssSupport.buildRssRpcClientTransport(
+                    new InetSocketAddress("127.0.0.1", rpcPort), secret, "r5-direct-udp");
+            RpcClientConfig<SocksRpcContract> directCfg = RpcClientConfig.poolMode(directTc, 0, 2);
+            directCfg.setRequestTimeoutMillis(3000);
+            SocksRpcContract directFacade = Remoting.createFacade(SocksRpcContract.class, directCfg);
+            try {
+                assertTrue(Remoting.ping(directFacade, 3000), "Reliable Native UDP-first RPC ping must succeed");
+                assertNotNull(directFacade.capabilities(SocksRpcContract.rpcToken()));
+                assertFalse(rpcServer.sessions().isEmpty());
+                rpcServer.sessions().values().forEach(sess -> {
+                    assertTrue(sess.isAuthenticated(), "Server session must be authenticated");
+                    assertTrue(sess.isEncrypted(), "Server session must be FAST AEAD encrypted");
+                });
+            } finally {
+                directFacade.close();
+            }
+
+            // 2. Authorized reliable Native TCP fallback works across NONE, ZLIB_STORED, and HTTP against Server AUTO!
             for (EgressCodec egress : new EgressCodec[]{EgressCodec.NONE, EgressCodec.ZLIB_STORED, EgressCodec.HTTP}) {
-                RpcClientConfig<SocksRpcContract> cliCfg = RpcClientConfig.poolMode(
-                        new InetSocketAddress("127.0.0.1", tapPort), 0, 2);
+                TransportConfig cliTc = RssSupport.buildRssRpcClientTransport(
+                        new InetSocketAddress("127.0.0.1", tapPort), null, false, null, secret,
+                        EgressConfig.client(egress), "r5-tcp-" + egress.name(), "pooled", "r5", 1L, null);
+                cliTc.setUdpCarrierDisabled(true);
+                RpcClientConfig<SocksRpcContract> cliCfg = RpcClientConfig.poolMode(cliTc, 0, 2);
                 cliCfg.setRequestTimeoutMillis(3000);
-                cliCfg.getTransportConfig().setEnableAdaptiveUdp(false);
-                cliCfg.getTransportConfig().setSecurityMode(SecurityMode.FAST);
-                cliCfg.getTransportConfig().setEnableEncryption(true);
-                cliCfg.getTransportConfig().setAuthSecret(secret);
-                cliCfg.getTransportConfig().setEgressConfig(EgressConfig.client(egress));
                 SocksRpcContract facade = Remoting.createFacade(SocksRpcContract.class, cliCfg);
                 try {
-                    assertTrue(Remoting.ping(facade, 3000), "FAST RPC ping must succeed for egress=" + egress);
+                    assertTrue(Remoting.ping(facade, 3000), "Reliable Native RPC ping must succeed for egress=" + egress);
                     SocksRpcCapabilities caps = facade.capabilities(SocksRpcContract.rpcToken());
                     assertNotNull(caps);
                     assertFalse(rpcServer.sessions().isEmpty());
@@ -332,7 +367,22 @@ public class R5GfwCleanupEgressAndFastRpcTest {
                         "Business rpcToken must NEVER appear in plaintext on FAST AEAD wire");
             }
 
-            // 2. Unencrypted client MUST be rejected (fail closed)
+            // 3. Legacy RXTC pure-TCP client MUST be rejected by strict RXU4 Native RSS RPC server!
+            RpcClientConfig<SocksRpcContract> legacyRxtc = RpcClientConfig.poolMode(
+                    new InetSocketAddress("127.0.0.1", rpcPort), 0, 1);
+            legacyRxtc.setRequestTimeoutMillis(1500);
+            legacyRxtc.getTransportConfig().setEnableAdaptiveUdp(false);
+            legacyRxtc.getTransportConfig().setSecurityMode(SecurityMode.FAST);
+            legacyRxtc.getTransportConfig().setEnableEncryption(true);
+            legacyRxtc.getTransportConfig().setAuthSecret(secret);
+            SocksRpcContract legacyFacade = Remoting.createFacade(SocksRpcContract.class, legacyRxtc);
+            try {
+                assertFalse(Remoting.ping(legacyFacade, 1500), "Legacy RXTC client must be rejected by Native RSS RPC server");
+            } finally {
+                legacyFacade.close();
+            }
+
+            // 4. Unencrypted client MUST be rejected (fail closed)
             RpcClientConfig<SocksRpcContract> plainCli = RpcClientConfig.poolMode(
                     new InetSocketAddress("127.0.0.1", rpcPort), 0, 1);
             plainCli.setRequestTimeoutMillis(1500);
@@ -346,13 +396,11 @@ public class R5GfwCleanupEgressAndFastRpcTest {
                 plainFacade.close();
             }
 
-            // 3. Wrong secret client MUST be rejected (fail closed)
-            RpcClientConfig<SocksRpcContract> wrongCli = RpcClientConfig.poolMode(
-                    new InetSocketAddress("127.0.0.1", rpcPort), 0, 1);
+            // 5. Wrong secret client MUST be rejected (fail closed)
+            TransportConfig wrongTc = RssSupport.buildRssRpcClientTransport(
+                    new InetSocketAddress("127.0.0.1", rpcPort), "wrong-secret-value", "r5-wrong");
+            RpcClientConfig<SocksRpcContract> wrongCli = RpcClientConfig.poolMode(wrongTc, 0, 1);
             wrongCli.setRequestTimeoutMillis(1500);
-            wrongCli.getTransportConfig().setEnableAdaptiveUdp(false);
-            wrongCli.getTransportConfig().setEnableEncryption(true);
-            wrongCli.getTransportConfig().setAuthSecret("wrong-secret-value");
             SocksRpcContract wrongFacade = Remoting.createFacade(SocksRpcContract.class, wrongCli);
             try {
                 assertFalse(Remoting.ping(wrongFacade, 1500), "Wrong-secret RPC client must be rejected");
@@ -360,7 +408,7 @@ public class R5GfwCleanupEgressAndFastRpcTest {
                 wrongFacade.close();
             }
 
-            // 4. Replaying captured first NONE handshake bytes MUST be rejected by replay cache!
+            // 6. Replaying captured first NONE handshake bytes MUST be rejected by replay cache!
             byte[] firstNoneWire = capturedClientBytes.get(0);
             assertTrue(firstNoneWire.length >= 60);
             try (Socket replay = new Socket("127.0.0.1", rpcPort)) {
@@ -368,18 +416,18 @@ public class R5GfwCleanupEgressAndFastRpcTest {
                 replay.getOutputStream().write(firstNoneWire, 0, Math.min(firstNoneWire.length, 256));
                 replay.getOutputStream().flush();
                 int r = replay.getInputStream().read();
-                assertEquals(-1, r, "Replayed RXTC Hello must be rejected and closed with zero HelloAck");
+                assertEquals(-1, r, "Replayed RXU4 handshake must be rejected and closed");
             }
 
-            // 5. Mid-stream AEAD ciphertext tampering MUST fail closed!
+            // 7. Mid-stream AEAD ciphertext tampering MUST fail closed!
             flipNextPayload.set(true);
-            RpcClientConfig<SocksRpcContract> tamperCli = RpcClientConfig.statefulMode(
-                    new InetSocketAddress("127.0.0.1", tapPort), 1);
-            tamperCli.getTcpConfig().setEnableReconnect(false);
+            TransportConfig tamperTc = RssSupport.buildRssRpcClientTransport(
+                    new InetSocketAddress("127.0.0.1", tapPort), null, false, null, secret,
+                    EgressConfig.none(), "r5-tamper", "event", "r5", 1L, null);
+            tamperTc.setUdpCarrierDisabled(true);
+            tamperTc.getTcpClientConfig().setEnableReconnect(false);
+            RpcClientConfig<SocksRpcContract> tamperCli = RpcClientConfig.statefulMode(tamperTc, 1);
             tamperCli.setRequestTimeoutMillis(1500);
-            tamperCli.getTransportConfig().setEnableAdaptiveUdp(false);
-            tamperCli.getTransportConfig().setEnableEncryption(true);
-            tamperCli.getTransportConfig().setAuthSecret(secret);
             SocksRpcContract tamperFacade = Remoting.createFacade(SocksRpcContract.class, tamperCli);
             try {
                 assertThrows(Exception.class, () -> tamperFacade.capabilities(SocksRpcContract.rpcToken()),
@@ -436,13 +484,10 @@ public class R5GfwCleanupEgressAndFastRpcTest {
                 rpcPort, secret, "u", "p", EgressConfig.none());
         TransportServer rpcServer = Remoting.register(new RssRpcApp(backSvr), serverCfg);
 
-        RpcClientConfig<SocksRpcContract> clientCfg = RpcClientConfig.poolMode(
-                new InetSocketAddress("127.0.0.1", rpcPort), 0, 2);
+        TransportConfig cliTc = RssSupport.buildRssRpcClientTransport(
+                new InetSocketAddress("127.0.0.1", rpcPort), secret, "r5-min0-cli");
+        RpcClientConfig<SocksRpcContract> clientCfg = RpcClientConfig.poolMode(cliTc, 0, 2);
         clientCfg.setRequestTimeoutMillis(2000);
-        clientCfg.getTransportConfig().setEnableAdaptiveUdp(false);
-        clientCfg.getTransportConfig().setSecurityMode(SecurityMode.FAST);
-        clientCfg.getTransportConfig().setEnableEncryption(true);
-        clientCfg.getTransportConfig().setAuthSecret(secret);
         SocksRpcContract facade = Remoting.createFacade(SocksRpcContract.class, clientCfg);
 
         try {

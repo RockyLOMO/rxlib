@@ -13,6 +13,14 @@ public interface RpcTransportClientPool extends AutoCloseable {
      */
     ObjectPool.Lease<TransportClient> borrowLease();
 
+    /**
+     * Borrows a generation-safe lease without exceeding the monotonic {@code deadlineNanos}.
+     * Custom implementations MUST override this explicitly; ignoring deadlines is forbidden.
+     */
+    default ObjectPool.Lease<TransportClient> borrowLeaseUntil(long deadlineNanos) {
+        throw new UnsupportedOperationException("borrowLeaseUntil not implemented by " + getClass().getName());
+    }
+
     default boolean isHealthy() {
         return true;
     }

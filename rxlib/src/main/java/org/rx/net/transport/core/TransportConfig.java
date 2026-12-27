@@ -8,9 +8,15 @@ import org.rx.net.EgressConfig;
 import org.rx.net.rss.RssUdpMtuBudget;
 import org.rx.net.transport.TcpClientConfig;
 import org.rx.net.transport.TcpServerConfig;
+import org.rx.net.transport.core.multiplex.MultiplexCarrierAdapter;
+import org.rx.net.transport.core.multiplex.MultiplexSessionPool;
+import org.rx.net.transport.core.path.ControlTimingPolicy;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
+import org.rx.net.transport.core.wire.NativeProtocol;
 
 import java.io.Serializable;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Shared transport configuration for raw {@link io.netty.buffer.ByteBuf} reliable streams.
@@ -55,6 +61,33 @@ public final class TransportConfig implements Serializable {
     @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
     private String authSecret;
     private String peerId;
+
+    // ---- Native v4 ("RXU4") universal reliable-stream configuration ----
+    private boolean reliableNative;
+    private String serviceId;
+    private InetSocketAddress udpEndpoint;
+    private boolean udpCarrierDisabled;
+    private boolean fixedUdpTarget = true;
+    private int maxSessionsPerKey = 1;
+    private int maxStreamsPerSession = NativeProtocol.DEFAULT_MAX_STREAMS_PER_SESSION;
+    private int serverMaxParentSessions = 32;
+    private int serverMaxActiveStreams = 128;
+    private ControlTimingPolicy controlTimingPolicy;
+    private String roleTag;
+    private String routeId;
+    private long configGeneration;
+
+    // Transient runtime handles injected by owner / TransportClientFactory (never serialized by Sys.deepClone).
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    private transient MultiplexSessionPool parentSessionPool;
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    private transient MultiplexCarrierAdapter carrierAdapter;
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    private transient RecoveryMemoryBudget recoveryMemoryBudget;
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    private transient FrameMemoryBudget outboundFrameBudget;
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    private transient FrameMemoryBudget inboundFrameBudget;
 
     public void setSecurityMode(org.rx.net.SecurityMode mode) {
         org.rx.net.SecurityMode effective = mode == null ? org.rx.net.SecurityMode.FAST : mode;
@@ -108,6 +141,87 @@ public final class TransportConfig implements Serializable {
         return config;
     }
 
+    /** Creates a Native v4 UDP-first / TCP-fallback reliable-stream client config. */
+    public static TransportConfig reliableClient(InetSocketAddress serverEndpoint) {
+        TransportConfig config = new TransportConfig();
+        config.getTcpClientConfig().setServerEndpoint(serverEndpoint);
+        config.setReliableNative(true);
+        config.setEnableAdaptiveUdp(false);
+        config.setSecurityMode(org.rx.net.SecurityMode.FAST);
+        config.setEnableEncryption(true);
+        config.setEnableCompression(false);
+        config.setUdpMtu(DEFAULT_UDP_MTU);
+        config.setFixedUdpTarget(true);
+        config.setControlTimingPolicy(ControlTimingPolicy.RPC_DEFAULT);
+        config.setMaxSessionsPerKey(1);
+        config.setMaxStreamsPerSession(NativeProtocol.DEFAULT_MAX_STREAMS_PER_SESSION);
+        return config;
+    }
+
+    /** Creates a Native v4 UDP-first / TCP-fallback reliable-stream server config binding UDP+TCP on the same port. */
+    public static TransportConfig reliableServer(int listenPort) {
+        TransportConfig config = new TransportConfig();
+        config.setTcpServerConfig(new TcpServerConfig(listenPort));
+        config.setReliableNative(true);
+        config.setEnableAdaptiveUdp(false);
+        config.setSecurityMode(org.rx.net.SecurityMode.FAST);
+        config.setEnableEncryption(true);
+        config.setEnableCompression(false);
+        config.setUdpMtu(DEFAULT_UDP_MTU);
+        config.setUdpBindPort(listenPort);
+        config.setControlTimingPolicy(ControlTimingPolicy.RPC_DEFAULT);
+        config.setServerMaxParentSessions(32);
+        config.setServerMaxActiveStreams(128);
+        return config;
+    }
+
+    /** Shallow-safe config snapshot preserving transient runtime handles (avoids slow {@code Sys.deepClone}). */
+    public TransportConfig copy() {
+        TransportConfig c = new TransportConfig();
+        if (this.tcpClientConfig != null) {
+            c.tcpClientConfig = org.rx.core.Sys.deepClone(this.tcpClientConfig);
+        } else {
+            c.tcpClientConfig = null;
+        }
+        if (this.tcpServerConfig != null) {
+            c.tcpServerConfig = org.rx.core.Sys.deepClone(this.tcpServerConfig);
+        }
+        c.egressConfig = this.egressConfig == null ? EgressConfig.none() : this.egressConfig.copy();
+        c.egressConfigExplicit = this.egressConfigExplicit;
+        c.securityMode = this.securityMode;
+        c.handshakeMode = this.handshakeMode;
+        c.maxBusinessInflateBytes = this.maxBusinessInflateBytes;
+        c.enableAdaptiveUdp = this.enableAdaptiveUdp;
+        c.udpBindPort = this.udpBindPort;
+        c.udpMtu = this.udpMtu;
+        c.maxFrameBytes = this.maxFrameBytes;
+        c.handshakeTimeoutMillis = this.handshakeTimeoutMillis;
+        c.enableCompression = this.enableCompression;
+        c.compressionLevel = this.compressionLevel;
+        c.enableEncryption = this.enableEncryption;
+        c.authSecret = this.authSecret;
+        c.peerId = this.peerId;
+        c.reliableNative = this.reliableNative;
+        c.serviceId = this.serviceId;
+        c.udpEndpoint = this.udpEndpoint;
+        c.udpCarrierDisabled = this.udpCarrierDisabled;
+        c.fixedUdpTarget = this.fixedUdpTarget;
+        c.maxSessionsPerKey = this.maxSessionsPerKey;
+        c.maxStreamsPerSession = this.maxStreamsPerSession;
+        c.serverMaxParentSessions = this.serverMaxParentSessions;
+        c.serverMaxActiveStreams = this.serverMaxActiveStreams;
+        c.controlTimingPolicy = this.controlTimingPolicy;
+        c.roleTag = this.roleTag;
+        c.routeId = this.routeId;
+        c.configGeneration = this.configGeneration;
+        c.parentSessionPool = this.parentSessionPool;
+        c.carrierAdapter = this.carrierAdapter;
+        c.recoveryMemoryBudget = this.recoveryMemoryBudget;
+        c.outboundFrameBudget = this.outboundFrameBudget;
+        c.inboundFrameBudget = this.inboundFrameBudget;
+        return c;
+    }
+
     public void setEgressConfig(EgressConfig egressConfig) {
         this.egressConfig = egressConfig == null ? EgressConfig.none() : egressConfig.copy();
         this.egressConfigExplicit = egressConfig != null;
@@ -159,6 +273,44 @@ public final class TransportConfig implements Serializable {
 
     public void validateSecurity(boolean server, boolean localCarrier) {
         String role = server ? "TransportServer" : "TransportClient";
+        if (reliableNative) {
+            if (localCarrier) {
+                throw new IllegalArgumentException(role + " reliableNative cannot use LocalChannel carrier");
+            }
+            if (enableAdaptiveUdp) {
+                throw new IllegalArgumentException(role + " reliableNative conflicts with legacy enableAdaptiveUdp=true");
+            }
+            if (effectiveSecurityMode() != org.rx.net.SecurityMode.FAST) {
+                throw new IllegalArgumentException(role + " reliableNative requires SecurityMode.FAST");
+            }
+            if (!enableEncryption) {
+                throw new IllegalArgumentException(role + " reliableNative requires enableEncryption=true");
+            }
+            if (!TransportProtocol.hasAuthSecret(authSecret)) {
+                throw new IllegalArgumentException(role + " reliableNative requires non-empty authSecret");
+            }
+            if (serviceId == null || serviceId.isEmpty()
+                    || serviceId.getBytes(StandardCharsets.UTF_8).length > NativeProtocol.MAX_OPEN_METADATA_BYTES) {
+                throw new IllegalArgumentException(role + " reliableNative requires valid serviceId (1.."
+                        + NativeProtocol.MAX_OPEN_METADATA_BYTES + " UTF-8 bytes)");
+            }
+            if (peerId != null) {
+                int peerBytes = peerId.getBytes(StandardCharsets.UTF_8).length;
+                if (peerId.trim().isEmpty() || peerBytes < 1 || peerBytes > NativeProtocol.MAX_PEER_ID_BYTES) {
+                    throw new IllegalArgumentException(role + " reliableNative peerId UTF-8 bytes must be 1.."
+                            + NativeProtocol.MAX_PEER_ID_BYTES + ": " + peerBytes);
+                }
+            }
+            if (server) {
+                if (tcpServerConfig == null) {
+                    throw new IllegalArgumentException(role + " reliableNative requires tcpServerConfig");
+                }
+                int listenPort = tcpServerConfig.getListenPort();
+                if (listenPort < 0 || listenPort > 65535) {
+                    throw new IllegalArgumentException(role + " reliableNative listenPort out of range: " + listenPort);
+                }
+            }
+        }
         if (enableEncryption) {
             if (effectiveSecurityMode() == org.rx.net.SecurityMode.NONE) {
                 throw new IllegalArgumentException(role + " encryption requires SecurityMode.FAST");
@@ -214,8 +366,8 @@ public final class TransportConfig implements Serializable {
     }
 
     public void setMaxFrameBytes(int maxFrameBytes) {
-        if (maxFrameBytes <= 0) {
-            throw new IllegalArgumentException("maxFrameBytes must be positive: " + maxFrameBytes);
+        if (maxFrameBytes <= 0 || maxFrameBytes > Integer.MAX_VALUE - 5) {
+            throw new IllegalArgumentException("maxFrameBytes must be in 1.." + (Integer.MAX_VALUE - 5) + ": " + maxFrameBytes);
         }
         this.maxFrameBytes = maxFrameBytes;
     }

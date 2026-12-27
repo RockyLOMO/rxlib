@@ -1,6 +1,7 @@
 package org.rx.net.rpc;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelFuture;
 import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.DefaultPromise;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -27,6 +28,7 @@ import org.rx.core.Tasks;
 import org.rx.core.ThreadPool;
 import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.exception.InvalidException;
+import org.rx.net.NetObjectPool;
 import org.rx.net.Sockets;
 import org.rx.net.rpc.protocol.EventFlag;
 import org.rx.net.rpc.protocol.EventMessage;
@@ -53,8 +55,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -70,12 +75,110 @@ import static org.rx.core.Sys.toJsonString;
 
 @Slf4j
 public final class Remoting {
+    static final class DeadlineSlot {
+        boolean active;
+        long deadlineNanos;
+    }
+
+    private static final FastThreadLocal<DeadlineSlot> CALL_DEADLINE = new FastThreadLocal<DeadlineSlot>() {
+        @Override
+        protected DeadlineSlot initialValue() {
+            return new DeadlineSlot();
+        }
+    };
+
+    /**
+     * Scopes a monotonic {@code System.nanoTime()} deadline to synchronous RPC calls on the current thread.
+     * Nested scopes intersect using the earliest deadline and restore/remove the previous slot in {@code finally}.
+     */
+    @SneakyThrows
+    public static <T> T withDeadlineNanos(long deadlineNanos, @NonNull org.rx.util.function.Func<T> action) {
+        DeadlineSlot slot = CALL_DEADLINE.get();
+        boolean hadPrev = slot.active;
+        long prevDeadline = slot.deadlineNanos;
+        slot.active = true;
+        slot.deadlineNanos = (hadPrev && prevDeadline - deadlineNanos < 0L) ? prevDeadline : deadlineNanos;
+        try {
+            return action.get();
+        } finally {
+            if (hadPrev) {
+                slot.active = true;
+                slot.deadlineNanos = prevDeadline;
+            } else {
+                CALL_DEADLINE.remove();
+            }
+        }
+    }
+
+    private static long currentCallDeadlineNanos() {
+        DeadlineSlot slot = CALL_DEADLINE.getIfExists();
+        return (slot != null && slot.active) ? slot.deadlineNanos : 0L;
+    }
+
+    private static long resolveEffectiveDeadlineNanos(RpcClientConfig<?> config, long capturedCallDeadlineNanos,
+                                                      int fallbackConnectTimeoutMillis) {
+        int timeoutMs = config.getRequestTimeoutMillis() > 0
+                ? config.getRequestTimeoutMillis()
+                : Math.max(500, fallbackConnectTimeoutMillis);
+        long ownDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        if (capturedCallDeadlineNanos != 0L && capturedCallDeadlineNanos - ownDeadline < 0L) {
+            return capturedCallDeadlineNanos;
+        }
+        return ownDeadline;
+    }
+
     public static class ClientBean {
         final ResetEventWait syncRoot = new ResetEventWait(false, Sockets.scheduler());
-        MethodMessage pack;
+        final AtomicBoolean completed = new AtomicBoolean();
+        final AtomicBoolean responseWaitTracked = new AtomicBoolean();
+        final CompletableFuture<MethodMessage> completion = new CompletableFuture<MethodMessage>();
+        volatile TransportSession trackedSession;
+        volatile TransportClient ownerClient;
+        volatile long ownerGeneration;
+        volatile long deadlineNanos;
+        volatile MethodMessage pack;
         volatile boolean idempotent;
         volatile boolean sent;
         volatile Throwable error;
+
+        void trackResponseWait(TransportSession session) {
+            if (session != null && responseWaitTracked.compareAndSet(false, true)) {
+                trackedSession = session;
+                session.beginAwaitingResponse();
+            }
+        }
+
+        void releaseResponseWait() {
+            if (responseWaitTracked.compareAndSet(true, false)) {
+                TransportSession s = trackedSession;
+                trackedSession = null;
+                if (s != null) {
+                    s.endAwaitingResponse();
+                }
+            }
+        }
+
+        boolean tryCompleteSuccess(MethodMessage msg) {
+            if (!completed.compareAndSet(false, true)) {
+                return false;
+            }
+            this.pack = msg;
+            releaseResponseWait();
+            completion.complete(msg);
+            syncRoot.set();
+            return true;
+        }
+
+        boolean tryCompleteFailure(Throwable err) {
+            if (!completed.compareAndSet(false, true)) {
+                return false;
+            }
+            this.error = err;
+            releaseResponseWait();
+            completion.completeExceptionally(err);
+            syncRoot.set();
+            return true;
+        }
     }
 
     static final class ClientRef {
@@ -117,6 +220,7 @@ public final class Remoting {
     }
 
     static final AttributeKey<MetadataMessage> HANDSHAKE_META_KEY = AttributeKey.valueOf("HandshakeMeta");
+    private static final AttributeKey<Boolean> CLIENT_META_SENT_KEY = AttributeKey.valueOf("RemotingClientMetaSent");
     static final String M_0 = "publishEvent", M_1 = "publishEventAsync", M_2 = "attachEvent";
     static final String M_PING = "__remotingPing";
     static final Map<Object, ServerBean> serverBeans = new ConcurrentHashMap<Object, ServerBean>();
@@ -343,6 +447,9 @@ public final class Remoting {
                             setReturnValue(clientBean, invokeSuper(m, p));
                             String eventName = (String) args[0];
                             ref.subscribedEvents.add(eventName);
+                            if (DiagnosticMetrics.isEnabled()) {
+                                DiagnosticMetrics.record("rx.rpc.event.subscribe.count", (double) ref.subscribedEvents.size(), "op=add");
+                            }
                             pack = new EventMessage(eventName, EventFlag.SUBSCRIBE);
                             log.info("clientSide event {} -> SUBSCRIBE", eventName);
                             break;
@@ -353,6 +460,9 @@ public final class Remoting {
                         setReturnValue(clientBean, invokeSuper(m, p));
                         String eventName = (String) args[0];
                         ref.subscribedEvents.remove(eventName);
+                        if (DiagnosticMetrics.isEnabled()) {
+                            DiagnosticMetrics.record("rx.rpc.event.subscribe.count", (double) ref.subscribedEvents.size(), "op=remove");
+                        }
                         pack = new EventMessage(eventName, EventFlag.UNSUBSCRIBE);
                         log.info("clientSide event {} -> UNSUBSCRIBE", eventName);
                     }
@@ -368,43 +478,99 @@ public final class Remoting {
             if (pack == null) {
                 pack = clientBean.pack = new MethodMessage(generator.increment(), m.getName(), args, ThreadPool.traceId());
             }
+            final long callDeadlineNanos = currentCallDeadlineNanos();
+            final boolean hasExplicitCallDeadline = callDeadlineNanos != 0L;
+            if (hasExplicitCallDeadline && callDeadlineNanos - System.nanoTime() <= 0L) {
+                throw new TimeoutException(String.format("The method %s deadline exceeded before borrow", m.getName()));
+            }
             RpcTransportClientPool pool = resolveClientPool(config);
+            final long effectiveDeadlineNanos = resolveEffectiveDeadlineNanos(
+                    config, callDeadlineNanos, config.getTcpConfig().getConnectTimeoutMillis());
+            clientBean.deadlineNanos = effectiveDeadlineNanos;
 
-            ObjectPool.Lease<TransportClient> clientLease = borrowFacadeClientLease(ref, p.getProxyObject(), pool);
+            final long borrowStartNanos = System.nanoTime();
+            final String borrowMode = config.isUsePool() ? "pool" : "stateful";
+            ObjectPool.Lease<TransportClient> clientLease;
+            try {
+                clientLease = borrowFacadeClientLease(
+                        ref, p.getProxyObject(), pool, hasExplicitCallDeadline, effectiveDeadlineNanos);
+                if (DiagnosticMetrics.isEnabled()) {
+                    DiagnosticMetrics.record("rx.rpc.borrow.ms",
+                            Math.max(0D, (System.nanoTime() - borrowStartNanos) / 1_000_000.0D),
+                            "mode=" + borrowMode + ",outcome=ok");
+                }
+            } catch (Throwable borrowErr) {
+                if (DiagnosticMetrics.isEnabled()) {
+                    String bOutcome = borrowErr instanceof TimeoutException ? "timeout" : "error";
+                    DiagnosticMetrics.record("rx.rpc.borrow.ms",
+                            Math.max(0D, (System.nanoTime() - borrowStartNanos) / 1_000_000.0D),
+                            "mode=" + borrowMode + ",outcome=" + bOutcome);
+                }
+                throw borrowErr;
+            }
             TransportClient client = clientLease.get();
             TransportSession session = currentSession(client);
 
             MethodMessage methodMessage = as(pack, MethodMessage.class);
             boolean isMethodCall = methodMessage != null;
             int requestId = clientBean.pack == null ? -1 : clientBean.pack.id;
-            boolean discardOnReturn = false;
+            AtomicBoolean discardOnReturn = new AtomicBoolean(false);
+            final long callStartNanos = isMethodCall ? System.nanoTime() : 0L;
+            String callOutcome = isMethodCall ? "error" : null;
             try {
                 if (isMethodCall) {
                     clientBean.idempotent = config.isIdempotentMethod(methodMessage.methodName);
-                    return Sys.callLog(contract, methodMessage.methodName,
+                    clientBean.ownerClient = client;
+                    clientBean.ownerGeneration = client.sessionGeneration();
+                    Object ret = Sys.callLog(contract, methodMessage.methodName,
                             () -> String.format("Client %s.%s [%s -> %s]", contract.getSimpleName(), methodMessage.methodName,
                                     currentLocalEndpoint(client), Sockets.toString(currentRemoteEndpoint(client))),
                             config.getSensitiveMethods().contains(methodMessage.methodName) ? null : methodMessage.parameters, () -> {
+                                if (clientBean.deadlineNanos - System.nanoTime() <= 0L) {
+                                    throw new TimeoutException(String.format("The method %s deadline exceeded before send", methodMessage.methodName));
+                                }
                                 TransportSession requestSession = resolveSession(client, session);
                                 Map<Integer, ClientBean> waitMap = getClientBeans(client);
                                 waitMap.put(clientBean.pack.id, clientBean);
                                 try {
                                     TransportSession target = activeSession(client, requestSession);
+                                    clientBean.trackResponseWait(target);
                                     clientBean.sent = true;
-                                    sendEncoded(target, ref.codec, methodMessage);
+                                    ChannelFuture writeFuture = sendEncodedAsync(target, ref.codec, methodMessage, clientBean.deadlineNanos);
+                                    if (writeFuture != null) {
+                                        writeFuture.addListener(wf -> {
+                                            if (!wf.isSuccess()) {
+                                                Throwable cause = wf.cause() != null ? wf.cause() : new ClientDisconnectedException(currentRemoteEndpoint(client));
+                                                if (!client.isHealthy()) {
+                                                    discardOnReturn.set(config.isUsePool());
+                                                }
+                                                boolean expired = clientBean.deadlineNanos != 0L && clientBean.deadlineNanos - System.nanoTime() <= 0L;
+                                                if (expired || !client.isReconnectEnabled() || !clientBean.idempotent
+                                                        || cause instanceof TimeoutException
+                                                        || cause instanceof IllegalArgumentException
+                                                        || cause instanceof IllegalStateException) {
+                                                    clientBean.tryCompleteFailure(cause);
+                                                }
+                                            }
+                                        });
+                                    }
                                 } catch (ClientDisconnectedException e) {
-                                    if (!client.getConfig().getTcpClientConfig().isEnableReconnect()
+                                    clientBean.releaseResponseWait();
+                                    if (!client.isReconnectEnabled()
                                             || (clientBean.sent && !clientBean.idempotent)) {
                                         throw e;
                                     }
                                 }
                                 return awaitMethodResponse(config, client, clientBean);
                             });
+                    callOutcome = "ok";
+                    return ret;
                 }
                 sendEncoded(activeSession(client, session), ref.codec, pack);
             } catch (ClientDisconnectedException e) {
-                if (!client.getConfig().getTcpClientConfig().isEnableReconnect()) {
-                    discardOnReturn = config.isUsePool();
+                callOutcome = "disconnected";
+                if (!client.isReconnectEnabled()) {
+                    discardOnReturn.set(config.isUsePool());
                     synchronized (ref.sync) {
                         if (ref.sync.v == client) {
                             ref.sync.v = null;
@@ -420,12 +586,24 @@ public final class Remoting {
                 } else {
                     throw e;
                 }
-            } finally {
-                if (requestId >= 0) {
-                    removeWaitBean(client, requestId);
+            } catch (Throwable err) {
+                if (isMethodCall) {
+                    callOutcome = (err instanceof TimeoutException) ? "timeout" : "error";
                 }
+                throw err;
+            } finally {
+                if (isMethodCall && DiagnosticMetrics.isEnabled()) {
+                    double callMs = Math.max(0D, (System.nanoTime() - callStartNanos) / 1_000_000.0D);
+                    DiagnosticMetrics.record("rx.rpc.call.ms", callMs, "outcome=" + callOutcome);
+                    DiagnosticMetrics.record("rx.rpc.call.count", 1D, "outcome=" + callOutcome);
+                }
+                clientBean.releaseResponseWait();
+                if (requestId >= 0) {
+                    removeWaitBean(client, requestId, clientBean);
+                }
+                boolean shouldDiscard = discardOnReturn.get() || (config.isUsePool() && !client.isHealthy());
                 if (releaseClient(client) && (!config.isUsePool() || !hasPendingWaitBeans(client))) {
-                    releaseClientLease(clientLease, discardOnReturn);
+                    releaseClientLease(clientLease, shouldDiscard);
                 }
             }
             return clientBean.pack != null ? clientBean.pack.returnValue : null;
@@ -482,33 +660,69 @@ public final class Remoting {
             return false;
         }
 
+        final long callDeadlineNanos = currentCallDeadlineNanos();
+        final boolean hasExplicitCallDeadline = callDeadlineNanos != 0L;
+        if (hasExplicitCallDeadline && callDeadlineNanos - System.nanoTime() <= 0L) {
+            return false;
+        }
         RpcTransportClientPool pool = resolveClientPool(ref.config);
+        int waitMillis = timeoutMillis > 0 ? timeoutMillis : Math.max(500, ref.config.getRequestTimeoutMillis() > 0
+                ? ref.config.getRequestTimeoutMillis() : ref.config.getTcpConfig().getConnectTimeoutMillis());
+        long ownDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis);
+        long effectiveDeadlineNanos = (hasExplicitCallDeadline && callDeadlineNanos - ownDeadlineNanos < 0L)
+                ? callDeadlineNanos : ownDeadlineNanos;
+        if (effectiveDeadlineNanos - System.nanoTime() <= 0L) {
+            return false;
+        }
         ObjectPool.Lease<TransportClient> clientLease = null;
         TransportClient client = null;
         ClientBean clientBean = new ClientBean();
         clientBean.pack = new MethodMessage(generator.increment(), M_PING, null, ThreadPool.traceId());
+        clientBean.deadlineNanos = effectiveDeadlineNanos;
         int requestId = clientBean.pack.id;
+        boolean ok = false;
         try {
-            clientLease = borrowFacadeClientLease(ref, facade, pool);
+            clientLease = borrowFacadeClientLease(ref, facade, pool, hasExplicitCallDeadline, effectiveDeadlineNanos);
             client = clientLease.get();
+            clientBean.ownerClient = client;
+            clientBean.ownerGeneration = client.sessionGeneration();
             TransportSession session = currentSession(client);
             getClientBeans(client).put(requestId, clientBean);
+            TransportSession target = activeSession(client, resolveSession(client, session));
+            clientBean.trackResponseWait(target);
             clientBean.sent = true;
-            sendEncoded(activeSession(client, resolveSession(client, session)), ref.codec, clientBean.pack);
-            int waitMillis = timeoutMillis > 0 ? timeoutMillis : resolveRequestTimeout(ref.config, client);
-            if (!clientBean.syncRoot.waitOne(waitMillis)) {
+            ChannelFuture wf = sendEncodedAsync(target, ref.codec, clientBean.pack, effectiveDeadlineNanos);
+            if (wf != null) {
+                wf.addListener(f -> {
+                    if (!f.isSuccess()) {
+                        clientBean.tryCompleteFailure(f.cause() != null ? f.cause() : new ClientDisconnectedException(ref.config.getTcpConfig().getServerEndpoint()));
+                    }
+                });
+            }
+            long remNanos = effectiveDeadlineNanos - System.nanoTime();
+            if (!clientBean.completion.isDone() && remNanos <= 0L) {
                 return false;
             }
-            clientBean.syncRoot.reset();
-            return clientBean.error == null && clientBean.pack.errorMessage == null && Boolean.TRUE.equals(clientBean.pack.returnValue);
+            int blockToken = clientBean.completion.isDone() ? 0
+                    : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, Sockets.scheduler());
+            MethodMessage reply;
+            try {
+                reply = clientBean.completion.get(Math.max(1L, remNanos), TimeUnit.NANOSECONDS);
+            } finally {
+                ThreadPool.afterManagedBlock(blockToken);
+            }
+            ok = reply != null && reply.errorMessage == null && Boolean.TRUE.equals(reply.returnValue);
+            return ok;
         } catch (Throwable e) {
             log.debug("Remoting ping {} fail", ref.config.getTcpConfig().getServerEndpoint(), e);
             return false;
         } finally {
+            clientBean.releaseResponseWait();
             if (client != null) {
-                removeWaitBean(client, requestId);
+                removeWaitBean(client, requestId, clientBean);
+                boolean discard = ref.config.isUsePool() && (!ok || !client.isHealthy());
                 if (releaseClient(client) && (!ref.config.isUsePool() || !hasPendingWaitBeans(client))) {
-                    releaseClientLease(clientLease, false);
+                    releaseClientLease(clientLease, discard);
                 }
             }
         }
@@ -548,22 +762,17 @@ public final class Remoting {
     }
 
     private static boolean isClientHealthy(TransportClient client) {
-        if (client == null || !client.isConnected()) {
-            return false;
-        }
-        TransportSession session = currentSession(client);
-        if (session == null || !session.isConnected()) {
-            return false;
-        }
-        int heartbeatTimeoutSeconds = client.getConfig().getTcpClientConfig().getHeartbeatTimeout();
-        long lastHeartbeatMillis = session.lastHeartbeatMillis();
-        return heartbeatTimeoutSeconds <= 0 || lastHeartbeatMillis <= 0L
-                || System.currentTimeMillis() - lastHeartbeatMillis <= heartbeatTimeoutSeconds * 2000L;
+        return client != null && client.isHealthy();
     }
 
-    private static ObjectPool.Lease<TransportClient> borrowFacadeClientLease(ClientRef ref, Object proxyObject, RpcTransportClientPool pool) {
+    private static ObjectPool.Lease<TransportClient> borrowFacadeClientLease(ClientRef ref, Object proxyObject,
+                                                                             RpcTransportClientPool pool,
+                                                                             boolean hasExplicitCallDeadline,
+                                                                             long effectiveDeadlineNanos) {
         if (ref.config.isUsePool()) {
-            ObjectPool.Lease<TransportClient> lease = pool.borrowLease();
+            ObjectPool.Lease<TransportClient> lease = (hasExplicitCallDeadline || pool instanceof RpcTransportClientPoolImpl)
+                    ? pool.borrowLeaseUntil(effectiveDeadlineNanos)
+                    : pool.borrowLease();
             TransportClient client = lease.get();
             try {
                 init(client, proxyObject, ref);
@@ -577,7 +786,8 @@ public final class Remoting {
         }
 
         if (ref.sync.v == null) {
-            TransportClient candidate = RpcTransportClientPoolImpl.createSharedClient(ref.config);
+            TransportClient candidate = RpcTransportClientPoolImpl.createSharedClient(ref.config,
+                    hasExplicitCallDeadline ? effectiveDeadlineNanos : 0L);
             boolean closeCandidate = false;
             boolean assignedCandidate = false;
             boolean initOk = false;
@@ -628,7 +838,7 @@ public final class Remoting {
         client.onError.add((s, e) -> e.setCancel(true));
         client.onDisconnected.add((s, e) -> {
             failNonIdempotentPending(client);
-            if (!client.getConfig().getTcpClientConfig().isEnableReconnect()) {
+            if (!client.isReconnectEnabled()) {
                 clientBeans.remove(client);
                 clientRefCounts.remove(client);
             }
@@ -643,7 +853,7 @@ public final class Remoting {
                 return;
             }
             if (value instanceof MethodMessage) {
-                completeMethodResponse(client, (MethodMessage) value);
+                completeMethodResponse(client, client.sessionGeneration(), (MethodMessage) value);
                 return;
             }
             if (value instanceof EventMessage) {
@@ -689,7 +899,10 @@ public final class Remoting {
             return;
         }
 
-        sendEncoded(session, ref.codec, new MetadataMessage(ref.config.getEventVersion()));
+        if (!Boolean.TRUE.equals(session.attr(CLIENT_META_SENT_KEY))) {
+            session.attr(CLIENT_META_SENT_KEY, Boolean.TRUE);
+            sendEncoded(session, ref.codec, new MetadataMessage(ref.config.getEventVersion()));
+        }
         List<String> replayEvents = new ArrayList<String>(ref.subscribedEvents);
         if (initHandlerInvoked.compareAndSet(false, true)) {
             @SuppressWarnings("unchecked")
@@ -711,14 +924,22 @@ public final class Remoting {
         }
     }
 
-    private static void completeMethodResponse(TransportClient client, MethodMessage svrPack) {
-        ClientBean clientBean = getClientBeans(client).get(svrPack.id);
-        if (clientBean == null) {
-            log.warn("clientSide callback pack[{}] fail", svrPack.id);
+    private static void completeMethodResponse(TransportClient client, long generation, MethodMessage svrPack) {
+        Map<Integer, ClientBean> waitMap = clientBeans.get(client);
+        ClientBean clientBean = waitMap == null ? null : waitMap.get(svrPack.id);
+        if (clientBean == null || clientBean.ownerClient != client || clientBean.ownerGeneration != generation) {
+            if (DiagnosticMetrics.isEnabled()) {
+                DiagnosticMetrics.record("rx.rpc.call.late_response.count", 1D, "role=client");
+            }
+            log.debug("clientSide callback pack[{}] ignored (missing/stale generation)", svrPack.id);
             return;
         }
-        clientBean.pack = svrPack;
-        clientBean.syncRoot.set();
+        waitMap.remove(svrPack.id, clientBean);
+        if (!clientBean.tryCompleteSuccess(svrPack)) {
+            if (DiagnosticMetrics.isEnabled()) {
+                DiagnosticMetrics.record("rx.rpc.call.late_response.count", 1D, "role=client");
+            }
+        }
     }
 
     private static void handleClientEvent(TransportClient client, TransportSession session, RemotingCodec codec,
@@ -764,8 +985,7 @@ public final class Remoting {
             ClientBean bean = entry.getValue();
             if (bean != null && bean.sent && !bean.idempotent) {
                 if (waitMap.remove(entry.getKey(), bean)) {
-                    bean.error = new ClientDisconnectedException(ep);
-                    bean.syncRoot.set();
+                    bean.tryCompleteFailure(new ClientDisconnectedException(ep));
                 }
             }
         }
@@ -776,22 +996,43 @@ public final class Remoting {
         if (waitMap == null || waitMap.isEmpty()) {
             return;
         }
+        long newGen = client.sessionGeneration();
+        long now = System.nanoTime();
         for (Map.Entry<Integer, ClientBean> entry : waitMap.entrySet()) {
             ClientBean value = entry.getValue();
-            if (value == null || value.pack == null) {
+            if (value == null || value.pack == null || value.completed.get()) {
+                continue;
+            }
+            if (value.deadlineNanos != 0L && value.deadlineNanos - now <= 0L) {
+                if (waitMap.remove(entry.getKey(), value)) {
+                    value.tryCompleteFailure(new TimeoutException(
+                            String.format("The method %s deadline expired before reconnect resend", value.pack.methodName)));
+                }
                 continue;
             }
             if (value.sent && !value.idempotent) {
                 if (waitMap.remove(entry.getKey(), value)) {
-                    value.error = new ClientDisconnectedException(currentRemoteEndpoint(client));
-                    value.syncRoot.set();
+                    value.tryCompleteFailure(new ClientDisconnectedException(currentRemoteEndpoint(client)));
                 }
                 continue;
             }
             log.info("clientSide resent pack[{}] {}", value.pack.id, value.pack.methodName);
             try {
+                value.ownerGeneration = newGen;
+                value.releaseResponseWait();
+                value.trackResponseWait(newSession);
                 value.sent = true;
-                sendEncoded(newSession, codec, value.pack);
+                ChannelFuture wf = sendEncodedAsync(newSession, codec, value.pack, value.deadlineNanos);
+                if (wf != null) {
+                    wf.addListener(f -> {
+                        if (!f.isSuccess()) {
+                            Throwable err = f.cause() != null ? f.cause() : new ClientDisconnectedException(currentRemoteEndpoint(client));
+                            if (err instanceof TimeoutException || (value.deadlineNanos != 0L && value.deadlineNanos - System.nanoTime() <= 0L)) {
+                                value.tryCompleteFailure(err);
+                            }
+                        }
+                    });
+                }
             } catch (ClientDisconnectedException ex) {
                 log.warn("clientSide resent pack[{}] fail", value.pack.id);
             }
@@ -800,26 +1041,49 @@ public final class Remoting {
 
     @SneakyThrows
     private static Object awaitMethodResponse(RpcClientConfig<?> config, TransportClient client, ClientBean clientBean) {
-        int timeoutMillis = resolveRequestTimeout(config, client);
-        if (!clientBean.syncRoot.waitOne(timeoutMillis)) {
-            if (clientBean.error != null) {
-                throw clientBean.error;
-            }
-            if (!client.isConnected()) {
-                throw new ClientDisconnectedException(currentRemoteEndpoint(client));
-            }
-            if (clientBean.pack.returnValue == null) {
-                throw new TimeoutException(String.format("The method %s read timeout", clientBean.pack.methodName));
+        NetObjectPool.guardBlockingThread("Remoting.awaitMethodResponse");
+        long deadlineNanos = clientBean.deadlineNanos != 0L
+                ? clientBean.deadlineNanos
+                : System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(resolveRequestTimeout(config, client));
+        long remNanos = deadlineNanos - System.nanoTime();
+        MethodMessage reply;
+        if (!clientBean.completion.isDone() && remNanos <= 0L) {
+            TimeoutException te = new TimeoutException(String.format("The method %s read timeout", clientBean.pack.methodName));
+            if (clientBean.tryCompleteFailure(te)) {
+                if (!client.isConnected()) {
+                    throw new ClientDisconnectedException(currentRemoteEndpoint(client));
+                }
+                throw te;
             }
         }
-        clientBean.syncRoot.reset();
-        if (clientBean.error != null) {
-            throw clientBean.error;
+        int blockToken = clientBean.completion.isDone() ? 0
+                : ThreadPool.beforeManagedBlock(ThreadPool.BlockReason.DEPENDENCY, Sockets.scheduler());
+        try {
+            if (clientBean.completion.isDone()) {
+                reply = clientBean.completion.getNow(null);
+            } else {
+                reply = clientBean.completion.get(Math.max(1L, remNanos), TimeUnit.NANOSECONDS);
+            }
+        } catch (TimeoutException te) {
+            TimeoutException finalTe = new TimeoutException(String.format("The method %s read timeout", clientBean.pack.methodName));
+            if (clientBean.tryCompleteFailure(finalTe)) {
+                if (!client.isConnected()) {
+                    throw new ClientDisconnectedException(currentRemoteEndpoint(client));
+                }
+                throw finalTe;
+            }
+            // A concurrent valid response (including legitimate null) won the atomic completion CAS.
+            reply = clientBean.completion.getNow(null);
+        } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause();
+            throw cause != null ? cause : ee;
+        } finally {
+            ThreadPool.afterManagedBlock(blockToken);
         }
-        if (clientBean.pack.errorMessage != null) {
-            throw new RemotingException(clientBean.pack.errorMessage);
+        if (reply != null && reply.errorMessage != null) {
+            throw new RemotingException(reply.errorMessage);
         }
-        return clientBean.pack.returnValue;
+        return reply == null ? null : reply.returnValue;
     }
 
     private static void retainClient(TransportClient client) {
@@ -863,13 +1127,13 @@ public final class Remoting {
         clientRefCounts.remove(client);
     }
 
-    private static void removeWaitBean(TransportClient client, int requestId) {
+    private static void removeWaitBean(TransportClient client, int requestId, ClientBean expected) {
         if (requestId < 0) {
             return;
         }
         Map<Integer, ClientBean> waitMap = clientBeans.get(client);
         if (waitMap != null) {
-            waitMap.remove(requestId);
+            waitMap.remove(requestId, expected);
         }
     }
 
@@ -923,13 +1187,31 @@ public final class Remoting {
         return client == null ? null : client.getConfig().getTcpClientConfig().getServerEndpoint();
     }
 
+    private static io.netty.buffer.ByteBufAllocator sessionAllocator(TransportSession session) {
+        io.netty.buffer.ByteBufAllocator alloc = session.allocator();
+        if (alloc != null) {
+            return alloc;
+        }
+        io.netty.channel.Channel ch = session.channel();
+        return ch != null ? ch.alloc() : io.netty.buffer.PooledByteBufAllocator.DEFAULT;
+    }
+
     @SneakyThrows
     private static void sendEncoded(TransportSession session, RemotingCodec codec, Object packet) {
         if (session == null || !session.isConnected()) {
             throw new ClientDisconnectedException(session == null ? null : session.remoteEndpoint());
         }
-        ByteBuf buf = codec.encode(session.channel().alloc(), packet);
+        ByteBuf buf = codec.encode(sessionAllocator(session), packet);
         session.send(buf);
+    }
+
+    @SneakyThrows
+    private static ChannelFuture sendEncodedAsync(TransportSession session, RemotingCodec codec, Object packet, long deadlineNanos) {
+        if (session == null || !session.isConnected()) {
+            throw new ClientDisconnectedException(session == null ? null : session.remoteEndpoint());
+        }
+        ByteBuf buf = codec.encode(sessionAllocator(session), packet);
+        return session.sendAsync(buf, deadlineNanos);
     }
 
     private static boolean isSubscriptionPacket(Object packet) {
@@ -1318,7 +1600,9 @@ public final class Remoting {
             factory = FuryRemotingCodecFactory.createDefault();
             config.setCodecFactory(factory);
         }
-        return factory.newCodec();
+        RemotingCodec codec = factory.newCodec();
+        codec.warmUp();
+        return codec;
     }
 
     private static RemotingCodec resolveServerCodec(RpcServerConfig config) {
@@ -1327,6 +1611,8 @@ public final class Remoting {
             factory = FuryRemotingCodecFactory.createDefault();
             config.setCodecFactory(factory);
         }
-        return factory.newCodec();
+        RemotingCodec codec = factory.newCodec();
+        codec.warmUp();
+        return codec;
     }
 }
