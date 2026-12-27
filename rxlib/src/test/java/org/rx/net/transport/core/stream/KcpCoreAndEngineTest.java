@@ -24,6 +24,63 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class KcpCoreAndEngineTest {
 
+    @Test
+    void fourStreamBacklogTracksAckOnlyDrainReactivationAndCloseBeforeNextTick() {
+        AtomicInteger active = new AtomicInteger();
+        KcpCore.SendGate gate = new KcpCore.SendGate() {
+            @Override public boolean canEmit(int bytes) { return true; }
+            @Override public void onBacklogChanged(boolean busy) { active.addAndGet(busy ? 1 : -1); }
+        };
+        Queue<ByteBuf> wire = new ArrayDeque<>();
+        KcpCore[] streams = new KcpCore[4];
+        for (int i = 0; i < streams.length; i++) {
+            streams[i] = new KcpCore(i, (pkt, k) -> wire.add(pkt), ByteBufAllocator.DEFAULT);
+            streams[i].setSendGate(gate);
+            streams[i].update(100);
+        }
+        KcpCore peer = new KcpCore(0, (pkt, k) -> wire.add(pkt), ByteBufAllocator.DEFAULT);
+        peer.setSendGate(gate);
+        try {
+            peer.update(100);
+            for (KcpCore stream : streams) {
+                assertEquals(1, stream.send(new byte[1], 0, 1));
+                assertBacklog(active, streams);
+            }
+            streams[0].update(200);
+            assertEquals(0, peer.input(wire.element()));
+            wire.remove().release();
+            assertEquals(1, peer.ackCount());
+            assertBacklog(active, streams);
+            peer.flushAcksNow();
+            assertEquals(0, streams[0].input(wire.element()));
+            assertEquals(0, streams[0].input(wire.element()));
+            assertEquals(0, streams[0].waitSnd());
+            assertBacklog(active, streams);
+            streams[1].release();
+            assertBacklog(active, streams);
+            streams[0].send(new byte[1], 0, 1);
+            streams[0].send(new byte[1], 0, 1);
+            assertBacklog(active, streams);
+        } finally {
+            for (KcpCore stream : streams) {
+                stream.release();
+            }
+            peer.release();
+            wire.forEach(ByteBuf::release);
+        }
+        assertEquals(0, active.get());
+    }
+
+    private static void assertBacklog(AtomicInteger active, KcpCore[] streams) {
+        int count = 0;
+        for (KcpCore stream : streams) {
+            if (stream.waitSnd() > 0) {
+                count++;
+            }
+        }
+        assertEquals(count, active.get());
+    }
+
     /**
      * Golden-vector check matching skywind3000/kcp (ikcp.c @ b1a7a210) exact wire layout & ARQ behavior:
      * conv(4 LE), cmd(1), frg(1), wnd(2 LE), ts(4 LE), sn(4 LE), una(4 LE), len(4 LE), payload.
@@ -133,6 +190,8 @@ public class KcpCoreAndEngineTest {
     @Test
     public void kcpCoreFastRetransmitRtoBackoffAndCcHooks() {
         AtomicInteger onAckCalls = new AtomicInteger();
+        AtomicInteger deliveredSegments = new AtomicInteger();
+        AtomicInteger deliveredBytes = new AtomicInteger();
         AtomicInteger onFastRetrans = new AtomicInteger();
         AtomicInteger onTimeoutCalls = new AtomicInteger();
         AtomicInteger onPktSent = new AtomicInteger();
@@ -154,6 +213,8 @@ public class KcpCoreAndEngineTest {
             @Override
             public void onAck(KcpCore kcp, int ackedSegs, int ackedBytes, int priorInFlight) {
                 onAckCalls.incrementAndGet();
+                deliveredSegments.addAndGet(ackedSegs);
+                deliveredBytes.addAndGet(ackedBytes);
             }
 
             @Override
@@ -270,11 +331,19 @@ public class KcpCoreAndEngineTest {
             a.update(330);
             for (ByteBuf ack : wireB) {
                 assertEquals(0, a.input(ack));
+                assertEquals(0, a.input(ack)); // Duplicate cumulative ACK after the SACK gap closes
                 ack.release();
             }
             wireB.clear();
             assertEquals(0, a.waitSnd());
             assertTrue(onAckCalls.get() >= 1);
+            assertEquals(400, deliveredBytes.get());
+            assertEquals(400, a.deliveredBytes());
+            assertEquals(100, a.txFastRetransmitBytes());
+            assertEquals(100, a.txRetransmitBytes());
+            assertEquals(600, a.txDataBytes());
+            assertEquals(4, onPktAcked.get());
+            assertEquals(4, deliveredSegments.get(), "Cumulative ACK must not re-credit prior SACKs");
         } finally {
             for (ByteBuf buf : wireA) {
                 buf.release();

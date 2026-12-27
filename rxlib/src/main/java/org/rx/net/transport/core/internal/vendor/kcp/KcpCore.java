@@ -136,6 +136,10 @@ public final class KcpCore {
          */
         boolean canEmit(int kcpBytes);
 
+        /** Called only when this gate gains or loses a stream with queued or in-flight data. */
+        default void onBacklogChanged(boolean active) {
+        }
+
         /**
          * Invoked in {@code finally} after {@link #flush()} finishes so any unused atomic
          * pre-reservations (e.g. due to segment coalescing) are refunded cleanly.
@@ -161,6 +165,9 @@ public final class KcpCore {
     private long txDataBytes;
     private long txRetransmitSegments;
     private long txFastRetransmitSegments;
+    private long txRetransmitBytes;
+    private long txFastRetransmitBytes;
+    private long deliveredBytes;
     private long txAckCount;
     private long rxDataSegments;
     private long rxDupSegments;
@@ -464,6 +471,18 @@ public final class KcpCore {
         return txFastRetransmitSegments;
     }
 
+    public long txRetransmitBytes() {
+        return txRetransmitBytes;
+    }
+
+    public long txFastRetransmitBytes() {
+        return txFastRetransmitBytes;
+    }
+
+    public long deliveredBytes() {
+        return deliveredBytes;
+    }
+
     public long txAckCount() {
         return txAckCount;
     }
@@ -498,6 +517,14 @@ public final class KcpCore {
     }
 
     public void setSendGate(SendGate gate) {
+        if (sendGate != gate && waitSnd() != 0) {
+            if (sendGate != null) {
+                sendGate.onBacklogChanged(false);
+            }
+            if (gate != null) {
+                gate.onBacklogChanged(true);
+            }
+        }
         this.sendGate = gate;
     }
 
@@ -806,6 +833,7 @@ public final class KcpCore {
             count = 1;
         }
 
+        boolean wasIdle = waitSnd() == 0;
         for (int i = 0; i < count; i++) {
             int size = Math.min(len, mss);
             ByteBuf segBuf = alloc.ioBuffer(size);
@@ -823,6 +851,9 @@ public final class KcpCore {
             sndQueueBytes += size;
             len -= size;
             sent += size;
+        }
+        if (wasIdle && sendGate != null) {
+            sendGate.onBacklogChanged(true);
         }
         return sent;
     }
@@ -894,6 +925,9 @@ public final class KcpCore {
         p.unlink();
         nsndBuf--;
         if (nsndBuf == 0) {
+            if (nsndQue == 0 && sendGate != null) {
+                sendGate.onBacklogChanged(false);
+            }
             firstUnsent = null;
             hasMinResendTs = false;
             hasFastRetransmitPending = false;
@@ -1192,12 +1226,12 @@ public final class KcpCore {
         }
 
         int unaAdvance = itimediff(sndUna, prevUna);
+        deliveredBytes += ackedlen;
         lastInputAckedAny = ackedlen > 0 || unaAdvance > 0 || newlyAckedSegs > 0;
         if (cc != null) {
-            // Deliver SACKed byte/segment progress immediately even when 1 lost packet temporarily holds sndUna!
-            if (ackedlen > 0 || unaAdvance > 0) {
-                int ackedSegs = Math.max(newlyAckedSegs, Math.max(0, unaAdvance));
-                cc.onAck(this, ackedSegs, ackedlen, prevNsndBuf);
+            // Closing a gap advances UNA across previously credited SACKs. Only removed segments are new.
+            if (newlyAckedSegs > 0) {
+                cc.onAck(this, newlyAckedSegs, ackedlen, prevNsndBuf);
             }
         } else if (unaAdvance > 0 && cwnd < rmtWnd) {
             int localMss = mss;
@@ -1414,6 +1448,7 @@ public final class KcpCore {
                         segment.xmit++;
                         xmit++;
                         txRetransmitSegments++;
+                        txRetransmitBytes += segLen;
                         if (nodelay == 0) {
                             segment.rto += Math.max(segment.rto, rxRto);
                         } else {
@@ -1430,6 +1465,7 @@ public final class KcpCore {
                         segment.fastack = 0;
                         segment.resendts = now + segment.rto;
                         txFastRetransmitSegments++;
+                        txFastRetransmitBytes += segLen;
                         change++;
                     }
 
@@ -1736,6 +1772,9 @@ public final class KcpCore {
             return;
         }
         released = true;
+        if (sendGate != null && waitSnd() != 0) {
+            sendGate.onBacklogChanged(false);
+        }
         if (cc != null) {
             cc.release(this);
             cc = null;

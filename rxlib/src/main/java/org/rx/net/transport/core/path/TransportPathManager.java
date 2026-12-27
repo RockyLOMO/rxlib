@@ -2039,8 +2039,8 @@ public final class TransportPathManager implements AutoCloseable {
         DiagnosticMetrics.record("rss.transport.path.overlapViolations", overlapSendViolations, tags);
         DiagnosticMetrics.record("rss.transport.path.staleEpochDrops", staleEpochDrops, tags);
         DiagnosticMetrics.record("rss.transport.path.authFailures", authFailures, tags);
-        DiagnosticMetrics.record("rss.transport.kcp.retransmits", kcpEngine.kcp().txRetransmitSegments(), tags);
-        DiagnosticMetrics.record("rss.transport.kcp.fastRetransmits", kcpEngine.kcp().txFastRetransmitSegments(), tags);
+        kcpEngine.recordDiagnostics(tags);
+        pacingScheduler.recordDiagnostics(tags);
         DiagnosticMetrics.record("rss.transport.fec.parityBytes", streamFec.stats().parityBytes + datagramFec.stats().parityBytes, tags);
         DiagnosticMetrics.record("rss.transport.fec.recovered", streamFec.stats().recoveredPackets + datagramFec.stats().recoveredPackets, tags);
     }

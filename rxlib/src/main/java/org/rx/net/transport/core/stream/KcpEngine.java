@@ -2,6 +2,7 @@ package org.rx.net.transport.core.stream;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCongestionControl;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpOutput;
@@ -205,6 +206,23 @@ public final class KcpEngine implements AutoCloseable {
 
     public RecoveryMemoryBudget.Slice memorySlice() {
         return memorySlice;
+    }
+
+    /** Counters for the current UDP epoch. Byte counts exclude KCP and carrier headers. */
+    public void recordDiagnostics(String tags) {
+        if (!DiagnosticMetrics.isEnabled()) {
+            return;
+        }
+        DiagnosticMetrics.record("rss.transport.kcp.retransmits", kcp.txRetransmitSegments(), tags);
+        DiagnosticMetrics.record("rss.transport.kcp.fastRetransmits", kcp.txFastRetransmitSegments(), tags);
+        DiagnosticMetrics.record("rx.core.kcp.initial.bytes",
+                kcp.txDataBytes() - kcp.txRetransmitBytes() - kcp.txFastRetransmitBytes(), tags);
+        DiagnosticMetrics.record("rx.core.kcp.retransmit.bytes", kcp.txRetransmitBytes(), tags);
+        DiagnosticMetrics.record("rx.core.kcp.fast_retransmit.bytes", kcp.txFastRetransmitBytes(), tags);
+        DiagnosticMetrics.record("rx.core.kcp.delivered.bytes", kcp.deliveredBytes(), tags);
+        DiagnosticMetrics.record("rx.core.kcp.ack.count", kcp.txAckCount(), tags);
+        DiagnosticMetrics.record("rx.core.kcp.srtt.ms", kcp.srtt(), tags);
+        DiagnosticMetrics.record("rx.core.kcp.cwnd", kcp.cwnd(), tags);
     }
 
     public void setBudgetWakeup(Runnable wakeup) {

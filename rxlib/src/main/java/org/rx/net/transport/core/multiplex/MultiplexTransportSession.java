@@ -13,7 +13,6 @@ import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.channel.EventLoop;
-import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
 import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
@@ -27,6 +26,7 @@ import org.rx.net.socks.SocksConfig;
 import org.rx.net.transport.core.TransportPipeline;
 import org.rx.net.transport.core.fec.FecEngine;
 import org.rx.net.transport.core.fec.FecEngineFactory;
+import org.rx.net.transport.core.fec.FecStats;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
 import org.rx.net.transport.core.path.ControlTimingPolicy;
 import org.rx.net.transport.core.path.PathHealthMonitor;
@@ -348,8 +348,8 @@ public final class MultiplexTransportSession {
     private boolean serverReadBurstQueued;
     private long nettyWriteCount;
     private long nettyFlushCount;
-    // P04: Cached active outbound bulk stream count (updated on state transitions/tick to keep per-ACK O(1))
-    private int cachedActiveBulkStreams = 1;
+    // Owned by the session loop. ACK-only streams never acquire a share of the send window.
+    private int activeBulkStreams;
     private Runnable onClosedCallback;
     private Runnable onGrantRejectedCallback;
     private volatile long lastActivityMillis;
@@ -487,6 +487,11 @@ public final class MultiplexTransportSession {
             seedStreamInitialRtt(this.kcpEngine.kcp());
             this.kcpEngine.setSendGate(new org.rx.net.transport.core.internal.vendor.kcp.KcpCore.SendGate() {
                 @Override
+                public void onBacklogChanged(boolean active) {
+                    activeBulkStreams += active ? 1 : -1;
+                }
+
+                @Override
                 public boolean canEmit(int kcpBytes) {
                     if (tickBulkQuotaBytes > 0 && tickEmittedBytes >= tickBulkQuotaBytes) {
                         return false;
@@ -577,6 +582,16 @@ public final class MultiplexTransportSession {
             }
             closed = true;
             releaseBufferedEarly();
+            if (DiagnosticMetrics.isEnabled()) {
+                String tags = diagnosticTags();
+                kcpEngine.recordDiagnostics(tags);
+                FecStats fec = streamFec.stats();
+                DiagnosticMetrics.record("rx.core.fec.recovered.bytes", fec.recoveredBytes, tags);
+                DiagnosticMetrics.record("rx.core.fec.unrecoverable.groups", fec.unrecoverableGroups, tags);
+                DiagnosticMetrics.record("rx.core.fec.late_or_duplicate.shards", fec.lateOrDuplicateShards, tags);
+                DiagnosticMetrics.record("rx.core.fec.encode.ns", fec.encodeNanos, tags);
+                DiagnosticMetrics.record("rx.core.fec.decode.ns", fec.decodeNanos, tags);
+            }
             try {
                 tcpStreamDecoder.close();
             } catch (Exception ignored) {
@@ -967,23 +982,13 @@ public final class MultiplexTransportSession {
                 budget, kp.bdpGain, 8, kp.maxSndWnd, lowLat, clockMillis, this::activeBulkStreamCount);
     }
 
-    private int activeBulkStreamCount() {
-        return cachedActiveBulkStreams;
+    public int activeBulkStreamCount() {
+        return activeBulkStreams;
     }
 
-    private int recomputeActiveBulkStreamCount() {
-        int active = 0;
-        for (StreamEntry e : streams.values()) {
-            if (!e.closed) {
-                KcpCore k = e.kcpEngine.kcp();
-                // P04: Count only streams with outbound data backlog (NOT ACK-only streams with ackcount > 0!).
-                if (k.nsndQue() > 0 || k.nsndBuf() > 0) {
-                    active++;
-                }
-            }
-        }
-        cachedActiveBulkStreams = Math.max(1, active);
-        return active;
+    private String diagnosticTags() {
+        return "profile=" + profile.configName + ",carrier=" + carrierMode.tagName
+                + ",role=" + (serverRole ? "server" : "client");
     }
 
     public SendBudget sendBudget() {
@@ -2893,12 +2898,8 @@ public final class MultiplexTransportSession {
             health.updateActivity(now, true);
             beginEventBatch();
             try {
-                boolean wasIdle = e.kcpEngine.kcp().nsndQue() == 0 && e.kcpEngine.kcp().nsndBuf() == 0;
                 int accepted = e.kcpEngine.write(buf);
                 if (accepted > 0) {
-                    if (wasIdle && streams.size() > 1) {
-                        recomputeActiveBulkStreamCount();
-                    }
                     batchNeedsReschedule = true;
                 }
                 return accepted;
@@ -3224,7 +3225,7 @@ public final class MultiplexTransportSession {
         if (kcp.rxDupSegments() > 0 || kcp.txRetransmitSegments() > 0 || kcp.txFastRetransmitSegments() > 0) {
             return true;
         }
-        org.rx.net.transport.core.fec.FecStats fs = entry.streamFec.stats();
+        FecStats fs = entry.streamFec.stats();
         return fs != null && (fs.recoveredPackets > 0 || fs.unrecoverableGroups > 0);
     }
 
@@ -4089,6 +4090,9 @@ public final class MultiplexTransportSession {
                     continue;
                 }
                 e.streamFec.resetEpoch();
+                if (DiagnosticMetrics.isEnabled()) {
+                    e.kcpEngine.recordDiagnostics(diagnosticTags());
+                }
                 e.kcpEngine.resetForNewUdpEpoch(e.kcpEngine.resumeBuffer().txConfirmedOffset(), now);
             }
             // Genuine fallback TCP teardown once UDP is back (zero idle TCP socket on healthy UDP!)
@@ -4395,7 +4399,7 @@ public final class MultiplexTransportSession {
             }
             KcpCore k = e.kcpEngine.kcp();
             if (controlPolicy != null) {
-                if (k.nsndQue() > 0 || k.nsndBuf() > 0) {
+                if (k.waitSnd() > 0) {
                     return true;
                 }
             } else if (k.hasPendingWork()) {
@@ -4485,24 +4489,18 @@ public final class MultiplexTransportSession {
         // 1. Bounded DRR fair tick across active reliable streams (T08 + P04 pre-emission byte quota & O(1) active bulk count)
         if (pathState.isUdpDataPath() && !streams.isEmpty()) {
             tickStreamsScratch.clear();
-            int bulkActiveCount = 0;
             for (StreamEntry e : streams.values()) {
                 if (!e.closed) {
                     tickStreamsScratch.add(e);
-                    KcpCore k = e.kcpEngine.kcp();
-                    if (k.nsndQue() > 0 || k.nsndBuf() > 0) {
-                        bulkActiveCount++;
-                    }
                 }
             }
-            cachedActiveBulkStreams = Math.max(1, bulkActiveCount);
             int n = tickStreamsScratch.size();
             if (n > 0) {
                 int start = Math.floorMod(drrCursor, n);
                 drrCursor = (start + 1) % n;
                 double deliveryRate = sharedCc != null ? sharedCc.deliveryRateBytesPerSec() : 0.0;
                 int effectiveSrtt = sharedCc != null ? sharedCc.effectiveSrttMillis() : 0;
-                boolean enforcePreQuota = bulkActiveCount > 1;
+                boolean enforcePreQuota = activeBulkStreams > 1;
                 for (int i = 0; i < n; i++) {
                     StreamEntry e = tickStreamsScratch.get((start + i) % n);
                     e.drrDeficit = Math.min(DRR_MAX_DEFICIT_BYTES, e.drrDeficit + DRR_QUANTUM_BYTES);
@@ -4793,6 +4791,9 @@ public final class MultiplexTransportSession {
             pf.future.completeExceptionally(new ClosedChannelException());
         }
 
+        if (DiagnosticMetrics.isEnabled()) {
+            pacingScheduler.recordDiagnostics(diagnosticTags());
+        }
         pacingScheduler.close();
         sessionBudgetSlice.releaseAll();
 
