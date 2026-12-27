@@ -245,6 +245,10 @@ public class Socks5Client extends Disposable {
         return udpAssociateLeaseAsync(source, null, 0L);
     }
 
+    public CompletableFuture<Socks5UdpLease> udpAssociateLeaseAsync(InetSocketAddress source, long timeoutMillis) {
+        return udpAssociateLeaseAsync(source, null, timeoutMillis);
+    }
+
     public CompletableFuture<Socks5UdpLease> udpAssociateLeaseAsync() {
         return udpAssociateLeaseAsync(null, null, 0L);
     }

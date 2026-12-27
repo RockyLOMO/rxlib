@@ -107,7 +107,7 @@ public void close();
 | G04 | rxlib/src/main/java/org/rx/util/rss/RssClientHttpHandler.java: resolve；其余 lookup 调用点 | 审计调用线程和语义，必要时显式 lookupCountry；禁止误引 City；不改 V2RayGeoManager/UserRuleMatcher | G02 |
 | G05 | rxlib/src/test/java/org/rx/net/support/GeoIPSearcherTest.java；新增 GeoIPSearcherDualDatabaseTest.java、GeoIPSearcherDownloadTest.java、GeoIPSearcherConcurrencyTest.java | 增加本地真实 MMDB、HTTP stub、并发与生命周期测试 | G01–G03 |
 | G06 | 拟新增 rxlib/src/test/java/org/rx/net/support/GeoIPSearcherBenchmarkTest.java（手动/单独运行） | 建立原始基线及新版本基准；单核内存验证 | G01 基线先测，G02–G05 后复测 |
-| G07 | docs/reference/net/support.md；docs/test-benchmarks.md；必要时 .memory/network_and_proxy.md | 更新 API、部署、回归记录及架构决策；不把计划写成已完成 | G05–G06 |
+| G07 | docs/reference/net/support.md；docs/test-benchmarks.md；必要时 .ai-agents/network_and_proxy.md | 更新 API、部署、回归记录及架构决策；不把计划写成已完成 | G05–G06 |
 | G08 | rCloud 实际发布仓库/脚本（待定位） | City.mmdb 与授权发布、校验、更新、访问测试 | 可与 G01–G06 并行，实际发布前完成 |
 
 IpGeolocation.java 不改；若后续业务需要省份、经纬度、timezone 或 geonameId，单列计划并兼容 4 参数构造和序列化。本次不修改 Maven 依赖，不引入新的通用线程池、定时器或 HTTP Client。G05 可在 G01–G03 接口固定后并行，避免多人同时修改 GeoIPSearcher.java。

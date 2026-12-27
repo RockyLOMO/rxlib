@@ -47,6 +47,14 @@
     → [Socks5CommandRequestDecoder] → [Socks5CommandRequestHandler]
 ```
 
+### 普通 UDP 出口与首包
+
+- Shadowsocks 增强 UDP 经 `SSUdpProxyHandler`、`upstream/SocksUdpUpstream.initUdpFirstDatagramAsync` 建立独立的 `RssUdpFirstSession`，服务端由 `RssUdpFirstDatagramRelay` 接收。此入口使用 `HELLO / HELLO_ACK`，首包等待沿用既有路由队列。
+- [Transport Core](transport.md) 的 `MultiplexSessionPool.openDatagramFlow` 在冷会话中发送 `SESSION_OPEN`，复用会话时发送 `DATAGRAM_OPEN`。服务端由 `RssNativeHub.onOpenDatagramFlow` 独立绑定每个 flow，控制帧重试复用原 openId，普通业务包不进行 ARQ。
+- 两个出口共用 [SocksProxyServer.bindDatagramRelay](../../../rxlib/src/main/java/org/rx/net/socks/SocksProxyServer.java)，传入所属 EventLoop 和响应 handler，返回异步 bind future。经 `Sockets.configureUdpRecvBatching` 使用 65536 字节接收空间，避免外层 MTU 截断已重组的应用数据。调用方负责绑定失败及关闭时的资源回收。
+- Native v4 复用 [UdpManager.socks5Decode / socks5Encode](../../../rxlib/src/main/java/org/rx/net/socks/UdpManager.java) 处理 RFC 1928。域名保持 unresolved 经过端口策略和 `onUdpRoute`，由 [UdpFinalEgressGuardHandler](../../../rxlib/src/main/java/org/rx/net/udp/UdpFinalEgressGuardHandler.java) 在实际出口按服务端 DNS 模式异步解析、检查背压并释放迟到数据包。出口不继承外层载体 MTU。
+- [RssUdpColdStartTest](../../../rxlib/src/test/java/org/rx/net/socks/RssUdpColdStartTest.java) 分别验证无预发 Shadowsocks、直连 echo 和 Native v4 的冷/热开流、首个控制报文丢失、绑定失败与取消。[Z3CarrierAndDatagramTest](../../../rxlib/src/test/java/org/rx/net/transport/core/Z3CarrierAndDatagramTest.java) 复用同一夹具验证 UDP 与 TCP 切换后的大数据报。
+
 ### Socks5Client
 SOCKS5 客户端实现，支持 CONNECT 和 UDP_ASSOCIATE。
 

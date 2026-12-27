@@ -369,6 +369,12 @@ public final class NetObjectPool<T> extends Disposable {
         return delegate.borrowLease();
     }
 
+    public ObjectPool.Lease<T> borrowLeaseUntil(long deadlineNanos) throws TimeoutException {
+        guardBlockingThread("NetObjectPool.borrowLeaseUntil");
+        checkNotClosed();
+        return delegate.borrowLeaseUntil(deadlineNanos);
+    }
+
     /**
      * Non-blocking idle-only borrow attempt. Never waits on pool conditions, never creates new resources,
      * and returns {@code null} on empty pool or lock contention.

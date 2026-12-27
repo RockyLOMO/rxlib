@@ -10,4 +10,8 @@ public interface RemotingCodec extends Serializable {
     ByteBuf encode(ByteBufAllocator allocator, Object packet) throws Exception;
 
     Object decode(ByteBuf payload) throws Exception;
+
+    /** Pre-initializes any lazy serializer state outside timed RPC call budgets. */
+    default void warmUp() {
+    }
 }

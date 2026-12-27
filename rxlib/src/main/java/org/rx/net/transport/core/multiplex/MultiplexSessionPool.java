@@ -4,6 +4,7 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.channel.EventLoop;
 import org.rx.core.Tasks;
+import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.socks.SocksConfig;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 import org.rx.net.transport.core.wire.NativeProtocol;
@@ -70,15 +71,37 @@ public final class MultiplexSessionPool implements AutoCloseable {
                                     byte[] optionalEarlyData,
                                     boolean allowEarlyForward,
                                     Consumer<MultiplexStreamChannel> preConnectInit) {
-        MultiplexTransportSession session = acquireSession(preferredLoop, config, rawSocksConfig,
-                grantSupplier, onGrantRejected, false);
+        return openStream(preferredLoop, config, MultiplexSocketSnapshot.fromSocksConfig(rawSocksConfig),
+                grantSupplier, onGrantRejected, metadata, optionalEarlyData, allowEarlyForward,
+                preConnectInit, 0L, null);
+    }
+
+    public ChannelFuture openStream(EventLoop preferredLoop,
+                                    MultiplexSessionConfig config,
+                                    MultiplexSocketSnapshot socketSnapshot,
+                                    Supplier<NativeProtocol.NativeGrant> grantSupplier,
+                                    Runnable onGrantRejected,
+                                    byte[] metadata,
+                                    byte[] optionalEarlyData,
+                                    boolean allowEarlyForward,
+                                    Consumer<MultiplexStreamChannel> preConnectInit,
+                                    long openDeadlineNanos,
+                                    MultiplexCarrierAdapter carrierAdapter) {
+        if (openDeadlineNanos != 0L && openDeadlineNanos - System.nanoTime() <= 0L) {
+            MultiplexStreamChannel failedCh = new MultiplexStreamChannel(null, 0, null, config.tcpServerEndpoint);
+            DefaultChannelPromise failed = new DefaultChannelPromise(failedCh, preferredLoop);
+            failed.tryFailure(new java.util.concurrent.TimeoutException("Multiplex stream open deadline exceeded"));
+            return failed;
+        }
+        MultiplexTransportSession session = acquireSession(preferredLoop, config, socketSnapshot,
+                grantSupplier, onGrantRejected, false, openDeadlineNanos, carrierAdapter);
         if (session == null) {
             MultiplexStreamChannel failedCh = new MultiplexStreamChannel(null, 0, null, config.tcpServerEndpoint);
             DefaultChannelPromise failed = new DefaultChannelPromise(failedCh, preferredLoop);
             failed.tryFailure(new IOException("Multiplex session pool closed or at capacity"));
             return failed;
         }
-        return session.openStreamChannel(metadata, optionalEarlyData, allowEarlyForward, preConnectInit);
+        return session.openStreamChannel(metadata, optionalEarlyData, allowEarlyForward, preConnectInit, openDeadlineNanos);
     }
 
     public CompletableFuture<MultiplexTransportSession.DatagramFlowHandle> openDatagramFlow(
@@ -91,8 +114,9 @@ public final class MultiplexSessionPool implements AutoCloseable {
             byte[] optionalEarlyDatagram,
             int ttlMillis,
             MultiplexTransportSession.DatagramWireAdapter wireAdapter) {
-        MultiplexTransportSession session = acquireSession(preferredLoop, config, rawSocksConfig,
-                grantSupplier, onGrantRejected, true);
+        MultiplexTransportSession session = acquireSession(preferredLoop, config,
+                MultiplexSocketSnapshot.fromSocksConfig(rawSocksConfig),
+                grantSupplier, onGrantRejected, true, 0L, null);
         if (session == null) {
             CompletableFuture<MultiplexTransportSession.DatagramFlowHandle> f = new CompletableFuture<>();
             f.completeExceptionally(new IOException("Multiplex session pool closed or at capacity"));
@@ -103,16 +127,22 @@ public final class MultiplexSessionPool implements AutoCloseable {
 
     private MultiplexTransportSession acquireSession(EventLoop preferredLoop,
                                                      MultiplexSessionConfig config,
-                                                     SocksConfig rawSocksConfig,
+                                                     MultiplexSocketSnapshot socketSnapshot,
                                                      Supplier<NativeProtocol.NativeGrant> grantSupplier,
                                                      Runnable onGrantRejected,
-                                                     boolean forDatagram) {
+                                                     boolean forDatagram,
+                                                     long openDeadlineNanos,
+                                                     MultiplexCarrierAdapter carrierAdapter) {
         if (closed) {
             return null;
         }
         MultiplexSessionConfig.SessionPoolKey key = config.poolKey();
+        int keyCap = config.maxSessionsPerKey > 0
+                ? Math.min(maxSessionsPerKey, config.maxSessionsPerKey)
+                : maxSessionsPerKey;
         long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
-        long stuckConnectMs = Math.max(20_000L, config.connectTimeoutMillis + 15_000L);
+        long stuckConnectMs = Math.max(config.controlTimingPolicy != null ? 5_000L : 20_000L,
+                config.connectTimeoutMillis + 15_000L);
         List<MultiplexTransportSession> evicted = null;
         MultiplexTransportSession chosen;
         synchronized (poolLock) {
@@ -151,16 +181,22 @@ public final class MultiplexSessionPool implements AutoCloseable {
                 }
                 if (best != null) {
                     sessionReuseHits.incrementAndGet();
+                    if (DiagnosticMetrics.isEnabled()) {
+                        DiagnosticMetrics.record("rx.core.parent.reuse.count", 1D, "role=" + roleMetricTag(config.roleTag));
+                    }
                     chosen = best;
                     list = null;
-                } else if (list.size() >= maxSessionsPerKey) {
+                } else if (list.size() >= keyCap) {
+                    if (DiagnosticMetrics.isEnabled()) {
+                        DiagnosticMetrics.record("rx.core.parent.reject.count", 1D, "role=" + roleMetricTag(config.roleTag));
+                    }
                     chosen = null;
                     list = null;
                 } else {
                     chosen = null;
                 }
             } else {
-                list = new ArrayList<>(maxSessionsPerKey);
+                list = new ArrayList<>(keyCap);
                 pools.put(key, list);
                 chosen = null;
             }
@@ -171,11 +207,14 @@ public final class MultiplexSessionPool implements AutoCloseable {
                 final List<MultiplexTransportSession> bucket = list;
                 final MultiplexTransportSession[] holder = new MultiplexTransportSession[1];
                 MultiplexTransportSession created = MultiplexTransportSession.createClient(
-                        preferredLoop, config, rawSocksConfig, grant, memoryBudget, onGrantRejected,
-                        () -> removeSession(key, bucket, holder[0]));
+                        preferredLoop, config, socketSnapshot, grant, memoryBudget, onGrantRejected,
+                        () -> removeSession(key, bucket, holder[0]), carrierAdapter, openDeadlineNanos);
                 holder[0] = created;
                 bucket.add(created);
                 sessionCreates.incrementAndGet();
+                if (DiagnosticMetrics.isEnabled()) {
+                    DiagnosticMetrics.record("rx.core.parent.create.count", 1D, "role=" + roleMetricTag(config.roleTag));
+                }
                 if (grant != null && !grant.isExpired(System.currentTimeMillis() / 1000L)) {
                     warmZeroRttCreates.incrementAndGet();
                 } else {
@@ -205,6 +244,16 @@ public final class MultiplexSessionPool implements AutoCloseable {
                 pools.remove(key, bucket);
             }
         }
+        if (DiagnosticMetrics.isEnabled()) {
+            DiagnosticMetrics.record("rx.core.parent.close.count", 1D, "role=other");
+        }
+    }
+
+    static String roleMetricTag(String rawRole) {
+        if ("pooled".equals(rawRole) || "event".equals(rawRole) || "data".equals(rawRole)) {
+            return rawRole;
+        }
+        return "other";
     }
 
     private void ensureReaperStarted() {

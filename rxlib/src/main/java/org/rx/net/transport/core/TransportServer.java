@@ -1,19 +1,20 @@
 package org.rx.net.transport.core;
 
+import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.EventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.local.LocalAddress;
 import io.netty.channel.local.LocalChannel;
+import io.netty.channel.socket.DatagramPacket;
 import io.netty.handler.codec.ByteToMessageDecoder;
-import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
-import io.netty.handler.codec.compression.JdkZlibDecoder;
-import io.netty.handler.codec.compression.ZlibCodecFactory;
-import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
@@ -35,8 +36,19 @@ import org.rx.net.rss.RssUdpMtuBudget;
 import org.rx.net.rss.tcp.AdaptiveTcpHandler;
 import org.rx.net.rss.tcp.AdaptiveUdpPort;
 import org.rx.net.transport.TcpServerConfig;
+import org.rx.net.transport.core.multiplex.MultiplexSocketSnapshot;
+import org.rx.net.transport.core.multiplex.MultiplexStreamChannel;
+import org.rx.net.transport.core.multiplex.MultiplexTransportSession;
+import org.rx.net.transport.core.multiplex.NativeSessionAcceptor;
+import org.rx.net.transport.core.path.ControlTimingPolicy;
+import org.rx.net.transport.core.path.UdpCarrierMode;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
+import org.rx.net.transport.core.wire.NativeProtocol;
+import org.rx.net.transport.core.wire.OpenClaimTable;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -47,8 +59,10 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 import static org.rx.core.Extends.quietly;
 
@@ -81,6 +95,9 @@ public final class TransportServer extends Disposable implements EventPublisher<
     private Channel serverChannel;
     private List<Channel> serverChannels;
     private AdaptiveUdpPort adaptiveUdpPort;
+    private volatile Channel nativeUdpChannel;
+    private volatile NativeSessionAcceptor nativeAcceptor;
+    private final TransportCoreCarrier.NonceReplayCache nativeReplayCache = new TransportCoreCarrier.NonceReplayCache();
     private volatile BiConsumer<TransportSession, ByteBuf> receiveHandler;
 
     public TransportServer(@NonNull TransportConfig config) {
@@ -112,8 +129,12 @@ public final class TransportServer extends Disposable implements EventPublisher<
         return config.getTcpServerConfig().getListenPort();
     }
 
-    /** Returns the bound single-port adaptive UDP port, or 0 in pure TCP / local-carrier mode. */
+    /** Returns the bound UDP port (Native reliable or single-port adaptive), or 0 in pure TCP / local-carrier mode. */
     public int udpPort() {
+        Channel nUdp = nativeUdpChannel;
+        if (nUdp != null && nUdp.localAddress() instanceof InetSocketAddress) {
+            return ((InetSocketAddress) nUdp.localAddress()).getPort();
+        }
         AdaptiveUdpPort port = adaptiveUdpPort;
         return port == null ? 0 : port.port();
     }
@@ -145,6 +166,10 @@ public final class TransportServer extends Disposable implements EventPublisher<
         }
         validateServerConfig(false);
         TcpServerConfig tcpConf = config.getTcpServerConfig();
+        if (config.isReliableNative()) {
+            startReliableNative(tcpConf);
+            return;
+        }
         if (config.isEnableAdaptiveUdp()) {
             adaptiveUdpPort = AdaptiveUdpPort.listen(Sockets.newAnyEndpoint(config.getUdpBindPort()), 0, false, false);
         }
@@ -164,6 +189,275 @@ public final class TransportServer extends Disposable implements EventPublisher<
         }
     }
 
+    @SneakyThrows
+    private void startReliableNative(TcpServerConfig tcpConf) {
+        final byte[] listenerSecret = config.getAuthSecret().getBytes(StandardCharsets.UTF_8);
+        final byte[] expectedServiceBytes = config.getServiceId().getBytes(StandardCharsets.UTF_8);
+        final long serverInstanceId = TransportProtocol.randomSessionId();
+        final int maxSessions = Math.max(1, Math.min(config.getServerMaxParentSessions(), tcpConf.getCapacity()));
+        final int maxActiveStreams = Math.max(1, Math.min(config.getServerMaxActiveStreams(), tcpConf.getCapacity()));
+        final ControlTimingPolicy policy = config.getControlTimingPolicy() != null
+                ? config.getControlTimingPolicy() : ControlTimingPolicy.RPC_DEFAULT;
+        final RecoveryMemoryBudget budget = config.getRecoveryMemoryBudget() != null
+                ? config.getRecoveryMemoryBudget() : RecoveryMemoryBudget.GLOBAL;
+        final FrameMemoryBudget inboundBudget = config.getInboundFrameBudget() != null
+                ? config.getInboundFrameBudget() : FrameMemoryBudget.GLOBAL_INBOUND;
+        final FrameMemoryBudget outboundBudget = config.getOutboundFrameBudget() != null
+                ? config.getOutboundFrameBudget() : FrameMemoryBudget.GLOBAL_OUTBOUND;
+        final OpenClaimTable claimTable = new OpenClaimTable(
+                OpenClaimTable.DEFAULT_MAX_ENTRIES, OpenClaimTable.DEFAULT_TOMBSTONE_TTL_MILLIS, budget);
+
+        final NativeSessionAcceptor[] acceptorRef = new NativeSessionAcceptor[1];
+        MultiplexTransportSession.ServerOpenHandler openHandler = new MultiplexTransportSession.ServerOpenHandler() {
+            @Override
+            public void onOpenStream(MultiplexTransportSession parentSession,
+                                     MultiplexStreamChannel streamChannel,
+                                     NativeProtocol.OpenRequest request,
+                                     OpenClaimTable.ClaimRecord claimRecord,
+                                     Consumer<NativeProtocol.OpenResult> resultCallback) {
+                if (request.earlyData.length > 0 || request.allowEarlyForward()
+                        || !Arrays.equals(expectedServiceBytes, request.metadata)) {
+                    if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                        org.rx.diagnostic.DiagnosticMetrics.record("rx.core.server.reject.count", 1D, "reason=service");
+                    }
+                    resultCallback.accept(new NativeProtocol.OpenResult(
+                            request.targetId, request.openId, false,
+                            NativeProtocol.OPEN_STATUS_DENIED, NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
+                    return;
+                }
+                NativeSessionAcceptor acc = acceptorRef[0];
+                if (acc == null || !acc.tryReserveStreamSlot()) {
+                    if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                        org.rx.diagnostic.DiagnosticMetrics.record("rx.core.server.reject.count", 1D, "reason=capacity");
+                    }
+                    resultCallback.accept(new NativeProtocol.OpenResult(
+                            request.targetId, request.openId, false,
+                            NativeProtocol.OPEN_STATUS_CAPACITY_EXCEEDED, NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
+                    return;
+                }
+                final AtomicBoolean slotReleased = new AtomicBoolean(false);
+                final Runnable releaseSlotOnce = () -> {
+                    if (slotReleased.compareAndSet(false, true)) {
+                        acc.releaseStreamSlot();
+                    }
+                };
+                if (sessionsById.containsKey(request.openId)) {
+                    releaseSlotOnce.run();
+                    resultCallback.accept(new NativeProtocol.OpenResult(
+                            request.targetId, request.openId, false,
+                            NativeProtocol.OPEN_STATUS_CONFLICT, NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
+                    return;
+                }
+                InetSocketAddress observedRemote = parentSession.observedRemoteEndpoint();
+                InetSocketAddress observedLocal = streamChannel.localAddress() instanceof InetSocketAddress
+                        ? (InetSocketAddress) streamChannel.localAddress()
+                        : Sockets.newAnyEndpoint(listenPort());
+                DefaultTransportSession created = new DefaultTransportSession(
+                        request.openId, localPeerId, parentSession.peerId(),
+                        streamChannel, streamChannel, outboundBudget,
+                        observedLocal, observedRemote,
+                        config.getMaxFrameBytes(), false, null, null,
+                        true, true, false, parentSession.fallbackTcpEgressCodec());
+                if (sessionsById.putIfAbsent(request.openId, created) != null) {
+                    releaseSlotOnce.run();
+                    if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                        org.rx.diagnostic.DiagnosticMetrics.record("rx.core.server.reject.count", 1D, "reason=conflict");
+                    }
+                    resultCallback.accept(new NativeProtocol.OpenResult(
+                            request.targetId, request.openId, false,
+                            NativeProtocol.OPEN_STATUS_CONFLICT, NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
+                    return;
+                }
+                if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                    org.rx.diagnostic.DiagnosticMetrics.record("rx.core.server.stream.active", (double) sessionsById.size(), null);
+                }
+                ChannelPipeline p = streamChannel.pipeline();
+                int hb = tcpConf.getHeartbeatTimeout();
+                if (hb > 0) {
+                    p.addLast("coreIdle", new IdleStateHandler(hb, 0, 0));
+                }
+                p.addLast("coreFrameDecoder", new CoreFrameDecoder(config.getMaxFrameBytes(), inboundBudget));
+                p.addLast("coreSession", new ServerSessionHandler(created, false, releaseSlotOnce, true));
+                streamChannel.closeFuture().addListener(cf -> {
+                    sessionsById.remove(request.openId, created);
+                    releaseSlotOnce.run();
+                    if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                        org.rx.diagnostic.DiagnosticMetrics.record("rx.core.server.stream.active", (double) sessionsById.size(), null);
+                    }
+                });
+                resultCallback.accept(new NativeProtocol.OpenResult(
+                        request.targetId, request.openId, false,
+                        NativeProtocol.OPEN_STATUS_OK, NativeProtocol.EARLY_NONE, 0L));
+            }
+
+            @Override
+            public void onOpenDatagramFlow(MultiplexTransportSession session,
+                                           MultiplexTransportSession.DatagramFlowHandle flowHandle,
+                                           NativeProtocol.OpenRequest request,
+                                           OpenClaimTable.ClaimRecord claimRecord,
+                                           Consumer<NativeProtocol.OpenResult> resultCallback) {
+                resultCallback.accept(new NativeProtocol.OpenResult(
+                        request.targetId, request.openId, true,
+                        NativeProtocol.OPEN_STATUS_DENIED, NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L));
+            }
+        };
+
+        NativeSessionAcceptor.AuthResolver authResolver = (packet, gv) -> {
+            NativeProtocol.DecodedSessionOpen dec = NativeProtocol.decodeAndVerifySessionOpen(packet, peer -> listenerSecret, null);
+            if (dec == null) {
+                return null;
+            }
+            return new NativeSessionAcceptor.AuthRecord(dec, listenerSecret, dec.open.peerId);
+        };
+        NativeSessionAcceptor.PortResolver portResolver = new NativeSessionAcceptor.PortResolver() {
+            @Override
+            public int resolvePrimaryUdpPort(UdpCarrierMode mode, Channel ingressChannel) {
+                Channel udp = nativeUdpChannel;
+                if (udp != null && udp.localAddress() instanceof InetSocketAddress) {
+                    return ((InetSocketAddress) udp.localAddress()).getPort();
+                }
+                return listenPort();
+            }
+
+            @Override
+            public int resolveAliasUdpPort(UdpCarrierMode mode, int primaryPort) {
+                return primaryPort;
+            }
+        };
+        NativeSessionAcceptor acceptor = new NativeSessionAcceptor(
+                serverInstanceId,
+                () -> 1,
+                MultiplexSocketSnapshot.fromTransportConfig(config, true),
+                claimTable,
+                () -> nativeReplayCache,
+                authResolver,
+                null,
+                open -> open != null
+                        && !open.isWarmGrant()
+                        && open.carrierMode == UdpCarrierMode.DIRECT
+                        && (open.sessionFlags & NativeProtocol.FLAG_AEAD) != 0
+                        && (open.sessionFlags & NativeProtocol.FLAG_COMPRESS) == 0
+                        && isValidPeerId(open.peerId),
+                openHandler,
+                portResolver,
+                () -> nativeUdpChannel,
+                budget,
+                maxSessions,
+                maxActiveStreams,
+                policy.unconfirmedServerSessionTtlMillis);
+        acceptorRef[0] = acceptor;
+        this.nativeAcceptor = acceptor;
+
+        try {
+            if (tcpConf.getReactorName() == null) {
+                tcpConf.setReactorName(Sockets.ReactorNames.RPC);
+            }
+            EgressConfig egress = resolveEffectiveEgress(tcpConf);
+            bootstrap = Sockets.serverBootstrap(tcpConf, ch -> {
+                ChannelPipeline pipeline = ch.pipeline();
+                TransportPipeline.installPhysicalServerEgress(pipeline, egress, EgressCodec.InnerProtocol.TRANSPORT_CORE);
+                org.rx.diagnostic.DiagnosticMetrics.installNetIoHandler(pipeline,
+                        org.rx.diagnostic.DiagnosticMetrics.netComponent(tcpConf,
+                                org.rx.diagnostic.DiagnosticMetrics.NET_TRANSPORT_SERVER));
+                pipeline.addLast("rxNativeTcpAttach",
+                        acceptor.newTcpAttachHandler(true, config.getHandshakeTimeoutMillis(),
+                                TransportServer::stripNonEgressHandlers));
+            }).option(ChannelOption.SO_REUSEADDR, true);
+            InetSocketAddress bindAddress = Sockets.newAnyEndpoint(tcpConf.getListenPort());
+            serverChannels = Sockets.bindChannels(bootstrap, bindAddress, tcpConf);
+            serverChannel = serverChannels.get(0);
+            int actualPort = ((InetSocketAddress) serverChannel.localAddress()).getPort();
+
+            EventLoopGroup udpGroup = Sockets.reactor(tcpConf.getReactorName(), true);
+            int recvBufSize = Math.max(2048, config.getUdpMtu() + 128);
+            Bootstrap udpBootstrap = Sockets.configureUdpRecvBatching(new Bootstrap()
+                    .group(udpGroup)
+                    .channel(Sockets.udpChannelClass())
+                    .option(ChannelOption.SO_REUSEADDR, false)
+                    .option(ChannelOption.SO_RCVBUF, 2 * 1024 * 1024)
+                    .option(ChannelOption.SO_SNDBUF, 2 * 1024 * 1024), recvBufSize)
+                    .handler(new ChannelInitializer<Channel>() {
+                        @Override
+                        protected void initChannel(Channel ch) {
+                            ch.pipeline().addLast(new SimpleChannelInboundHandler<DatagramPacket>() {
+                                @Override
+                                protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket msg) {
+                                    acceptor.dispatchUdpDatagram(ctx.channel(), msg, true);
+                                }
+
+                                @Override
+                                public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+                                    acceptor.onIngressReadComplete();
+                                    super.channelReadComplete(ctx);
+                                }
+                            });
+                        }
+                    });
+            nativeUdpChannel = udpBootstrap.bind(Sockets.newAnyEndpoint(actualPort)).sync().channel();
+        } catch (Throwable e) {
+            cleanupReliableNativeResources();
+            if (serverChannels != null) {
+                for (Channel ch : serverChannels) {
+                    if (ch != null && ch.isOpen()) {
+                        try {
+                            ch.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                serverChannels = null;
+            }
+            serverChannel = null;
+            Sockets.closeBootstrap(bootstrap);
+            bootstrap = null;
+            throw e;
+        }
+    }
+
+    private void cleanupReliableNativeResources() {
+        NativeSessionAcceptor acc = this.nativeAcceptor;
+        this.nativeAcceptor = null;
+        if (acc != null) {
+            quietly(acc::close);
+        }
+        Channel udp = this.nativeUdpChannel;
+        this.nativeUdpChannel = null;
+        if (udp != null && udp.isOpen()) {
+            try {
+                udp.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean isValidPeerId(String peerId) {
+        if (peerId == null) {
+            return false;
+        }
+        int len = peerId.getBytes(StandardCharsets.UTF_8).length;
+        return len >= 1 && len <= NativeProtocol.MAX_PEER_ID_BYTES;
+    }
+
+    private static void stripNonEgressHandlers(ChannelPipeline p, ChannelHandler keepSelf) {
+        boolean pastSelf = false;
+        List<String> toRemove = new ArrayList<String>();
+        for (Map.Entry<String, ChannelHandler> entry : p) {
+            ChannelHandler h = entry.getValue();
+            if (h == keepSelf) {
+                pastSelf = true;
+                continue;
+            }
+            if (pastSelf) {
+                toRemove.add(entry.getKey());
+            }
+        }
+        for (String name : toRemove) {
+            if (p.context(name) != null) {
+                p.remove(name);
+            }
+        }
+    }
+
     /**
      * Starts this server on an in-process Netty {@link LocalAddress} virtual carrier (zero TCP/UDP socket bind),
      * suitable for hosting an end-to-end AEAD Transport Core / RPC service behind RRP RAW Relay.
@@ -173,6 +467,9 @@ public final class TransportServer extends Disposable implements EventPublisher<
         checkNotClosed();
         if (isStarted()) {
             throw new InvalidException("TransportServer has started");
+        }
+        if (config.isReliableNative()) {
+            throw new InvalidException("Reliable Native TransportServer does not support LocalAddress carrier");
         }
         validateServerConfig(true);
         TcpServerConfig tcpConf = config.getTcpServerConfig();
@@ -184,6 +481,9 @@ public final class TransportServer extends Disposable implements EventPublisher<
     /** Attaches an already-connected virtual carrier channel (e.g. RRP RAW Relay {@link LocalChannel}). */
     public void attachCarrierChannel(@NonNull Channel ch) {
         checkNotClosed();
+        if (config.isReliableNative()) {
+            throw new InvalidException("Reliable Native TransportServer does not support attachCarrierChannel");
+        }
         validateServerConfig(true);
         initChannel(ch, config.getTcpServerConfig(), true);
     }
@@ -257,6 +557,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
             quietly(session::close);
         }
         sessionsById.clear();
+        cleanupReliableNativeResources();
         AdaptiveUdpPort port = adaptiveUdpPort;
         adaptiveUdpPort = null;
         if (port != null) {
@@ -490,10 +791,11 @@ public final class TransportServer extends Disposable implements EventPublisher<
             }
 
             DefaultTransportSession session = new DefaultTransportSession(sessionId, localPeerId,
-                    hello.peerId, ch, config.getMaxFrameBytes(), useAdaptive || deferredAdaptive, adaptiveHandler,
+                    hello.peerId, ch, null, config.getOutboundFrameBudget(), null, null,
+                    config.getMaxFrameBytes(), useAdaptive || deferredAdaptive, adaptiveHandler,
                     adaptiveKey, requireAuth, useAead, useCompress, selectedEgress);
-            p.addLast("coreFrameDecoder", new LengthFieldBasedFrameDecoder(config.getMaxFrameBytes() + 1, 0, 4, 0, 4));
-            p.addLast("coreSession", new ServerSessionHandler(session, admitted));
+            p.addLast("coreFrameDecoder", new CoreFrameDecoder(config.getMaxFrameBytes(), config.getInboundFrameBudget()));
+            p.addLast("coreSession", new ServerSessionHandler(session, admitted, null, false));
             admitted = false; // ownership transferred to ServerSessionHandler
 
             String firstPostHandler = (useAdaptive || deferredAdaptive) ? "rssAdaptiveLength"
@@ -538,13 +840,18 @@ public final class TransportServer extends Disposable implements EventPublisher<
 
     private final class ServerSessionHandler extends SimpleChannelInboundHandler<ByteBuf> {
         private final DefaultTransportSession session;
+        private final Runnable releaseNativeSlot;
+        private final boolean nativeStream;
         private boolean admitted;
         private boolean ready;
 
-        ServerSessionHandler(DefaultTransportSession session, boolean admitted) {
+        ServerSessionHandler(DefaultTransportSession session, boolean admitted,
+                             Runnable releaseNativeSlot, boolean nativeStream) {
             super(false);
             this.session = session;
             this.admitted = admitted;
+            this.releaseNativeSlot = releaseNativeSlot;
+            this.nativeStream = nativeStream;
         }
 
         private void ensureReady() {
@@ -552,7 +859,12 @@ public final class TransportServer extends Disposable implements EventPublisher<
                 return;
             }
             ready = true;
-            sessionsById.put(session.sessionId(), session);
+            session.markReady();
+            if (!nativeStream) {
+                sessionsById.put(session.sessionId(), session);
+            } else {
+                sessionsById.putIfAbsent(session.sessionId(), session);
+            }
             NEventArgs<TransportSession> args = new NEventArgs<TransportSession>(session);
             publishEvent(onConnected, args);
             if (args.isCancel()) {
@@ -566,6 +878,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
                 frame.release();
                 return;
             }
+            session.recordValidRx();
             byte type = frame.readByte();
             switch (type) {
                 case TransportProtocol.FRAME_READY:
@@ -608,6 +921,9 @@ public final class TransportServer extends Disposable implements EventPublisher<
             if (admitted) {
                 admitted = false;
                 clientCount.decrementAndGet();
+            }
+            if (releaseNativeSlot != null) {
+                releaseNativeSlot.run();
             }
             sessionsById.remove(session.sessionId(), session);
             if (ready) {

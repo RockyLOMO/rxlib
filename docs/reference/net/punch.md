@@ -13,6 +13,7 @@
    - **`UdpEndpointObserver`**：绑定独立 UDP 观测端口，请求必须携带由 `RendezvousService` 颁发的短时效 `obsTokenId + obsKey` 的 HMAC-SHA256 签名与防重放时间戳；对无效/伪造/超频请求**静默丢弃且 0 回包**，响应包体严格小于请求包体，彻底杜绝公网 UDP 反射放大风险。
 
 3. **RFC 8445 风格 UDP 打洞与自适应快轨升级（`PeerUdpPuncher`）**
+   - 截止或选优任务耗尽调度重试时，`PunchSessionState.completeBestOffTimer` 先按对象身份移除当前会话并归还候选配额，再交给 GLOBAL 或 `Tasks.dispatchCriticalFinalization` 完成用户回调。此路径跳过被动滞留，迟到回调不会为同 ID 的新会话安排旧定时器。见 `FinalizerSaturationV4Test`。
    - `PeerUdpPuncher` 复用 `AdaptiveUdpPort.bindShared(...)` 共享 UDP 端口（无需独立重造可靠 UDP 栈），使用协调层下发的单会话 `punchSessionId + punchKey` 发送短小签名 `PUNCH_PROBE` / `PUNCH_ACK`，内置 **触发检查（triggered reciprocal probe）** 与 **2 秒被动应答滞留（passive ACK linger）** 消除两端时钟/JIT 抖动导致的收尾竞争，并对在途会话、检查任务、动态候选映射（条目与字节上限）及 nonce/ACK 状态施加严格有界配额。
    - 双向连通验证通过后，按复合会话键 `(initiatorNodeId, correlationId/attemptId)` + 服务名 + 会话代际 + 有效期绑定并调用 `AdaptiveTcpHandler.attachVerifiedUdpPath(...)` 无缝升轨（严格校验 `serverRole` 与精确源 IP+端口，路径先到/会话先到均正确，禁止旧路径误挂新连接），UDP 遇限速/黑洞时由 TCP 主通道或按需中继通道无损修复。
 

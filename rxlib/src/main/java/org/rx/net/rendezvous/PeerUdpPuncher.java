@@ -263,23 +263,14 @@ public final class PeerUdpPuncher extends Disposable {
             }
             cancelTimers();
             final VerifiedUdpPath best = selectBestVerified();
-            Runnable cleanupInternal = () -> {
-                if (activeSessions.remove(punchSessionId, this)) {
-                    releaseTrackedPairs();
-                }
-            };
-            Runnable deliver = () -> deliverCompletionAndScheduleLinger(best);
-            if (Tasks.tryExecute(() -> {
-                cleanupInternal.run();
-                deliver.run();
-            })) {
+            // Release the session quota before handing off callbacks to potentially stalled workers.
+            if (!activeSessions.remove(punchSessionId, this)) {
                 return;
             }
-            boolean handedOff = Tasks.dispatchCriticalFinalization(
-                    cleanupInternal,
-                    deliver,
-                    "udp-punch-complete:" + punchSessionId);
-            if (!handedOff) {
+            releaseTrackedPairs();
+            Runnable deliver = () -> deliverCompletionAndScheduleLinger(best);
+            if (!Tasks.tryExecute(deliver)
+                    && !Tasks.dispatchCriticalFinalization(null, deliver, "udp-punch-complete:" + punchSessionId)) {
                 log.error("PeerUdpPuncher completion delivery exhausted for session={} (session cleaned)", punchSessionId);
             }
         }
@@ -293,7 +284,7 @@ public final class PeerUdpPuncher extends Disposable {
                     log.debug("Punch verified callback error session={}", punchSessionId, ex);
                 }
             }
-            if (!activeSessions.containsKey(punchSessionId)) {
+            if (activeSessions.get(punchSessionId) != this) {
                 releaseTrackedPairs();
                 return;
             }

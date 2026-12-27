@@ -1,6 +1,6 @@
 # rxlib 文档导航
 
-文档按 **架构与参考 / 测试记录 / 当前计划与 Review / 历史归档** 分类。当前 API 见 `reference/`，设计与验收历史见 `.memory/` ADR；历史计划不可覆盖最新源码与待修复 Review。
+文档按 **架构与参考 / 测试记录 / 当前计划与 Review / 历史归档** 分类。当前 API 见 `reference/`，设计与验收历史见 `.ai-agents/` ADR；历史计划不可覆盖最新源码与待修复 Review。
 
 ## 1. 介绍文档（Architecture & Reference）
 
@@ -34,4 +34,4 @@
 ## 4. 历史归档
 
 - [Pool V2–V5 历史索引](archive/pool-design-history.md)：原始 Review、V2/V3/V4 计划及合并前 V5 原文均固定 SHA 链接，避免过期方案与当前计划并列。
-- [Thread/Timer ADR](../.memory/thread_and_timer.md) 与 [Memory/Pool ADR](../.memory/memory_and_pool.md)：实际演进及测试记录。
+- [Thread/Timer ADR](../.ai-agents/thread_and_timer.md) 与 [Memory/Pool ADR](../.ai-agents/memory_and_pool.md)：实际演进及测试记录。

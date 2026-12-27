@@ -146,7 +146,7 @@ class RssUpstreamManagerTest {
 
         // 1. User scoped to [std-a, std-b] never selects rssPeer or disabled peer.
         for (int i = 0; i < 30; i++) {
-            List<UpstreamSupport> candidates = manager.selectDnsCandidates(stdUser, false, 3);
+            List<UpstreamSupport> candidates = manager.selectDnsCandidates(stdUser, false, 3, null);
             assertEquals(2, candidates.size());
             assertTrue(candidates.contains(stdA));
             assertTrue(candidates.contains(stdB));
@@ -163,7 +163,7 @@ class RssUpstreamManagerTest {
         assertTrue(stdA.isCapabilityHealthy(UpstreamSupport.Capability.TCP));
 
         for (int i = 0; i < 20; i++) {
-            List<UpstreamSupport> udpCandidates = manager.selectDnsCandidates(stdUser, false, 2);
+            List<UpstreamSupport> udpCandidates = manager.selectDnsCandidates(stdUser, false, 2, null);
             assertEquals(2, udpCandidates.size());
             assertSame(stdB, udpCandidates.get(0), "Healthy DNS_UDP peer must precede DNS_UDP-degraded peer");
             assertSame(stdA, udpCandidates.get(1), "DNS_TCP-healthy peer remains alternate fallback");
@@ -174,11 +174,13 @@ class RssUpstreamManagerTest {
             stdA.recordFailure(UpstreamSupport.Capability.DNS_TCP, 3, 60_000L);
         }
         assertTrue(stdA.isCapabilityHealthy(UpstreamSupport.Capability.TCP));
-        List<UpstreamSupport> remaining = manager.selectDnsCandidates(stdUser, false, 2);
+        List<UpstreamSupport> remaining = manager.selectDnsCandidates(stdUser, false, 2, null);
         assertEquals(Collections.singletonList(stdB), remaining);
+        assertTrue(manager.selectDnsCandidates(stdUser, false, 2, "std-a").isEmpty());
+        assertEquals(Collections.singletonList(stdB), manager.selectDnsCandidates(stdUser, false, 2, "std-b"));
 
         // 4. Global anonymous mixed scope includes both RSS and healthy standard SOCKS5 peers.
-        List<UpstreamSupport> mixed = manager.selectDnsCandidates(null, true, 3);
+        List<UpstreamSupport> mixed = manager.selectDnsCandidates(null, true, 3, null);
         assertEquals(2, mixed.size());
         assertTrue(mixed.contains(rssPeer));
         assertTrue(mixed.contains(stdB));

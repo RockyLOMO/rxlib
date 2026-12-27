@@ -33,7 +33,9 @@ import org.rx.net.socks.UdpRelayGroupOpenResult;
 import org.rx.net.socks.UdpRelayGroupUpdateResult;
 import org.rx.net.socks.upstream.SocksTcpUpstream;
 import org.rx.net.support.UpstreamSupport;
-import org.rx.net.transport.TcpClientConfig;
+import org.rx.net.transport.core.TransportConfig;
+import org.rx.net.transport.core.multiplex.MultiplexSessionPool;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -72,10 +74,12 @@ final class RssUpstreamManager {
 
     final RssSocks5DnsTransport socks5Dns = new RssSocks5DnsTransport();
     final RandomList<UpstreamSupport> socksServers;
+    final long configGeneration;
     final RandomList<DnsResolveInterceptor> dnsInterceptors;
     final Map<String, RandomList<UpstreamSupport>> userSocksServers;
     final List<RssClientConf.SocksServer> configuredSocksServers;
     final boolean hasRestrictedUpstreams;
+    final MultiplexSessionPool rpcParentSessionPool;
     final ConcurrentHashMap<String, RandomList<UpstreamSupport>> filteredSocksServers = new ConcurrentHashMap<>();
     final AtomicInteger inFlightDnsQueries = new AtomicInteger();
     // S03: Client-side managed udp2raw carrier lifecycle (null when disabled -> zero child processes/threads)
@@ -182,22 +186,32 @@ final class RssUpstreamManager {
     RssUpstreamManager(RandomList<UpstreamSupport> socksServers, RandomList<DnsResolveInterceptor> dnsInterceptors,
                        Map<String, RandomList<UpstreamSupport>> userSocksServers,
                        List<RssClientConf.SocksServer> configuredSocksServers) {
+        this(socksServers, dnsInterceptors, userSocksServers, configuredSocksServers, null, CONFIG_GENERATION_SEQ.incrementAndGet());
+    }
+
+    RssUpstreamManager(RandomList<UpstreamSupport> socksServers, RandomList<DnsResolveInterceptor> dnsInterceptors,
+                       Map<String, RandomList<UpstreamSupport>> userSocksServers,
+                       List<RssClientConf.SocksServer> configuredSocksServers,
+                       MultiplexSessionPool rpcParentSessionPool, long configGeneration) {
+        this.configGeneration = configGeneration;
         this.socksServers = socksServers;
         this.dnsInterceptors = dnsInterceptors;
         this.userSocksServers = copyUserSocksServers(userSocksServers);
         this.configuredSocksServers = copyConfiguredSocksServers(configuredSocksServers);
         this.hasRestrictedUpstreams = detectRestrictedUpstreams(socksServers);
+        this.rpcParentSessionPool = rpcParentSessionPool;
     }
 
     static RssUpstreamManager build(RssClientConf conf) {
         RandomList<UpstreamSupport> socksServers = new RandomList<>();
         RandomList<DnsResolveInterceptor> dnsInterceptors = new RandomList<>();
         List<SocksRpcContract> createdFacades = new ArrayList<>();
-        Map<String, SocksRpcContract> facadeByRpcEndpoint = new LinkedHashMap<>();
+        Map<RpcFacadeKey, SocksRpcContract> facadeByRpcKey = new LinkedHashMap<>();
         Map<String, UpstreamSupport> supportByServerId = new LinkedHashMap<>();
         long configGeneration = CONFIG_GENERATION_SEQ.incrementAndGet();
         boolean globalManagedUdp2raw = conf.managedUdp2raw != null && conf.managedUdp2raw.isEnabled();
         boolean anyManagedUdp2raw = false;
+        MultiplexSessionPool rpcParentSessionPool = new MultiplexSessionPool(1, RecoveryMemoryBudget.GLOBAL);
         try {
             EgressConfig defaultEgress = conf.egress == null
                     ? EgressConfig.none() : conf.egress.toClientEgressConfig();
@@ -214,9 +228,13 @@ final class RssUpstreamManager {
                 RssClientConf.Egress routeEgressSpec = standard ? null : spec.egress;
                 SocksRpcContract facade = null;
                 if (!standard) {
-                    InetSocketAddress rpc = spec.rpcEndpoint != null ? spec.rpcEndpoint
+                    InetSocketAddress rawRpc = spec.rpcEndpoint != null ? spec.rpcEndpoint
                             : Sockets.newEndpoint(peer.requireEndpoint(), resolveRpcPort(conf, peer.requireEndpoint()));
-                    facade = getOrCreateRpcFacade(conf, spec, peer, rpc, outer, routeEgress, facadeByRpcEndpoint, createdFacades);
+                    InetSocketAddress rpc = resolvePinnedEndpoint(rawRpc, conf);
+                    InetSocketAddress rpcUdp = spec.rpcUdpEndpoint != null
+                            ? resolvePinnedEndpoint(spec.rpcUdpEndpoint, conf) : null;
+                    facade = getOrCreateRpcFacade(conf, spec, peer, rpc, rpcUdp, outer, routeEgress,
+                            configGeneration, rpcParentSessionPool, facadeByRpcKey, createdFacades);
                 }
                 AuthenticEndpoint dial = spec.tcpClient == null ? peer : rewriteEndpoint(peer, spec.tcpClient);
                 // A generation owns its facade, credentials, endpoint mapping and all pooled sessions.
@@ -247,7 +265,7 @@ final class RssUpstreamManager {
             }
             markUdpHopRequestedRoutes(conf, socksServers, supportByServerId);
             RssUpstreamManager mgr = new RssUpstreamManager(socksServers, dnsInterceptors,
-                    buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers);
+                    buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers, rpcParentSessionPool, configGeneration);
             if (anyManagedUdp2raw) {
                 org.rx.net.transport.core.carrier.ManagedUdp2rawConfig u2rCfg = conf.managedUdp2raw != null
                         ? conf.managedUdp2raw.copy().setEnabled(true)
@@ -259,6 +277,7 @@ final class RssUpstreamManager {
             for (SocksRpcContract facade : createdFacades) {
                 tryClose(facade);
             }
+            tryClose(rpcParentSessionPool);
             throw InvalidException.sneaky(e);
         }
     }
@@ -842,6 +861,7 @@ final class RssUpstreamManager {
         for (SocksRpcContract facade : facades) {
             tryClose(facade);
         }
+        tryClose(rpcParentSessionPool);
     }
 
     RandomList<UpstreamSupport> resolveUserServers(TrafficUser user) {
@@ -849,7 +869,7 @@ final class RssUpstreamManager {
     }
 
     UpstreamSupport selectCompatibleUpstream(RssClientConf conf, SocksContext e, SocksConfig profile,
-                                             boolean tcp, boolean allowSourceSteering) {
+                                             boolean tcp, boolean allowSourceSteering, String upstreamId) {
         InetAddress srcHost = RssClient.sourceAddress(e.getSource());
         InetSocketAddress dstEp = e.getFirstDestination();
         RandomList<UpstreamSupport> servers = resolveUserServers(e.getUser());
@@ -861,6 +881,14 @@ final class RssUpstreamManager {
                     username, srcHost, dstEp, tcp);
         }
         UpstreamSupport.Capability capability = tcp ? UpstreamSupport.Capability.TCP : UpstreamSupport.Capability.UDP;
+        if (upstreamId != null) {
+            // A pin is strict even with fail-open enabled. Only the selected peer may change transport.
+            UpstreamSupport peer = pinnedPeer(compatible, upstreamId);
+            if (peer == null || !peer.isCapabilityHealthy(capability)) {
+                throw new InvalidException("Unavailable route upstream {} for {}", upstreamId, capability);
+            }
+            return peer;
+        }
         boolean preferAdaptiveUdp = tcp && profile.isAdaptiveTcp();
         UpstreamSupport next;
         try {
@@ -874,6 +902,17 @@ final class RssUpstreamManager {
             log.debug("route upSvr src {} dst {} -> {}", srcHost, dstEp, next.getEndpoint().getEndpoint());
         }
         return next;
+    }
+
+    private static UpstreamSupport pinnedPeer(RandomList<UpstreamSupport> servers, String id) {
+        List<UpstreamSupport> peers = servers.readOnlySnapshot();
+        for (int i = 0; i < peers.size(); i++) {
+            UpstreamSupport peer = peers.get(i);
+            if (id.equals(peer.getRouteId())) {
+                return !peer.isClosed() && peer.getConfiguredWeight() > 0 && runtimeWeight(servers, peer) > 0 ? peer : null;
+            }
+        }
+        return null;
     }
 
     RandomList<UpstreamSupport> compatibleUpstreams(RandomList<UpstreamSupport> servers, String userKey,
@@ -910,13 +949,18 @@ final class RssUpstreamManager {
      * user's allowed set, honoring weights and capability health (RPC for RSS/nested/UDPClient,
      * DNS_UDP/DNS_TCP for standard SOCKS5).
      */
-    List<UpstreamSupport> selectDnsCandidates(TrafficUser user, boolean tcp, int maxAttempts) {
+    List<UpstreamSupport> selectDnsCandidates(TrafficUser user, boolean tcp, int maxAttempts, String upstreamId) {
         if (maxAttempts <= 0) {
             return Collections.emptyList();
         }
         RandomList<UpstreamSupport> servers = resolveUserServers(user);
         if (servers == null || servers.isEmpty()) {
             return Collections.emptyList();
+        }
+        if (upstreamId != null) {
+            UpstreamSupport peer = pinnedPeer(servers, upstreamId);
+            return peer != null && peer.isDnsCapable() && (isPrimaryDnsHealthy(peer, tcp) || canRetryDnsTcp(peer, tcp))
+                    ? Collections.singletonList(peer) : Collections.emptyList();
         }
         List<UpstreamSupport> all = servers.readOnlySnapshot();
         List<UpstreamSupport> primary = new ArrayList<>(all.size());
@@ -930,8 +974,7 @@ final class RssUpstreamManager {
             }
             if (isPrimaryDnsHealthy(candidate, tcp)) {
                 primary.add(candidate);
-            } else if (!tcp && candidate.isStandardSocks5()
-                    && candidate.isCapabilityHealthy(UpstreamSupport.Capability.DNS_TCP)) {
+            } else if (canRetryDnsTcp(candidate, tcp)) {
                 alternate.add(candidate);
             }
         }
@@ -945,6 +988,10 @@ final class RssUpstreamManager {
 
     UpstreamSupport selectHealthyRpc(TrafficUser user) {
         return nextHealthyRpcUpstream(resolveUserServers(user));
+    }
+
+    private static boolean canRetryDnsTcp(UpstreamSupport candidate, boolean tcp) {
+        return !tcp && candidate.isStandardSocks5() && candidate.isCapabilityHealthy(UpstreamSupport.Capability.DNS_TCP);
     }
 
     private static boolean isPrimaryDnsHealthy(UpstreamSupport candidate, boolean tcp) {
@@ -1424,65 +1471,118 @@ final class RssUpstreamManager {
                 endpoint.getPassword(), endpoint.getParameters());
     }
 
+    private static InetSocketAddress resolvePinnedEndpoint(InetSocketAddress addr, RssClientConf conf) throws Exception {
+        if (addr == null) {
+            return null;
+        }
+        InetSocketAddress resolved = addr.isUnresolved()
+                ? bootstrapResolve(addr, conf == null ? 5 : conf.connectTimeoutSeconds)
+                : addr;
+        InetAddress ip = InetAddress.getByAddress(resolved.getAddress().getAddress());
+        return new InetSocketAddress(ip, resolved.getPort());
+    }
+
+    static final class RpcFacadeKey {
+        final InetSocketAddress rpcEndpoint;
+        final RssClientConf.UpstreamType type;
+        final InetSocketAddress rpcUdpEndpoint;
+        final InetSocketAddress outerEndpoint;
+        final String outerUser;
+        final String outerPassword;
+        final String peerUsername;
+        final EgressConfig effectiveEgress;
+        final String rpcAuthSecret;
+        final boolean wowPublisherEnabled;
+        final long configGeneration;
+
+        RpcFacadeKey(InetSocketAddress rpcEndpoint, RssClientConf.UpstreamType type, InetSocketAddress rpcUdpEndpoint,
+                     AuthenticEndpoint outer, String peerUsername, EgressConfig effectiveEgress,
+                     String rpcAuthSecret, boolean wowPublisherEnabled, long configGeneration) {
+            this.rpcEndpoint = rpcEndpoint;
+            this.type = type;
+            this.rpcUdpEndpoint = rpcUdpEndpoint;
+            this.outerEndpoint = outer == null ? null : outer.getInetEndpoint();
+            this.outerUser = outer == null ? null : outer.getUsername();
+            this.outerPassword = outer == null ? null : outer.getPassword();
+            this.peerUsername = peerUsername;
+            this.effectiveEgress = effectiveEgress;
+            this.rpcAuthSecret = rpcAuthSecret;
+            this.wowPublisherEnabled = wowPublisherEnabled;
+            this.configGeneration = configGeneration;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof RpcFacadeKey)) return false;
+            RpcFacadeKey that = (RpcFacadeKey) o;
+            return wowPublisherEnabled == that.wowPublisherEnabled
+                    && configGeneration == that.configGeneration
+                    && java.util.Objects.equals(rpcEndpoint, that.rpcEndpoint)
+                    && type == that.type
+                    && java.util.Objects.equals(rpcUdpEndpoint, that.rpcUdpEndpoint)
+                    && java.util.Objects.equals(outerEndpoint, that.outerEndpoint)
+                    && java.util.Objects.equals(outerUser, that.outerUser)
+                    && java.util.Objects.equals(outerPassword, that.outerPassword)
+                    && java.util.Objects.equals(peerUsername, that.peerUsername)
+                    && java.util.Objects.equals(effectiveEgress, that.effectiveEgress)
+                    && java.util.Objects.equals(rpcAuthSecret, that.rpcAuthSecret);
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(rpcEndpoint, type, rpcUdpEndpoint, outerEndpoint, outerUser,
+                    outerPassword, peerUsername, effectiveEgress, rpcAuthSecret, wowPublisherEnabled, configGeneration);
+        }
+    }
+
     private static SocksRpcContract getOrCreateRpcFacade(RssClientConf conf, RssClientConf.SocksServer spec,
                                                          AuthenticEndpoint peer, InetSocketAddress rpcEndpoint,
-                                                         AuthenticEndpoint outer, EgressConfig routeEgress,
-                                                         Map<String, SocksRpcContract> facadeByRpcEndpoint,
+                                                         InetSocketAddress rpcUdpEndpoint, AuthenticEndpoint outer,
+                                                         EgressConfig routeEgress, long configGeneration,
+                                                         MultiplexSessionPool rpcParentSessionPool,
+                                                         Map<RpcFacadeKey, SocksRpcContract> facadeByRpcKey,
                                                          List<SocksRpcContract> createdFacades) {
         String explicitSecret = spec.rpcAuthSecret != null ? spec.rpcAuthSecret : conf.rpcAuthSecret;
         String rpcAuthSecret = RssSupport.resolveRpcAuthSecret(explicitSecret, peer.getUsername(), peer.getPassword());
         EgressConfig effectiveEgress = routeEgress != null ? routeEgress.copy() : EgressConfig.none();
-        long authHash = org.rx.codec.CodecUtil.hash64(rpcAuthSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        String rpcKey = (outer == null ? endpointKey(rpcEndpoint) : "socks5:" + spec.id)
-                + "|" + effectiveEgress.hashCode() + "|" + authHash;
-        SocksRpcContract facade = facadeByRpcEndpoint.get(rpcKey);
+        boolean wowPublisherEnabled = outer == null
+                && conf.wowEndpointClientId != null && !conf.wowEndpointClientId.isEmpty()
+                && conf.wowEndpointWriterKey != null && conf.wowEndpointWriterKey.length() >= 32;
+        RpcFacadeKey rpcKey = new RpcFacadeKey(rpcEndpoint, spec.type, rpcUdpEndpoint, outer,
+                peer.getUsername(), effectiveEgress, rpcAuthSecret, wowPublisherEnabled, configGeneration);
+        SocksRpcContract facade = facadeByRpcKey.get(rpcKey);
         if (facade != null) {
             return facade;
         }
 
-        String stableClientPeerId = (peer.getUsername() != null && !peer.getUsername().trim().isEmpty()
-                ? peer.getUsername().trim() : "rss-client") + ":" + UUID.randomUUID();
+        String stableClientPeerId = RssSupport.validateRpcClientPeerId(
+                (peer.getUsername() != null && !peer.getUsername().trim().isEmpty()
+                        ? peer.getUsername().trim() : "rss-client") + ":" + UUID.randomUUID());
+        boolean udpClientRoute = spec.type == RssClientConf.UpstreamType.UDPCLIENT;
+        TransportConfig pooledTc = RssSupport.buildRssRpcClientTransport(
+                rpcEndpoint, rpcUdpEndpoint, udpClientRoute, outer, rpcAuthSecret, effectiveEgress,
+                stableClientPeerId, "pooled", spec.id, configGeneration, rpcParentSessionPool);
         RpcClientConfig<SocksRpcContract> rpcConf = RpcClientConfig.poolMode(
-                rpcEndpoint, conf.rpcMinSize, conf.rpcMaxSize);
+                pooledTc, conf.rpcMinSize, conf.rpcMaxSize);
         rpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
         rpcConf.setSensitiveMethods(RssSupport.RSS_RPC_SENSITIVE_METHODS);
-        configureRssRpcClientTransport(rpcConf, outer, rpcAuthSecret, effectiveEgress, stableClientPeerId);
         SocksRpcContract delegate = Remoting.createFacade(SocksRpcContract.class, rpcConf);
 
-        RpcClientConfig<SocksRpcContract> eventRpcConf = RpcClientConfig.statefulMode(rpcEndpoint, SocksRpcContract.RPC_EVENT_VERSION);
+        TransportConfig eventTc = RssSupport.buildRssRpcClientTransport(
+                rpcEndpoint, rpcUdpEndpoint, udpClientRoute, outer, rpcAuthSecret, effectiveEgress,
+                stableClientPeerId, "event", spec.id, configGeneration, rpcParentSessionPool);
+        RpcClientConfig<SocksRpcContract> eventRpcConf = RpcClientConfig.statefulMode(
+                eventTc, SocksRpcContract.RPC_EVENT_VERSION);
         eventRpcConf.setRequestTimeoutMillis(resolveRpcRequestTimeoutMillis(conf));
         eventRpcConf.setSensitiveMethods(RssSupport.RSS_RPC_SENSITIVE_METHODS);
-        configureRssRpcClientTransport(eventRpcConf, outer, rpcAuthSecret, effectiveEgress, stableClientPeerId);
         WowEndpointPublisher wowPublisher = outer == null ? WowEndpointPublisher.configure(conf, eventRpcConf) : null;
         SocksRpcContract eventDelegate = Remoting.createFacade(SocksRpcContract.class, eventRpcConf);
         facade = new ForwardingSocksRpcContract(delegate, eventDelegate);
         ((ForwardingSocksRpcContract) facade).wowPublisher = wowPublisher;
-        facadeByRpcEndpoint.put(rpcKey, facade);
+        facadeByRpcKey.put(rpcKey, facade);
         createdFacades.add(facade);
         return facade;
-    }
-
-    private static void configureRssRpcClientTransport(RpcClientConfig<?> config, AuthenticEndpoint outer,
-                                                       String rpcAuthSecret, EgressConfig routeEgress,
-                                                       String clientPeerId) {
-        org.rx.net.transport.core.TransportConfig tc = config.getTransportConfig();
-        tc.setEnableAdaptiveUdp(false);
-        tc.setEnableCompression(false);
-        tc.setSecurityMode(org.rx.net.SecurityMode.FAST);
-        tc.setEnableEncryption(true);
-        tc.setAuthSecret(rpcAuthSecret);
-        if (clientPeerId != null && !clientPeerId.isEmpty()) {
-            tc.setPeerId(clientPeerId);
-        }
-        tc.setEgressConfig(routeEgress != null ? routeEgress : EgressConfig.none());
-        if (outer != null) {
-            config.getTcpConfig().setSocksCarrierProxy(outer);
-        }
-        tc.validateSecurity(false, false);
-    }
-
-    private static String endpointKey(InetSocketAddress endpoint) {
-        return endpoint.getHostString().toLowerCase(Locale.ROOT) + ":" + endpoint.getPort();
     }
 
     private static boolean detectRestrictedUpstreams(RandomList<UpstreamSupport> servers) {

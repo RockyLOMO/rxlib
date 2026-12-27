@@ -58,6 +58,36 @@ RSS 上游作为完整逻辑对象同时具备 TCP 与 UDP 能力，配置在 `s
 
 不再保留 `kcptun` 或服务端 `-udp2rawPort`（改用 `-fixedUdpPort`）；旧的 `udp2rawClient` 等字段解析时直接拒绝。
 
+### 2.1 按域名选择 RSS Server
+
+在 Client 的 `conf.yml` 里用 `proxy:<id>` 引用 `socksServers[].id`。下面的示例使用文档保留地址，请替换为实际端点和认证信息。
+
+```yaml
+socksServers:
+  - id: server1
+    weight: 1
+    endpoint: "user:password@192.0.2.11:9900"
+    rpcEndpoint: "192.0.2.11:9901"
+  - id: server2
+    weight: 1
+    endpoint: "user:password@192.0.2.12:9900"
+    rpcEndpoint: "192.0.2.12:9901"
+defaultRoute:
+  rules:
+    - "domain:google.com proxy:server1"
+    - "domain:github.com proxy:server2"
+    - "geosite:cn direct"
+    - "geoip:cn direct"
+    - "default proxy"
+```
+
+- 按顺序取首条命中。域名规则匹配根域及其子域，忽略大小写。更具体的规则放在前面。收到 IP 字面量时按 IP 匹配，不根据 DNS 结果反推域名。所有现有目标规则都可使用新动作。
+- 启用且非空的 `shadowUsers[].route.rules` 整组覆盖 `defaultRoute.rules`。指定的 ID 区分大小写，不含空白，必须启用且在用户的 `socksServers` 许可范围内。未知、停用或越权的目标会使配置校验失败，热重载保留旧配置。
+- 指定 ID 的新 TCP 连接、UDP 会话仅使用该上游。源地址亲和及权重不会改写显式选择。允许同一上游内部的传输切换，目标不健康或不兼容时拒绝请求。普通 `proxy` 保留原加权、亲和与故障处理。存量连接和已有 UDP 流按原生命周期结束。
+- 代理 DNS 依据问题域名选路，沿用本地 hosts 和内置特殊域名策略。内置 DNS 使用全局规则，认证用户的 53 端口拦截使用用户规则。指定上游不可用时返回 `SERVFAIL`。缓存、在途合并和后台刷新按代际与目标隔离。
+
+实现入口为 `rxlib/src/main/java/org/rx/util/rss/` 的 `UserRuleMatcher.decide`、`RssRouter.routeSocks`、`RssUpstreamManager.pinnedPeer` 和 `RssDnsInterceptor.dnsDecision`。新增匹配条件只需扩展已有规则编译器。回归见同包 `RssPinnedRouteTest`、`RssUpstreamManagerTest` 及 `RssStandardSocks5DnsTest.pinnedProxyDnsIsolatedAcrossPeersFailuresAndReload`。
+
 ## 3. 全模式 DNS AOP、端口 Codec 策略与 PSK AES-128-GCM
 
 决策顺序：**认证与访问控制 → DNS AOP（TCP/UDP 53）→ `RssPortPolicy` → Profile 策略 → 选定上游承载**。
@@ -68,7 +98,7 @@ RSS 上游作为完整逻辑对象同时具备 TCP 与 UDP 能力，配置在 `s
 - 严格遵守用户/全局 `BLOCK` / `DIRECT` / `PROXY` 规则：
   - `BLOCK` 优先于缓存与本地 hosts，直接返回 `REFUSED`。
   - `DIRECT` 使用本地 hosts / 直连解析器。
-  - `PROXY` 从该用户可用上游中挑选健康且具备 RPC 能力的 RSS 对端（混合 `[socks5, rss]` 上游列表时自动跳过无 RPC 的第三方 `socks5`），A/AAAA 走 `resolveHost`，其余 RR 类型（如 `TXT` / `MX` / `SRV`）经 `queryDnsRecord`（`DnsRecordExchange`）透传；无可用健康 RPC 时返回 `SERVFAIL`，绝不暗中回退本地系统 DNS 或转发给第三方代理。
+  - `PROXY` 在用户授权范围内选择健康上游，`proxy:<id>` 仅使用指定上游。RSS 对端通过 `queryDnsRecord(domain, type, tcp, token)`（`DnsRecordExchange`）透传各类 RR 并校验响应及问题段。标准 SOCKS5 通过其 DNS UDP/TCP 能力转发。无可用上游时返回 `SERVFAIL`，不会回退本地系统 DNS 或旧版 `resolveHost`。
 - 非法/非 DNS 载荷在端口 53 上直接拒绝/关闭连接；UDP 响应超过 512 B 自动置 `TC` 提示客户端切 TCP 重试。
 - `RssServer` 默认通过 `enforceServerDnsPolicy` 拒绝意外直达服务端的原始 TCP/UDP 53 流量（除非显式通过 `-tcpCipherPorts` / `-udpCipherPorts` 放行并强制 AES），同时保持认证 DNS RPC 正常可用。
 
@@ -104,7 +134,13 @@ egress:
 
 - 增强模式的健康 UDP 数据面**不经过** `EgressCodec`；仅物理 TCP 握手、RSS 控制面 RPC 与 UDP 持续不可达时的原生 TCP fallback 流经外层 `EgressCodec`。
 - **`TransportFlags.GFW`（`1 << 14` / `0x4000`）已彻底移除**：该位保留为退役禁止位，配置/解析出现 `"GFW"` 或 `0x4000` 时显式抛 `IllegalArgumentException`，统一以 `EgressConfig` 作为 TCP 外层出口编码的唯一入口。
-- **RSS 控制面 RPC 强制 `FAST` Fail-Closed**：`RssServer`（`configureRssRpcServerConfig`）与 `RssUpstreamManager` 统一走纯 TCP `RXTC` + `SecurityMode.FAST`（`AES-128-GCM + HMAC-SHA256`，`enableEncryption=true`）+ `EgressConfig`（已移除旧 `GFW + CIPHER_BOTH`）。RPC 密钥取显式 `rpcAuthSecret` 或由认证凭据经域分离 `HMAC-SHA256` 派生（`RssSupport.resolveRpcAuthSecret`），绝不退回公开默认值、绝不序列化至 JSON/日志（`TransportConfig.authSecret` / `RssClientConf.rpcAuthSecret` 均已 `@JSONField(serialize = false)` 脱敏），在 `Remoting.createFacade` / `Remoting.register` 前置 fail-closed 校验（含 `rpcMinSize=0` 与热更新变更检测）。
+- **RSS 控制面 RPC 强制可靠 Native v4 (`RXU4`, `rpc/1`) + `FAST` Fail-Closed（2026-12-26）**：
+  - `RssServer.configureRssRpcServerConfig` / `RssSupport.buildRssRpcServerTransport` 与 `RssUpstreamManager` / `RssSupport.buildRssRpcClientTransport` 统一走 `TransportConfig.reliableServer/reliableClient`（同号绑定 UDP+TCP、`serviceId="rpc/1"`、MTU `1200` B、`DAILY_ID`、`UdpCarrierMode.DIRECT`、固定目标、`SecurityMode.FAST` AES-128-GCM + HMAC-SHA256、关闭压缩/0-RTT/legacy adaptive）。健康路径 UDP 优先且零预建 RPC TCP 连接；UDP 不可用或黑洞时经 `ControlTimingPolicy.RPC_DEFAULT`（冷窗口 `min(600, B/3)` ms、活跃探测 `250` ms、判死 `750` ms / `2` 次探测）自动走同协议 `RXU4` TCP + `EgressConfig`，恢复后自动回 UDP。
+  - **无旧线协议兼容回退**：服务端仅接受 `RXU4`，直接拒绝旧 `RXTC`、明文、错误密钥、重放与非法服务标识；双端须配套升级，不设运行期切回旧协议的开关。
+  - **载体对齐与端点校验**：嵌套 `SOCKS5 -> RSS` 经 `RssSocksMultiplexCarrierAdapter` 复用 `RssSocksCarrier.open`（UDP `ASSOCIATE`）与 `installTcp`（`CONNECT`），代理拒绝或途中失效均经同一代理走 TCP，零绕过直发，MTU 仅扣减一次外层头。`UDPCLIENT` 新增可选 `rpcUdpEndpoint`（须有效且不同于 `udpClient`/`adaptiveUdpClient`）；未配置时显式禁用 UDP 载体并直接走 `RXU4` TCP。
+  - **容量、身份与端口冲突守卫**：`rpcMinSize`/`rpcMaxSize` 严格校验 `0 <= min <= max <= 64` 且 `max >= 1`（超限直接拒绝，不再静默 clamp）；客户端 `peerId`（`username:UUID`）严格校验 1..64 UTF-8 字节（用户名 > 27 UTF-8 字节直接拒绝，绝不截断）；`RssServer.validateRpcPort` 校验 `1..65535` 并拒绝与 `listenPort`/`fixedUdpPort`/`udpHopPorts`/`managedUdp2raw.listenPort`/HTTP 端口冲突，启动异常自动回滚关闭 `rpcServer` 与 `outSvr`。
+  - **隔离与密钥**：`RssUpstreamManager` 每配置代际持有独立 `MultiplexSessionPool`（`closeQuietly` 先关 facade 再关父池），并以值相等 `RpcFacadeKey` 完整隔离端点、类型、`rpcUdpEndpoint`、外层代理、账号、`EgressConfig`、`rpcAuthSecret`、WoW 开关与 `configGeneration`。密钥取显式 `rpcAuthSecret` > `RSS_RPC_AUTH_SECRET` > 域分离 `HMAC-SHA256` 派生，即使 `rpcMinSize=0` 也在创建前 fail-closed 校验；密钥不入 JSON/日志。
+  - **新增低基数控制面指标**（`DiagnosticMetrics.isEnabled()` 门控）：`rx.core.parent.{create,reuse,reject,close}.count`、`rx.core.path.switch.count`、`rx.core.stream.{open.ms,active}`、`rx.core.server.{stream.active,reject.count}`、`rx.core.frame_budget.{used_bytes,reject.count}`、`rx.rpc.{borrow.ms,call.ms,call.count,call.late_response.count,event.subscribe.count}`、`rx.dns.rpc.query.count`。
 - `none` 路径零额外 handler、零额外包装开销；标准第三方 `socks5` 路由禁止配置非 `none` 的 `egress.tcpCodec`。
 
 ## 5. 统一 UDP MTU 预算、认证分片与跳跃端口

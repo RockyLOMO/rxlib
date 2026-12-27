@@ -32,8 +32,13 @@ final class RssRouter {
 
     static RouteAction matchRoute(UserRuleMatcher matcher, RssClientConf conf,
                                   String host, int dstPort, InetSocketAddress srcEp) {
+        return decide(matcher, conf, host, dstPort, srcEp).action;
+    }
+
+    static UserRuleMatcher.Decision decide(UserRuleMatcher matcher, RssClientConf conf,
+                                           String host, int dstPort, InetSocketAddress srcEp) {
         UserRuleMatcher effective = matcher != null ? matcher : (conf == null ? null : conf.defaultRouteMatcher);
-        return effective == null ? RouteAction.PROXY : effective.match(host, dstPort, srcEp);
+        return effective == null ? UserRuleMatcher.PROXY : effective.decide(host, null, dstPort, srcEp);
     }
 
     static RouteAction matchUserRoute(TrafficUser user, RssClientConf conf,
@@ -102,7 +107,8 @@ final class RssRouter {
         TrafficUser user = e.getUser();
         UserRuleMatcher userMatcher = user instanceof ShadowUser ? ((ShadowUser) user).getRouteMatcher() : null;
         boolean userRoute = userMatcher != null;
-        RouteAction action = matchRoute(userMatcher, currentConf, dstEp.getHostString(), dstEp.getPort(), e.getSource());
+        UserRuleMatcher.Decision decision = decide(userMatcher, currentConf, dstEp.getHostString(), dstEp.getPort(), e.getSource());
+        RouteAction action = decision.action;
         if (action == RouteAction.BLOCK) {
             if (routeLog) {
                 log.debug("route dst {} {} BLOCK <- {} {}",
@@ -136,7 +142,11 @@ final class RssRouter {
         SocksConfig standardConf = gen != null ? gen.standardConf : standardConfRef.get();
         RssUpstreamManager routes = gen != null ? gen.upstreamManager : null;
         SocksConfig profile = tcp ? profiles.tcp(user, dstEp.getPort()) : profiles.udp(user, dstEp.getPort());
-        UpstreamSupport next = RssClient.selectCompatibleUpstream(routes, currentConf, e, profile, tcp, sourceSteeringEnabled.get());
+        if (routes == null) {
+            throw new InvalidException("No socks upstream snapshot available for {}", dstEp);
+        }
+        UpstreamSupport next = routes.selectCompatibleUpstream(currentConf, e, profile, tcp,
+                sourceSteeringEnabled.get(), decision.upstreamId);
         SocksConfig outboundConf = RssClient.outboundForRoute(profile, standardConf, next, tcp);
         e.setUpstream(tcp
                 ? new SocksTcpUpstream(dstEp, outboundConf, next)

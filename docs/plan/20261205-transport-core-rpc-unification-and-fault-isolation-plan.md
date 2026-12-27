@@ -138,7 +138,7 @@ Remoting / RSS / RRP / Nameserver / Rendezvous
 - [ ] 删除整文件注释的 org.rx.net.transport.KcpClient.java、KcpClientConfig.java；全仓扫描旧类、FuryUdpClientCodec、旧 UdpClient/Hybrid/旧 TcpClient/TcpServer 等是否仅剩注释，确认无现用依赖后才删除对应废弃壳、无效配置、测试与 import。外部 UdpClientUpstream/udpClient 配置语义不同，不能误删。
 - [ ] 保留当前 Native KcpCore、FEC、RS、ARQ、许可/NOTICE/来源记录；仅在依赖树与编译证明无引用时清理旧外部依赖，不按名称批量删除。
 - [ ] 对旧 RXTC v2 / adaptive 实现逐项映射：通用 frame、认证、纯 TCP、Local、兼容调用者有价值则保留适配；仅删除已完全替代且回归通过的实现，不能以“统一”之名牺牲外部协议兼容或可靠 TCP。
-- [ ] 更新 AGENTS、docs/reference/net/transport.md、rpc.md、udp.md、docs/net-architecture.md、rss-transport.md、roadmap-plan.md、部署配置说明与架构图；实际落地后追加 .memory/network_and_proxy.md，记录决策与实际测量，不提前宣称完成。
+- [ ] 更新 AGENTS、docs/reference/net/transport.md、rpc.md、udp.md、docs/net-architecture.md、rss-transport.md、roadmap-plan.md、部署配置说明与架构图；实际落地后追加 .ai-agents/network_and_proxy.md，记录决策与实际测量，不提前宣称完成。
 
 ## 12. T08（P1）：统一诊断与断连归因
 

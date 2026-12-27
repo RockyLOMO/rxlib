@@ -8,7 +8,10 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.MaxMessagesRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.epoll.EpollChannelOption;
+import io.netty.channel.epoll.EpollDatagramChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import org.junit.jupiter.api.Test;
@@ -45,6 +48,31 @@ import static org.junit.jupiter.api.Assertions.*;
 public class R2EventLoopBatchingTest {
     private static final String USER = "r2User";
     private static final String PASS = "R2BatchSecret2026!";
+
+    private static final class ReadBatches extends ChannelInboundHandlerAdapter {
+        int pending, maxPackets, batches;
+        long start, elapsed, packets;
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            if (pending++ == 0) {
+                start = System.nanoTime();
+            }
+            ctx.fireChannelRead(msg);
+        }
+
+        @Override
+        public void channelReadComplete(ChannelHandlerContext ctx) {
+            ctx.fireChannelReadComplete();
+            if (pending > 0) {
+                elapsed += System.nanoTime() - start;
+                packets += pending;
+                maxPackets = Math.max(maxPackets, pending);
+                batches++;
+                pending = 0;
+            }
+        }
+    }
 
     @Test
     @Timeout(30)
@@ -83,6 +111,9 @@ public class R2EventLoopBatchingTest {
 
         MultiplexSessionPool pool = new MultiplexSessionPool(2, RecoveryMemoryBudget.GLOBAL);
         try {
+            Channel ingress = svr.getAdaptivePort().primaryChannel();
+            ReadBatches reads = new ReadBatches();
+            ingress.pipeline().addFirst(reads);
             int port = svr.getAdaptivePort().port();
             InetSocketAddress svrEp = new InetSocketAddress("127.0.0.1", port);
             MultiplexSessionConfig mCfg = new MultiplexSessionConfig(
@@ -151,6 +182,13 @@ public class R2EventLoopBatchingTest {
             assertTrue(flushes < writes,
                     "nettyFlushCount (" + flushes + ") must coalesce multiple writes (" + writes + ")");
             assertEquals(0L, sess.reliablePacingRejectCount());
+            ingress.eventLoop().submit(() -> {
+                assertTrue(reads.batches > 0);
+                assertTrue(reads.packets >= reads.batches);
+                assertTrue(reads.elapsed > 0);
+                System.out.printf("UDP ingress batches=%d packets=%d maxPackets=%d elapsedNs=%d%n",
+                        reads.batches, reads.packets, reads.maxPackets, reads.elapsed);
+            }).sync();
 
             for (MultiplexStreamChannel ch : channels) {
                 ch.close().sync();
@@ -189,10 +227,20 @@ public class R2EventLoopBatchingTest {
         try {
             Channel adaptive = svr.getAdaptivePort().primaryChannel();
             io.netty.channel.RecvByteBufAllocator rba = adaptive.config().getRecvByteBufAllocator();
-            assertTrue(rba instanceof io.netty.channel.MaxMessagesRecvByteBufAllocator,
+            assertTrue(rba instanceof MaxMessagesRecvByteBufAllocator,
                     "AdaptiveUdpPort must use MaxMessagesRecvByteBufAllocator");
-            assertEquals(64, ((io.netty.channel.MaxMessagesRecvByteBufAllocator) rba).maxMessagesPerRead(),
+            assertEquals(64, ((MaxMessagesRecvByteBufAllocator) rba).maxMessagesPerRead(),
                     "AdaptiveUdpPort must NOT revert maxMessagesPerRead to 1");
+            Integer slot = adaptive instanceof EpollDatagramChannel
+                    ? adaptive.config().getOption(EpollChannelOption.MAX_DATAGRAM_PAYLOAD_SIZE) : null;
+            int buffer = rba.newHandle().guess();
+            if (adaptive instanceof EpollDatagramChannel) {
+                assertNotNull(slot);
+                assertTrue(slot >= 2048 && slot <= 4096);
+                assertEquals((32768 / slot) * slot, buffer);
+            }
+            System.out.printf("UDP ingress type=%s allocator=%s slot=%s buffer=%d%n",
+                    adaptive.getClass().getSimpleName(), rba.getClass().getSimpleName(), slot, buffer);
         } finally {
             svr.close();
         }

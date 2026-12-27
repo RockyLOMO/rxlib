@@ -1,5 +1,6 @@
 package org.rx.net.socks;
 
+import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.*;
 import io.netty.channel.local.LocalAddress;
@@ -99,6 +100,12 @@ public class SocksProxyServer extends Disposable implements EventPublisher<Socks
 
     UdpRelayGroupManager getUdpRelayGroupManager() {
         return udpRelayGroupManager;
+    }
+
+    /** Raw exit for both datagram protocols. Full application datagrams can exceed the carrier MTU. */
+    ChannelFuture bindDatagramRelay(EventLoop loop, ChannelHandler handler) {
+        Bootstrap bootstrap = new Bootstrap().group(loop).channel(Sockets.udpChannelClass()).handler(handler);
+        return Sockets.configureUdpRecvBatching(bootstrap, 65536).bind(0);
     }
 
     RssUdpFirstHub getUdpFirstHub() {

@@ -683,6 +683,7 @@ class R5StabilitySecurityAndCarrierTest {
             @Override public boolean fakeEndpoint(String fakeHost, String realEndpoint, String token) { return false; }
             @Override public void addWhiteList(InetAddress endpoint, String token) {}
             @Override public java.util.List<InetAddress> resolveHost(InetAddress srcIp, String host) { return Collections.emptyList(); }
+            @Override public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) { return null; }
             @Override public void close() {}
             @Override public org.rx.net.socks.SocksRpcCapabilities capabilities(String token) {
                 org.rx.net.socks.SocksRpcCapabilities caps = new org.rx.net.socks.SocksRpcCapabilities();
@@ -823,12 +824,7 @@ class R5StabilitySecurityAndCarrierTest {
                 for (org.rx.net.transport.core.multiplex.MultiplexTransportSession s : pool.snapshotSessions()) {
                     cliStreams = s.activeStreamCount();
                 }
-                java.lang.reflect.Field sessionsField = org.rx.net.socks.RssNativeHub.class.getDeclaredField("sessions");
-                sessionsField.setAccessible(true);
-                @SuppressWarnings("unchecked")
-                java.util.Map<Long, org.rx.net.transport.core.multiplex.MultiplexTransportSession> svrMap =
-                        (java.util.Map<Long, org.rx.net.transport.core.multiplex.MultiplexTransportSession>) sessionsField.get(svr.getNativeHub());
-                for (org.rx.net.transport.core.multiplex.MultiplexTransportSession ss : svrMap.values()) {
+                for (org.rx.net.transport.core.multiplex.MultiplexTransportSession ss : svr.getNativeHub().snapshotSessions()) {
                     svrStreams += ss.activeStreamCount();
                 }
                 if (cliStreams == 0 && svrStreams == 0) {
@@ -1136,24 +1132,16 @@ class R5StabilitySecurityAndCarrierTest {
         SocksRpcContract cliA = null;
         SocksRpcContract cliB = null;
         try {
+            org.rx.net.transport.core.TransportConfig tcA = RssSupport.buildRssRpcClientTransport(
+                    new InetSocketAddress("127.0.0.1", rpcPort), "s07-rpc-secret-key!", "rpc-principal-A");
             org.rx.net.rpc.RpcClientConfig<SocksRpcContract> cfgA =
-                    org.rx.net.rpc.RpcClientConfig.poolMode(new InetSocketAddress("127.0.0.1", rpcPort), 1, 2);
-            cfgA.getTransportConfig().setEnableAdaptiveUdp(false);
-            cfgA.getTransportConfig().setEnableCompression(false);
-            cfgA.getTransportConfig().setSecurityMode(SecurityMode.FAST);
-            cfgA.getTransportConfig().setEnableEncryption(true);
-            cfgA.getTransportConfig().setAuthSecret("s07-rpc-secret-key!");
-            cfgA.getTransportConfig().setPeerId("rpc-principal-A");
+                    org.rx.net.rpc.RpcClientConfig.poolMode(tcA, 1, 2);
             cliA = org.rx.net.rpc.Remoting.createFacade(SocksRpcContract.class, cfgA);
 
+            org.rx.net.transport.core.TransportConfig tcB = RssSupport.buildRssRpcClientTransport(
+                    new InetSocketAddress("127.0.0.1", rpcPort), "s07-rpc-secret-key!", "rpc-principal-B");
             org.rx.net.rpc.RpcClientConfig<SocksRpcContract> cfgB =
-                    org.rx.net.rpc.RpcClientConfig.poolMode(new InetSocketAddress("127.0.0.1", rpcPort), 1, 2);
-            cfgB.getTransportConfig().setEnableAdaptiveUdp(false);
-            cfgB.getTransportConfig().setEnableCompression(false);
-            cfgB.getTransportConfig().setSecurityMode(SecurityMode.FAST);
-            cfgB.getTransportConfig().setEnableEncryption(true);
-            cfgB.getTransportConfig().setAuthSecret("s07-rpc-secret-key!");
-            cfgB.getTransportConfig().setPeerId("rpc-principal-B");
+                    org.rx.net.rpc.RpcClientConfig.poolMode(tcB, 1, 2);
             cliB = org.rx.net.rpc.Remoting.createFacade(SocksRpcContract.class, cfgB);
 
             String token = SocksRpcContract.rpcToken();

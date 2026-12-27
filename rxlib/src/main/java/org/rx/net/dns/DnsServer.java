@@ -12,6 +12,7 @@ import org.rx.core.Cache;
 import org.rx.core.RxConfig;
 import org.rx.core.Tasks;
 import org.rx.core.cache.H2StoreCache;
+import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.Sockets;
 
 import java.net.InetSocketAddress;
@@ -124,8 +125,11 @@ public class DnsServer extends DnsResolverSupport {
         int qClass = question.dnsClass();
         long now = System.currentTimeMillis();
 
+        long lookup = DiagnosticMetrics.startNanos();
         DnsResponseCacheEntry cached = getCachedEntryFast(cache, cacheKey, domain);
-        if (cached != null && cached.isFresh(now)) {
+        boolean freshHit = cached != null && cached.isFresh(now);
+        DiagnosticMetrics.recordElapsedMillis("rx.dns.cache.lookup.ms", lookup, freshHit ? "result=hit" : "result=miss");
+        if (freshHit) {
             cached.recordForegroundAccess(now);
             responseCacheFreshHits.incrementAndGet();
             if (cached.shouldPrefetch(cfg, now)) {
@@ -150,7 +154,6 @@ public class DnsServer extends DnsResolverSupport {
         CompletableFuture<byte[]> created = new CompletableFuture<>();
         CompletableFuture<byte[]> inFlight = foregroundWireInFlight.putIfAbsent(cacheKey, created);
         if (inFlight == null) {
-            inFlight = created;
             if (staleUsable && cfg.getServeExpiredClientTimeoutMillis() > 0) {
                 // Run upstream fetch asynchronously so this caller enforces serveExpiredClientTimeoutMillis cleanly!
                 final CompletableFuture<byte[]> ownerFuture = created;
@@ -174,10 +177,11 @@ public class DnsServer extends DnsResolverSupport {
         }
 
         // Coalesced waiter joining an existing in-flight foreground fetch
-        if (staleUsable && cfg.getServeExpiredClientTimeoutMillis() > 0) {
-            return awaitInFlightOrServeStale(inFlight, cached, query, isTcp, cfg);
-        }
+        long joined = DiagnosticMetrics.startNanos();
         try {
+            if (staleUsable && cfg.getServeExpiredClientTimeoutMillis() > 0) {
+                return awaitInFlightOrServeStale(inFlight, cached, query, isTcp, cfg);
+            }
             long waitMs = Math.max(5000L, cfg.getServeExpiredClientTimeoutMillis() > 0
                     ? cfg.getServeExpiredClientTimeoutMillis() * 2L : 5000L);
             byte[] shared = inFlight.get(waitMs, TimeUnit.MILLISECONDS);
@@ -190,6 +194,8 @@ public class DnsServer extends DnsResolverSupport {
                 return encodeCachedEntry(cached, query, isTcp, true, cached.staleReplyTtl(cfg, t), t);
             }
             return null;
+        } finally {
+            DiagnosticMetrics.recordElapsedMillis("rx.dns.flight.ms", joined, "role=waiter");
         }
     }
 
@@ -218,6 +224,7 @@ public class DnsServer extends DnsResolverSupport {
                                                   RxConfig.DnsCacheConfig cfg, WireFetcher fetcher,
                                                   CompletableFuture<byte[]> future) {
         byte[] result = null;
+        long started = DiagnosticMetrics.startNanos();
         try {
             result = fetcher.fetch();
             if (result != null && result.length >= 12) {
@@ -230,6 +237,7 @@ public class DnsServer extends DnsResolverSupport {
             return null;
         } finally {
             foregroundWireInFlight.remove(cacheKey, future);
+            DiagnosticMetrics.recordElapsedMillis("rx.dns.flight.ms", started, "role=leader");
         }
     }
 

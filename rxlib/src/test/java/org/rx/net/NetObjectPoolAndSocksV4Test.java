@@ -238,6 +238,7 @@ public class NetObjectPoolAndSocksV4Test {
         // Warm static RxConfig / Netty reactor initialization before asserting tight deadline timing.
         Sockets.scheduler();
         org.rx.core.RxConfig.INSTANCE.getNet();
+        Sockets.reactor(Sockets.ReactorNames.SHARED_TCP, true);
 
         ExecutorService srvExec = Executors.newCachedThreadPool();
         try (ServerSocket hangServer = new ServerSocket(0)) {
@@ -277,6 +278,7 @@ public class NetObjectPoolAndSocksV4Test {
                     new AuthenticEndpoint(new InetSocketAddress("127.0.0.1", port)), null);
             SocksTcpUpstream up = new SocksTcpUpstream(new InetSocketAddress("127.0.0.1", 80), cfg, support);
 
+            Sockets.bootstrap(cfg, new InetSocketAddress("127.0.0.1", port), null);
             long startNanos = System.nanoTime();
             assertNull(mgr.borrowWarmChannel(up)); // miss -> triggers async refill against hanging server
             awaitTrue(() -> mgr.tcpWarmPoolStats().getCreateFailures() >= 1, 3000,
@@ -332,6 +334,7 @@ public class NetObjectPoolAndSocksV4Test {
         // Warm static RxConfig / Netty reactor initialization before asserting tight deadline timing.
         Sockets.scheduler();
         org.rx.core.RxConfig.INSTANCE.getNet();
+        Sockets.reactor(Sockets.ReactorNames.SHARED_TCP, true);
 
         SocksConfig cfg = new SocksConfig();
         cfg.setUdpLeasePoolEnabled(true);
@@ -381,6 +384,8 @@ public class NetObjectPoolAndSocksV4Test {
         TransportServer rpcServer = Remoting.register(impl, new RpcServerConfig(new TcpServerConfig(port)));
         ExecutorService raceExec = Executors.newFixedThreadPool(4);
         try {
+            Sockets.reactor(Sockets.ReactorNames.RPC, true);
+            Sockets.reactor(Sockets.ReactorNames.SHARED_UDP, true);
             // 1. Pooled RPC: tight requestTimeout (600ms) < connectTimeout (5000ms) must NOT mutate client's connectTimeout permanently
             RpcClientConfig<EchoService> pCfg = RpcClientConfig.poolMode(ep, 0, 1);
             pCfg.getTcpConfig().setConnectTimeoutMillis(5000);

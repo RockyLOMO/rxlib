@@ -3,40 +3,52 @@ package org.rx.net.transport.core;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.EventLoop;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.local.LocalAddress;
 import io.netty.channel.local.LocalChannel;
 import io.netty.handler.codec.ByteToMessageDecoder;
-import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
-import io.netty.handler.codec.compression.JdkZlibDecoder;
-import io.netty.handler.codec.compression.ZlibCodecFactory;
-import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import lombok.Getter;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
+import org.rx.core.Constants;
 import org.rx.core.Delegate;
 import org.rx.core.EventArgs;
 import org.rx.core.EventPublisher;
 import org.rx.core.FluentWait;
 import org.rx.core.NEventArgs;
+import org.rx.core.Tasks;
 import org.rx.core.ThreadPool;
 import org.rx.exception.InvalidException;
 import org.rx.net.EgressCodec;
 import org.rx.net.EgressConfig;
+import org.rx.net.SecurityMode;
 import org.rx.net.Sockets;
 import org.rx.net.rss.RssUdpMtuBudget;
+import org.rx.net.rss.profile.RssProfile;
 import org.rx.net.rss.tcp.AdaptiveTcpHandler;
 import org.rx.net.transport.AbstractTcpReconnectClient;
 import org.rx.net.transport.ClientDisconnectedException;
 import org.rx.net.transport.TcpClientConfig;
+import org.rx.net.transport.core.multiplex.MultiplexCarrierAdapter;
+import org.rx.net.transport.core.multiplex.MultiplexSessionConfig;
+import org.rx.net.transport.core.multiplex.MultiplexSessionPool;
+import org.rx.net.transport.core.multiplex.MultiplexSocketSnapshot;
+import org.rx.net.transport.core.multiplex.MultiplexStreamChannel;
+import org.rx.net.transport.core.path.ControlTimingPolicy;
+import org.rx.net.transport.core.path.UdpCarrierMode;
+import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
+import org.rx.net.transport.core.wire.NativeProtocol;
 import org.slf4j.helpers.MessageFormatter;
 
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -46,6 +58,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
 import static org.rx.core.Extends.ifNull;
@@ -70,9 +83,14 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     private final TransportConfig config;
     private final String localPeerId;
     private final Sockets.ReconnectLogState reconnectLogState = new Sockets.ReconnectLogState();
+    private final AtomicLong sessionGeneration = new AtomicLong();
 
     private volatile DefaultTransportSession session;
     private volatile CompletableFuture<TransportSession> handshakePromise;
+    private volatile CompletableFuture<Void> nativeConnectPromise;
+    private volatile ChannelFuture nativeOpenFuture;
+    private volatile MultiplexSessionPool ownedNativePool;
+    private volatile long nativeReconnectDelayMs;
     private volatile InetSocketAddress connectingEp;
     private volatile boolean currentAttemptReconnect;
     private volatile boolean hasEstablishedSession;
@@ -84,7 +102,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             config.setTcpClientConfig(new TcpClientConfig());
         }
         this.config = config;
-        this.localPeerId = TransportProtocol.resolvePeerId(config.getPeerId());
+        this.localPeerId = (config.isReliableNative() && config.getPeerId() != null)
+                ? config.getPeerId()
+                : TransportProtocol.resolvePeerId(config.getPeerId());
     }
 
     @Override
@@ -116,6 +136,34 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         return isConnected();
     }
 
+    public long sessionGeneration() {
+        return sessionGeneration.get();
+    }
+
+    public boolean isReconnectEnabled() {
+        return localCarrierTarget == null && config.getTcpClientConfig().isEnableReconnect();
+    }
+
+    /**
+     * Unified client health check using monotonic {@link TransportSession#lastValidRxNanos()}
+     * measured from READY / last valid received frame.
+     */
+    public boolean isHealthy() {
+        if (isClosed()) {
+            return false;
+        }
+        DefaultTransportSession current = session;
+        if (current == null || !current.isConnected()) {
+            return false;
+        }
+        int hbSec = config.getTcpClientConfig().getHeartbeatTimeout();
+        if (hbSec <= 0) {
+            return true;
+        }
+        long lastRx = current.lastValidRxNanos();
+        return lastRx <= 0L || (System.nanoTime() - lastRx) <= TimeUnit.SECONDS.toNanos(hbSec * 2L);
+    }
+
     public TransportSession session() {
         return session;
     }
@@ -126,7 +174,8 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
 
     public void connect(@NonNull InetSocketAddress remoteEp, long timeoutMillis) throws TimeoutException {
         long bounded = Math.max(1L, timeoutMillis);
-        awaitReady(connectAsync(remoteEp), remoteEp, bounded);
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(bounded);
+        awaitReady(connectAsync(remoteEp, deadlineNanos), remoteEp, bounded);
     }
 
     /** Connects over an in-process Netty {@link LocalAddress} virtual carrier (e.g. RRP RAW Relay stream). */
@@ -140,15 +189,278 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     }
 
     public Future<Void> connectLocalAsync(@NonNull LocalAddress localAddress) {
+        return connectLocalAsync(localAddress, 0L);
+    }
+
+    public CompletableFuture<Void> connectLocalAsync(@NonNull LocalAddress localAddress, long deadlineNanos) {
         validateClientConfig(true);
         CompletableFuture<Void> carrierFuture = beginLocalConnect(localAddress);
         return chainHandshakeReady(carrierFuture, localAddress);
     }
 
     public Future<Void> connectAsync(@NonNull InetSocketAddress remoteEp) {
+        return connectAsync(remoteEp, 0L);
+    }
+
+    public CompletableFuture<Void> connectAsync(@NonNull InetSocketAddress remoteEp, long deadlineNanos) {
         validateClientConfig(false);
+        if (config.isReliableNative()) {
+            return beginNativeConnect(remoteEp, false, deadlineNanos);
+        }
         CompletableFuture<Void> tcpFuture = beginTcpConnect(remoteEp);
         return chainHandshakeReady(tcpFuture, remoteEp);
+    }
+
+    private synchronized CompletableFuture<Void> beginNativeConnect(InetSocketAddress remoteEp,
+                                                                    boolean reconnect,
+                                                                    long deadlineNanos) {
+        checkNotClosed();
+        if (isConnected()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Void> existing = nativeConnectPromise;
+        if (existing != null && !existing.isDone()) {
+            return existing;
+        }
+        if (deadlineNanos != 0L && deadlineNanos - System.nanoTime() <= 0L) {
+            CompletableFuture<Void> failed = new CompletableFuture<Void>();
+            failed.completeExceptionally(new TimeoutException("Transport reliable connect deadline exceeded"));
+            return failed;
+        }
+        TcpClientConfig tcpConf = config.getTcpClientConfig();
+        if (tcpConf.getReactorName() == null) {
+            tcpConf.setReactorName(Sockets.ReactorNames.RPC);
+        }
+        this.localCarrierTarget = null;
+        this.currentAttemptReconnect = reconnect;
+        if (reconnect) {
+            NEventArgs<InetSocketAddress> args = new NEventArgs<InetSocketAddress>(
+                    ifNull(connectingEp, remoteEp != null ? remoteEp : tcpConf.getServerEndpoint()));
+            publishEvent(onReconnecting, args);
+            remoteEp = connectingEp = args.getValue();
+        }
+        final InetSocketAddress targetTcp = remoteEp;
+        tcpConf.setServerEndpoint(targetTcp);
+
+        final long attemptGen = sessionGeneration.incrementAndGet();
+        final CompletableFuture<Void> readyFuture = new CompletableFuture<Void>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                boolean cancelled = super.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    ChannelFuture of = nativeOpenFuture;
+                    if (of != null) {
+                        of.cancel(mayInterruptIfRunning);
+                    }
+                }
+                return cancelled;
+            }
+        };
+        this.nativeConnectPromise = readyFuture;
+
+        MultiplexSessionPool pool = resolveNativeParentPool();
+        InetSocketAddress targetUdp = config.getUdpEndpoint() != null ? config.getUdpEndpoint() : targetTcp;
+        MultiplexCarrierAdapter adapter = config.getCarrierAdapter();
+        int innerMtu = config.getUdpMtu();
+        if (adapter != null && !config.isUdpCarrierDisabled()) {
+            int outerHeader = adapter.outerUdpHeaderBytes(targetUdp);
+            if (innerMtu - outerHeader < 256) {
+                readyFuture.completeExceptionally(new IllegalArgumentException(
+                        "Configured MTU too small for outer carrier header: mtu=" + innerMtu + ", header=" + outerHeader));
+                return readyFuture;
+            }
+            innerMtu -= outerHeader;
+        }
+        String carrierKey = adapter != null ? adapter.carrierIdentityKey() : "";
+        EgressConfig egress = resolveEffectiveEgress(tcpConf);
+        int connectTimeoutMs = Math.max(500, tcpConf.getConnectTimeoutMillis());
+        long effDeadline = deadlineNanos != 0L ? deadlineNanos
+                : System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectTimeoutMs);
+        ControlTimingPolicy policy = config.getControlTimingPolicy() != null
+                ? config.getControlTimingPolicy() : ControlTimingPolicy.RPC_DEFAULT;
+        MultiplexSessionConfig sessionConfig = new MultiplexSessionConfig(
+                targetTcp,
+                config.isUdpCarrierDisabled() ? null : targetUdp,
+                config.isFixedUdpTarget(),
+                localPeerId,
+                config.getAuthSecret().getBytes(StandardCharsets.UTF_8),
+                config.getRouteId(),
+                config.getConfigGeneration(),
+                RssProfile.DAILY_ID,
+                "daily",
+                UdpCarrierMode.DIRECT,
+                innerMtu,
+                SecurityMode.FAST,
+                true,
+                0,
+                config.getMaxBusinessInflateBytes(),
+                egress,
+                config.getMaxStreamsPerSession(),
+                1,
+                MultiplexSessionPool.DEFAULT_IDLE_TIMEOUT_MILLIS,
+                connectTimeoutMs,
+                false,
+                0,
+                0,
+                MultiplexSessionConfig.DEFAULT_UDP_HOP_INTERVAL_MILLIS,
+                policy,
+                config.getRoleTag(),
+                config.isUdpCarrierDisabled(),
+                carrierKey,
+                Math.max(1, config.getMaxSessionsPerKey()));
+
+        EventLoop loop = Sockets.reactor(tcpConf.getReactorName(), true).next();
+        final FrameMemoryBudget inboundBudget = config.getInboundFrameBudget() != null
+                ? config.getInboundFrameBudget() : FrameMemoryBudget.GLOBAL_INBOUND;
+        final FrameMemoryBudget outboundBudget = config.getOutboundFrameBudget() != null
+                ? config.getOutboundFrameBudget() : FrameMemoryBudget.GLOBAL_OUTBOUND;
+        final DefaultTransportSession[] holder = new DefaultTransportSession[1];
+        byte[] serviceMeta = config.getServiceId().getBytes(StandardCharsets.UTF_8);
+        final long openStartNanos = System.nanoTime();
+        final String roleTag = normalizeRoleTag(config.getRoleTag());
+        ChannelFuture openFuture = pool.openStream(
+                loop,
+                sessionConfig,
+                MultiplexSocketSnapshot.fromTransportConfig(config, false),
+                null,
+                null,
+                serviceMeta,
+                null,
+                false,
+                streamCh -> {
+                    ChannelPipeline p = streamCh.pipeline();
+                    int hb = tcpConf.getHeartbeatTimeout();
+                    if (hb > 0) {
+                        p.addLast("coreIdle", new IdleStateHandler(hb, Math.max(1, hb / 2), 0));
+                    }
+                    p.addLast("coreFrameDecoder",
+                            new CoreFrameDecoder(config.getMaxFrameBytes(), inboundBudget));
+                    DefaultTransportSession created = new DefaultTransportSession(
+                            streamCh.openId(),
+                            localPeerId,
+                            null, // Native ACK carries no server peerId; never spoof local peerId.
+                            streamCh,
+                            streamCh,
+                            outboundBudget,
+                            streamCh.localAddress() instanceof InetSocketAddress ? (InetSocketAddress) streamCh.localAddress() : null,
+                            targetTcp,
+                            config.getMaxFrameBytes(),
+                            false, // preserve legacy isAdaptiveUdpNegotiated() semantics
+                            null,
+                            null,
+                            true,
+                            true,
+                            false,
+                            egress.getTcpCodec());
+                    holder[0] = created;
+                    p.addLast("coreSession", new ClientSessionHandler(created, attemptGen));
+                },
+                effDeadline,
+                adapter);
+        this.nativeOpenFuture = openFuture;
+        openFuture.addListener((ChannelFutureListener) f -> {
+            nativeOpenFuture = null;
+            if (!f.isSuccess()) {
+                Throwable err = f.cause() != null ? f.cause() : new ClientDisconnectedException(targetTcp);
+                if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                    double ms = Math.max(0D, (System.nanoTime() - openStartNanos) / 1_000_000.0D);
+                    String outcome = err instanceof TimeoutException ? "timeout" : "error";
+                    org.rx.diagnostic.DiagnosticMetrics.record("rx.core.stream.open.ms", ms, "role=" + roleTag + ",outcome=" + outcome);
+                }
+                DefaultTransportSession aborted = holder[0];
+                if (aborted != null) {
+                    aborted.close();
+                }
+                if (attemptGen == sessionGeneration.get()) {
+                    onConnectFailure(targetTcp, reconnect, err);
+                    readyFuture.completeExceptionally(err);
+                    if (reconnect && isShouldReconnect()) {
+                        scheduleNativeReconnect(targetTcp, err);
+                    }
+                } else {
+                    readyFuture.completeExceptionally(err);
+                }
+                return;
+            }
+            DefaultTransportSession created = holder[0];
+            if (created == null || isClosed() || readyFuture.isCancelled() || attemptGen != sessionGeneration.get()) {
+                if (created != null) {
+                    created.close();
+                }
+                readyFuture.completeExceptionally(new CancellationException("transport client closed or superseded"));
+                return;
+            }
+            nativeReconnectDelayMs = 0L;
+            connectingEp = null;
+            reconnectLogState.reset();
+            boolean wasReconnect = currentAttemptReconnect || hasEstablishedSession;
+            hasEstablishedSession = true;
+            currentAttemptReconnect = false;
+            created.markReady();
+            this.session = created;
+            created.sendControlFrame(TransportProtocol.FRAME_READY, 0L, false);
+            if (!readyFuture.complete(null)) {
+                created.close();
+                return;
+            }
+            if (org.rx.diagnostic.DiagnosticMetrics.isEnabled()) {
+                double ms = Math.max(0D, (System.nanoTime() - openStartNanos) / 1_000_000.0D);
+                org.rx.diagnostic.DiagnosticMetrics.record("rx.core.stream.open.ms", ms, "role=" + roleTag + ",outcome=ok");
+            }
+            publishEventAsync(onSessionReady, new NEventArgs<TransportSession>(created));
+            if (wasReconnect) {
+                publishEventAsync(onReconnected, EventArgs.EMPTY);
+            } else {
+                publishEventAsync(onConnected, EventArgs.EMPTY);
+            }
+        });
+        return readyFuture;
+    }
+
+    private static String normalizeRoleTag(String role) {
+        if ("pooled".equals(role) || "event".equals(role) || "data".equals(role)) {
+            return role;
+        }
+        return "other";
+    }
+
+    private MultiplexSessionPool resolveNativeParentPool() {
+        MultiplexSessionPool injected = config.getParentSessionPool();
+        if (injected != null) {
+            return injected;
+        }
+        MultiplexSessionPool owned = this.ownedNativePool;
+        if (owned != null) {
+            return owned;
+        }
+        synchronized (this) {
+            if (this.ownedNativePool == null) {
+                RecoveryMemoryBudget budget = config.getRecoveryMemoryBudget() != null
+                        ? config.getRecoveryMemoryBudget() : RecoveryMemoryBudget.GLOBAL;
+                this.ownedNativePool = new MultiplexSessionPool(Math.max(1, config.getMaxSessionsPerKey()), budget);
+            }
+            return this.ownedNativePool;
+        }
+    }
+
+    private void scheduleNativeReconnect(InetSocketAddress endpoint, Throwable cause) {
+        if (!isShouldReconnect()) {
+            return;
+        }
+        long previous = nativeReconnectDelayMs;
+        long delay = previous >= 5000L ? 5000L : Math.max(previous * 2L, 100L);
+        nativeReconnectDelayMs = delay;
+        onReconnectRetry(endpoint, delay, cause);
+        Sockets.setPriorityTimeout(() -> {
+            if (isShouldReconnect()) {
+                beginNativeConnect(endpoint, true, 0L);
+            }
+        }, delay, this, Constants.TIMER_REPLACE_FLAG, err ->
+                Tasks.dispatchCriticalFinalization(null, () -> {
+                    if (isShouldReconnect()) {
+                        beginNativeConnect(endpoint, true, 0L);
+                    }
+                }, "native-reconnect:" + endpoint));
     }
 
     private void awaitReady(Future<Void> future, SocketAddress target, long timeoutMillis) throws TimeoutException {
@@ -157,6 +469,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         try {
             future.get(Math.max(1L, timeoutMillis), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
+            future.cancel(true);
             Thread.currentThread().interrupt();
             throw InvalidException.sneaky(e);
         } catch (ExecutionException e) {
@@ -167,6 +480,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             TimeoutException ex = new TimeoutException(MessageFormatter.format("{} connect {} fail", this, target).getMessage());
             ex.initCause(cause);
             throw ex;
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw e;
         } catch (CancellationException e) {
             TimeoutException ex = new TimeoutException(MessageFormatter.format("{} connect {} cancelled", this, target).getMessage());
             ex.initCause(e);
@@ -177,7 +493,20 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     }
 
     private CompletableFuture<Void> chainHandshakeReady(CompletableFuture<Void> connectFuture, SocketAddress target) {
-        CompletableFuture<Void> readyFuture = new CompletableFuture<Void>();
+        CompletableFuture<Void> readyFuture = new CompletableFuture<Void>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                boolean cancelled = super.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    connectFuture.cancel(mayInterruptIfRunning);
+                    CompletableFuture<TransportSession> hs = handshakePromise;
+                    if (hs != null && !hs.isDone()) {
+                        hs.cancel(mayInterruptIfRunning);
+                    }
+                }
+                return cancelled;
+            }
+        };
         connectFuture.whenComplete((r, err) -> {
             if (err != null) {
                 readyFuture.completeExceptionally(err);
@@ -310,7 +639,11 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             if (active == null || !active.isConnected()) {
                 if (isShouldReconnect()) {
                     if (!FluentWait.polling(config.getTcpClientConfig().getWaitConnectMillis()).awaitTrue(w -> isConnected())) {
-                        reconnectAsync();
+                        if (config.isReliableNative()) {
+                            scheduleNativeReconnect(config.getTcpClientConfig().getServerEndpoint(), null);
+                        } else {
+                            reconnectAsync();
+                        }
                         payloadToReleaseOnError.release();
                         throw new ClientDisconnectedException(this);
                     }
@@ -379,6 +712,15 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         config.getTcpClientConfig().setEnableReconnect(false);
         CancellationException cancelled = new CancellationException("transport client closed");
         cancelPendingConnect(cancelled);
+        ChannelFuture of = nativeOpenFuture;
+        nativeOpenFuture = null;
+        if (of != null) {
+            of.cancel(true);
+        }
+        CompletableFuture<Void> ncp = nativeConnectPromise;
+        if (ncp != null && !ncp.isDone()) {
+            ncp.completeExceptionally(cancelled);
+        }
         CompletableFuture<TransportSession> hs = handshakePromise;
         if (hs != null && !hs.isDone()) {
             hs.completeExceptionally(cancelled);
@@ -390,9 +732,20 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         } else {
             Sockets.closeOnFlushed(getChannel());
         }
+        MultiplexSessionPool owned = ownedNativePool;
+        ownedNativePool = null;
+        if (owned != null) {
+            quietly(owned::close);
+        }
     }
 
-    private void onChannelClosed(Channel ch, DefaultTransportSession closedSession) {
+    private void onChannelClosed(Channel ch, DefaultTransportSession closedSession, long closedGen) {
+        if (closedGen > 0L && closedGen != sessionGeneration.get()) {
+            if (closedSession != null) {
+                closedSession.markDisconnected();
+            }
+            return;
+        }
         if (closedSession != null) {
             closedSession.markDisconnected();
             if (session == closedSession) {
@@ -406,7 +759,11 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         }
         publishEvent(onDisconnected, EventArgs.EMPTY);
         if (isShouldReconnect()) {
-            reconnectAsync();
+            if (config.isReliableNative()) {
+                scheduleNativeReconnect(config.getTcpClientConfig().getServerEndpoint(), null);
+            } else {
+                reconnectAsync();
+            }
         }
     }
 
@@ -563,11 +920,14 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             boolean wasReconnect = currentAttemptReconnect || hasEstablishedSession;
             hasEstablishedSession = true;
             currentAttemptReconnect = false;
+            long gen = sessionGeneration.incrementAndGet();
             DefaultTransportSession created = new DefaultTransportSession(ack.sessionId, localPeerId,
-                    ack.peerId, ch, config.getMaxFrameBytes(), adaptive || deferredAdaptive, adaptiveHandler,
+                    ack.peerId, ch, null, config.getOutboundFrameBudget(), null, null,
+                    config.getMaxFrameBytes(), adaptive || deferredAdaptive, adaptiveHandler,
                     adaptiveKey, requireAuth, useAead, useCompress, egressCodec);
-            p.addLast("coreFrameDecoder", new LengthFieldBasedFrameDecoder(config.getMaxFrameBytes() + 1, 0, 4, 0, 4));
-            p.addLast("coreSession", new ClientSessionHandler(created));
+            created.markReady();
+            p.addLast("coreFrameDecoder", new CoreFrameDecoder(config.getMaxFrameBytes(), config.getInboundFrameBudget()));
+            p.addLast("coreSession", new ClientSessionHandler(created, gen));
 
             String firstPostHandler = (adaptive || deferredAdaptive) ? "rssAdaptiveLength"
                     : (useAead ? "coreAead" : (useCompress ? "coreZipDecoder" : "coreFrameDecoder"));
@@ -599,7 +959,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             if (!completed) {
                 failHandshake(ctx, new ClientDisconnectedException(
                         localCarrierTarget != null ? localCarrierTarget : tcpConf.getServerEndpoint()));
-                onChannelClosed(ctx.channel(), null);
+                onChannelClosed(ctx.channel(), null, 0L);
             }
             super.channelInactive(ctx);
         }
@@ -647,10 +1007,12 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
 
     private final class ClientSessionHandler extends SimpleChannelInboundHandler<ByteBuf> {
         private final DefaultTransportSession bound;
+        private final long generation;
 
-        ClientSessionHandler(DefaultTransportSession bound) {
+        ClientSessionHandler(DefaultTransportSession bound, long generation) {
             super(false);
             this.bound = bound;
+            this.generation = generation;
         }
 
         @Override
@@ -659,6 +1021,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                 frame.release();
                 return;
             }
+            bound.recordValidRx();
             byte type = frame.readByte();
             switch (type) {
                 case TransportProtocol.FRAME_DATA:
@@ -690,7 +1053,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
-            onChannelClosed(ctx.channel(), bound);
+            onChannelClosed(ctx.channel(), bound, generation);
         }
 
         @Override

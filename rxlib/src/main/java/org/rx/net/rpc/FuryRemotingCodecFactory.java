@@ -87,6 +87,11 @@ public class FuryRemotingCodecFactory implements RemotingCodecFactory {
         }
 
         @Override
+        public void warmUp() {
+            fury();
+        }
+
+        @Override
         public ByteBuf encode(ByteBufAllocator allocator, Object packet) throws Exception {
             ByteBuf payload = allocator.ioBuffer();
             boolean success = false;

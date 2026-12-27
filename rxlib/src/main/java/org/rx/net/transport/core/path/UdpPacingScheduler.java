@@ -1,6 +1,7 @@
 package org.rx.net.transport.core.path;
 
 import io.netty.buffer.ByteBuf;
+import org.rx.diagnostic.DiagnosticMetrics;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 import org.rx.net.transport.core.stream.SendBudget;
 
@@ -98,6 +99,9 @@ public final class UdpPacingScheduler implements AutoCloseable {
     private long bulkQueueDwellSamples;
     private long bulkQueueDwellSumMillis;
     private long maxBulkQueueDwellMillis;
+    private final long[] burstCounts = DiagnosticMetrics.isEnabled() ? new long[5] : null;
+    private long burstMillis;
+    private long burstBytes;
     private boolean draining;
     private boolean closed;
 
@@ -136,25 +140,15 @@ public final class UdpPacingScheduler implements AutoCloseable {
                 && reservedReliablePackets == 0 && sendBudget.availableBulkBytes(nowMillis) >= need) {
             return true;
         }
-        int projectedPackets = bulkQueue.size() + reservedReliablePackets;
-        int projectedBytes = bulkQueuedBytes + reservedReliableBytes;
-        if (projectedPackets >= MAX_BULK_HARD_PACKETS) {
-            return false;
-        }
-        if (projectedBytes + need > MAX_BULK_HARD_BYTES) {
-            return false;
-        }
-        long dwellCapBytes = computeDwellCapBytes();
-        if (projectedBytes + need > dwellCapBytes && projectedPackets >= 3) {
-            return false;
-        }
-        if (memorySlice != null && memorySlice.remainingBytes() < need) {
-            return false;
-        }
-        if (!writable && projectedPackets >= MAX_BULK_SOFT_PACKETS) {
-            return false;
-        }
-        return true;
+        return reliableShortfall(need, writable) <= 0 && (memorySlice == null || memorySlice.canReserve(need));
+    }
+
+    private long reliableShortfall(int need, boolean writable) {
+        int packets = bulkQueue.size() + reservedReliablePackets;
+        long bytes = (long) bulkQueuedBytes + reservedReliableBytes + need;
+        long cap = packets >= 3 ? computeDwellCapBytes() : MAX_BULK_HARD_BYTES;
+        int limit = writable ? MAX_BULK_HARD_PACKETS : MAX_BULK_SOFT_PACKETS;
+        return Math.max(bytes - cap, packets >= limit ? 1L : 0L);
     }
 
     /**
@@ -175,36 +169,21 @@ public final class UdpPacingScheduler implements AutoCloseable {
             reservedReliableBytes = need;
             return true;
         }
-        if (!writable && (bulkQueue.size() + reservedReliablePackets) >= MAX_BULK_SOFT_PACKETS) {
-            return false;
-        }
-        long dwellCapBytes = computeDwellCapBytes();
-        if ((bulkQueue.size() + reservedReliablePackets) >= MAX_BULK_HARD_PACKETS
-                || (bulkQueuedBytes + reservedReliableBytes + need) > MAX_BULK_HARD_BYTES
-                || ((bulkQueuedBytes + reservedReliableBytes + need) > dwellCapBytes
-                    && (bulkQueue.size() + reservedReliablePackets) >= 3)) {
-            shedQueuedOptionalBulk(need);
-        }
-        int projectedPackets = bulkQueue.size() + reservedReliablePackets;
-        int projectedBytes = bulkQueuedBytes + reservedReliableBytes;
-        if (projectedPackets >= MAX_BULK_HARD_PACKETS || projectedBytes + need > MAX_BULK_HARD_BYTES) {
-            return false;
-        }
-        if (projectedBytes + need > dwellCapBytes && projectedPackets >= 3) {
-            return false;
-        }
-        int sliceReserved = 0;
-        if (memorySlice != null) {
-            if (!memorySlice.tryReserve(need)) {
-                if (!shedQueuedOptionalBulk(need) || !memorySlice.tryReserve(need)) {
-                    return false;
-                }
+        long shortfall = reliableShortfall(need, writable);
+        if (shortfall > 0) {
+            shedQueuedOptionalBulk(shortfall);
+            if (reliableShortfall(need, writable) > 0) {
+                return false;
             }
-            sliceReserved = need;
+        }
+        if (!reserveBulkBytes(need, false)) {
+            return false;
         }
         reservedReliablePackets++;
         reservedReliableBytes += need;
-        reservedReliableSliceBytes += sliceReserved;
+        if (memorySlice != null) {
+            reservedReliableSliceBytes += need;
+        }
         return true;
     }
 
@@ -354,7 +333,8 @@ public final class UdpPacingScheduler implements AutoCloseable {
                 return false;
             }
         }
-        if (bulkQueue.size() >= MAX_BULK_HARD_PACKETS || bulkQueuedBytes + wireBytes > MAX_BULK_HARD_BYTES) {
+        long hardShortfall = (long) bulkQueuedBytes + wireBytes - MAX_BULK_HARD_BYTES;
+        if (bulkQueue.size() >= MAX_BULK_HARD_PACKETS || hardShortfall > 0) {
             if (droppable) {
                 sealedPacket.release();
                 if (kind == WireKind.PARITY_OR_COPY) {
@@ -365,7 +345,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
                 return false;
             }
             // Try shedding queued optional parity/TTL packets to make room for already-emitted reliable data.
-            if (!shedQueuedOptionalBulk(wireBytes)) {
+            if (!shedQueuedOptionalBulk(Math.max(1L, hardShortfall))) {
                 if (preReservedSlice > 0 && memorySlice != null) {
                     memorySlice.release(preReservedSlice);
                 }
@@ -376,26 +356,20 @@ public final class UdpPacingScheduler implements AutoCloseable {
             }
         }
         int deltaSlice = wireBytes - preReservedSlice;
-        if (deltaSlice > 0) {
-            if (!reserveQueueBytes(deltaSlice, false)) {
-                if (!droppable && shedQueuedOptionalBulk(deltaSlice) && reserveQueueBytes(deltaSlice, false)) {
-                    // Reclaimed budget from optional parity
-                } else {
-                    if (preReservedSlice > 0 && memorySlice != null) {
-                        memorySlice.release(preReservedSlice);
-                    }
-                    sealedPacket.release();
-                    if (kind == WireKind.PARITY_OR_COPY) {
-                        shedParityDrops++;
-                    } else {
-                        budgetRejectedDrops++;
-                        if (kind == WireKind.BULK_DATA) {
-                            reliableRejectedDrops++;
-                        }
-                    }
-                    return false;
+        if (deltaSlice > 0 && !reserveBulkBytes(deltaSlice, droppable)) {
+            if (preReservedSlice > 0) {
+                memorySlice.release(preReservedSlice);
+            }
+            sealedPacket.release();
+            if (kind == WireKind.PARITY_OR_COPY) {
+                shedParityDrops++;
+            } else {
+                budgetRejectedDrops++;
+                if (kind == WireKind.BULK_DATA) {
+                    reliableRejectedDrops++;
                 }
             }
+            return false;
         } else if (deltaSlice < 0 && memorySlice != null) {
             memorySlice.release(-deltaSlice);
         }
@@ -535,10 +509,19 @@ public final class UdpPacingScheduler implements AutoCloseable {
         return false;
     }
 
-    private boolean shedQueuedOptionalBulk(int neededBytes) {
+    private boolean reserveBulkBytes(int bytes, boolean droppable) {
+        if (memorySlice == null || memorySlice.tryReserve(bytes)) {
+            return true;
+        }
+        // The parent slice can change concurrently. Reclaim just the deficit, then retry atomically.
+        return !droppable && shedQueuedOptionalBulk(bytes - memorySlice.remainingBytes())
+                && memorySlice.tryReserve(bytes);
+    }
+
+    private boolean shedQueuedOptionalBulk(long neededBytes) {
         int reclaimed = 0;
         Iterator<QueuedPacket> it = bulkQueue.iterator();
-        while (it.hasNext() && (reclaimed < neededBytes || bulkQueue.size() >= MAX_BULK_HARD_PACKETS)) {
+        while (it.hasNext() && reclaimed < neededBytes) {
             QueuedPacket q = it.next();
             if (q.kind == WireKind.PARITY_OR_COPY || q.ttlMillis > 0) {
                 it.remove();
@@ -553,7 +536,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
                 }
             }
         }
-        return reclaimed >= neededBytes && bulkQueue.size() < MAX_BULK_HARD_PACKETS;
+        return reclaimed >= neededBytes;
     }
 
     private boolean reserveQueueBytes(int bytes, boolean control) {
@@ -633,7 +616,42 @@ public final class UdpPacingScheduler implements AutoCloseable {
             sentBulkPackets++;
         }
         sentWireBytes += wireBytes;
+        if (burstCounts != null) {
+            if (nowMillis != burstMillis) {
+                if (burstBytes > 0) {
+                    burstCounts[burstBucket(burstBytes)]++;
+                }
+                burstMillis = nowMillis;
+                burstBytes = 0;
+            }
+            burstBytes += wireBytes;
+        }
         return true;
+    }
+
+    private static int burstBucket(long bytes) {
+        return bytes <= 8192 ? 0 : bytes <= 16384 ? 1 : bytes <= 32768 ? 2 : bytes <= 65536 ? 3 : 4;
+    }
+
+    /** Counts nonempty scheduler milliseconds only, before carrier-specific framing. */
+    public void recordDiagnostics(String tags) {
+        if (!DiagnosticMetrics.isEnabled()) {
+            return;
+        }
+        DiagnosticMetrics.record("rx.core.udp.control.bytes", sendBudget.totalControlChargedBytes(), tags);
+        DiagnosticMetrics.record("rx.core.udp.parity_or_copy.bytes", sendBudget.totalParityChargedBytes(), tags);
+        DiagnosticMetrics.record("rx.core.udp.bulk.bytes", sendBudget.totalBulkChargedBytes(), tags);
+        DiagnosticMetrics.record("rx.core.udp.interactive.bytes", sendBudget.totalInteractiveChargedBytes(), tags);
+        DiagnosticMetrics.record("rx.core.udp.fast_path.count", fastPathSends, tags);
+        DiagnosticMetrics.record("rx.core.udp.max_bulk_dwell.ms", maxBulkQueueDwellMillis, tags);
+        DiagnosticMetrics.record("rx.core.udp.queued.bytes", queuedBytes(), tags);
+        if (burstCounts != null) {
+            int current = burstBytes > 0 ? burstBucket(burstBytes) : -1;
+            for (int i = 0; i < burstCounts.length; i++) {
+                DiagnosticMetrics.record("rx.core.udp.burst.ms", burstCounts[i] + (i == current ? 1 : 0),
+                        tags + ",bucket=" + i);
+            }
+        }
     }
 
     /**

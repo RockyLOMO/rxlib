@@ -453,15 +453,44 @@ public enum EgressCodec {
         return ZlibCodecFactory.newZlibEncoder(ZlibWrapper.ZLIB, 0);
     }
 
-    /** Defers Deflater allocation until channelActive so failed connects emit no trailer and leak nothing. */
+    /** Defers Deflater allocation until channelActive or first outbound write (guards finishConnect before channelActive). */
     @ChannelHandler.Sharable
-    private static final class StartZlibEncoder extends ChannelInboundHandlerAdapter {
+    private static final class StartZlibEncoder extends ChannelDuplexHandler {
         static final StartZlibEncoder INSTANCE = new StartZlibEncoder();
 
         @Override
         public void channelActive(ChannelHandlerContext ctx) {
-            ctx.pipeline().replace(this, ctx.name(), newStoredEncoder());
+            if (ctx.pipeline().context(this) != null) {
+                ctx.pipeline().replace(this, ctx.name(), newStoredEncoder());
+            }
             ctx.fireChannelActive();
+        }
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+            if (ctx.pipeline().context(this) != null) {
+                String name = ctx.name();
+                ChannelHandler enc = newStoredEncoder();
+                ctx.pipeline().replace(this, name, enc);
+                ChannelHandlerContext next = ctx.pipeline().context(name);
+                if (next != null) {
+                    ((io.netty.channel.ChannelOutboundHandler) enc).write(next, msg, promise);
+                    return;
+                }
+            }
+            ctx.write(msg, promise);
+        }
+
+        @Override
+        public void flush(ChannelHandlerContext ctx) throws Exception {
+            if (ctx.pipeline().context(this) == null) {
+                ChannelHandlerContext next = ctx.pipeline().context(ctx.name());
+                if (next != null && next.handler() instanceof io.netty.channel.ChannelOutboundHandler) {
+                    ((io.netty.channel.ChannelOutboundHandler) next.handler()).flush(next);
+                    return;
+                }
+            }
+            ctx.flush();
         }
     }
 

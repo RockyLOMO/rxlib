@@ -530,7 +530,7 @@ Tasks.schedulePeriod(refreshTick, 1000)
 - [x] D1–D7 验收：统一 DNS Core 缓存、EDNS0 OPT `ttl=0` 跳过且保留 ECS 拒绝、默认 RSS `prefetch=true`/`serveExpired=true`/`MEMORY`/5s 负缓存上限、通用 DNS 默认关闭、`serveExpiredReplyTtlSeconds=60`/24h 保留/1800ms timeout、单 1000ms 热 L1 后台刷新（单在途、不扫 L2）全部通过双 JDK 回归（`8d331b670`，`Z4DnsCoreUnifiedCacheTest` + DNS 回归 55/55 PASS、`LEAK=0`）。
 - [x] 安全与资源：复现再修（Z6 修复 7 项实网缺陷）、真实编解码与 `nftables` 计数、跨 EventLoop/backpressure、双 JDK 全量 `PARANOID LEAK=0`、故障和半关闭、认证/重放/放大、32 MiB `RecoveryMemoryBudget` 总预算与 VPS `279–312 MiB` `VmRSS`。
 - [x] 分阶段小 commit、先 `master`（严格 JDK 8，`-DskipTests=false`）后 `git merge master` 至 `rss-21`（验证 `git merge-base --is-ancestor master rss-21 == 0`）、JDK 21 回归与 Fat JAR 打包、隔离公网端口/目录自动清理核验（`vps247_live_intact=true`、`rssClient_live_intact=true`）。
-- [x] 同步 `docs/rss-transport.md`、`docs/reference/net/transport.md`、`docs/reference/net/dns.md`、`docs/test-benchmarks.md`、`docs/roadmap-plan.md` 及 `.memory/network_and_proxy.md` ADR，如实记录已通过项与未达标/延期项。
+- [x] 同步 `docs/rss-transport.md`、`docs/reference/net/transport.md`、`docs/reference/net/dns.md`、`docs/test-benchmarks.md`、`docs/roadmap-plan.md` 及 `.ai-agents/network_and_proxy.md` ADR，如实记录已通过项与未达标/延期项。
 
 ### Z.2 非目标、候选参数与风险
 

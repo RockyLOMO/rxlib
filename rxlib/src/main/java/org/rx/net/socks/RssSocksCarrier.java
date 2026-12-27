@@ -47,20 +47,57 @@ public final class RssSocksCarrier extends ChannelDuplexHandler {
     }
 
     public CompletableFuture<Void> open(Channel channel, AuthenticEndpoint proxy) {
+        return open(channel, proxy, 0L);
+    }
+
+    public CompletableFuture<Void> open(Channel channel, AuthenticEndpoint proxy, long timeoutMillis) {
         Socks5Client client = new Socks5Client(proxy);
-        return client.udpAssociateLeaseAsync((InetSocketAddress) channel.localAddress()).thenAccept(association -> {
-            channel.closeFuture().addListener(f -> association.close());
-            if (closed || !channel.isActive() || !association.getTcpControl().isActive()) {
-                association.close();
-                throw new IllegalStateException("Outer SOCKS5 association closed");
+        CompletableFuture<Socks5Client.Socks5UdpLease> leaseFuture =
+                client.udpAssociateLeaseAsync((InetSocketAddress) channel.localAddress(), timeoutMillis);
+        CompletableFuture<Void> result = new CompletableFuture<Void>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                boolean cancelled = super.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    leaseFuture.cancel(mayInterruptIfRunning);
+                }
+                return cancelled;
             }
-            lease = association;
-            if (closed) {
-                association.close();
-                throw new IllegalStateException("Outer SOCKS5 association cancelled");
+        };
+        leaseFuture.whenComplete((association, err) -> {
+            try {
+                if (err != null) {
+                    result.completeExceptionally(err);
+                    return;
+                }
+                channel.closeFuture().addListener(f -> association.close());
+                if (closed || result.isCancelled() || !channel.isActive() || !association.getTcpControl().isActive()) {
+                    association.close();
+                    result.completeExceptionally(new IllegalStateException("Outer SOCKS5 association closed"));
+                    return;
+                }
+                lease = association;
+                if (closed || result.isCancelled()) {
+                    association.close();
+                    result.completeExceptionally(new IllegalStateException("Outer SOCKS5 association cancelled"));
+                    return;
+                }
+                association.getTcpControl().closeFuture().addListener(f -> {
+                    if (!closed) {
+                        channel.close();
+                    }
+                });
+                result.complete(null);
+            } catch (Throwable ex) {
+                if (association != null) {
+                    association.close();
+                }
+                result.completeExceptionally(ex);
+            } finally {
+                client.close();
             }
-            association.getTcpControl().closeFuture().addListener(f -> { if (!closed) channel.close(); });
-        }).whenComplete((v, e) -> client.close());
+        });
+        return result;
     }
 
     public static void installTcp(Channel channel, AuthenticEndpoint proxy, InetSocketAddress peer, int timeoutMillis, int outerMtu) {

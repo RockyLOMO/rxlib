@@ -35,6 +35,18 @@ public class RpcClientConfig<T> {
         return config;
     }
 
+    public static <T> RpcClientConfig<T> statefulMode(TransportConfig transportConfig, int eventVersion) {
+        TransportConfig tc = transportConfig == null ? new TransportConfig() : transportConfig;
+        if (tc.getTcpClientConfig() == null) {
+            tc.setTcpClientConfig(new TcpClientConfig());
+        }
+        tc.getTcpClientConfig().setEnableReconnect(true);
+        RpcClientConfig<T> config = new RpcClientConfig<T>(tc);
+        config.setEventVersion((short) eventVersion);
+        config.setMaxPoolSize(NON_POOL_SIZE);
+        return config;
+    }
+
     public static <T> RpcClientConfig<T> localCarrier(LocalAddress localAddress, TransportConfig transportConfig) {
         TransportConfig tc = transportConfig == null ? TransportConfig.pureTcpClient(null) : transportConfig;
         if (tc.getTcpClientConfig() == null) {
@@ -55,6 +67,18 @@ public class RpcClientConfig<T> {
         tcpClientConfig.setServerEndpoint(serverEndpoint);
         tcpClientConfig.setEnableReconnect(false);
         RpcClientConfig<T> config = new RpcClientConfig<T>(tcpClientConfig);
+        config.setMinPoolSize((short) minPoolSize);
+        config.setMaxPoolSize((short) maxPoolSize);
+        return config;
+    }
+
+    public static <T> RpcClientConfig<T> poolMode(TransportConfig transportConfig, int minPoolSize, int maxPoolSize) {
+        TransportConfig tc = transportConfig == null ? new TransportConfig() : transportConfig;
+        if (tc.getTcpClientConfig() == null) {
+            tc.setTcpClientConfig(new TcpClientConfig());
+        }
+        tc.getTcpClientConfig().setEnableReconnect(false);
+        RpcClientConfig<T> config = new RpcClientConfig<T>(tc);
         config.setMinPoolSize((short) minPoolSize);
         config.setMaxPoolSize((short) maxPoolSize);
         return config;

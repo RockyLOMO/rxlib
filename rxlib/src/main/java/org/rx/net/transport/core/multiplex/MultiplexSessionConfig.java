@@ -2,6 +2,7 @@ package org.rx.net.transport.core.multiplex;
 
 import org.rx.net.EgressConfig;
 import org.rx.net.SecurityMode;
+import org.rx.net.transport.core.path.ControlTimingPolicy;
 import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.wire.NativeProtocol;
 
@@ -45,6 +46,11 @@ public final class MultiplexSessionConfig {
     public final long idleTimeoutMillis;
     public final int connectTimeoutMillis;
     public final boolean zeroRttEnabled;
+    public final ControlTimingPolicy controlTimingPolicy;
+    public final String roleTag;
+    public final boolean udpCarrierDisabled;
+    public final String carrierIdentityKey;
+    public final int maxSessionsPerKey;
     private final byte[] authSecret;
     private final byte[] credentialHash;
 
@@ -72,7 +78,8 @@ public final class MultiplexSessionConfig {
         this(tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, authSecret, routeId, configGeneration,
                 profileId, profileName, carrierMode, requestedMtu, securityMode, aead, compressionLevel,
                 maxBusinessInflateBytes, egressConfig, maxStreamsPerSession, maxFlowsPerSession,
-                idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled, 0, 0, DEFAULT_UDP_HOP_INTERVAL_MILLIS);
+                idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled, 0, 0, DEFAULT_UDP_HOP_INTERVAL_MILLIS,
+                null, "", false, "", 0);
     }
 
     public MultiplexSessionConfig(InetSocketAddress tcpServerEndpoint,
@@ -99,7 +106,43 @@ public final class MultiplexSessionConfig {
                                   int hopPortFirst,
                                   int hopPortLast,
                                   long hopIntervalMillis) {
-        if (tcpServerEndpoint == null || udpTargetEndpoint == null) {
+        this(tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, peerId, authSecret, routeId, configGeneration,
+                profileId, profileName, carrierMode, requestedMtu, securityMode, aead, compressionLevel,
+                maxBusinessInflateBytes, egressConfig, maxStreamsPerSession, maxFlowsPerSession,
+                idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled, hopPortFirst, hopPortLast, hopIntervalMillis,
+                null, "", false, "", 0);
+    }
+
+    public MultiplexSessionConfig(InetSocketAddress tcpServerEndpoint,
+                                  InetSocketAddress udpTargetEndpoint,
+                                  boolean fixedUdpTarget,
+                                  String peerId,
+                                  byte[] authSecret,
+                                  String routeId,
+                                  long configGeneration,
+                                  int profileId,
+                                  String profileName,
+                                  UdpCarrierMode carrierMode,
+                                  int requestedMtu,
+                                  SecurityMode securityMode,
+                                  boolean aead,
+                                  int compressionLevel,
+                                  int maxBusinessInflateBytes,
+                                  EgressConfig egressConfig,
+                                  int maxStreamsPerSession,
+                                  int maxFlowsPerSession,
+                                  long idleTimeoutMillis,
+                                  int connectTimeoutMillis,
+                                  boolean zeroRttEnabled,
+                                  int hopPortFirst,
+                                  int hopPortLast,
+                                  long hopIntervalMillis,
+                                  ControlTimingPolicy controlTimingPolicy,
+                                  String roleTag,
+                                  boolean udpCarrierDisabled,
+                                  String carrierIdentityKey,
+                                  int maxSessionsPerKey) {
+        if (tcpServerEndpoint == null || (!udpCarrierDisabled && udpTargetEndpoint == null)) {
             throw new IllegalArgumentException("tcpServerEndpoint and udpTargetEndpoint are required");
         }
         if (authSecret == null || authSecret.length == 0) {
@@ -132,8 +175,13 @@ public final class MultiplexSessionConfig {
         this.maxStreamsPerSession = Math.max(1, Math.min(65535, maxStreamsPerSession));
         this.maxFlowsPerSession = Math.max(1, Math.min(65535, maxFlowsPerSession));
         this.idleTimeoutMillis = Math.max(1_000L, idleTimeoutMillis);
-        this.connectTimeoutMillis = Math.max(1_500, connectTimeoutMillis);
+        this.connectTimeoutMillis = Math.max(controlTimingPolicy != null ? 500 : 1_500, connectTimeoutMillis);
         this.zeroRttEnabled = zeroRttEnabled;
+        this.controlTimingPolicy = controlTimingPolicy;
+        this.roleTag = roleTag == null ? "" : roleTag;
+        this.udpCarrierDisabled = udpCarrierDisabled;
+        this.carrierIdentityKey = carrierIdentityKey == null ? "" : carrierIdentityKey;
+        this.maxSessionsPerKey = Math.max(0, maxSessionsPerKey);
     }
 
     public byte[] copyAuthSecret() {
@@ -146,7 +194,8 @@ public final class MultiplexSessionConfig {
                 profileId, profileName, carrierMode, requestedMtu, securityMode, aead, compressionLevel,
                 maxBusinessInflateBytes, egressConfig, maxStreamsPerSession, maxFlowsPerSession,
                 idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled,
-                hopFirst, hopLast, intervalMillis > 0L ? intervalMillis : hopIntervalMillis);
+                hopFirst, hopLast, intervalMillis > 0L ? intervalMillis : hopIntervalMillis,
+                controlTimingPolicy, roleTag, udpCarrierDisabled, carrierIdentityKey, maxSessionsPerKey);
     }
 
     public SessionPoolKey poolKey() {
@@ -155,7 +204,8 @@ public final class MultiplexSessionConfig {
                 peerId, credentialHash,
                 routeId, configGeneration, profileId, carrierMode, requestedMtu,
                 securityMode, aead, compressionLevel, maxBusinessInflateBytes, egressConfig, wireVersion,
-                maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled);
+                maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled,
+                controlTimingPolicy, roleTag, udpCarrierDisabled, carrierIdentityKey);
     }
 
     private static byte[] sha256(byte[] in) {
@@ -191,6 +241,10 @@ public final class MultiplexSessionConfig {
         private final long idleTimeoutMillis;
         private final int connectTimeoutMillis;
         private final boolean zeroRttEnabled;
+        private final ControlTimingPolicy controlTimingPolicy;
+        private final String roleTag;
+        private final boolean udpCarrierDisabled;
+        private final String carrierIdentityKey;
         private final int hash;
 
         SessionPoolKey(InetSocketAddress tcpServerEndpoint, InetSocketAddress udpTargetEndpoint,
@@ -201,7 +255,9 @@ public final class MultiplexSessionConfig {
                        SecurityMode securityMode, boolean aead, int compressionLevel,
                        int maxBusinessInflateBytes, EgressConfig egressConfig, int wireVersion,
                        int maxStreamsPerSession, int maxFlowsPerSession,
-                       long idleTimeoutMillis, int connectTimeoutMillis, boolean zeroRttEnabled) {
+                       long idleTimeoutMillis, int connectTimeoutMillis, boolean zeroRttEnabled,
+                       ControlTimingPolicy controlTimingPolicy, String roleTag,
+                       boolean udpCarrierDisabled, String carrierIdentityKey) {
             this.tcpServerEndpoint = tcpServerEndpoint;
             this.udpTargetEndpoint = udpTargetEndpoint;
             this.fixedUdpTarget = fixedUdpTarget;
@@ -225,11 +281,16 @@ public final class MultiplexSessionConfig {
             this.idleTimeoutMillis = idleTimeoutMillis;
             this.connectTimeoutMillis = connectTimeoutMillis;
             this.zeroRttEnabled = zeroRttEnabled;
+            this.controlTimingPolicy = controlTimingPolicy;
+            this.roleTag = roleTag;
+            this.udpCarrierDisabled = udpCarrierDisabled;
+            this.carrierIdentityKey = carrierIdentityKey;
             int h = Objects.hash(tcpServerEndpoint, udpTargetEndpoint, fixedUdpTarget, hopPortFirst, hopPortLast,
                     peerId, routeId,
                     configGeneration, profileId, carrierMode, requestedMtu, securityMode, aead,
                     compressionLevel, maxBusinessInflateBytes, egressConfig, wireVersion,
-                    maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled);
+                    maxStreamsPerSession, maxFlowsPerSession, idleTimeoutMillis, connectTimeoutMillis, zeroRttEnabled,
+                    controlTimingPolicy, roleTag, udpCarrierDisabled, carrierIdentityKey);
             this.hash = 31 * h + Arrays.hashCode(credentialHash);
         }
 
@@ -262,6 +323,7 @@ public final class MultiplexSessionConfig {
                     && idleTimeoutMillis == k.idleTimeoutMillis
                     && connectTimeoutMillis == k.connectTimeoutMillis
                     && zeroRttEnabled == k.zeroRttEnabled
+                    && udpCarrierDisabled == k.udpCarrierDisabled
                     && Objects.equals(tcpServerEndpoint, k.tcpServerEndpoint)
                     && Objects.equals(udpTargetEndpoint, k.udpTargetEndpoint)
                     && Objects.equals(peerId, k.peerId)
@@ -269,6 +331,9 @@ public final class MultiplexSessionConfig {
                     && carrierMode == k.carrierMode
                     && securityMode == k.securityMode
                     && Objects.equals(egressConfig, k.egressConfig)
+                    && Objects.equals(controlTimingPolicy, k.controlTimingPolicy)
+                    && Objects.equals(roleTag, k.roleTag)
+                    && Objects.equals(carrierIdentityKey, k.carrierIdentityKey)
                     && MessageDigest.isEqual(credentialHash, k.credentialHash);
         }
     }

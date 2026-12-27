@@ -190,7 +190,7 @@ class RssReviewFixesTest {
 
         // Protected TCP: neither stdSocks5 nor udpClientPeer (plain non-adaptive) is compatible -> MUST always pick rssPeer
         for (int i = 0; i < 50; i++) {
-            UpstreamSupport picked = RssClient.selectCompatibleUpstream(snapshot, null, ctx, protectedTcp, true, false);
+            UpstreamSupport picked = snapshot.selectCompatibleUpstream(null, ctx, protectedTcp, true, false, null);
             assertSame(rssPeer, picked);
         }
 
@@ -200,7 +200,7 @@ class RssReviewFixesTest {
         for (RandomList<UpstreamSupport> filtered : snapshot.filteredSocksServers.values()) {
             RssClient.setWeightIfPresent(filtered, rssPeer, 0);
         }
-        UpstreamSupport failOpenPicked = RssClient.selectCompatibleUpstream(snapshot, null, ctx, protectedTcp, true, false);
+        UpstreamSupport failOpenPicked = snapshot.selectCompatibleUpstream(null, ctx, protectedTcp, true, false, null);
         assertSame(rssPeer, failOpenPicked);
         rssPeer.setHealthy(true);
         RssClient.setWeightIfPresent(servers, rssPeer, 1);
@@ -210,7 +210,7 @@ class RssReviewFixesTest {
 
         // Protected UDP (with hop): only rssPeer is compatible
         for (int i = 0; i < 30; i++) {
-            UpstreamSupport picked = RssClient.selectCompatibleUpstream(snapshot, null, ctx, protectedUdp, false, false);
+            UpstreamSupport picked = snapshot.selectCompatibleUpstream(null, ctx, protectedUdp, false, false, null);
             assertSame(rssPeer, picked);
         }
 
@@ -226,7 +226,7 @@ class RssReviewFixesTest {
         RssUpstreamManager stdOnlySnap = new RssUpstreamManager(
                 onlyStd, new RandomList<DnsResolveInterceptor>(), null, null);
         assertThrows(InvalidException.class,
-                () -> RssClient.selectCompatibleUpstream(stdOnlySnap, null, ctx, protectedTcp, true, false));
+                () -> stdOnlySnap.selectCompatibleUpstream(null, ctx, protectedTcp, true, false, null));
     }
 
     @Test
@@ -299,11 +299,38 @@ class RssReviewFixesTest {
                     SocksRpcContract.class.getClassLoader(),
                     new Class<?>[]{SocksRpcContract.class},
                     (proxy, method, args) -> {
-                        if ("resolveHost".equals(method.getName())) {
+                        if ("queryDnsRecord".equals(method.getName())) {
                             rpcCalls.incrementAndGet();
                             enteredRpc.countDown();
                             assertTrue(releaseRpc.await(5, TimeUnit.SECONDS));
-                            return Collections.singletonList(InetAddress.getByName("93.184.216.34"));
+                            String domain = (String) args[0];
+                            io.netty.buffer.ByteBuf qBuf = Unpooled.buffer(64);
+                            io.netty.buffer.ByteBuf rBuf = Unpooled.buffer(128);
+                            try {
+                                DoHMessageCodec.encodeQuery(qBuf, 0x2222, domain, DnsRecordType.A);
+                                io.netty.handler.codec.dns.DefaultDnsQuery q = DoHMessageCodec.decodeQuery(qBuf);
+                                try {
+                                    io.netty.handler.codec.dns.DefaultDnsQuestion question =
+                                            q.recordAt(io.netty.handler.codec.dns.DnsSection.QUESTION);
+                                    io.netty.handler.codec.dns.DefaultDnsResponse resp =
+                                            org.rx.net.dns.DnsMessageUtil.newAddressResponse(
+                                                    q, true, question, 60,
+                                                    Collections.singletonList(InetAddress.getByName("93.184.216.34")));
+                                    try {
+                                        DoHMessageCodec.encodeResponse(rBuf, resp);
+                                        byte[] out = new byte[rBuf.readableBytes()];
+                                        rBuf.readBytes(out);
+                                        return out;
+                                    } finally {
+                                        resp.release();
+                                    }
+                                } finally {
+                                    q.release();
+                                }
+                            } finally {
+                                qBuf.release();
+                                rBuf.release();
+                            }
                         }
                         return null;
                     });
@@ -381,7 +408,7 @@ class RssReviewFixesTest {
 
     @Test
     void claimUdpRelay_DoesNotLockMismatchedNatPrivateAddress() throws Exception {
-        int[] ports = freePorts(2);
+        int[] ports = freeTcpUdpPorts(2);
         String prevToken = org.rx.core.RxConfig.INSTANCE.getRtoken();
         org.rx.core.RxConfig.INSTANCE.setRtoken("nat-claim-test-token");
         org.rx.net.socks.SocksConfig svrCfg = new org.rx.net.socks.SocksConfig(ports[0]);
@@ -397,12 +424,10 @@ class RssReviewFixesTest {
             org.rx.net.rpc.RpcServerConfig rpcCfg = RssServer.configureRssRpcServerConfig(
                     ports[1], rpcSecret, null, null, org.rx.net.EgressConfig.none());
             rpcServer = org.rx.net.rpc.Remoting.register(app, rpcCfg);
+            org.rx.net.transport.core.TransportConfig cliTc = RssSupport.buildRssRpcClientTransport(
+                    new InetSocketAddress("127.0.0.1", ports[1]), rpcSecret, "nat-claim-cli");
             org.rx.net.rpc.RpcClientConfig<SocksRpcContract> cliCfg =
-                    org.rx.net.rpc.RpcClientConfig.statefulMode("127.0.0.1:" + ports[1], 0);
-            cliCfg.getTransportConfig().setEnableAdaptiveUdp(false);
-            cliCfg.getTransportConfig().setSecurityMode(org.rx.net.SecurityMode.FAST);
-            cliCfg.getTransportConfig().setEnableEncryption(true);
-            cliCfg.getTransportConfig().setAuthSecret(rpcSecret);
+                    org.rx.net.rpc.RpcClientConfig.statefulMode(cliTc, 0);
             facade = org.rx.net.rpc.Remoting.createFacade(SocksRpcContract.class, cliCfg);
 
             udpClient = new org.rx.net.socks.Socks5Client(
@@ -434,6 +459,48 @@ class RssReviewFixesTest {
             socksServer.close();
             org.rx.core.RxConfig.INSTANCE.setRtoken(prevToken);
         }
+    }
+
+    private static int[] freeTcpUdpPorts(int count) throws Exception {
+        int[] ports = new int[count];
+        for (int i = 0; i < count; i++) {
+            boolean found = false;
+            for (int tries = 0; tries < 256; tries++) {
+                int candidate = java.util.concurrent.ThreadLocalRandom.current().nextInt(10000, 48000);
+                boolean dup = false;
+                for (int j = 0; j < i; j++) {
+                    if (ports[j] == candidate) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                ServerSocket tcp = new ServerSocket();
+                java.net.DatagramSocket udp = new java.net.DatagramSocket(null);
+                try {
+                    tcp.bind(new InetSocketAddress(candidate));
+                    udp.setReuseAddress(false);
+                    udp.bind(new InetSocketAddress(candidate));
+                    ports[i] = candidate;
+                    found = true;
+                    break;
+                } catch (java.net.SocketException ignored) {
+                } finally {
+                    try {
+                        udp.close();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        tcp.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (!found) {
+                throw new IllegalStateException("No free TCP+UDP port");
+            }
+        }
+        return ports;
     }
 
     private static DefaultDnsQuery newQuery(String domain, DnsRecordType type) {

@@ -8,20 +8,35 @@ rxlib 自研的高性能远程过程调用框架。构建在共享传输内核 `
   RPC 模块的顶级外观类，提供服务端注册（`register(...)` 返回 `TransportServer`）和客户端代理创建（`createFacade(...)`）工厂方法。支持分布式事件广播、定向推送与 **Event Compute Args**（客户端协同参数计算）。
 
 - **`RpcServerConfig` / `RpcClientConfig`**:
-  RPC 服务端与客户端配置类。内嵌共享传输配置 `TransportConfig`（控制纯 TCP 或单端口 `daily` 自适应 UDP 加速、MTU、认证密钥与握手超时）、连接超时、池大小、敏感方法与事件路由参数。
+  RPC 服务端与客户端配置类。内嵌共享传输配置 `TransportConfig`（控制可靠 Native v4 UDP-first/TCP-fallback、纯 TCP 或单端口 `daily` 自适应 UDP 加速、MTU、认证密钥与握手超时）、连接超时、池大小、敏感方法与事件路由参数。`RpcClientConfig.poolMode(TransportConfig, min, max)` 与 `RpcClientConfig.statefulMode(TransportConfig, eventVersion)` 支持直接注入完整 `TransportConfig`。
 
 - **`RpcTransportClientPool` / `RpcTransportClientPoolImpl`**:
-  基于 `org.rx.net.NetObjectPool<TransportClient>` 的客户端连接池（V4 收口）：
-  - 直接暴露 `ObjectPool.Lease<TransportClient> borrowLease()`（已删除重复的 `ClientLease`、`borrowClient`/`returnClient` 及 `NonTransportClientPool` 破坏性精简），使用原子 `ObjectPool.Config` 一次性完成配置再预热/调度。
-  - 连接工厂接入 `ObjectPool.resolveBorrowTimeout(...)` 单截止时间预算，并在初始连接后恢复原 `connectTimeoutMillis`，健康校验同时覆盖会话状态与心跳超时。
-  - 非池化共享连接（`statefulMode`）由 `Remoting` 复用 `RpcTransportClientPoolImpl.createSharedClient(...)` 并显式关闭并发竞态落选候选与 `initHandler` 失败的 `candidate`（修复旧 `NonTransportClientPool` 套接字泄漏），对外通过 `ObjectPool.Lease.unpooled(...)` 统一租约释放路径。
-  - `COMPUTE_ARGS` 异步分发与超时终结接入 V5 精简后的 `Tasks.dispatchCriticalFinalization(...)`（分离 O(1) 内部清理与离线用户回调交付，已移除 `Tasks.FinalizationPermit` 全局拒流闸门）。
+  基于 `org.rx.net.NetObjectPool<TransportClient>` 的客户端连接池（V4 收口，并已统一到 Transport Core 工厂）：
+  - 直接暴露 `ObjectPool.Lease<TransportClient> borrowLease()` 与限时重载 `borrowLeaseUntil(long deadlineNanos)`（未实现的自定义扩展显式抛 `UnsupportedOperationException`，绝不忽略截止时间），使用原子 `ObjectPool.Config` 一次性完成配置再预热/调度。
+  - 建连、配置快照（`TransportConfig.copy()` 保留瞬态父池/载体/内存预算句柄）、取消与迟到销毁统一下沉至 `TransportClientFactory`。健康校验统一复用 `TransportClient.isHealthy()`（基于单调 `lastValidRxNanos()` 与 `2 × heartbeatTimeout`）。
+  - 非池化共享连接（`statefulMode`）由 `Remoting` 复用 `TransportClientFactory.createSharedClient(...)` 并显式关闭并发竞态落选候选与 `initHandler` 失败的 `candidate`，对外通过 `ObjectPool.Lease.unpooled(...)` 统一租约释放路径。
+  - `Remoting.withDeadlineNanos(long deadlineNanos, Func<T>)` 为同步代理调用绑定单调截止时间（`FastThreadLocal`，嵌套取最早、`finally` 恢复/移除），跨借池、建连、握手、开流、写出（`session.sendAsync(buf, deadlineNanos)`）与响应等待共用同一预算。
+  - `ClientBean` 使用 `AtomicBoolean` + `CompletableFuture<MethodMessage>` 实现成功（含合法 `null`）、失败、超时的单次原子完成，严格匹配 `requestId` + `ownerClient` + `ownerGeneration`；迟到应答仅计入 `rx.rpc.call.late_response.count`，绝不唤醒下一租户。
+  - `RemotingCodec.warmUp()`（默认 no-op，`FuryRemotingCodec` 预初始化 `Fury`）在 `Remoting.register(...)` / `Remoting.createFacade(...)` 阶段预热序列化器，避免冷启动一次性开销侵占首次限时 RPC 调用预算。
+  - `Remoting.dispatchPublishComputeAsync` 的 `COMPUTE_ARGS` 超时任务耗尽调度重试时，先按计算 ID 和上下文身份移除等待项，与正常应答竞争一次完成权。只有获胜者把 Promise 交给 GLOBAL，拒绝时回退到 `Tasks.dispatchCriticalFinalization` 有界重试。即使工作线程阻塞，内部清理也不等待用户回调。见 `FinalizerSaturationV4Test`。
 
 - **`RemotingCodec` / `RemotingCodecFactory` / `FuryRemotingCodecFactory`**:
   RPC 应用层编解码接口与工厂。默认基于 `Fury` 将 `MethodMessage` / `EventMessage` / `MetadataMessage` 编码为 `ByteBuf` 交由 Transport Core 传输；Core 本身只处理原始字节帧，不感知序列化或 RPC 协议语义。
 
 - **`RemotingContext`**:
   RPC 调用上下文，在单次调用生命周期中持有 `TransportSession`、Trace ID 及扩展参数，支持链路追踪与客户端句柄获取。
+
+## 限时借用与分段排查
+
+源码根为 `rxlib/src/main/java/org/rx/`。启用诊断后，`diagnostic/DiagnosticMetrics.startNanos()` 和 `recordElapsedMillis` 使用进程内单调时钟，禁用时返回 0 并跳过计量。各阶段存在包含关系，不能直接相加或跨机器相减。
+
+| 入口 | 耗时指标与边界 |
+| --- | --- |
+| `core/ObjectPool.borrowLeaseUntil` | `rx.object_pool.wait.ms` 只量需要等待的轮次，含取出和激活。超时异常附容量、借出、空闲、等待、创建中数量及压力来源、堆外字节（-1 表示未知）。 |
+| `net/rpc/Remoting.createFacade` | `rx.rpc.borrow.ms` 包含取租约与初始化，Native 首次开流另见 `rx.core.stream.open.ms`。`rx.rpc.write.ms` 从编码前到首次写 future 完成，包含写排队。 |
+| `Remoting.ClientBean.tryCompleteSuccess` | `rx.rpc.response.ms` 从借用后至匹配并解码的响应，`rx.rpc.dispatch.ms` 从匹配至调用线程处理完成。超时未收到有效响应时仅看 `rx.rpc.call.ms` 及迟到计数。 |
+
+`RpcTransportClientPoolImpl` 经 `NetObjectPool` 复用 `ObjectPool.validNow`。显式配置正数最小空闲量时，压力收缩保留最后一个健康对象，禁建、最大生命周期、失效和关闭仍然生效。零下限池可收缩至零。回归见 `ObjectPoolV4HardeningTest`、`ObjectPoolV5DynamicCapacityTest` 和 `RemotingDeadlineTest`。
 
 ## 适用场景
 - 内部系统间的低延迟、高频调用通信。

@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 @Slf4j
 public final class UserRuleMatcher {
@@ -32,6 +33,20 @@ public final class UserRuleMatcher {
             "geoip:cn direct",
             "default proxy"));
     private static final CompiledRule[] EMPTY_RULES = new CompiledRule[0];
+    static final Decision PROXY = new Decision(RouteAction.PROXY, null);
+    static final Decision DIRECT = new Decision(RouteAction.DIRECT, null);
+    private static final Decision BLOCK = new Decision(RouteAction.BLOCK, null);
+
+    /** One immutable result per rule, shared by TCP, UDP and DNS. */
+    static final class Decision {
+        final RouteAction action;
+        final String upstreamId;
+
+        private Decision(RouteAction action, String upstreamId) {
+            this.action = action;
+            this.upstreamId = upstreamId;
+        }
+    }
 
     private final CompiledRule[] rules;
     private final boolean requiresSourceIp;
@@ -97,13 +112,22 @@ public final class UserRuleMatcher {
             }
         }
         if (!hasDefaultRule) {
-            compiled.add(new DefaultRule(RouteAction.PROXY));
+            compiled.add(new DefaultRule(PROXY));
         }
         return new UserRuleMatcher(compiled.toArray(new CompiledRule[compiled.size()]));
     }
 
     public boolean isEnabled() {
         return true;
+    }
+
+    void validateUpstreams(Predicate<String> allowed) {
+        for (CompiledRule rule : rules) {
+            String id = rule.decision.upstreamId;
+            if (id != null && !allowed.test(id)) {
+                throw new InvalidException("Unknown, disabled or unauthorized route upstream '{}'", id);
+            }
+        }
     }
 
     public RouteAction match(String host) {
@@ -119,6 +143,10 @@ public final class UserRuleMatcher {
     }
 
     public RouteAction match(String host, byte[] ipBytes, int dstPort, InetSocketAddress srcEp) {
+        return decide(host, ipBytes, dstPort, srcEp).action;
+    }
+
+    Decision decide(String host, byte[] ipBytes, int dstPort, InetSocketAddress srcEp) {
         byte[] address = ipBytes;
         boolean ipLiteral = false;
         boolean hasHost = !Strings.isBlank(host);
@@ -146,10 +174,10 @@ public final class UserRuleMatcher {
 
         for (CompiledRule rule : rules) {
             if (rule.matches(host, domainTarget, address, dstPort, sourceAddress, srcPort)) {
-                return rule.action;
+                return rule.decision;
             }
         }
-        return RouteAction.PROXY;
+        return PROXY;
     }
 
     static boolean mayBeIpLiteral(String host) {
@@ -192,75 +220,75 @@ public final class UserRuleMatcher {
         }
         String target = Strings.trimToNull(value.substring(0, split));
         String actionText = Strings.trimToNull(value.substring(split + 1));
-        RouteAction action = parseAction(actionText);
-        if (target == null || action == null) {
+        Decision decision = parseAction(actionText);
+        if (target == null || decision == null) {
             throw new InvalidException("rss route rule invalid '{}'", line);
         }
-        return compileTargetRule(action, target, manager, notReadyPolicy);
+        return compileTargetRule(decision, target, manager, notReadyPolicy);
     }
 
-    private static CompiledRule compileTargetRule(RouteAction action, String target, V2RayGeoManager manager,
+    private static CompiledRule compileTargetRule(Decision decision, String target, V2RayGeoManager manager,
                                                   GeoNotReadyPolicy notReadyPolicy) {
         String value = Strings.trimToNull(target);
         if (value == null) {
             throw new InvalidException("rss route rule target is empty");
         }
-        CompiledRule endpointRule = compileEndpointRule(action, value);
+        CompiledRule endpointRule = compileEndpointRule(decision, value);
         if (endpointRule != null) {
             return endpointRule;
         }
         if (startsWithIgnoreCase(value, "geoip:")) {
-            return new GeoIpCodeRule(action, manager, value, notReadyPolicy);
+            return new GeoIpCodeRule(decision, manager, value, notReadyPolicy);
         }
         if (Strings.equalsIgnoreCase(value, "default")) {
-            return new DefaultRule(action);
+            return new DefaultRule(decision);
         }
         if (startsWithIgnoreCase(value, "geosite:")) {
-            return new GeoSiteCodeRule(action, manager, value, notReadyPolicy);
+            return new GeoSiteCodeRule(decision, manager, value, notReadyPolicy);
         }
         if (startsWithIgnoreCase(value, "ip:")) {
-            return compileIpRule(action, value.substring(3), true);
+            return compileIpRule(decision, value.substring(3), true);
         }
         if (startsWithIgnoreCase(value, "cidr:")) {
-            return compileCidrRule(action, value.substring(5), true);
+            return compileCidrRule(decision, value.substring(5), true);
         }
         if (value.indexOf('/') > 0) {
-            CompiledRule cidr = compileCidrRule(action, value, false);
+            CompiledRule cidr = compileCidrRule(decision, value, false);
             if (cidr != null) {
                 return cidr;
             }
         }
-        CompiledRule ip = compileIpRule(action, value, false);
+        CompiledRule ip = compileIpRule(decision, value, false);
         if (ip != null) {
             return ip;
         }
         if (startsWithIgnoreCase(value, "domain:")) {
             value = value.substring(7);
         }
-        return new DomainMatcherRule(action, new GeoSiteMatcher(java.util.Collections.singleton(value).iterator()));
+        return new DomainMatcherRule(decision, new GeoSiteMatcher(java.util.Collections.singleton(value).iterator()));
     }
 
-    private static CompiledRule compileEndpointRule(RouteAction action, String target) {
+    private static CompiledRule compileEndpointRule(Decision decision, String target) {
         EndpointTarget targetValue = parseEndpointTarget(target);
         if (targetValue == null) {
             return null;
         }
         if (targetValue.ipRule) {
-            IpBytesRule ipRule = compileIpBytesRule(action, targetValue.value, true);
-            return new EndpointIpRule(action, targetValue.source, ipRule);
+            IpBytesRule ipRule = compileIpBytesRule(decision, targetValue.value, true);
+            return new EndpointIpRule(decision, targetValue.source, ipRule);
         }
-        return compilePortRule(action, targetValue.source, targetValue.value);
+        return compilePortRule(decision, targetValue.source, targetValue.value);
     }
 
-    private static CompiledRule compileIpRule(RouteAction action, String target, boolean strict) {
-        return compileIpBytesRule(action, target, strict);
+    private static CompiledRule compileIpRule(Decision decision, String target, boolean strict) {
+        return compileIpBytesRule(decision, target, strict);
     }
 
-    private static CompiledRule compileCidrRule(RouteAction action, String target, boolean strict) {
-        return compileCidrBytesRule(action, target, strict);
+    private static CompiledRule compileCidrRule(Decision decision, String target, boolean strict) {
+        return compileCidrBytesRule(decision, target, strict);
     }
 
-    private static IpBytesRule compileCidrBytesRule(RouteAction action, String target, boolean strict) {
+    private static IpBytesRule compileCidrBytesRule(Decision decision, String target, boolean strict) {
         String value = Strings.trimToNull(target);
         int slash = value == null ? -1 : value.indexOf('/');
         if (slash <= 0 || slash == value.length() - 1) {
@@ -291,26 +319,26 @@ public final class UserRuleMatcher {
             }
             return null;
         }
-        return new CidrRule(action, network, prefix);
+        return new CidrRule(decision, network, prefix);
     }
 
-    private static IpBytesRule compileIpBytesRule(RouteAction action, String target, boolean strict) {
+    private static IpBytesRule compileIpBytesRule(Decision decision, String target, boolean strict) {
         String value = Strings.trimToNull(target);
         if (value != null && startsWithIgnoreCase(value, "ip:")) {
             value = Strings.trimToNull(value.substring(3));
             strict = true;
         } else if (value != null && startsWithIgnoreCase(value, "cidr:")) {
-            return compileCidrBytesRule(action, value.substring(5), true);
+            return compileCidrBytesRule(decision, value.substring(5), true);
         }
         if (value != null && value.indexOf('/') > 0) {
-            IpBytesRule cidr = compileCidrBytesRule(action, value, false);
+            IpBytesRule cidr = compileCidrBytesRule(decision, value, false);
             if (cidr != null) {
                 return cidr;
             }
         }
         byte[] ip = value == null ? null : NetUtil.createByteArrayFromIpAddressString(value);
         if (ip != null) {
-            return new ExactIpRule(action, ip);
+            return new ExactIpRule(decision, ip);
         }
         if (strict) {
             throw new InvalidException("rss route rule ip invalid '{}'", target);
@@ -318,7 +346,7 @@ public final class UserRuleMatcher {
         return null;
     }
 
-    private static CompiledRule compilePortRule(RouteAction action, boolean source, String target) {
+    private static CompiledRule compilePortRule(Decision decision, boolean source, String target) {
         String value = Strings.trimToNull(target);
         if (value == null) {
             throw new InvalidException("rss route rule port is empty");
@@ -338,7 +366,7 @@ public final class UserRuleMatcher {
         if (min > max) {
             throw new InvalidException("rss route rule port range invalid '{}'", target);
         }
-        return new PortRule(action, source, min, max);
+        return new PortRule(decision, source, min, max);
     }
 
     private static int parsePort(String value, String raw) {
@@ -390,15 +418,18 @@ public final class UserRuleMatcher {
         return null;
     }
 
-    private static RouteAction parseAction(String actionText) {
+    private static Decision parseAction(String actionText) {
         if (Strings.equalsIgnoreCase(actionText, "block")) {
-            return RouteAction.BLOCK;
+            return BLOCK;
         }
         if (Strings.equalsIgnoreCase(actionText, "direct")) {
-            return RouteAction.DIRECT;
+            return DIRECT;
         }
         if (Strings.equalsIgnoreCase(actionText, "proxy")) {
-            return RouteAction.PROXY;
+            return PROXY;
+        }
+        if (startsWithIgnoreCase(actionText, "proxy:") && actionText.length() > 6) {
+            return new Decision(RouteAction.PROXY, actionText.substring(6));
         }
         return null;
     }
@@ -426,10 +457,10 @@ public final class UserRuleMatcher {
     }
 
     private abstract static class CompiledRule {
-        final RouteAction action;
+        final Decision decision;
 
-        CompiledRule(RouteAction action) {
-            this.action = action;
+        CompiledRule(Decision decision) {
+            this.decision = decision;
         }
 
         boolean requiresSourceIp() {
@@ -443,8 +474,8 @@ public final class UserRuleMatcher {
     private static final class DomainMatcherRule extends CompiledRule {
         final GeoSiteMatcher matcher;
 
-        DomainMatcherRule(RouteAction action, GeoSiteMatcher matcher) {
-            super(action);
+        DomainMatcherRule(Decision decision, GeoSiteMatcher matcher) {
+            super(decision);
             this.matcher = matcher;
         }
 
@@ -456,8 +487,8 @@ public final class UserRuleMatcher {
     }
 
     private static final class DefaultRule extends CompiledRule {
-        DefaultRule(RouteAction action) {
-            super(action);
+        DefaultRule(Decision decision) {
+            super(decision);
         }
 
         @Override
@@ -498,8 +529,8 @@ public final class UserRuleMatcher {
         volatile BoundSite bound;
         volatile long nextTryNanos;
 
-        GeoSiteCodeRule(RouteAction action, V2RayGeoManager manager, String code, GeoNotReadyPolicy notReadyPolicy) {
-            super(action);
+        GeoSiteCodeRule(Decision decision, V2RayGeoManager manager, String code, GeoNotReadyPolicy notReadyPolicy) {
+            super(decision);
             this.manager = manager;
             this.code = code;
             this.notReadyPolicy = notReadyPolicy;
@@ -530,7 +561,7 @@ public final class UserRuleMatcher {
                     nextTryNanos = now + GEO_MATCHER_RETRY_NANOS;
                     requestInitialLoad(manager);
                 }
-                return action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
+                return decision.action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
             }
             BoundSite current = bound;
             if (current == null || current.generation != snap.siteGeneration) {
@@ -540,7 +571,7 @@ public final class UserRuleMatcher {
                 } else if (isEventLoopThread()) {
                     // Never compile GeoSite tries synchronously on Netty EventLoop threads.
                     snap.scheduleSiteCompileAsync(code);
-                    return action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
+                    return decision.action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
                 } else {
                     GeoSiteMatcher next = snap.compileSiteMatcher(code);
                     current = new BoundSite(snap.siteGeneration, next);
@@ -549,7 +580,7 @@ public final class UserRuleMatcher {
             }
             if (current.matcher == null) {
                 // Missing selector in loaded GeoSite file must also fail closed on BLOCK rules.
-                return action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
+                return decision.action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
             }
             return current.matcher.matches(host);
         }
@@ -562,8 +593,8 @@ public final class UserRuleMatcher {
         volatile BoundIp bound;
         volatile long nextTryNanos;
 
-        GeoIpCodeRule(RouteAction action, V2RayGeoManager manager, String code, GeoNotReadyPolicy notReadyPolicy) {
-            super(action);
+        GeoIpCodeRule(Decision decision, V2RayGeoManager manager, String code, GeoNotReadyPolicy notReadyPolicy) {
+            super(decision);
             this.manager = manager;
             this.code = code;
             this.notReadyPolicy = notReadyPolicy;
@@ -594,7 +625,7 @@ public final class UserRuleMatcher {
                     nextTryNanos = now + GEO_MATCHER_RETRY_NANOS;
                     requestInitialLoad(manager);
                 }
-                return action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
+                return decision.action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
             }
             BoundIp current = bound;
             if (current == null || current.generation != snap.ipGeneration) {
@@ -604,7 +635,7 @@ public final class UserRuleMatcher {
                 } else if (isEventLoopThread()) {
                     // Never compile GeoIP matchers synchronously on Netty EventLoop threads.
                     snap.scheduleIpCompileAsync(code);
-                    return action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
+                    return decision.action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
                 } else {
                     V2RayGeoIpMatcher.CodeMatcher next = snap.compileIpMatcher(code);
                     current = new BoundIp(snap.ipGeneration, next);
@@ -613,15 +644,15 @@ public final class UserRuleMatcher {
             }
             if (current.matcher == null) {
                 // Missing selector in loaded GeoIP file must also fail closed on BLOCK rules.
-                return action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
+                return decision.action == RouteAction.BLOCK && notReadyPolicy == GeoNotReadyPolicy.FAIL_CLOSED_BLOCK;
             }
             return current.matcher.matches(dstIpBytes);
         }
     }
 
     private abstract static class IpBytesRule extends CompiledRule {
-        IpBytesRule(RouteAction action) {
-            super(action);
+        IpBytesRule(Decision decision) {
+            super(decision);
         }
 
         @Override
@@ -636,8 +667,8 @@ public final class UserRuleMatcher {
     private static final class ExactIpRule extends IpBytesRule {
         final byte[] ip;
 
-        ExactIpRule(RouteAction action, byte[] ip) {
-            super(action);
+        ExactIpRule(Decision decision, byte[] ip) {
+            super(decision);
             this.ip = ip;
         }
 
@@ -659,8 +690,8 @@ public final class UserRuleMatcher {
         final byte[] network;
         final int prefix;
 
-        CidrRule(RouteAction action, byte[] network, int prefix) {
-            super(action);
+        CidrRule(Decision decision, byte[] network, int prefix) {
+            super(decision);
             this.network = network;
             this.prefix = prefix;
         }
@@ -689,8 +720,8 @@ public final class UserRuleMatcher {
         final boolean source;
         final IpBytesRule rule;
 
-        EndpointIpRule(RouteAction action, boolean source, IpBytesRule rule) {
-            super(action);
+        EndpointIpRule(Decision decision, boolean source, IpBytesRule rule) {
+            super(decision);
             this.source = source;
             this.rule = rule;
         }
@@ -712,8 +743,8 @@ public final class UserRuleMatcher {
         final int min;
         final int max;
 
-        PortRule(RouteAction action, boolean source, int min, int max) {
-            super(action);
+        PortRule(Decision decision, boolean source, int min, int max) {
+            super(decision);
             this.source = source;
             this.min = min;
             this.max = max;

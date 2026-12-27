@@ -1,20 +1,14 @@
 package org.rx.net.socks;
 
-import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInitializer;
-import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
-import io.netty.channel.EventLoop;
-import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
-import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.util.NetUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.net.EgressCodec;
@@ -25,10 +19,11 @@ import org.rx.net.TransportFlags;
 import org.rx.net.rss.tcp.AdaptiveUdpPort;
 import org.rx.net.socks.upstream.Upstream;
 import org.rx.net.transport.core.TransportCoreCarrier;
+import org.rx.net.transport.core.multiplex.MultiplexSocketSnapshot;
 import org.rx.net.transport.core.multiplex.MultiplexStreamChannel;
 import org.rx.net.transport.core.multiplex.MultiplexTransportSession;
+import org.rx.net.transport.core.multiplex.NativeSessionAcceptor;
 import org.rx.net.transport.core.path.UdpCarrierMode;
-import org.rx.net.transport.core.path.UdpFirstProtocol;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 import org.rx.net.transport.core.wire.NativeProtocol;
 import org.rx.net.transport.core.wire.OpenClaimTable;
@@ -38,9 +33,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -52,7 +45,7 @@ import java.util.function.Consumer;
 @Slf4j
 public final class RssNativeHub implements AutoCloseable {
     static final String TCP_ATTACH_HANDLER = "rxRssNativeV4TcpAttach";
-    private static final int MAX_SESSIONS = 4096;
+    private static final int MAX_SESSIONS = NativeSessionAcceptor.DEFAULT_MAX_SESSIONS;
     private static final long GRANT_TTL_SECONDS = 300L; // 5 min default (N3)
     private static final int GRANT_MAX_EARLY_BYTES = 4096;
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
@@ -67,34 +60,22 @@ public final class RssNativeHub implements AutoCloseable {
         }
     }
 
-    private static final long SERVER_IDLE_REAPER_INTERVAL_MILLIS = 15_000L;
-    private static final long DEFAULT_SERVER_SESSION_IDLE_MILLIS = 120_000L;
-    private static final long DEFAULT_SERVER_FLOW_IDLE_MILLIS = 120_000L;
-    private static final long DEFAULT_SERVER_DEAD_CARRIER_IDLE_MILLIS = 30_000L;
-
     private final SocksProxyServer server;
     private final SocksConfig config;
+    private final SocksConfig datagramExitConfig = new SocksConfig();
     private final long serverInstanceId;
     private final AtomicInteger serverGeneration = new AtomicInteger(1);
     private final AtomicLong ticketIdGen = new AtomicLong(1L);
     private final byte[] ticketSigningKey;
     private final OpenClaimTable claimTable;
-    private final ConcurrentHashMap<Long, MultiplexTransportSession> sessions = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, AuthLookupResult> sessionAuths = new ConcurrentHashMap<>();
-    private final io.netty.util.concurrent.FastThreadLocal<java.util.ArrayList<MultiplexTransportSession>> activeReadBurstSessions =
-            new io.netty.util.concurrent.FastThreadLocal<java.util.ArrayList<MultiplexTransportSession>>() {
-                @Override
-                protected java.util.ArrayList<MultiplexTransportSession> initialValue() {
-                    return new java.util.ArrayList<>(8);
-                }
-            };
-    private final Object reaperLock = new Object();
-    private volatile java.util.concurrent.ScheduledFuture<?> reaperTask;
+    private final NativeSessionAcceptor acceptor;
     private volatile boolean closed;
 
     RssNativeHub(SocksProxyServer server) {
         this.server = server;
         this.config = server.getConfig();
+        // The raw exit inherits the DNS policy, never the outer carrier's UDP MTU.
+        datagramExitConfig.setTcpAsyncDnsMode(config.getTcpAsyncDnsMode());
         long iid;
         do {
             iid = SECURE_RANDOM.nextLong();
@@ -106,6 +87,39 @@ public final class RssNativeHub implements AutoCloseable {
                 OpenClaimTable.DEFAULT_MAX_ENTRIES,
                 OpenClaimTable.DEFAULT_TOMBSTONE_TTL_MILLIS,
                 RecoveryMemoryBudget.GLOBAL);
+        NativeProtocol.GrantVerifier gv = (tk, peer) -> {
+            long nowSec = System.currentTimeMillis() / 1000L;
+            NativeProtocol.NativeGrant g = NativeProtocol.verifyGrantTicket(
+                    tk, ticketSigningKey, serverInstanceId, serverGeneration.get(), nowSec);
+            return (g != null && g.peerId.equals(peer)) ? g : null;
+        };
+        NativeSessionAcceptor.PortResolver portResolver = new NativeSessionAcceptor.PortResolver() {
+            @Override
+            public int resolvePrimaryUdpPort(UdpCarrierMode mode, Channel ingressChannel) {
+                return resolvePrimaryServerUdpPort(mode, ingressChannel);
+            }
+
+            @Override
+            public int resolveAliasUdpPort(UdpCarrierMode mode, int primaryPort) {
+                return resolveAliasServerUdpPort(mode, primaryPort);
+            }
+        };
+        this.acceptor = new NativeSessionAcceptor(
+                serverInstanceId,
+                serverGeneration::get,
+                MultiplexSocketSnapshot.fromSocksConfig(config),
+                claimTable,
+                server::getCoreReplayCache,
+                this::decodeSessionOpenRecord,
+                gv,
+                this::validateServerPolicy,
+                openHandler,
+                portResolver,
+                this::defaultServerUdpChannel,
+                RecoveryMemoryBudget.GLOBAL,
+                MAX_SESSIONS,
+                0,
+                0L);
     }
 
     public long serverInstanceId() {
@@ -121,7 +135,7 @@ public final class RssNativeHub implements AutoCloseable {
     }
 
     public int activeSessionCount() {
-        return sessions.size();
+        return acceptor.activeSessionCount();
     }
 
     public OpenClaimTable claimTable() {
@@ -129,7 +143,7 @@ public final class RssNativeHub implements AutoCloseable {
     }
 
     public MultiplexTransportSession findSession(long sessionId) {
-        return sessions.get(sessionId);
+        return acceptor.findSession(sessionId);
     }
 
     /**
@@ -252,7 +266,8 @@ public final class RssNativeHub implements AutoCloseable {
         if (p.get(TCP_ATTACH_HANDLER) != null) {
             return;
         }
-        NativeTcpAttachHandler handler = new NativeTcpAttachHandler();
+        ChannelHandler handler = acceptor.newTcpAttachHandler(false, config.getConnectTimeoutMillis(),
+                RssNativeHub::stripNonEgressHandlers);
         if (p.context(RssUdpFirstHub.TCP_ATTACH_HANDLER) != null) {
             p.addBefore(RssUdpFirstHub.TCP_ATTACH_HANDLER, TCP_ATTACH_HANDLER, handler);
         } else if (p.context(TransportCoreCarrier.HANDLER_NAME) != null) {
@@ -271,228 +286,19 @@ public final class RssNativeHub implements AutoCloseable {
      * Returns {@code true} if consumed (caller handles packet release contract just like {@code RssUdpFirstHub}).
      */
     boolean dispatchUdpDatagram(Channel ingressChannel, DatagramPacket packet) {
-        return dispatchUdpDatagram(ingressChannel, packet, false);
+        return acceptor.dispatchUdpDatagram(ingressChannel, packet, false);
     }
 
     boolean dispatchUdpDatagram(Channel ingressChannel, DatagramPacket packet, boolean partOfReadBurst) {
-        if (closed) {
-            return false;
-        }
-        ByteBuf data = packet.content();
-        int readable = data.readableBytes();
-        if (readable < 6) {
-            return false;
-        }
-        int pos = data.readerIndex();
-        int first4 = data.getInt(pos);
-        if (first4 == NativeProtocol.MAGIC
-                && data.getUnsignedByte(pos + 4) == NativeProtocol.VERSION
-                && data.getUnsignedByte(pos + 5) == NativeProtocol.PKT_SESSION_OPEN) {
-            handleUdpSessionOpen(ingressChannel, packet.sender(), data);
-            return true;
-        }
-        int ver = (data.getUnsignedByte(pos) >>> 4) & 0x0F;
-        if (ver == NativeProtocol.VERSION && readable >= NativeProtocol.ENVELOPE_OVERHEAD_BYTES) {
-            long sid = data.getLong(pos + 2);
-            MultiplexTransportSession session = sessions.get(sid);
-            if (session != null) {
-                if (partOfReadBurst && session.eventLoop().inEventLoop()) {
-                    if (session.markReadBurstQueued()) {
-                        activeReadBurstSessions.get().add(session);
-                    }
-                    session.onServerUdpPacket(ingressChannel, packet.sender(), data.retain(), true);
-                } else {
-                    session.onServerUdpPacket(ingressChannel, packet.sender(), data.retain(), false);
-                }
-                return true;
-            }
-        }
-        return false;
+        return acceptor.dispatchUdpDatagram(ingressChannel, packet, partOfReadBurst);
     }
 
     void onIngressReadComplete() {
-        java.util.ArrayList<MultiplexTransportSession> touched = activeReadBurstSessions.getIfExists();
-        if (touched == null || touched.isEmpty()) {
-            return;
-        }
-        try {
-            for (int i = 0, n = touched.size(); i < n; i++) {
-                MultiplexTransportSession session = touched.get(i);
-                session.onServerUdpReadComplete();
-            }
-        } finally {
-            touched.clear();
-        }
-    }
-
-    private void handleUdpSessionOpen(Channel ingressChannel, InetSocketAddress sender, ByteBuf packet) {
-        if (closed || sender == null) {
-            return;
-        }
-        int rxBytes = packet.readableBytes();
-        final AuthLookupResult[] resolved = new AuthLookupResult[1];
-        NativeProtocol.DecodedSessionOpen dec = decodeSessionOpenWithAuth(packet, resolved);
-        if (dec == null || resolved[0] == null || !validateServerPolicy(dec.open)) {
-            return;
-        }
-        MultiplexTransportSession existing = sessions.get(dec.open.sessionId);
-        if (existing != null) {
-            if (!existing.isClosed() && !existing.isClientConfirmed()
-                    && existing.peerId().equals(dec.open.peerId)
-                    && existing.matchesClientNonce(dec.open.clientNonce)) {
-                int earlyDecision = dec.warmGrantRejected ? NativeProtocol.EARLY_REJECTED_NOT_EXECUTED
-                        : (dec.earlyDecrypted ? NativeProtocol.EARLY_ACCEPTED_BUFFERED : NativeProtocol.EARLY_NONE);
-                NativeProtocol.OpenResult cachedInitRes = existing.initialOpenResult();
-                ByteBuf ack = existing.buildServerSessionAck(ingressChannel.alloc(), earlyDecision, cachedInitRes);
-                if (existing.tryConsumeAntiAmp(rxBytes, ack.readableBytes())) {
-                    ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
-                } else {
-                    ack.release();
-                }
-            }
-            return;
-        }
-        if (sessions.size() >= MAX_SESSIONS) {
-            return;
-        }
-
-        EventLoop loop = ingressChannel.eventLoop();
-        AuthLookupResult authInfo = resolved[0];
-        int primaryPort = resolvePrimaryServerUdpPort(dec.open.carrierMode, ingressChannel);
-        int aliasPort = resolveAliasServerUdpPort(dec.open.carrierMode, primaryPort);
-
-        Runnable createTask = () -> {
-            if (closed) {
-                return;
-            }
-            MultiplexTransportSession race = sessions.get(dec.open.sessionId);
-            if (race != null) {
-                if (!race.isClosed() && !race.isClientConfirmed()
-                        && race.peerId().equals(dec.open.peerId)
-                        && race.matchesClientNonce(dec.open.clientNonce)) {
-                    int ed = dec.warmGrantRejected ? NativeProtocol.EARLY_REJECTED_NOT_EXECUTED
-                            : (dec.earlyDecrypted ? NativeProtocol.EARLY_ACCEPTED_BUFFERED : NativeProtocol.EARLY_NONE);
-                    ByteBuf ack = race.buildServerSessionAck(ingressChannel.alloc(), ed, race.initialOpenResult());
-                    if (race.tryConsumeAntiAmp(rxBytes, ack.readableBytes())) {
-                        ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
-                    } else {
-                        ack.release();
-                    }
-                }
-                return;
-            }
-            if (sessions.size() >= MAX_SESSIONS) {
-                return;
-            }
-            if (!server.getCoreReplayCache().recordIfAbsent(dec.open.clientNonce)) {
-                return;
-            }
-            MultiplexTransportSession session = createServerSession(
-                    loop, dec, authInfo, ingressChannel, sender, primaryPort, aliasPort, null);
-            if (session == null) {
-                return;
-            }
-            int earlyDecision;
-            NativeProtocol.OpenResult initRes = null;
-            if (dec.warmGrantRejected) {
-                earlyDecision = NativeProtocol.EARLY_REJECTED_NOT_EXECUTED;
-                if (dec.open.initialOpen != null) {
-                    initRes = new NativeProtocol.OpenResult(
-                            dec.open.initialOpen.targetId, dec.open.initialOpen.openId,
-                            dec.open.initialOpen.isDatagram(), NativeProtocol.OPEN_STATUS_NOT_EXECUTED,
-                            NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
-                    session.recordInitialOpenResult(initRes);
-                }
-            } else if (dec.earlyDecrypted) {
-                earlyDecision = NativeProtocol.EARLY_ACCEPTED_BUFFERED;
-            } else {
-                earlyDecision = NativeProtocol.EARLY_NONE;
-            }
-
-            if (!dec.warmGrantRejected && dec.open.initialOpen != null) {
-                session.processServerInitialOpenSyncWindow(dec.open.initialOpen, dec.earlyDecrypted);
-                initRes = session.finishInitialOpenSyncWindow();
-            }
-
-            ByteBuf ack = session.buildServerSessionAck(ingressChannel.alloc(), earlyDecision, initRes);
-            if (session.tryConsumeAntiAmp(rxBytes, ack.readableBytes())) {
-                ingressChannel.writeAndFlush(new DatagramPacket(ack, sender));
-            } else {
-                ack.release();
-            }
-        };
-        if (loop.inEventLoop()) {
-            createTask.run();
-        } else {
-            loop.execute(createTask);
-        }
-    }
-
-    private MultiplexTransportSession createServerSession(EventLoop loop,
-                                                          NativeProtocol.DecodedSessionOpen dec,
-                                                          AuthLookupResult authInfo,
-                                                          Channel initialUdp,
-                                                          InetSocketAddress clientUdpAddr,
-                                                          int primaryPort,
-                                                          int aliasPort,
-                                                          Channel initialTcp) {
-        long sid = dec.open.sessionId;
-        // S08: Populate auth before publishing session and use conditional remove(sid, created) in close callback
-        // so a losing putIfAbsent race calling session.close() NEVER removes the winning session or its auth!
-        sessionAuths.putIfAbsent(sid, authInfo);
-        final MultiplexTransportSession[] createdRef = new MultiplexTransportSession[1];
-        MultiplexTransportSession session = MultiplexTransportSession.createServer(
-                loop, config, dec, authInfo.secret, initialUdp, clientUdpAddr,
-                primaryPort, aliasPort, initialTcp,
-                serverInstanceId, serverGeneration.get(), claimTable,
-                openHandler, RecoveryMemoryBudget.GLOBAL,
-                () -> {
-                    MultiplexTransportSession self = createdRef[0];
-                    if (self != null && sessions.remove(sid, self)) {
-                        sessionAuths.remove(sid, authInfo);
-                    }
-                });
-        createdRef[0] = session;
-        MultiplexTransportSession prev = sessions.putIfAbsent(sid, session);
-        if (prev != null) {
-            session.close();
-            return prev;
-        }
-        sessionAuths.put(sid, authInfo);
-        ensureReaperStarted();
-        return session;
-    }
-
-    private void ensureReaperStarted() {
-        if (reaperTask != null || closed) {
-            return;
-        }
-        synchronized (reaperLock) {
-            if (reaperTask == null && !closed) {
-                reaperTask = org.rx.core.Tasks.schedulePeriod(this::reapIdleSessions, SERVER_IDLE_REAPER_INTERVAL_MILLIS);
-            }
-        }
+        acceptor.onIngressReadComplete();
     }
 
     void reapIdleSessions() {
-        if (closed || sessions.isEmpty()) {
-            return;
-        }
-        long now = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
-        long sessionIdleMs = Math.max(5_000L, Long.getLong("app.rss.native.serverIdleSessionTimeoutMillis", DEFAULT_SERVER_SESSION_IDLE_MILLIS));
-        long flowIdleMs = Math.max(5_000L, Long.getLong("app.rss.native.datagramFlowIdleTimeoutMillis", DEFAULT_SERVER_FLOW_IDLE_MILLIS));
-        for (Map.Entry<Long, MultiplexTransportSession> e : sessions.entrySet()) {
-            MultiplexTransportSession s = e.getValue();
-            if (s == null || s.isClosed()) {
-                if (sessions.remove(e.getKey(), s)) {
-                    sessionAuths.remove(e.getKey());
-                }
-                continue;
-            }
-            // S08: Never read non-thread-safe IntObjectHashMap (streams/flows) off-EventLoop;
-            // schedule flow reaping + idle session re-verification strictly on session.eventLoop().
-            s.reapIfIdle(now, sessionIdleMs, DEFAULT_SERVER_DEAD_CARRIER_IDLE_MILLIS, flowIdleMs);
-        }
+        acceptor.reapIdleSessions();
     }
 
     private boolean validateServerPolicy(NativeProtocol.SessionOpen open) {
@@ -528,7 +334,7 @@ public final class RssNativeHub implements AutoCloseable {
             if (session.isAead()) {
                 streamChannel.attr(TransportCoreCarrier.ATTR_AEAD_AUTHENTICATED).set(Boolean.TRUE);
             }
-            AuthLookupResult auth = sessionAuths.get(session.sessionId());
+            AuthLookupResult auth = (AuthLookupResult) acceptor.sessionPrincipal(session.sessionId());
             SocksUser user = auth != null && auth.authResult != null && auth.authResult.getUser() != null
                     ? auth.authResult.getUser() : SocksUser.ANONYMOUS;
             TrafficUser trafficUser = auth != null && auth.authResult != null
@@ -620,7 +426,7 @@ public final class RssNativeHub implements AutoCloseable {
                                        NativeProtocol.OpenRequest request,
                                        OpenClaimTable.ClaimRecord claimRecord,
                                        Consumer<NativeProtocol.OpenResult> resultCallback) {
-            AuthLookupResult auth = sessionAuths.get(session.sessionId());
+            AuthLookupResult auth = (AuthLookupResult) acceptor.sessionPrincipal(session.sessionId());
             final TrafficUser trafficUser = auth != null && auth.authResult != null
                     && auth.authResult.user instanceof TrafficUser ? (TrafficUser) auth.authResult.user : null;
             final InetSocketAddress flowSrcAddr = session.udpPeerPrimary() != null
@@ -631,37 +437,26 @@ public final class RssNativeHub implements AutoCloseable {
                 SocksUserTraffic.attach(flowTrafficCtx, trafficUser, null);
             }
 
-            // Bind dedicated outbound UDP socket on session.eventLoop() for this independent DatagramFlow
-            Bootstrap b = new Bootstrap()
-                    .group(session.eventLoop())
-                    .channel(Sockets.udpChannelClass())
-                    .option(ChannelOption.RCVBUF_ALLOCATOR, Sockets.udpRecvAllocator(65536))
-                    .handler(new ChannelInitializer<Channel>() {
-                        @Override
-                        protected void initChannel(Channel ch) {
-                            ch.pipeline().addLast(new SimpleChannelInboundHandler<DatagramPacket>() {
-                                @Override
-                                protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket msg) {
-                                    if (flowHandle.isClosed()) {
-                                        return;
-                                    }
-                                    // Wrap outbound response with RFC1928 SOCKS5 UDP header so client proxy sees exact sender!
-                                    InetSocketAddress sender = msg.sender();
-                                    ByteBuf content = msg.content();
-                                    int payloadBytes = content.readableBytes();
-                                    ByteBuf wrapped = encodeRfc1928UdpHeader(ctx.alloc(), sender, content);
-                                    try {
-                                        if (flowHandle.sendDatagram(wrapped) && flowTrafficCtx != null && payloadBytes > 0) {
-                                            SocksUserTraffic.recordRead(ctx.channel(), flowTrafficCtx, payloadBytes, 1L);
-                                        }
-                                    } finally {
-                                        wrapped.release();
-                                    }
-                                }
-                            });
+            server.bindDatagramRelay(session.eventLoop(), new SimpleChannelInboundHandler<DatagramPacket>() {
+                @Override
+                protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket msg) {
+                    if (flowHandle.isClosed()) {
+                        return;
+                    }
+                    // Wrap outbound response with RFC1928 SOCKS5 UDP header so client proxy sees exact sender!
+                    InetSocketAddress sender = msg.sender();
+                    ByteBuf content = msg.content();
+                    int payloadBytes = content.readableBytes();
+                    ByteBuf wrapped = UdpManager.socks5Encode(content.retain(), sender);
+                    try {
+                        if (flowHandle.sendDatagram(wrapped) && flowTrafficCtx != null && payloadBytes > 0) {
+                            SocksUserTraffic.recordRead(ctx.channel(), flowTrafficCtx, payloadBytes, 1L);
                         }
-                    });
-            b.bind(0).addListener((ChannelFutureListener) f -> {
+                    } finally {
+                        wrapped.release();
+                    }
+                }
+            }).addListener((ChannelFutureListener) f -> {
                 if (!f.isSuccess()) {
                     resultCallback.accept(new NativeProtocol.OpenResult(
                             request.targetId, request.openId, true,
@@ -669,51 +464,27 @@ public final class RssNativeHub implements AutoCloseable {
                     return;
                 }
                 Channel outUdp = f.channel();
-                // S05: Always close dedicated outUdp socket when flow or session closes (fixes UDP FD leak!).
-                flowHandle.setCloseListener(() -> {
-                    if (outUdp.isOpen()) {
-                        outUdp.close();
-                    }
-                });
+                flowHandle.setCloseListener(outUdp::close);
                 if (flowHandle.isClosed()) {
-                    outUdp.close();
                     return;
                 }
+                Sockets.addUdpFinalEgressGuard(outUdp.pipeline(), datagramExitConfig);
                 flowHandle.setInboundListener(buf -> {
                     try {
-                        if (!outUdp.isActive()) {
+                        if (!outUdp.isActive() || !UdpManager.isValidSocks5UdpPacket(buf)) {
                             return;
                         }
-                        DecodedRfc1928 decoded = decodeRfc1928UdpPacket(buf);
-                        if (decoded == null || decoded.dst == null || !decoded.payload.isReadable()) {
+                        InetSocketAddress dst = UdpManager.socks5Decode(buf);
+                        if (!buf.isReadable() || (config.requiresUdpCipher(dst.getPort()) && !session.isAead())) {
                             return;
                         }
-                        // S05: Enforce protected UDP port encryption and server.onUdpRoute (including raw UDP 53 DNS policy!).
-                        if (config.requiresUdpCipher(decoded.dst.getPort()) && !session.isAead()) {
+                        InetSocketAddress target = routeDatagram(flowSrcAddr, dst, trafficUser);
+                        if (target == null) {
                             return;
                         }
-                        InetSocketAddress targetDst = decoded.dst;
-                        if (!server.onUdpRoute.isEmpty()) {
-                            SocksContext e = SocksContext.getCtx(flowSrcAddr, decoded.dst);
-                            e.setUpstream(new Upstream(decoded.dst, config));
-                            if (trafficUser != null) {
-                                SocksUserTraffic.attach(e, trafficUser, null);
-                            }
-                            try {
-                                server.publishEvent(server.onUdpRoute, e);
-                            } catch (Throwable denied) {
-                                log.debug("Native v4 datagram flow {} denied target {} by onUdpRoute: {}",
-                                        flowHandle.flowId(), decoded.dst, denied.getMessage());
-                                return;
-                            }
-                            if (e.isCancel() || e.getUpstream() == null || e.getUpstream().getDestination() == null) {
-                                return;
-                            }
-                            targetDst = e.getUpstream().getDestination();
-                        }
-                        int bytes = decoded.payload.readableBytes();
-                        outUdp.writeAndFlush(new DatagramPacket(decoded.payload.retain(), targetDst));
-                        if (flowTrafficCtx != null && bytes > 0) {
+                        int bytes = buf.readableBytes();
+                        outUdp.writeAndFlush(new DatagramPacket(buf.retainedSlice(), target));
+                        if (flowTrafficCtx != null) {
                             SocksUserTraffic.recordWrite(outUdp, flowTrafficCtx, bytes, 1L);
                         }
                     } finally {
@@ -727,101 +498,48 @@ public final class RssNativeHub implements AutoCloseable {
         }
     };
 
-    private static final class DecodedRfc1928 {
-        final InetSocketAddress dst;
-        final ByteBuf payload;
-
-        DecodedRfc1928(InetSocketAddress dst, ByteBuf payload) {
-            this.dst = dst;
-            this.payload = payload;
+    private InetSocketAddress routeDatagram(InetSocketAddress source, InetSocketAddress dst, TrafficUser user) {
+        if (server.onUdpRoute.isEmpty()) {
+            return dst;
         }
-    }
-
-    private static DecodedRfc1928 decodeRfc1928UdpPacket(ByteBuf buf) {
-        if (buf == null || buf.readableBytes() < 10) {
+        SocksContext route = SocksContext.getCtx(source, dst);
+        route.setUpstream(new Upstream(dst, config));
+        SocksUserTraffic.attach(route, user, null);
+        try {
+            server.publishEvent(server.onUdpRoute, route);
+        } catch (Throwable denied) {
+            log.debug("Native v4 datagram denied by onUdpRoute: {}", denied.getMessage());
             return null;
         }
-        int ridx = buf.readerIndex();
-        int atyp = buf.getUnsignedByte(ridx + 3);
-        try {
-            if (atyp == 1 && buf.readableBytes() >= 10) {
-                byte[] ip = new byte[4];
-                buf.getBytes(ridx + 4, ip);
-                int port = buf.getUnsignedShort(ridx + 8);
-                return new DecodedRfc1928(new InetSocketAddress(InetAddress.getByAddress(ip), port),
-                        buf.slice(ridx + 10, buf.readableBytes() - 10));
-            }
-            if (atyp == 4 && buf.readableBytes() >= 22) {
-                byte[] ip = new byte[16];
-                buf.getBytes(ridx + 4, ip);
-                int port = buf.getUnsignedShort(ridx + 20);
-                return new DecodedRfc1928(new InetSocketAddress(InetAddress.getByAddress(ip), port),
-                        buf.slice(ridx + 22, buf.readableBytes() - 22));
-            }
-            if (atyp == 3 && buf.readableBytes() >= 7) {
-                int len = buf.getUnsignedByte(ridx + 4);
-                if (buf.readableBytes() < 5 + len + 2) {
-                    return null;
-                }
-                byte[] hb = new byte[len];
-                buf.getBytes(ridx + 5, hb);
-                int port = buf.getUnsignedShort(ridx + 5 + len);
-                String host = new String(hb, StandardCharsets.UTF_8);
-                return new DecodedRfc1928(new InetSocketAddress(host, port),
-                        buf.slice(ridx + 7 + len, buf.readableBytes() - 7 - len));
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
-    }
-
-    private static ByteBuf encodeRfc1928UdpHeader(io.netty.buffer.ByteBufAllocator alloc,
-                                                 InetSocketAddress sender, ByteBuf payload) {
-        byte[] addr = sender.getAddress().getAddress();
-        int hdrLen = 4 + addr.length + 2;
-        ByteBuf out = alloc.ioBuffer(hdrLen + payload.readableBytes());
-        out.writeZero(3);
-        out.writeByte(addr.length == 4 ? 1 : 4);
-        out.writeBytes(addr);
-        out.writeShort(sender.getPort());
-        out.writeBytes(payload, payload.readerIndex(), payload.readableBytes());
-        return out;
+        return route.isCancel() || route.getUpstream() == null ? null : route.getUpstream().getDestination();
     }
 
     // ---- Auth Lookups (Fail-Closed, identical to RssUdpFirstHub T03) ----
 
-    private NativeProtocol.DecodedSessionOpen decodeSessionOpenWithAuth(ByteBuf packet, AuthLookupResult[] outAuth) {
-        long nowSec = System.currentTimeMillis() / 1000L;
-        int curGen = serverGeneration.get();
-        NativeProtocol.GrantVerifier gv = (tk, peer) -> {
-            NativeProtocol.NativeGrant g = NativeProtocol.verifyGrantTicket(
-                    tk, ticketSigningKey, serverInstanceId, curGen, nowSec);
-            return (g != null && g.peerId.equals(peer)) ? g : null;
-        };
+    private NativeSessionAcceptor.AuthRecord decodeSessionOpenRecord(ByteBuf packet, NativeProtocol.GrantVerifier gv) {
+        final AuthLookupResult[] resolved = new AuthLookupResult[1];
         NativeProtocol.DecodedSessionOpen dec = NativeProtocol.decodeAndVerifySessionOpen(packet, peerId -> {
             AuthLookupResult res = lookupUserAuth(peerId);
             if (res != null) {
-                outAuth[0] = res;
+                resolved[0] = res;
                 return res.secret;
             }
             return null;
         }, gv);
-        if (dec != null) {
-            return dec;
+        if (dec != null && resolved[0] != null) {
+            return new NativeSessionAcceptor.AuthRecord(dec, resolved[0].secret, resolved[0]);
         }
         byte[] psk = config.getRssTcpPsk() != null ? config.getRssTcpPsk() : TransportCoreCarrier.configuredRssTcpPsk();
         if (psk != null && psk.length > 0) {
-            outAuth[0] = null;
             dec = NativeProtocol.decodeAndVerifySessionOpen(packet, peerId -> psk, gv);
             if (dec != null) {
                 AuthResult userRes = resolveUserForPsk(dec.open.peerId);
                 if (userRes != null) {
-                    outAuth[0] = new AuthLookupResult(psk, userRes);
-                    return dec;
+                    AuthLookupResult info = new AuthLookupResult(psk, userRes);
+                    return new NativeSessionAcceptor.AuthRecord(dec, info.secret, info);
                 }
             }
         }
-        outAuth[0] = null;
         return null;
     }
 
@@ -907,141 +625,28 @@ public final class RssNativeHub implements AutoCloseable {
         return gm != null ? gm.getFixedChannel() : null;
     }
 
-    // ---- Server TCP Fallback Attach Handler for "RXU4" ----
-
-    private final class NativeTcpAttachHandler extends ByteToMessageDecoder {
-        @Override
-        protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
-            int readable = in.readableBytes();
-            if (readable == 0) {
-                return;
+    private static void stripNonEgressHandlers(ChannelPipeline p, ChannelHandler keepSelf) {
+        boolean pastSelf = false;
+        java.util.List<String> toRemove = new java.util.ArrayList<>();
+        for (Map.Entry<String, ChannelHandler> entry : p) {
+            ChannelHandler h = entry.getValue();
+            if (h == keepSelf) {
+                pastSelf = true;
+                continue;
             }
-            int pos = in.readerIndex();
-            if (in.getByte(pos) != 'R') {
-                ctx.pipeline().remove(this);
-                return;
-            }
-            if (readable < 6) {
-                return;
-            }
-            if (in.getInt(pos) != NativeProtocol.MAGIC || in.getUnsignedByte(pos + 4) != NativeProtocol.VERSION) {
-                ctx.pipeline().remove(this);
-                return;
-            }
-            int pktType = in.getUnsignedByte(pos + 5);
-            if (pktType == NativeProtocol.PKT_TCP_BIND) {
-                int peerLenOff = NativeProtocol.TCP_BIND_FIXED_BEFORE_PEER;
-                if (readable < peerLenOff + 1) {
-                    return;
-                }
-                int peerLen = in.getUnsignedByte(pos + peerLenOff);
-                if (peerLen > NativeProtocol.MAX_PEER_ID_BYTES) {
-                    ctx.close();
-                    return;
-                }
-                int totalLen = peerLenOff + 1 + peerLen + NativeProtocol.AUTH_TAG_BYTES;
-                if (readable < totalLen) {
-                    return;
-                }
-                ByteBuf preface = in.readSlice(totalLen);
-                UdpFirstProtocol.TcpBind bind = NativeProtocol.decodeTcpBindUnverified(preface);
-                if (bind == null) {
-                    ctx.close();
-                    return;
-                }
-                MultiplexTransportSession session = sessions.get(bind.sessionId);
-                if (session == null || session.isClosed()
-                        || !session.peerId().equals(bind.peerId)
-                        || !session.matchesClientNonce(bind.clientNonce)
-                        || !session.verifyTcpBindMac(preface)
-                        || bind.epoch < session.currentEpoch()) {
-                    ctx.close();
-                    return;
-                }
-                Channel tcp = ctx.channel();
-                tcp.config().setAutoRead(false);
-                stripNonEgressHandlers(tcp.pipeline(), this);
-                tcp.pipeline().remove(this);
-                session.stageAndVerifyServerFallbackTcp(tcp, bind.epoch, bind.bindChallenge);
-                return;
-            }
-            if (pktType == NativeProtocol.PKT_SESSION_OPEN) {
-                if (readable < 8) {
-                    return;
-                }
-                int bodyLen = in.getUnsignedShort(pos + 6);
-                int totalLen = 8 + bodyLen + NativeProtocol.AUTH_TAG_BYTES;
-                if (readable < totalLen) {
-                    return;
-                }
-                ByteBuf preface = in.readSlice(totalLen);
-                final AuthLookupResult[] resolved = new AuthLookupResult[1];
-                NativeProtocol.DecodedSessionOpen dec = decodeSessionOpenWithAuth(preface, resolved);
-                if (dec == null || resolved[0] == null || !validateServerPolicy(dec.open)) {
-                    ctx.close();
-                    return;
-                }
-                if (sessions.containsKey(dec.open.sessionId) || sessions.size() >= MAX_SESSIONS
-                        || !server.getCoreReplayCache().recordIfAbsent(dec.open.clientNonce)) {
-                    ctx.close();
-                    return;
-                }
-                Channel tcp = ctx.channel();
-                stripNonEgressHandlers(tcp.pipeline(), this);
-                Channel defUdp = defaultServerUdpChannel();
-                int primaryPort = resolvePrimaryServerUdpPort(dec.open.carrierMode, defUdp);
-                int aliasPort = resolveAliasServerUdpPort(dec.open.carrierMode, primaryPort);
-                MultiplexTransportSession session = createServerSession(
-                        tcp.eventLoop(), dec, resolved[0], defUdp, null, primaryPort, aliasPort, tcp);
-                if (session == null) {
-                    ctx.close();
-                    return;
-                }
-                int earlyDecision = dec.warmGrantRejected ? NativeProtocol.EARLY_REJECTED_NOT_EXECUTED
-                        : (dec.earlyDecrypted ? NativeProtocol.EARLY_ACCEPTED_FORWARDED : NativeProtocol.EARLY_NONE);
-                NativeProtocol.OpenResult initRes = null;
-                if (dec.warmGrantRejected && dec.open.initialOpen != null) {
-                    initRes = new NativeProtocol.OpenResult(
-                            dec.open.initialOpen.targetId, dec.open.initialOpen.openId,
-                            dec.open.initialOpen.isDatagram(), NativeProtocol.OPEN_STATUS_NOT_EXECUTED,
-                            NativeProtocol.EARLY_REJECTED_NOT_EXECUTED, 0L);
-                    session.recordInitialOpenResult(initRes);
-                } else if (!dec.warmGrantRejected && dec.open.initialOpen != null) {
-                    session.processServerInitialOpenSyncWindow(dec.open.initialOpen, dec.earlyDecrypted);
-                    initRes = session.finishInitialOpenSyncWindow();
-                }
-                ByteBuf ack = session.buildServerSessionAck(tcp.alloc(), earlyDecision, initRes);
-                int len = ack.readableBytes();
-                ByteBuf framed = tcp.alloc().ioBuffer(2 + len, 2 + len);
-                framed.writeShort(len);
-                framed.writeBytes(ack);
-                ack.release();
-                tcp.writeAndFlush(framed);
-                tcp.pipeline().remove(this);
-                return;
-            }
-            ctx.close();
-        }
-
-        private void stripNonEgressHandlers(ChannelPipeline p, ChannelHandler keepSelf) {
-            boolean pastSelf = false;
-            java.util.List<String> toRemove = new java.util.ArrayList<>();
-            for (Map.Entry<String, ChannelHandler> entry : p) {
-                ChannelHandler h = entry.getValue();
-                if (h == keepSelf) {
-                    pastSelf = true;
-                    continue;
-                }
-                if (pastSelf || h instanceof ProxyManageHandler || h instanceof ProxyChannelIdleHandler) {
-                    toRemove.add(entry.getKey());
-                }
-            }
-            for (String name : toRemove) {
-                if (p.context(name) != null) {
-                    p.remove(name);
-                }
+            if (pastSelf || h instanceof ProxyManageHandler || h instanceof ProxyChannelIdleHandler) {
+                toRemove.add(entry.getKey());
             }
         }
+        for (String name : toRemove) {
+            if (p.context(name) != null) {
+                p.remove(name);
+            }
+        }
+    }
+
+    public java.util.Collection<MultiplexTransportSession> snapshotSessions() {
+        return acceptor.snapshotSessions();
     }
 
     @Override
@@ -1050,17 +655,7 @@ public final class RssNativeHub implements AutoCloseable {
             return;
         }
         closed = true;
-        java.util.concurrent.ScheduledFuture<?> task = reaperTask;
-        reaperTask = null;
-        if (task != null) {
-            task.cancel(false);
-        }
-        for (MultiplexTransportSession s : sessions.values().toArray(new MultiplexTransportSession[0])) {
-            s.closeAndWait(2_000L);
-        }
-        sessions.clear();
-        sessionAuths.clear();
-        claimTable.clear();
+        acceptor.close();
         Arrays.fill(ticketSigningKey, (byte) 0);
     }
 }

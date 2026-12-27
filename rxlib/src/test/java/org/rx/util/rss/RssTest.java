@@ -544,6 +544,11 @@ public class RssTest extends AbstractTester {
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
             }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
+            }
         };
         SocksConfig config = new SocksConfig();
         String dstHost = "fake-key-" + System.nanoTime() + ".example";
@@ -581,6 +586,11 @@ public class RssTest extends AbstractTester {
             @Override
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
+            }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
             }
         };
 
@@ -624,6 +634,11 @@ public class RssTest extends AbstractTester {
             @Override
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
+            }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
             }
         };
         String dstHost = "non-blocking-fake-" + System.nanoTime() + ".example";
@@ -674,6 +689,11 @@ public class RssTest extends AbstractTester {
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
             }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
+            }
         };
         String dstHost = "fake-ack-" + System.nanoTime() + ".example";
         InetSocketAddress dstEp = org.rx.net.Sockets.newUnresolvedEndpoint(dstHost, 443);
@@ -714,6 +734,11 @@ public class RssTest extends AbstractTester {
             @Override
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
+            }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
             }
         };
         String dstHost = "fake-collision-" + System.nanoTime() + ".example";
@@ -760,6 +785,11 @@ public class RssTest extends AbstractTester {
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
             }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
+            }
         };
         String dstHost = "fake-coalesce-" + System.nanoTime() + ".example";
         InetSocketAddress dstEp = org.rx.net.Sockets.newUnresolvedEndpoint(dstHost, 443);
@@ -797,6 +827,11 @@ public class RssTest extends AbstractTester {
             @Override
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
+            }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
             }
         };
 
@@ -1032,6 +1067,11 @@ public class RssTest extends AbstractTester {
             }
 
             @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
+            }
+
+            @Override
             public void close() {
                 closeCount.incrementAndGet();
             }
@@ -1069,6 +1109,11 @@ public class RssTest extends AbstractTester {
             @Override
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
                 return Collections.emptyList();
+            }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
+                return null;
             }
 
             @Override
@@ -1110,6 +1155,12 @@ public class RssTest extends AbstractTester {
 
             @Override
             public List<InetAddress> resolveHost(InetAddress srcIp, String host) {
+                calls.incrementAndGet();
+                return null;
+            }
+
+            @Override
+            public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
                 calls.incrementAndGet();
                 return null;
             }
@@ -1272,12 +1323,27 @@ public class RssTest extends AbstractTester {
     }
 
     @Test
-    public void normalizeAndValidateRssConfig_ClampsRuntimeFields() {
+    public void normalizeAndValidateRssConfig_RejectsOutOfRangeRpcPoolAndClampsRuntimeFields() {
+        RssClientConf badBounds = validRssConf();
+        badBounds.rpcMinSize = 4;
+        badBounds.rpcMaxSize = 1;
+        assertFalse(RssClient.normalizeAndValidateRssConfig(badBounds));
+
+        RssClientConf tooLarge = validRssConf();
+        tooLarge.rpcMinSize = 0;
+        tooLarge.rpcMaxSize = 65;
+        assertFalse(RssClient.normalizeAndValidateRssConfig(tooLarge));
+
+        RssClientConf zeroMax = validRssConf();
+        zeroMax.rpcMinSize = 0;
+        zeroMax.rpcMaxSize = 0;
+        assertFalse(RssClient.normalizeAndValidateRssConfig(zeroMax));
+
         RssClientConf conf = validRssConf();
         conf.trafficRetentionDays = 0;
         conf.memoryRetentionHours = 0;
-        conf.rpcMinSize = 4;
-        conf.rpcMaxSize = 1;
+        conf.rpcMinSize = 0;
+        conf.rpcMaxSize = 64;
         conf.connectTimeoutSeconds = -1;
         conf.ddnsJobSeconds = 60;
         conf.ddnsLocalCommands = Collections.singletonList(new String[]{"echo", "ok"});
@@ -1287,8 +1353,8 @@ public class RssTest extends AbstractTester {
 
         assertEquals(1, conf.trafficRetentionDays);
         assertEquals(RssAuthenticator.DEFAULT_MEMORY_RETENTION_HOURS, conf.memoryRetentionHours);
-        assertEquals(4, conf.rpcMinSize);
-        assertEquals(4, conf.rpcMaxSize);
+        assertEquals(0, conf.rpcMinSize);
+        assertEquals(64, conf.rpcMaxSize);
         assertEquals(1, conf.connectTimeoutSeconds);
         assertEquals(60, conf.ddnsLocalCommandTimeoutSeconds);
         assertEquals(1, conf.socksServers.size());
@@ -1704,15 +1770,22 @@ public class RssTest extends AbstractTester {
 
     @Test
     public void fixedAndHoppingUsersShareOneRssPeerWithIndependentDatagramRoutes() throws Exception {
-        verifySharedRssPeer(false);
+        verifySharedRssPeer(false, null);
     }
 
     @Test
     public void nestedSocksCarriesTheRssControlStreamAdaptivePathAndOrdinaryDatagrams() throws Exception {
-        verifySharedRssPeer(true);
+        verifySharedRssPeer(true, null);
     }
 
-    private void verifySharedRssPeer(boolean nested) throws Exception {
+    @Test
+    public void nestedSocksFallsBackToOuterConnectWhenOnlyRpcUdpIsLost() throws Exception {
+        try (java.net.DatagramSocket sink = new java.net.DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
+            verifySharedRssPeer(true, (InetSocketAddress) sink.getLocalSocketAddress());
+        }
+    }
+
+    private void verifySharedRssPeer(boolean nested, InetSocketAddress rpcBlackhole) throws Exception {
         int[] ports = freeTcpUdpPorts(10);
         int outPort = ports[0];
         int udp2rawPort = ports[1];
@@ -1749,8 +1822,9 @@ public class RssTest extends AbstractTester {
                 ctx.setUpstream(new Upstream(ctx.getFirstDestination()));
             });
             outer.onUdpRoute.replace((server, ctx) -> {
-                carrierUdp.add(ctx.getFirstDestination().getPort());
-                ctx.setUpstream(new Upstream(ctx.getFirstDestination()));
+                InetSocketAddress dst = ctx.getFirstDestination();
+                carrierUdp.add(dst.getPort());
+                ctx.setUpstream(new Upstream(dst.getPort() == rpcPort && rpcBlackhole != null ? rpcBlackhole : dst));
             });
         }
         outConf.setFixedUdpPort(udp2rawPort);
@@ -1931,7 +2005,13 @@ public class RssTest extends AbstractTester {
             assertEquals(adaptBefore6898, adaptiveRawC2S.get(), "6898 must not use 6896 adaptive udp2raw tunnel");
             assertEquals(ordBefore6898, ordinaryRawC2S.get(), "6898 must not use 6896 ordinary udp2raw tunnel");
             if (nested) {
-                assertTrue(carrierTcp.contains(rpcPort), "RPC must cross the outer CONNECT");
+                assertNotNull(runtime.upstreamManager.socksServers.get(0).getFacade().capabilities(SocksRpcContract.rpcToken()));
+                assertTrue(carrierUdp.contains(rpcPort), "RPC must first cross the outer UDP ASSOCIATE");
+                if (rpcBlackhole == null) {
+                    assertFalse(carrierTcp.contains(rpcPort), "Healthy RPC must stay on UDP");
+                } else {
+                    assertTrue(carrierTcp.contains(rpcPort), "RPC must cross the outer CONNECT");
+                }
                 assertFalse(carrierTcp.contains(outPort),
                         "Enhanced UDP-first sessions must NOT open a TCP anchor to outPort while UDP is healthy: " + carrierTcp);
                 assertTrue(carrierUdp.contains(outPort),
@@ -2853,6 +2933,36 @@ public class RssTest extends AbstractTester {
                 if ("txt.example.invalid".equals(domain) && type == io.netty.handler.codec.dns.DnsRecordType.TXT.intValue()) {
                     return buildTxtDnsReply(0x1111, domain, "v=rss-rpc-ok");
                 }
+                if ("secret.example.invalid".equals(domain) || "proxy.example.invalid".equals(domain)) {
+                    io.netty.handler.codec.dns.DnsRecordType rt = io.netty.handler.codec.dns.DnsRecordType.valueOf(type);
+                    ByteBuf qBuf = io.netty.buffer.Unpooled.buffer(64);
+                    ByteBuf rBuf = io.netty.buffer.Unpooled.buffer(128);
+                    try {
+                        org.rx.net.dns.DoHMessageCodec.encodeQuery(qBuf, 0x1111, domain, rt);
+                        io.netty.handler.codec.dns.DefaultDnsQuery q = org.rx.net.dns.DoHMessageCodec.decodeQuery(qBuf);
+                        try {
+                            io.netty.handler.codec.dns.DefaultDnsQuestion question =
+                                    q.recordAt(io.netty.handler.codec.dns.DnsSection.QUESTION);
+                            io.netty.handler.codec.dns.DefaultDnsResponse resp =
+                                    org.rx.net.dns.DnsMessageUtil.newAddressResponse(
+                                            q, true, question, 60,
+                                            Arrays.asList(InetAddress.getByName("198.51.100.77"), InetAddress.getByName("2001:db8::77")));
+                            try {
+                                org.rx.net.dns.DoHMessageCodec.encodeResponse(rBuf, resp);
+                                return drainBuf(rBuf.retain());
+                            } finally {
+                                resp.release();
+                            }
+                        } finally {
+                            q.release();
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    } finally {
+                        qBuf.release();
+                        rBuf.release();
+                    }
+                }
                 return null;
             }
         };
@@ -2875,7 +2985,8 @@ public class RssTest extends AbstractTester {
             assertEquals(0, socksTcpReply[3] & 0x0f, "PROXY A over SOCKS5 TCP must return NOERROR");
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(socksTcpReply), 0x3101).get(0).getHostAddress());
-            assertTrue(rpcResolveCalls.get() + stdDnsCalls.get() >= 1);
+            assertEquals(0, rpcResolveCalls.get(), "A/AAAA must never fall back to legacy resolveHost");
+            assertTrue(rpcRecordCalls.get() >= 1 || stdDnsCalls.get() >= 1);
 
             byte[] socksUdpReply = sendSocks5UdpDns(inPort, null, null, "192.0.2.2", proxyAQuery);
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
@@ -2890,17 +3001,21 @@ public class RssTest extends AbstractTester {
             assertEquals(0x4242, ((txtUdpReply[0] & 0xff) << 8) | (txtUdpReply[1] & 0xff));
             assertTrue(new String(txtUdpReply, StandardCharsets.US_ASCII).contains("v=rss-rpc-ok"));
             assertTrue(rpcRecordCalls.get() + stdDnsCalls.get() >= 2);
+            assertEquals(0, rpcResolveCalls.get(), "legacy resolveHost must never be called");
 
             // 3. User rule isolation: u-proxy resolves secret.example.invalid via SS, then u-block MUST get REFUSED over SS TCP & UDP!
             byte[] ssProxyReply = sendSsTcpDns(ssProxyPort, "aes-128-gcm", "pwd-proxy", "192.0.2.1", proxyAQuery);
             assertEquals("198.51.100.77", org.rx.net.dns.DoHMessageCodec.decodeAddresses(
                     io.netty.buffer.Unpooled.wrappedBuffer(ssProxyReply), 0x3101).get(0).getHostAddress());
-            int callsAfterProxy = rpcResolveCalls.get() + stdDnsCalls.get();
+            int rpcAfterProxy = rpcRecordCalls.get();
+            int stdAfterProxy = stdDnsCalls.get();
             byte[] blockSsTcpReply = sendSsTcpDns(ssBlockPort, "aes-128-gcm", "pwd-block", "192.0.2.1", proxyAQuery);
             assertEquals(5, blockSsTcpReply[3] & 0x0f, "BLOCK over SS TCP must return REFUSED (RCODE=5)");
             byte[] blockSsUdpReply = sendSsUdpDns(ssBlockPort, "aes-128-gcm", "pwd-block", "192.0.2.1", proxyAQuery);
             assertEquals(5, blockSsUdpReply[3] & 0x0f, "BLOCK over SS UDP must return REFUSED (RCODE=5)");
-            assertEquals(callsAfterProxy, rpcResolveCalls.get() + stdDnsCalls.get(), "BLOCK must never invoke remote DNS");
+            assertEquals(rpcAfterProxy, rpcRecordCalls.get(), "BLOCK must never invoke RSS RPC DNS");
+            assertEquals(stdAfterProxy, stdDnsCalls.get(), "BLOCK must never invoke standard SOCKS5 DNS");
+            assertEquals(0, rpcResolveCalls.get(), "legacy resolveHost must never be called");
 
             // 4. Standard-only SOCKS5 user on PROXY DNS now routes through stdSocks and returns SERVFAIL when remote fails!
             byte[] stdProxyQuery = encodeDnsQuery(0x5101, "proxy.example.invalid", io.netty.handler.codec.dns.DnsRecordType.A);

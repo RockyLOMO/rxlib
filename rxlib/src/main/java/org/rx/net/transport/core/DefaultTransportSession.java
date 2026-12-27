@@ -1,8 +1,10 @@
 package org.rx.net.transport.core;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.socket.DuplexChannel;
 import io.netty.util.AttributeKey;
@@ -13,10 +15,15 @@ import org.rx.net.EgressCodec;
 import org.rx.net.Sockets;
 import org.rx.net.rss.tcp.AdaptiveTcpHandler;
 import org.rx.net.transport.ClientDisconnectedException;
+import org.rx.net.transport.core.multiplex.MultiplexStreamChannel;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 @Slf4j
@@ -25,6 +32,8 @@ final class DefaultTransportSession implements TransportSession {
     private final String localPeerId;
     private final String remotePeerId;
     private final Channel channel;
+    private final MultiplexStreamChannel nativeStreamChannel;
+    private final FrameMemoryBudget outboundBudget;
     private final InetSocketAddress localEndpoint;
     private final InetSocketAddress remoteEndpoint;
     private final int maxFrameBytes;
@@ -36,9 +45,11 @@ final class DefaultTransportSession implements TransportSession {
     private final boolean compressed;
     private final EgressCodec egressCodec;
     private final Map<Object, Object> attrs = new ConcurrentHashMap<Object, Object>();
+    private final AtomicInteger localAwaitingResponses = new AtomicInteger();
 
     private volatile boolean connected = true;
     private volatile long lastHeartbeatMillis;
+    private volatile long lastValidRxNanos = System.nanoTime();
     private volatile long heartbeatRttMillis = -1L;
     private volatile BiConsumer<TransportSession, ByteBuf> receiveHandler;
 
@@ -46,12 +57,27 @@ final class DefaultTransportSession implements TransportSession {
                             int maxFrameBytes, boolean adaptiveNegotiated, AdaptiveTcpHandler adaptiveHandler,
                             byte[] adaptiveUdpKey, boolean authenticated, boolean encrypted, boolean compressed,
                             EgressCodec egressCodec) {
+        this(sessionId, localPeerId, remotePeerId, channel, null, null, null, null,
+                maxFrameBytes, adaptiveNegotiated, adaptiveHandler, adaptiveUdpKey,
+                authenticated, encrypted, compressed, egressCodec);
+    }
+
+    DefaultTransportSession(long sessionId, String localPeerId, String remotePeerId, Channel channel,
+                            MultiplexStreamChannel nativeStreamChannel, FrameMemoryBudget outboundBudget,
+                            InetSocketAddress localEndpointOverride, InetSocketAddress remoteEndpointOverride,
+                            int maxFrameBytes, boolean adaptiveNegotiated, AdaptiveTcpHandler adaptiveHandler,
+                            byte[] adaptiveUdpKey, boolean authenticated, boolean encrypted, boolean compressed,
+                            EgressCodec egressCodec) {
         this.sessionId = sessionId;
         this.localPeerId = localPeerId;
         this.remotePeerId = remotePeerId;
         this.channel = channel;
-        this.localEndpoint = channel.localAddress() instanceof InetSocketAddress ? (InetSocketAddress) channel.localAddress() : null;
-        this.remoteEndpoint = channel.remoteAddress() instanceof InetSocketAddress ? (InetSocketAddress) channel.remoteAddress() : null;
+        this.nativeStreamChannel = nativeStreamChannel;
+        this.outboundBudget = outboundBudget;
+        this.localEndpoint = localEndpointOverride != null ? localEndpointOverride
+                : (channel.localAddress() instanceof InetSocketAddress ? (InetSocketAddress) channel.localAddress() : null);
+        this.remoteEndpoint = remoteEndpointOverride != null ? remoteEndpointOverride
+                : (channel.remoteAddress() instanceof InetSocketAddress ? (InetSocketAddress) channel.remoteAddress() : null);
         this.maxFrameBytes = maxFrameBytes;
         this.adaptiveNegotiated = adaptiveNegotiated;
         this.adaptiveHandler = adaptiveHandler;
@@ -64,7 +90,7 @@ final class DefaultTransportSession implements TransportSession {
 
     @Override
     public long sessionId() {
-        return sessionId;
+        return nativeStreamChannel != null ? nativeStreamChannel.openId() : sessionId;
     }
 
     @Override
@@ -89,6 +115,9 @@ final class DefaultTransportSession implements TransportSession {
 
     @Override
     public boolean isUsingUdp() {
+        if (nativeStreamChannel != null) {
+            return nativeStreamChannel.usingUdp();
+        }
         return adaptiveHandler != null && adaptiveHandler.usingUdp();
     }
 
@@ -153,6 +182,50 @@ final class DefaultTransportSession implements TransportSession {
     }
 
     @Override
+    public ByteBufAllocator allocator() {
+        return channel.alloc();
+    }
+
+    @Override
+    public long lastValidRxNanos() {
+        return lastValidRxNanos;
+    }
+
+    void markReady() {
+        lastValidRxNanos = System.nanoTime();
+    }
+
+    void recordValidRx() {
+        lastValidRxNanos = System.nanoTime();
+    }
+
+    @Override
+    public void beginAwaitingResponse() {
+        if (nativeStreamChannel == null || nativeStreamChannel.session() == null || !connected) {
+            return;
+        }
+        localAwaitingResponses.incrementAndGet();
+        nativeStreamChannel.session().incrementAwaitingPeerResponse();
+    }
+
+    @Override
+    public void endAwaitingResponse() {
+        if (nativeStreamChannel == null || nativeStreamChannel.session() == null) {
+            return;
+        }
+        for (;;) {
+            int cur = localAwaitingResponses.get();
+            if (cur <= 0) {
+                return;
+            }
+            if (localAwaitingResponses.compareAndSet(cur, cur - 1)) {
+                nativeStreamChannel.session().decrementAwaitingPeerResponse();
+                return;
+            }
+        }
+    }
+
+    @Override
     public void send(ByteBuf payload) {
         if (payload == null) {
             throw new IllegalArgumentException("payload is null");
@@ -166,13 +239,27 @@ final class DefaultTransportSession implements TransportSession {
             payload.release();
             throw new IllegalArgumentException("Transport frame exceeds maxFrameBytes: " + payloadBytes + " > " + maxFrameBytes);
         }
-        writeFrame(TransportProtocol.FRAME_DATA, payload, channel.voidPromise());
+        long totalBytes = FrameMemoryBudget.FRAME_HEADER_BYTES + payloadBytes;
+        if (outboundBudget != null && !outboundBudget.tryReserve(totalBytes)) {
+            payload.release();
+            throw new IllegalStateException("Outbound frame memory budget exceeded: " + totalBytes);
+        }
+        writeFrame(TransportProtocol.FRAME_DATA, payload, channel.newPromise(), 0L, outboundBudget != null ? totalBytes : 0L);
     }
 
     @Override
     public ChannelFuture sendAsync(ByteBuf payload) {
+        return sendAsync(payload, 0L);
+    }
+
+    @Override
+    public ChannelFuture sendAsync(ByteBuf payload, long deadlineNanos) {
         if (payload == null) {
             return channel.newFailedFuture(new IllegalArgumentException("payload is null"));
+        }
+        if (deadlineNanos != 0L && deadlineNanos - System.nanoTime() <= 0L) {
+            payload.release();
+            return channel.newFailedFuture(new TimeoutException("Transport send deadline exceeded"));
         }
         if (!isConnected()) {
             payload.release();
@@ -184,8 +271,13 @@ final class DefaultTransportSession implements TransportSession {
             return channel.newFailedFuture(new IllegalArgumentException(
                     "Transport frame exceeds maxFrameBytes: " + payloadBytes + " > " + maxFrameBytes));
         }
+        long totalBytes = FrameMemoryBudget.FRAME_HEADER_BYTES + payloadBytes;
+        if (outboundBudget != null && !outboundBudget.tryReserve(totalBytes)) {
+            payload.release();
+            return channel.newFailedFuture(new IOException("Outbound frame memory budget exceeded: " + totalBytes));
+        }
         ChannelPromise promise = channel.newPromise();
-        writeFrame(TransportProtocol.FRAME_DATA, payload, promise);
+        writeFrame(TransportProtocol.FRAME_DATA, payload, promise, deadlineNanos, outboundBudget != null ? totalBytes : 0L);
         return promise;
     }
 
@@ -232,21 +324,60 @@ final class DefaultTransportSession implements TransportSession {
         heartbeatRttMillis = rtt < 0 ? 0 : rtt;
     }
 
-    private void writeFrame(byte frameType, ByteBuf payload, ChannelPromise promise) {
+    private void writeFrame(byte frameType, ByteBuf payload, ChannelPromise promise,
+                            long deadlineNanos, long reservedBytes) {
+        final AtomicBoolean budgetReleased = reservedBytes > 0L ? new AtomicBoolean(false) : null;
+        final Runnable releaseBudget = budgetReleased == null ? null : () -> {
+            if (budgetReleased.compareAndSet(false, true) && outboundBudget != null) {
+                outboundBudget.release(reservedBytes);
+            }
+        };
         Runnable task = () -> {
+            if (deadlineNanos != 0L && deadlineNanos - System.nanoTime() <= 0L) {
+                payload.release();
+                if (releaseBudget != null) {
+                    releaseBudget.run();
+                }
+                promise.tryFailure(new TimeoutException("Transport send deadline exceeded before EventLoop write"));
+                return;
+            }
             if (!channel.isActive()) {
                 payload.release();
-                if (!promise.isVoid()) {
-                    promise.tryFailure(new ClientDisconnectedException(remoteEndpoint));
+                if (releaseBudget != null) {
+                    releaseBudget.run();
                 }
+                promise.tryFailure(new ClientDisconnectedException(remoteEndpoint));
                 return;
             }
             int bodyLen = 1 + payload.readableBytes();
             ByteBuf header = channel.alloc().ioBuffer(5, 5);
             header.writeInt(bodyLen);
             header.writeByte(frameType);
-            channel.write(header, channel.voidPromise());
-            channel.writeAndFlush(payload, promise);
+            final AtomicInteger remaining = new AtomicInteger(2);
+            final AtomicBoolean failed = new AtomicBoolean(false);
+            ChannelFutureListener partListener = f -> {
+                if (!f.isSuccess() && failed.compareAndSet(false, true)) {
+                    if (releaseBudget != null) {
+                        releaseBudget.run();
+                    }
+                    Throwable cause = f.cause() != null ? f.cause() : new IOException("Transport frame write failed");
+                    promise.tryFailure(cause);
+                    Sockets.closeOnFlushed(channel);
+                    return;
+                }
+                if (remaining.decrementAndGet() == 0 && !failed.get()) {
+                    if (releaseBudget != null) {
+                        releaseBudget.run();
+                    }
+                    promise.trySuccess();
+                }
+            };
+            ChannelPromise hdrPromise = channel.newPromise();
+            hdrPromise.addListener(partListener);
+            ChannelPromise bodyPromise = channel.newPromise();
+            bodyPromise.addListener(partListener);
+            channel.write(header, hdrPromise);
+            channel.writeAndFlush(payload, bodyPromise);
         };
         if (channel.eventLoop().inEventLoop()) {
             task.run();
@@ -255,9 +386,10 @@ final class DefaultTransportSession implements TransportSession {
                 channel.eventLoop().execute(task);
             } catch (RuntimeException rejected) {
                 payload.release();
-                if (!promise.isVoid()) {
-                    promise.tryFailure(rejected);
+                if (releaseBudget != null) {
+                    releaseBudget.run();
                 }
+                promise.tryFailure(rejected);
             }
         }
     }
@@ -290,6 +422,12 @@ final class DefaultTransportSession implements TransportSession {
 
     void markDisconnected() {
         connected = false;
+        int leftover = localAwaitingResponses.getAndSet(0);
+        if (leftover > 0 && nativeStreamChannel != null && nativeStreamChannel.session() != null) {
+            for (int i = 0; i < leftover; i++) {
+                nativeStreamChannel.session().decrementAwaitingPeerResponse();
+            }
+        }
     }
 
     @Override
@@ -317,7 +455,7 @@ final class DefaultTransportSession implements TransportSession {
 
     @Override
     public void close() {
-        connected = false;
+        markDisconnected();
         Sockets.closeOnFlushed(channel);
     }
 }

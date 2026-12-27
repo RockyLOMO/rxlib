@@ -32,6 +32,9 @@ public final class PathHealthMonitor {
 
     private final long udpDeadTimeoutMillis;
     private final long activeProbeIntervalMillis;
+    private final int minDeadProbes;
+    private final long recoveryInitialMillis;
+    private final long recoveryMaxMillis;
     private final Random jitterRng;
 
     private long lastAuthUdpRxMillis;
@@ -60,18 +63,41 @@ public final class PathHealthMonitor {
     private String deterministicFailureReason;
 
     public PathHealthMonitor(long udpDeadTimeoutMillis, long activeProbeIntervalMillis, Random jitterRng) {
-        if (udpDeadTimeoutMillis < MIN_UDP_DEAD_TIMEOUT_MILLIS || udpDeadTimeoutMillis > MAX_UDP_DEAD_TIMEOUT_MILLIS) {
-            throw new IllegalArgumentException("udpDeadTimeoutMillis must be within ["
-                    + MIN_UDP_DEAD_TIMEOUT_MILLIS + ", " + MAX_UDP_DEAD_TIMEOUT_MILLIS + "]: " + udpDeadTimeoutMillis);
+        this(udpDeadTimeoutMillis, activeProbeIntervalMillis, 2,
+                TCP_RECOVERY_INITIAL_MILLIS, TCP_RECOVERY_MAX_MILLIS, jitterRng, true);
+    }
+
+    /** Creates an isolated control-stream health monitor without changing data-plane bounds or defaults. */
+    public static PathHealthMonitor forControlPolicy(ControlTimingPolicy policy, Random jitterRng) {
+        if (policy == null) {
+            throw new IllegalArgumentException("policy is required");
         }
-        if (activeProbeIntervalMillis < MIN_ACTIVE_PROBE_INTERVAL_MILLIS
-                || activeProbeIntervalMillis > MAX_ACTIVE_PROBE_INTERVAL_MILLIS) {
-            throw new IllegalArgumentException("activeProbeIntervalMillis must be within ["
-                    + MIN_ACTIVE_PROBE_INTERVAL_MILLIS + ", " + MAX_ACTIVE_PROBE_INTERVAL_MILLIS + "]: "
-                    + activeProbeIntervalMillis);
+        return new PathHealthMonitor(policy.udpDeadTimeoutMillis, policy.activeProbeIntervalMillis,
+                policy.minDeadProbes, policy.tcpRecoveryInitialMillis, policy.tcpRecoveryMaxMillis,
+                jitterRng, false);
+    }
+
+    private PathHealthMonitor(long udpDeadTimeoutMillis, long activeProbeIntervalMillis,
+                              int minDeadProbes, long recoveryInitialMillis, long recoveryMaxMillis,
+                              Random jitterRng, boolean enforceDataBounds) {
+        if (enforceDataBounds) {
+            if (udpDeadTimeoutMillis < MIN_UDP_DEAD_TIMEOUT_MILLIS || udpDeadTimeoutMillis > MAX_UDP_DEAD_TIMEOUT_MILLIS) {
+                throw new IllegalArgumentException("udpDeadTimeoutMillis must be within ["
+                        + MIN_UDP_DEAD_TIMEOUT_MILLIS + ", " + MAX_UDP_DEAD_TIMEOUT_MILLIS + "]: " + udpDeadTimeoutMillis);
+            }
+            if (activeProbeIntervalMillis < MIN_ACTIVE_PROBE_INTERVAL_MILLIS
+                    || activeProbeIntervalMillis > MAX_ACTIVE_PROBE_INTERVAL_MILLIS) {
+                throw new IllegalArgumentException("activeProbeIntervalMillis must be within ["
+                        + MIN_ACTIVE_PROBE_INTERVAL_MILLIS + ", " + MAX_ACTIVE_PROBE_INTERVAL_MILLIS + "]: "
+                        + activeProbeIntervalMillis);
+            }
         }
         this.udpDeadTimeoutMillis = udpDeadTimeoutMillis;
         this.activeProbeIntervalMillis = activeProbeIntervalMillis;
+        this.minDeadProbes = Math.max(1, minDeadProbes);
+        this.recoveryInitialMillis = Math.max(100L, recoveryInitialMillis);
+        this.recoveryMaxMillis = Math.max(this.recoveryInitialMillis, recoveryMaxMillis);
+        this.tcpRecoveryIntervalMillis = this.recoveryInitialMillis;
         this.jitterRng = jitterRng == null ? new Random() : jitterRng;
     }
 
@@ -158,7 +184,7 @@ public final class PathHealthMonitor {
                 hasPendingRecoveryProbe = false;
                 recoveryProbeSentMillis = -1L;
                 long rtt = nowMillis - sent;
-                if (rtt >= 0L && rtt <= Math.max(udpDeadTimeoutMillis, TCP_RECOVERY_MAX_MILLIS)) {
+                if (rtt >= 0L && rtt <= Math.max(udpDeadTimeoutMillis, recoveryMaxMillis)) {
                     lastProbeRttMillis = rtt;
                 }
                 lastAuthUdpRxMillis = nowMillis;
@@ -172,7 +198,7 @@ public final class PathHealthMonitor {
             }
             return false;
         }
-        long maxSampleAge = Math.max(udpDeadTimeoutMillis, TCP_RECOVERY_MAX_MILLIS);
+        long maxSampleAge = Math.max(udpDeadTimeoutMillis, recoveryMaxMillis);
         for (int i = 0; i < ACTIVE_PROBE_SLOTS; i++) {
             if (activeProbePending[i] && activeProbeChallenges[i] == challenge) {
                 long sent = activeProbeSentMillis[i];
@@ -287,7 +313,7 @@ public final class PathHealthMonitor {
         if (!hasActiveTrafficOrUnacked || activityStartMillis < 0) {
             return false;
         }
-        if (activeProbesSentInWindow < 2) {
+        if (activeProbesSentInWindow < minDeadProbes) {
             return false;
         }
         long windowStart = Math.max(lastAuthUdpRxMillis, activityStartMillis);
@@ -302,7 +328,7 @@ public final class PathHealthMonitor {
         if (deterministicLocalUdpFailure) {
             return true;
         }
-        return helloAttempts >= 2 && (nowMillis - connectStartMillis) >= udpDeadTimeoutMillis;
+        return helloAttempts >= minDeadProbes && (nowMillis - connectStartMillis) >= udpDeadTimeoutMillis;
     }
 
     /**
@@ -310,7 +336,7 @@ public final class PathHealthMonitor {
      */
     public void enterTcpActive(long nowMillis) {
         fastInitialPromotion = false;
-        tcpRecoveryIntervalMillis = TCP_RECOVERY_INITIAL_MILLIS;
+        tcpRecoveryIntervalMillis = recoveryInitialMillis;
         consecutiveRecoveryAcks = 0;
         hasPendingRecoveryProbe = false;
         recoveryProbeSentMillis = -1L;
@@ -349,7 +375,7 @@ public final class PathHealthMonitor {
             // Prior recovery probe went unanswered -> reset consecutive count and back off.
             probeTimeouts++;
             consecutiveRecoveryAcks = 0;
-            tcpRecoveryIntervalMillis = Math.min(TCP_RECOVERY_MAX_MILLIS, tcpRecoveryIntervalMillis * 2L);
+            tcpRecoveryIntervalMillis = Math.min(recoveryMaxMillis, tcpRecoveryIntervalMillis * 2L);
         }
         long challenge = nextChallenge();
         recoveryChallenge = challenge;
@@ -376,7 +402,7 @@ public final class PathHealthMonitor {
         hasPendingRecoveryProbe = false;
         recoveryProbeSentMillis = -1L;
         consecutiveRecoveryAcks = 0;
-        tcpRecoveryIntervalMillis = TCP_RECOVERY_INITIAL_MILLIS;
+        tcpRecoveryIntervalMillis = recoveryInitialMillis;
         nextTcpRecoveryProbeMillis = -1L;
     }
 

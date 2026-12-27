@@ -35,6 +35,17 @@ public final class DiagnosticMetrics {
         record(name, value, null);
     }
 
+    /** Monotonic elapsed-time samples. Zero skips both the clock read and the sample when disabled. */
+    public static long startNanos() {
+        return isEnabled() ? System.nanoTime() : 0L;
+    }
+
+    public static void recordElapsedMillis(String name, long startNanos, String tags) {
+        if (startNanos != 0L) {
+            record(name, (System.nanoTime() - startNanos) / 1_000_000D, tags);
+        }
+    }
+
     public static void record(String name, double value, String tags) {
         record(System.currentTimeMillis(), name, value, tags, null);
     }
