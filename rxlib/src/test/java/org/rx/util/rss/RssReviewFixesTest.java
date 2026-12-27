@@ -190,7 +190,7 @@ class RssReviewFixesTest {
 
         // Protected TCP: neither stdSocks5 nor udpClientPeer (plain non-adaptive) is compatible -> MUST always pick rssPeer
         for (int i = 0; i < 50; i++) {
-            UpstreamSupport picked = RssClient.selectCompatibleUpstream(snapshot, null, ctx, protectedTcp, true, false);
+            UpstreamSupport picked = snapshot.selectCompatibleUpstream(null, ctx, protectedTcp, true, false, null);
             assertSame(rssPeer, picked);
         }
 
@@ -200,7 +200,7 @@ class RssReviewFixesTest {
         for (RandomList<UpstreamSupport> filtered : snapshot.filteredSocksServers.values()) {
             RssClient.setWeightIfPresent(filtered, rssPeer, 0);
         }
-        UpstreamSupport failOpenPicked = RssClient.selectCompatibleUpstream(snapshot, null, ctx, protectedTcp, true, false);
+        UpstreamSupport failOpenPicked = snapshot.selectCompatibleUpstream(null, ctx, protectedTcp, true, false, null);
         assertSame(rssPeer, failOpenPicked);
         rssPeer.setHealthy(true);
         RssClient.setWeightIfPresent(servers, rssPeer, 1);
@@ -210,7 +210,7 @@ class RssReviewFixesTest {
 
         // Protected UDP (with hop): only rssPeer is compatible
         for (int i = 0; i < 30; i++) {
-            UpstreamSupport picked = RssClient.selectCompatibleUpstream(snapshot, null, ctx, protectedUdp, false, false);
+            UpstreamSupport picked = snapshot.selectCompatibleUpstream(null, ctx, protectedUdp, false, false, null);
             assertSame(rssPeer, picked);
         }
 
@@ -226,7 +226,7 @@ class RssReviewFixesTest {
         RssUpstreamManager stdOnlySnap = new RssUpstreamManager(
                 onlyStd, new RandomList<DnsResolveInterceptor>(), null, null);
         assertThrows(InvalidException.class,
-                () -> RssClient.selectCompatibleUpstream(stdOnlySnap, null, ctx, protectedTcp, true, false));
+                () -> stdOnlySnap.selectCompatibleUpstream(null, ctx, protectedTcp, true, false, null));
     }
 
     @Test

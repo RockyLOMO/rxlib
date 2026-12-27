@@ -16,6 +16,12 @@
 - **`DnsMessageUtil`**:
   辅助构建和解析 DNS 报文（`DnsQuery`, `DnsResponse`）的工具类。
 
+## RSS 查询延迟与请求合并
+
+`rxlib/src/main/java/org/rx/net/dns/DnsServer.resolveCachedWire` 对接 `util/rss/RssDnsInterceptor`。诊断开启时，`rx.dns.cache.lookup.ms` 区分新鲜命中和未命中，`rx.dns.flight.ms` 以 `role=leader` 记录前台取数及缓存写入，以 `role=waiter` 记录跟随者等待。每次完成产生一条样本，标签不含域名。单个冷 key 的 16/32 并发批次由 `RssDnsRpcTransportTest` 同步发起，记录最后一份回包耗时、实际 RPC 次数，并验证热命中、ID、TTL、RCODE 与地址。
+
+`RssDnsInterceptor.fetchProxyFresh` 先建立同一截止时间，`rx.dns.proxy.select.ms` 计候选选择，`fetchViaRpc` 的 `rx.dns.rpc.query.ms` 包含[客户端 RPC 阶段](rpc.md#限时借用与分段排查)和应答校验。服务端 `RssRpcApp.queryDnsRecord` 的 `rx.dns.rpc.resolve.ms` 只计本机 DNS 交换及其缓存。两端按同一负载分组看分布，不用两机时间戳算延迟。
+
 ## 核心特点
 
 | 特性 | 说明 |

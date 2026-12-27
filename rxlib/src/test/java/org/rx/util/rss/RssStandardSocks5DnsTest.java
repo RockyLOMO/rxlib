@@ -325,6 +325,44 @@ class RssStandardSocks5DnsTest {
         }
     }
 
+    @Test
+    void pinnedProxyDnsIsolatedAcrossPeersFailuresAndReload() throws Exception {
+        int[] p = freePorts(7);
+        RssClientConf previous = RssClient.rssConf;
+        try (FakeDnsServer first = new FakeDnsServer(); FakeDnsServer second = new FakeDnsServer();
+             SocksProxyServer a = new SocksProxyServer(stdConfig(p[0]));
+             SocksProxyServer b = new SocksProxyServer(stdConfig(p[1]))) {
+            a.onUdpRoute.replace((s, e) -> e.setUpstream(first.asDirectUpstream(e.getFirstDestination())));
+            b.onUdpRoute.replace((s, e) -> e.setUpstream(second.asDirectUpstream(e.getFirstDestination())));
+            a.onTcpRoute.replace((s, e) -> e.setUpstream(new Upstream(first.tcpAddress())));
+            b.onTcpRoute.replace((s, e) -> e.setUpstream(new Upstream(second.tcpAddress())));
+            RssClientConf c = buildMultiStdConf(p[0], 1, p[1], 99, p[2], 0, p[4], p[5], p[6]);
+            c.defaultRoute.rules = Arrays.asList("first.invalid proxy:std-a", "second.invalid proxy:std-b");
+            assertTrue(RssClient.normalizeAndValidateRssConfig(c));
+            try (RssRuntime runtime = new RssRuntime(p[3], c)) {
+                byte[] q = encodeQuery(0x6111, "api.first.invalid", DnsRecordType.A, 0x0100, 1232, false);
+                assertEquals(0, sendSsUdpDns(p[6], "pwd-1", "198.51.100.53", q)[3] & 15);
+                assertEquals(1, first.totalQueries());
+                assertEquals(0, second.totalQueries());
+                assertEquals(0, sendSsTcpDns(p[6], "pwd-1", "198.51.100.53",
+                        encodeQuery(0x6112, "second.invalid", DnsRecordType.A, 0x0100, 1232, false))[3] & 15);
+                assertEquals(1, second.totalQueries());
+                first.forceServfail.set(true);
+                assertEquals(2, sendSsUdpDns(p[6], "pwd-1", "198.51.100.53",
+                        encodeQuery(0x6113, "fail.first.invalid", DnsRecordType.A, 0x0100, 1232, false))[3] & 15);
+                assertEquals(1, second.totalQueries(), "Pinned failure must not fall through to another peer");
+                RssClientConf next = buildMultiStdConf(p[0], 1, p[1], 99, p[2], 0, p[4], p[5], p[6]);
+                next.defaultRoute.rules = Collections.singletonList("first.invalid proxy:std-b");
+                assertTrue(RssClient.normalizeAndValidateRssConfig(next));
+                runtime.reload(c, next);
+                assertEquals(0, sendSsUdpDns(p[6], "pwd-1", "198.51.100.53", q)[3] & 15);
+                assertEquals(2, second.totalQueries(), "Reload must not reuse the previous target's answer");
+            }
+        } finally {
+            RssClient.rssConf = previous;
+        }
+    }
+
     private static SocksConfig stdConfig(int port) {
         SocksConfig c = new SocksConfig(port);
         c.setWhiteListEnabled(false);

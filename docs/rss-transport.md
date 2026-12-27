@@ -58,6 +58,36 @@ RSS 上游作为完整逻辑对象同时具备 TCP 与 UDP 能力，配置在 `s
 
 不再保留 `kcptun` 或服务端 `-udp2rawPort`（改用 `-fixedUdpPort`）；旧的 `udp2rawClient` 等字段解析时直接拒绝。
 
+### 2.1 按域名选择 RSS Server
+
+在 Client 的 `conf.yml` 里用 `proxy:<id>` 引用 `socksServers[].id`。下面的示例使用文档保留地址，请替换为实际端点和认证信息。
+
+```yaml
+socksServers:
+  - id: server1
+    weight: 1
+    endpoint: "user:password@192.0.2.11:9900"
+    rpcEndpoint: "192.0.2.11:9901"
+  - id: server2
+    weight: 1
+    endpoint: "user:password@192.0.2.12:9900"
+    rpcEndpoint: "192.0.2.12:9901"
+defaultRoute:
+  rules:
+    - "domain:google.com proxy:server1"
+    - "domain:github.com proxy:server2"
+    - "geosite:cn direct"
+    - "geoip:cn direct"
+    - "default proxy"
+```
+
+- 按顺序取首条命中。域名规则匹配根域及其子域，忽略大小写。更具体的规则放在前面。收到 IP 字面量时按 IP 匹配，不根据 DNS 结果反推域名。所有现有目标规则都可使用新动作。
+- 启用且非空的 `shadowUsers[].route.rules` 整组覆盖 `defaultRoute.rules`。指定的 ID 区分大小写，不含空白，必须启用且在用户的 `socksServers` 许可范围内。未知、停用或越权的目标会使配置校验失败，热重载保留旧配置。
+- 指定 ID 的新 TCP 连接、UDP 会话仅使用该上游。源地址亲和及权重不会改写显式选择。允许同一上游内部的传输切换，目标不健康或不兼容时拒绝请求。普通 `proxy` 保留原加权、亲和与故障处理。存量连接和已有 UDP 流按原生命周期结束。
+- 代理 DNS 依据问题域名选路，沿用本地 hosts 和内置特殊域名策略。内置 DNS 使用全局规则，认证用户的 53 端口拦截使用用户规则。指定上游不可用时返回 `SERVFAIL`。缓存、在途合并和后台刷新按代际与目标隔离。
+
+实现入口为 `rxlib/src/main/java/org/rx/util/rss/` 的 `UserRuleMatcher.decide`、`RssRouter.routeSocks`、`RssUpstreamManager.pinnedPeer` 和 `RssDnsInterceptor.dnsDecision`。新增匹配条件只需扩展已有规则编译器。回归见同包 `RssPinnedRouteTest`、`RssUpstreamManagerTest` 及 `RssStandardSocks5DnsTest.pinnedProxyDnsIsolatedAcrossPeersFailuresAndReload`。
+
 ## 3. 全模式 DNS AOP、端口 Codec 策略与 PSK AES-128-GCM
 
 决策顺序：**认证与访问控制 → DNS AOP（TCP/UDP 53）→ `RssPortPolicy` → Profile 策略 → 选定上游承载**。
@@ -68,7 +98,7 @@ RSS 上游作为完整逻辑对象同时具备 TCP 与 UDP 能力，配置在 `s
 - 严格遵守用户/全局 `BLOCK` / `DIRECT` / `PROXY` 规则：
   - `BLOCK` 优先于缓存与本地 hosts，直接返回 `REFUSED`。
   - `DIRECT` 使用本地 hosts / 直连解析器。
-  - `PROXY` 从该用户可用上游中挑选健康且具备 RPC 能力的 RSS 对端（混合 `[socks5, rss]` 上游列表时自动跳过无 RPC 的第三方 `socks5`），所有 RR 类型（含 A/AAAA、`TXT`/`MX`/`SRV`/`CNAME`）统一只经 `queryDnsRecord(domain, type, tcp, token)`（`DnsRecordExchange`）透传并校验 `12..65535` B 与问题段一致性；已移除旧版 A/AAAA `resolveHost` 兼容降级。无可用健康 RPC 时返回 `SERVFAIL`，绝不暗中回退本地系统 DNS 或转发给第三方代理。
+  - `PROXY` 在用户授权范围内选择健康上游，`proxy:<id>` 仅使用指定上游。RSS 对端通过 `queryDnsRecord(domain, type, tcp, token)`（`DnsRecordExchange`）透传各类 RR 并校验响应及问题段。标准 SOCKS5 通过其 DNS UDP/TCP 能力转发。无可用上游时返回 `SERVFAIL`，不会回退本地系统 DNS 或旧版 `resolveHost`。
 - 非法/非 DNS 载荷在端口 53 上直接拒绝/关闭连接；UDP 响应超过 512 B 自动置 `TC` 提示客户端切 TCP 重试。
 - `RssServer` 默认通过 `enforceServerDnsPolicy` 拒绝意外直达服务端的原始 TCP/UDP 53 流量（除非显式通过 `-tcpCipherPorts` / `-udpCipherPorts` 放行并强制 AES），同时保持认证 DNS RPC 正常可用。
 

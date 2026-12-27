@@ -74,6 +74,7 @@ final class RssUpstreamManager {
 
     final RssSocks5DnsTransport socks5Dns = new RssSocks5DnsTransport();
     final RandomList<UpstreamSupport> socksServers;
+    final long configGeneration;
     final RandomList<DnsResolveInterceptor> dnsInterceptors;
     final Map<String, RandomList<UpstreamSupport>> userSocksServers;
     final List<RssClientConf.SocksServer> configuredSocksServers;
@@ -185,13 +186,14 @@ final class RssUpstreamManager {
     RssUpstreamManager(RandomList<UpstreamSupport> socksServers, RandomList<DnsResolveInterceptor> dnsInterceptors,
                        Map<String, RandomList<UpstreamSupport>> userSocksServers,
                        List<RssClientConf.SocksServer> configuredSocksServers) {
-        this(socksServers, dnsInterceptors, userSocksServers, configuredSocksServers, null);
+        this(socksServers, dnsInterceptors, userSocksServers, configuredSocksServers, null, CONFIG_GENERATION_SEQ.incrementAndGet());
     }
 
     RssUpstreamManager(RandomList<UpstreamSupport> socksServers, RandomList<DnsResolveInterceptor> dnsInterceptors,
                        Map<String, RandomList<UpstreamSupport>> userSocksServers,
                        List<RssClientConf.SocksServer> configuredSocksServers,
-                       MultiplexSessionPool rpcParentSessionPool) {
+                       MultiplexSessionPool rpcParentSessionPool, long configGeneration) {
+        this.configGeneration = configGeneration;
         this.socksServers = socksServers;
         this.dnsInterceptors = dnsInterceptors;
         this.userSocksServers = copyUserSocksServers(userSocksServers);
@@ -263,7 +265,7 @@ final class RssUpstreamManager {
             }
             markUdpHopRequestedRoutes(conf, socksServers, supportByServerId);
             RssUpstreamManager mgr = new RssUpstreamManager(socksServers, dnsInterceptors,
-                    buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers, rpcParentSessionPool);
+                    buildUserSocksServers(conf.shadowUsers, supportByServerId), conf.socksServers, rpcParentSessionPool, configGeneration);
             if (anyManagedUdp2raw) {
                 org.rx.net.transport.core.carrier.ManagedUdp2rawConfig u2rCfg = conf.managedUdp2raw != null
                         ? conf.managedUdp2raw.copy().setEnabled(true)
@@ -867,7 +869,7 @@ final class RssUpstreamManager {
     }
 
     UpstreamSupport selectCompatibleUpstream(RssClientConf conf, SocksContext e, SocksConfig profile,
-                                             boolean tcp, boolean allowSourceSteering) {
+                                             boolean tcp, boolean allowSourceSteering, String upstreamId) {
         InetAddress srcHost = RssClient.sourceAddress(e.getSource());
         InetSocketAddress dstEp = e.getFirstDestination();
         RandomList<UpstreamSupport> servers = resolveUserServers(e.getUser());
@@ -879,6 +881,14 @@ final class RssUpstreamManager {
                     username, srcHost, dstEp, tcp);
         }
         UpstreamSupport.Capability capability = tcp ? UpstreamSupport.Capability.TCP : UpstreamSupport.Capability.UDP;
+        if (upstreamId != null) {
+            // A pin is strict even with fail-open enabled. Only the selected peer may change transport.
+            UpstreamSupport peer = pinnedPeer(compatible, upstreamId);
+            if (peer == null || !peer.isCapabilityHealthy(capability)) {
+                throw new InvalidException("Unavailable route upstream {} for {}", upstreamId, capability);
+            }
+            return peer;
+        }
         boolean preferAdaptiveUdp = tcp && profile.isAdaptiveTcp();
         UpstreamSupport next;
         try {
@@ -892,6 +902,17 @@ final class RssUpstreamManager {
             log.debug("route upSvr src {} dst {} -> {}", srcHost, dstEp, next.getEndpoint().getEndpoint());
         }
         return next;
+    }
+
+    private static UpstreamSupport pinnedPeer(RandomList<UpstreamSupport> servers, String id) {
+        List<UpstreamSupport> peers = servers.readOnlySnapshot();
+        for (int i = 0; i < peers.size(); i++) {
+            UpstreamSupport peer = peers.get(i);
+            if (id.equals(peer.getRouteId())) {
+                return !peer.isClosed() && peer.getConfiguredWeight() > 0 && runtimeWeight(servers, peer) > 0 ? peer : null;
+            }
+        }
+        return null;
     }
 
     RandomList<UpstreamSupport> compatibleUpstreams(RandomList<UpstreamSupport> servers, String userKey,
@@ -928,13 +949,18 @@ final class RssUpstreamManager {
      * user's allowed set, honoring weights and capability health (RPC for RSS/nested/UDPClient,
      * DNS_UDP/DNS_TCP for standard SOCKS5).
      */
-    List<UpstreamSupport> selectDnsCandidates(TrafficUser user, boolean tcp, int maxAttempts) {
+    List<UpstreamSupport> selectDnsCandidates(TrafficUser user, boolean tcp, int maxAttempts, String upstreamId) {
         if (maxAttempts <= 0) {
             return Collections.emptyList();
         }
         RandomList<UpstreamSupport> servers = resolveUserServers(user);
         if (servers == null || servers.isEmpty()) {
             return Collections.emptyList();
+        }
+        if (upstreamId != null) {
+            UpstreamSupport peer = pinnedPeer(servers, upstreamId);
+            return peer != null && peer.isDnsCapable() && (isPrimaryDnsHealthy(peer, tcp) || canRetryDnsTcp(peer, tcp))
+                    ? Collections.singletonList(peer) : Collections.emptyList();
         }
         List<UpstreamSupport> all = servers.readOnlySnapshot();
         List<UpstreamSupport> primary = new ArrayList<>(all.size());
@@ -948,8 +974,7 @@ final class RssUpstreamManager {
             }
             if (isPrimaryDnsHealthy(candidate, tcp)) {
                 primary.add(candidate);
-            } else if (!tcp && candidate.isStandardSocks5()
-                    && candidate.isCapabilityHealthy(UpstreamSupport.Capability.DNS_TCP)) {
+            } else if (canRetryDnsTcp(candidate, tcp)) {
                 alternate.add(candidate);
             }
         }
@@ -963,6 +988,10 @@ final class RssUpstreamManager {
 
     UpstreamSupport selectHealthyRpc(TrafficUser user) {
         return nextHealthyRpcUpstream(resolveUserServers(user));
+    }
+
+    private static boolean canRetryDnsTcp(UpstreamSupport candidate, boolean tcp) {
+        return !tcp && candidate.isStandardSocks5() && candidate.isCapabilityHealthy(UpstreamSupport.Capability.DNS_TCP);
     }
 
     private static boolean isPrimaryDnsHealthy(UpstreamSupport candidate, boolean tcp) {

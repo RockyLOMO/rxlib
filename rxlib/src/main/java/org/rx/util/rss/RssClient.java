@@ -355,7 +355,8 @@ public final class RssClient {
         if (!normalizeAndValidateSocksServerIds(conf, globalEgress)) {
             return false;
         }
-        if (!normalizeAndValidateDefaultRoute(conf)) {
+        Map<String, RssClientConf.SocksServer> servers = indexSocksServers(conf.socksServers);
+        if (!normalizeAndValidateDefaultRoute(conf, servers)) {
             return false;
         }
         if (isRrpServerEnabled() && conf.rrpPort != null && conf.rrpPort <= 0) {
@@ -419,10 +420,10 @@ public final class RssClient {
                 log.warn("RSS UDP encryption for user {} requires RSS_UDP_AES_KEY", user.getUsername());
                 return false;
             }
-            if (!normalizeAndValidateUserSocksServers(user, conf.socksServers, conf.udpMtu, conf.managedUdp2raw)) {
+            if (!normalizeAndValidateUserSocksServers(user, servers, conf.udpMtu, conf.managedUdp2raw)) {
                 return false;
             }
-            if (!normalizeAndValidateUserRoute(user)) {
+            if (!normalizeAndValidateUserRoute(user, conf.defaultRouteMatcher, servers)) {
                 return false;
             }
             if (user.bandwidth != null && !user.bandwidth.isValid()) {
@@ -675,10 +676,9 @@ public final class RssClient {
         return addr != null && addr.getPort() > 0 && !addr.getHostString().trim().isEmpty();
     }
 
-    private static boolean normalizeAndValidateUserSocksServers(ShadowUser user, List<RssClientConf.SocksServer> specs,
+    private static boolean normalizeAndValidateUserSocksServers(ShadowUser user, Map<String, RssClientConf.SocksServer> index,
                                                                 Integer globalMtu,
                                                                 org.rx.net.transport.core.carrier.ManagedUdp2rawConfig globalManagedUdp2raw) {
-        Map<String, RssClientConf.SocksServer> index = indexSocksServers(specs);
         LinkedHashSet<String> selected = new LinkedHashSet<>();
         boolean explicit = !CollectionUtils.isEmpty(user.getSocksServers());
         for (String id : explicit ? user.getSocksServers() : index.keySet()) {
@@ -737,7 +737,7 @@ public final class RssClient {
         return enabled;
     }
 
-    private static boolean normalizeAndValidateDefaultRoute(RssClientConf conf) {
+    private static boolean normalizeAndValidateDefaultRoute(RssClientConf conf, Map<String, RssClientConf.SocksServer> servers) {
         try {
             if (conf.defaultRoute == null) {
                 conf.defaultRoute = UserRuleMatcher.defaultRoute();
@@ -751,6 +751,7 @@ public final class RssClient {
                 }
             }
             conf.defaultRouteMatcher = UserRuleMatcher.compileDefaultRoute(conf.defaultRoute, V2RayGeoManager.INSTANCE);
+            validateRouteTargets(conf.defaultRouteMatcher, servers, null);
             return true;
         } catch (RuntimeException e) {
             log.warn("rssConf defaultRoute invalid", e);
@@ -758,14 +759,25 @@ public final class RssClient {
         }
     }
 
-    private static boolean normalizeAndValidateUserRoute(ShadowUser user) {
+    private static boolean normalizeAndValidateUserRoute(ShadowUser user, UserRuleMatcher defaults,
+                                                         Map<String, RssClientConf.SocksServer> servers) {
         try {
             user.setRouteMatcher(UserRuleMatcher.compile(
                     user.getRoute(), V2RayGeoManager.INSTANCE, user.getUsername()));
+            validateRouteTargets(user.getRouteMatcher() != null ? user.getRouteMatcher() : defaults,
+                    servers, user.getSocksServers());
             return true;
         } catch (RuntimeException e) {
             log.warn("rssConf shadowUser {} route invalid", user.getUsername(), e);
             return false;
+        }
+    }
+
+    private static void validateRouteTargets(UserRuleMatcher matcher, Map<String, RssClientConf.SocksServer> servers,
+                                             List<String> allowed) {
+        if (matcher != null) {
+            matcher.validateUpstreams(id -> servers.containsKey(id) && weightOf(servers.get(id)) > 0
+                    && (CollectionUtils.isEmpty(allowed) || allowed.contains(id)));
         }
     }
 
@@ -1090,14 +1102,6 @@ public final class RssClient {
 
     static RouteAction matchUserRoute(TrafficUser user, String host, int dstPort, InetSocketAddress srcEp, RssClientConf conf) {
         return RssRouter.matchUserRoute(user, conf, host, dstPort, srcEp);
-    }
-
-    static UpstreamSupport selectCompatibleUpstream(RssUpstreamManager routes, RssClientConf conf,
-                                                    SocksContext e, SocksConfig profile, boolean tcp, boolean allowSourceSteering) {
-        if (routes == null) {
-            throw new InvalidException("No socks upstream snapshot available for {}", e.getFirstDestination());
-        }
-        return routes.selectCompatibleUpstream(conf, e, profile, tcp, allowSourceSteering);
     }
 
     static boolean isCompatibleUpstream(SocksConfig profile, UpstreamSupport support, boolean tcp) {

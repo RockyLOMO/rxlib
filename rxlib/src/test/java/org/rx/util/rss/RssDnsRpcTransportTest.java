@@ -119,6 +119,7 @@ public class RssDnsRpcTransportTest {
         RssServer.enforceServerDnsPolicy(outSvr);
 
         RssRpcApp realRpc = new RssRpcApp(outSvr);
+        CountDownLatch slowReplies = new CountDownLatch(2);
         AtomicInteger rpcRecordCalls = new AtomicInteger();
         AtomicInteger rpcResolveHostCalls = new AtomicInteger();
         SocksRpcContract observedRpc = new SocksRpcContract() {
@@ -141,7 +142,11 @@ public class RssDnsRpcTransportTest {
             @Override
             public byte[] queryDnsRecord(String domain, int type, boolean tcp, String token) {
                 rpcRecordCalls.incrementAndGet();
-                return realRpc.queryDnsRecord(domain, type, tcp, token);
+                byte[] response = realRpc.queryDnsRecord(domain, type, tcp, token);
+                if (domain.startsWith("slow-")) {
+                    slowReplies.countDown();
+                }
+                return response;
             }
         };
 
@@ -201,35 +206,16 @@ public class RssDnsRpcTransportTest {
             assertEquals("198.51.100.10",
                     DoHMessageCodec.decodeAddresses(Unpooled.wrappedBuffer(reloadReply), 0x1005).get(0).getHostAddress());
 
-            // 6. Observe pool saturation & timeout segmentation with delayed resolver (baseline measurement)
             resolver.delayMillis.set(1800L);
-            ExecutorService pool = Executors.newFixedThreadPool(3);
-            long satStartNanos = System.nanoTime();
-            int satRcodeTimeoutOrFail = 0;
-            try {
-                CountDownLatch go = new CountDownLatch(1);
-                List<Future<byte[]>> futures = new ArrayList<Future<byte[]>>();
-                for (int i = 0; i < 3; i++) {
-                    final int idx = i;
-                    futures.add(pool.submit(() -> {
-                        go.await();
-                        byte[] q = encodeDnsQuery(0x2000 + idx, "slow-" + idx + ".rss-test.invalid", DnsRecordType.A);
-                        return sendSocks5TcpDns(inPort, "192.0.2.1", q);
-                    }));
-                }
-                go.countDown();
-                for (Future<byte[]> f : futures) {
-                    byte[] r = f.get(10, TimeUnit.SECONDS);
-                    dnsEntries++;
-                    if ((r[3] & 0x0f) != 0) {
-                        satRcodeTimeoutOrFail++;
-                    }
-                }
-            } finally {
-                resolver.delayMillis.set(0L);
-                pool.shutdownNow();
-            }
-            long satElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - satStartNanos);
+            long satElapsedMs = assertDnsBatch(inPort, 3, 0x2000, "slow-", false, DnsResponseCode.SERVFAIL);
+            assertTrue(satElapsedMs <= 1600, "Pool saturation exhausted DNS deadline in " + satElapsedMs + "ms");
+            assertTrue(slowReplies.await(3, TimeUnit.SECONDS), "Both occupied leases must get late replies");
+            // Three failures can trip passive health. Run a real probe and reuse the same pool.
+            runtime.upstreamManager.refreshHealth();
+            resolver.delayMillis.set(5L);
+            long normalElapsedMs = assertDnsBatch(inPort, 3, 0x2100, "normal-", false, DnsResponseCode.NOERROR);
+            dnsEntries += 6;
+            assertEquals(0, rpcResolveHostCalls.get());
 
             assertTrue(rpcRecordCalls.get() >= 4, "Expected real queryDnsRecord RPC calls");
             assertTrue(resolver.udpPackets.get() + resolver.tcpPackets.get() >= 4,
@@ -237,10 +223,10 @@ public class RssDnsRpcTransportTest {
 
             System.out.printf(Locale.ROOT,
                     "[BASELINE T-01] dnsEntries=%d rpcQueryDnsRecord=%d rpcResolveHost=%d resolverUdp=%d resolverTcp=%d "
-                            + "satElapsedMs=%d satFailOrServfail=%d%n",
+                            + "satElapsedMs=%d satFailOrServfail=3 normalElapsedMs=%d normalSuccess=3%n",
                     dnsEntries, rpcRecordCalls.get(), rpcResolveHostCalls.get(),
                     resolver.udpPackets.get(), resolver.tcpPackets.get(),
-                    satElapsedMs, satRcodeTimeoutOrFail);
+                    satElapsedMs, normalElapsedMs);
         } finally {
             if (runtime != null) {
                 runtime.close();
@@ -255,6 +241,65 @@ public class RssDnsRpcTransportTest {
             rpcServer.close();
             outSvr.close();
             resolver.close();
+        }
+    }
+
+    @Test
+    void dnsDeadlineUsesConfiguredBounds() {
+        RssClientConf conf = new RssClientConf();
+        int[][] cases = {{0, 3500}, {1000, 1500}, {3000, 3000}, {10000, 8000}};
+        for (int[] c : cases) {
+            conf.rpcRequestTimeoutMillis = c[0];
+            assertEquals(c[1], RssDnsInterceptor.resolveDnsDeadlineMillis(conf));
+        }
+    }
+
+    private static long assertDnsBatch(int port, int count, int firstId, String prefix, boolean sameKey,
+                                       DnsResponseCode expected) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(count);
+        AtomicLong last = new AtomicLong(Long.MIN_VALUE);
+        CountDownLatch ready = new CountDownLatch(count), go = new CountDownLatch(1);
+        List<Future<byte[]>> replies = new ArrayList<>(count);
+        try {
+            for (int i = 0; i < count; i++) {
+                String name = prefix + (sameKey ? "" : i) + ".rss-test.invalid";
+                byte[] query = encodeDnsQuery(firstId + i, name, DnsRecordType.A);
+                replies.add(pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    byte[] wire = sendSocks5TcpDns(port, "192.0.2.1", query);
+                    last.accumulateAndGet(System.nanoTime(), Math::max);
+                    return wire;
+                }));
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            long start = System.nanoTime();
+            go.countDown();
+            for (int i = 0; i < count; i++) {
+                byte[] wire = replies.get(i).get(10, TimeUnit.SECONDS);
+                assertEquals(firstId + i, readTxId(wire));
+                assertEquals(expected.intValue(), wire[3] & 15);
+                if (expected == DnsResponseCode.NOERROR) {
+                    assertAddressAndTtl(wire, firstId + i);
+                }
+            }
+            return TimeUnit.NANOSECONDS.toMillis(last.get() - start + 999_999L);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static void assertAddressAndTtl(byte[] wire, int id) {
+        DefaultDnsQuery query = new DefaultDnsQuery(id);
+        DefaultDnsResponse response = DoHMessageCodec.decodeWireResponse(query, wire, true);
+        try {
+            DefaultDnsRawRecord answer = response.recordAt(DnsSection.ANSWER);
+            assertEquals(DnsRecordType.A, answer.type());
+            assertEquals(0xc633640a, answer.content().readInt(), "198.51.100.10");
+            assertTrue(answer.timeToLive() > 0 && answer.timeToLive() <= 60);
+        } finally {
+            response.release();
+            query.release();
         }
     }
 
@@ -781,38 +826,21 @@ public class RssDnsRpcTransportTest {
                 assertTrue(relay.droppedUdpPackets.get() >= 1, "Blocked UDP scenario must attempt UDP before falling back to TCP");
             }
 
-            // 2. 32-way concurrent cold single-flight coalescing == exactly 1 RPC; hot hit == 0 additional RPC
-            int beforeCoalesce = rpcRecordCalls.get();
             resolver.delayMillis.set(250L);
-            String coalDomain = "coalesce-" + tag + ".rss-test.invalid";
-            ExecutorService exec = Executors.newFixedThreadPool(32);
-            try {
-                CountDownLatch go = new CountDownLatch(1);
-                List<Future<byte[]>> futures = new ArrayList<Future<byte[]>>(32);
-                for (int i = 0; i < 32; i++) {
-                    final int txId = 0x5000 + i;
-                    futures.add(exec.submit(() -> {
-                        go.await();
-                        return sendSocks5TcpDns(inPort, "192.0.2.1", encodeDnsQuery(txId, coalDomain, DnsRecordType.A));
-                    }));
-                }
-                go.countDown();
-                for (int i = 0; i < 32; i++) {
-                    byte[] r = futures.get(i).get(10, TimeUnit.SECONDS);
-                    assertEquals(0x5000 + i, readTxId(r));
-                    assertEquals(0, r[3] & 0x0f);
-                }
-            } finally {
-                resolver.delayMillis.set(0L);
-                exec.shutdownNow();
+            for (int count : new int[]{16, 32}) {
+                int before = rpcRecordCalls.get();
+                String prefix = "coalesce-" + count + "-" + tag;
+                long elapsedMs = assertDnsBatch(inPort, count, 0x5000, prefix, true, DnsResponseCode.NOERROR);
+                assertEquals(before + 1, rpcRecordCalls.get(), "Single-flight must issue just one RPC");
+                byte[] hot = sendSocks5TcpDns(inPort, "192.0.2.1",
+                        encodeDnsQuery(++id, prefix + ".rss-test.invalid", DnsRecordType.A));
+                assertEquals(id, readTxId(hot));
+                assertEquals(0, hot[3] & 15);
+                assertAddressAndTtl(hot, id);
+                assertEquals(before + 1, rpcRecordCalls.get(), "Hot cache hit must issue 0 additional RPC");
+                System.out.printf("[DNS batch] blockUdp=%s requests=%d rpc=1 lastMs=%d%n", blockUdp, count, elapsedMs);
             }
-            assertEquals(beforeCoalesce + 1, rpcRecordCalls.get(),
-                    "32-way cold coalescing must issue exactly 1 queryDnsRecord RPC (blockUdp=" + blockUdp + ")");
-
-            // Hot cache hit -> 0 additional RPC
-            byte[] hotHit = sendSocks5TcpDns(inPort, "192.0.2.1", encodeDnsQuery(++id, coalDomain, DnsRecordType.A));
-            assertEquals(0, hotHit[3] & 0x0f);
-            assertEquals(beforeCoalesce + 1, rpcRecordCalls.get(), "Hot cache hit must issue 0 additional RPC");
+            resolver.delayMillis.set(0L);
 
             // 3. Single background refresh on TTL=2s entry (hotMinHits=2) -> exactly 1 additional RPC
             int beforeRefresh = rpcRecordCalls.get();
