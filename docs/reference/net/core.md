@@ -21,7 +21,7 @@
   传输特征位：压缩（`COMPRESS_*`）、对称加密（`CIPHER_*`）、HTTP 伪装、TLS、RSS 认证 TLS、RSS PSK AES。旧 `GFW`（`1 << 14`）已彻底移除并保留为禁用退役位（解析 `"GFW"` 或 `0x4000` 显式抛 `IllegalArgumentException`）；外层 TCP 出口包装统一收口至 `EgressCodec` / `EgressConfig`，私有安全通道默认使用 `SecurityMode.FAST`（`AES-128-GCM + HMAC-SHA256`，fail-closed），可靠 UDP-first 传输由 `org.rx.net.transport.core` 统一实现。
 
 - **`TcpBackpressureHandler`**:
-   TCP relay 管道中的背压控制器，通过监听 outbound 通道的 `channelWritabilityChanged` 事件，在写水位（Write Buffer Watermark）过高时自动挂起 inbound 读取操作，防止 OOM。这是高性能模式下内存泄漏防护的关键。
+   `org/rx/net/TcpBackpressureHandler.java` 监听写端的 `channelWritabilityChanged`。写端不可写时立即暂停来源读取，恢复可写时立即解除背压。两种状态变化都会取消待执行的复查，只有同状态重复通知才合并复查。默认回调通过 `Sockets.pauseRead/resumeRead` 只管理 `READ_PAUSE_BACKPRESSURE`，保留带宽限制等其他暂停原因。`RssNativeHub` 通过 `installPair` 双向安装，定制回调用 `install`。重复跨越水位、事件传播及关闭恢复见 `TcpBackpressureHandlerTest`。
 
 - **`GlobalChannelHandler`**:
   全局 Channel 处理器，通常用于处理未捕获的异常、拦截连接生命周期并对接指标监控框架。

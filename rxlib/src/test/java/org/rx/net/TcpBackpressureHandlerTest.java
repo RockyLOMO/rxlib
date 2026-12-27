@@ -301,6 +301,45 @@ public class TcpBackpressureHandlerTest {
     }
 
     @Test
+    public void repeatedHighWatermarkPausesImmediatelyAndPreservesOtherReasons() {
+        EmbeddedChannel inbound = new EmbeddedChannel();
+        EmbeddedChannel outbound = new EmbeddedChannel();
+        AtomicInteger starts = new AtomicInteger();
+        AtomicInteger ends = new AtomicInteger();
+        try {
+            TcpBackpressureHandler.install(inbound, outbound, (in, out) -> {
+                starts.incrementAndGet();
+                Sockets.pauseRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
+            }, (in, out, cause) -> {
+                ends.incrementAndGet();
+                Sockets.resumeRead(in, Sockets.READ_PAUSE_BACKPRESSURE);
+            });
+            for (int round = 1; round <= 2; round++) {
+                outbound.unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+                outbound.runPendingTasks();
+                assertFalse(inbound.config().isAutoRead(), "must pause immediately on high watermark " + round);
+                outbound.pipeline().fireChannelWritabilityChanged();
+                assertEquals(round, starts.get());
+
+                if (round == 2) {
+                    Sockets.pauseRead(inbound, Sockets.READ_PAUSE_BANDWIDTH);
+                }
+                outbound.unsafe().outboundBuffer().setUserDefinedWritability(1, true);
+                outbound.runPendingTasks();
+                outbound.pipeline().fireChannelWritabilityChanged();
+                assertEquals(round, ends.get());
+                assertEquals(round == 1, inbound.config().isAutoRead());
+            }
+            assertEquals(Sockets.READ_PAUSE_BANDWIDTH, Sockets.readPauseMask(inbound));
+            Sockets.resumeRead(inbound, Sockets.READ_PAUSE_BANDWIDTH);
+            assertTrue(inbound.config().isAutoRead());
+        } finally {
+            outbound.finishAndReleaseAll();
+            inbound.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     public void factor4_recoveryResumesImmediatelyWithoutCooldownStall() {
         EmbeddedChannel inbound = new EmbeddedChannel();
         EmbeddedChannel outbound = new EmbeddedChannel();
