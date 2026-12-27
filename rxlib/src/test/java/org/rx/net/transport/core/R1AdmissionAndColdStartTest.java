@@ -51,6 +51,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.rx.net.transport.core.path.UdpPacingScheduler.Lane.*;
+import static org.rx.net.transport.core.path.UdpPacingScheduler.WireKind.BULK_DATA;
+import static org.rx.net.transport.core.path.UdpPacingScheduler.WireKind.PARITY_OR_COPY;
 
 /**
  * R1 verification covering P01 (atomic reliable KCP admission, optional parity shedding, anti-amp pre-gating,
@@ -61,6 +64,142 @@ public class R1AdmissionAndColdStartTest {
     private static final String USER = "r1User";
     private static final String PASS = "R1StrongSecret2026!";
 
+    private static final class TestPath implements UdpPath {
+        boolean writable;
+        boolean active = true;
+        int sentCount;
+        @Override public UdpCarrierMode carrierMode() { return UdpCarrierMode.DIRECT; }
+        @Override public int wireMtu() { return 1200; }
+        @Override public boolean isActive() { return active; }
+        @Override public boolean isWritable() { return writable; }
+        @Override public boolean sendUdp(ByteBuf packet) {
+            sentCount++;
+            packet.release();
+            return true;
+        }
+    }
+
+    @Test
+    void optionalParityReclaimsOnlyTheDeficitForReliableTraffic() {
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(32768);
+        RecoveryMemoryBudget.Slice slice = new RecoveryMemoryBudget.Slice(budget, 32768);
+        try (UdpPacingScheduler scheduler = new UdpPacingScheduler(new TestPath(), new SendBudget(), slice)) {
+            ByteBuf parity = Unpooled.buffer(128).writeZero(128);
+            assertTrue(scheduler.submit(BULK, PARITY_OR_COPY, parity, 0, 0));
+            long otherUsage = slice.remainingBytes() - 1199;
+            assertTrue(slice.tryReserve(otherUsage));
+            try {
+                assertTrue(scheduler.tryReserveReliable(1200, 0), "128 B parity covers the 1 B shortfall");
+                assertEquals(0, parity.refCnt());
+                assertEquals(1, scheduler.shedParityDrops());
+                assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(1200).writeZero(1200), 0, 0));
+                assertEquals(1200, slice.usedBytes() - otherUsage);
+                assertEquals(0, scheduler.reliableRejectedDrops());
+            } finally {
+                slice.release(otherUsage);
+            }
+        }
+        assertEquals(0, budget.usedBytes());
+    }
+
+    @Test
+    void pacingTokensAndReservationsAtExactMillisecondBoundaries() {
+        TestPath path = new TestPath();
+        path.writable = true;
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(128 * 1024);
+        RecoveryMemoryBudget.Slice slice = new RecoveryMemoryBudget.Slice(budget, budget.limitBytes());
+        SendBudget sb = new SendBudget(4L << 20, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15, 65536);
+        try (UdpPacingScheduler scheduler = new UdpPacingScheduler(path, sb, slice)) {
+            assertEquals(62914, sb.availableBulkBytes(0));
+            sb.chargeBulk(62914 - 1200, 0);
+            assertTrue(scheduler.tryReserveReliable(1200, 0));
+            assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(1200).writeZero(1200), 0, 0));
+            assertEquals(1, scheduler.fastPathSends());
+            assertEquals(0, sb.availableBulkBytes(0));
+            assertEquals(4194, sb.availableBulkBytes(1));
+            sb.chargeBulk(4194 - 1199, 1);
+            assertTrue(scheduler.tryReserveReliable(1200, 1));
+            assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(1200).writeZero(1200), 0, 1));
+            scheduler.drain(1);
+            scheduler.drain(1);
+            assertEquals(1200, slice.usedBytes());
+            assertEquals(1, scheduler.nextDelayMillis(1));
+            scheduler.drain(2);
+            assertEquals(0, slice.usedBytes());
+            assertEquals(1, scheduler.maxBulkQueueDwellMillis());
+            assertEquals(2400, scheduler.sentWireBytes());
+            assertEquals(62914 + 4194 + 1, sb.totalWireChargedBytes());
+            assertEquals(58720, sb.availableBulkBytes(15));
+            assertEquals(62914, sb.availableBulkBytes(500));
+            assertEquals(-1, scheduler.nextDelayMillis(500));
+        }
+    }
+
+    @Test
+    void boundedQueuesRejectOrEvictAtCapacityAndRefundOnClear() {
+        TestPath path = new TestPath();
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(4 << 20);
+        RecoveryMemoryBudget.Slice slice = new RecoveryMemoryBudget.Slice(budget, budget.limitBytes());
+        try (UdpPacingScheduler scheduler = new UdpPacingScheduler(path, new SendBudget(), slice)) {
+            for (UdpPacingScheduler.Lane lane : UdpPacingScheduler.Lane.values()) {
+                int limit = lane == BULK ? 1024 : 256;
+                UdpPacingScheduler.WireKind kind = lane == BULK ? BULK_DATA : UdpPacingScheduler.WireKind.valueOf(lane.name());
+                ByteBuf first = Unpooled.buffer(1).writeByte(1);
+                assertTrue(scheduler.submit(lane, kind, first, 0, 0, true));
+                for (int i = 1; i < limit; i++) {
+                    assertTrue(scheduler.submit(lane, kind, Unpooled.buffer(1).writeByte(1), 0, 0, true));
+                    if (lane == BULK && (i == 510 || i == 511)) {
+                        assertEquals(i == 510, scheduler.tryReserveReliable(1, 0));
+                        scheduler.releaseUnspentReliableReservations();
+                    }
+                }
+                ByteBuf extra = Unpooled.buffer(1).writeByte(1);
+                assertEquals(lane == INTERACTIVE, scheduler.submit(lane, kind, extra, 0, 0, true));
+                assertEquals(lane == INTERACTIVE ? 0 : 1, first.refCnt());
+                assertEquals(lane == INTERACTIVE ? 1 : 0, extra.refCnt());
+                assertEquals(limit, scheduler.queuedPacketCount());
+                assertEquals(limit, slice.usedBytes());
+                scheduler.clear();
+                assertEquals(0, first.refCnt() + extra.refCnt());
+                assertEquals(0, slice.usedBytes());
+                assertTrue(scheduler.tryReserveReliable(1200, 0));
+                scheduler.clear();
+                assertEquals(0, scheduler.reservedReliablePackets());
+                assertEquals(0, budget.usedBytes());
+            }
+        }
+    }
+
+    @Test
+    void bulkByteLimitRetainsReliableDataAndShedsOnlyMissingBytes() {
+        TestPath path = new TestPath();
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(4 << 20);
+        RecoveryMemoryBudget.Slice slice = new RecoveryMemoryBudget.Slice(budget, budget.limitBytes());
+        try (UdpPacingScheduler scheduler = new UdpPacingScheduler(path, new SendBudget(), slice)) {
+            ByteBuf parity = Unpooled.buffer(128).writeZero(128);
+            assertTrue(scheduler.submit(BULK, PARITY_OR_COPY, parity, 0, 0));
+            for (int i = 0; i < 63; i++) {
+                assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(32768).writeZero(32768), 0, 0));
+            }
+            int limit = 2 << 20;
+            int toLimit = 32768 - 128 - 1199;
+            assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(toLimit).writeZero(toLimit), 0, 0));
+            assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(1200).writeZero(1200), 0, 0));
+            assertEquals(0, parity.refCnt());
+            assertEquals(limit - 127, scheduler.queuedBytes());
+            assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(126).writeZero(126), 0, 0));
+            assertEquals(limit - 1, scheduler.queuedBytes());
+            assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(1).writeByte(1), 0, 0));
+            assertEquals(limit, scheduler.queuedBytes());
+            ByteBuf rejected = Unpooled.buffer(1).writeByte(1);
+            assertFalse(scheduler.submit(BULK, BULK_DATA, rejected, 0, 0));
+            assertEquals(0, rejected.refCnt());
+            assertEquals(limit, budget.usedBytes());
+        }
+        assertEquals(0, budget.usedBytes());
+    }
+
     @Test
     @Timeout(20)
     public void p01_atomicReliableReservation_shedsOptionalParityAndNeverDropsReliable() {
@@ -68,20 +207,7 @@ public class R1AdmissionAndColdStartTest {
         RecoveryMemoryBudget.Slice slice = new RecoveryMemoryBudget.Slice(budget, 16 * 1024);
         SendBudget sb = new SendBudget(256L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
                 SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 25);
-        AtomicBoolean writable = new AtomicBoolean(false);
-        AtomicBoolean active = new AtomicBoolean(true);
-        AtomicInteger sentCount = new AtomicInteger();
-        UdpPath mockPath = new UdpPath() {
-            @Override public UdpCarrierMode carrierMode() { return UdpCarrierMode.DIRECT; }
-            @Override public int wireMtu() { return 1200; }
-            @Override public boolean isActive() { return active.get(); }
-            @Override public boolean isWritable() { return writable.get(); }
-            @Override public boolean sendUdp(ByteBuf packet) {
-                sentCount.incrementAndGet();
-                packet.release();
-                return true;
-            }
-        };
+        TestPath mockPath = new TestPath();
 
         UdpPacingScheduler sched = new UdpPacingScheduler(mockPath, sb, slice);
         try {
@@ -113,15 +239,15 @@ public class R1AdmissionAndColdStartTest {
             assertTrue(sched.shedParityDrops() > 0L, "Optional parity must be shed under budget/dwell pressure");
 
             // Unspent reservation rollback (e.g. KCP coalescing 2 segments into 1 UDP packet)
-            writable.set(true);
+            mockPath.writable = true;
             sched.drain(now + 20L);
             sched.drain(now + 60L);
             assertTrue(sched.bulkQueueDwellSamples() > 0L);
             assertTrue(sched.maxBulkQueueDwellMillis() <= 60L);
-            assertTrue(sentCount.get() >= admitted);
+            assertTrue(mockPath.sentCount >= admitted);
 
             // Verify tryReserveReliable + releaseUnspentReliableReservations refunds MemorySlice cleanly
-            writable.set(false);
+            mockPath.writable = false;
             long beforeUsed = slice.usedBytes();
             assertTrue(sched.tryReserveReliable(1000, now + 100L));
             assertEquals(1, sched.reservedReliablePackets());
@@ -130,7 +256,7 @@ public class R1AdmissionAndColdStartTest {
             assertEquals(beforeUsed, slice.usedBytes(), "Unspent reservation must refund MemorySlice");
 
             // Inactive UDP channel must reject reliable admission before KCP stamps packets
-            active.set(false);
+            mockPath.active = false;
             assertFalse(sched.tryReserveReliable(1000, now + 100L));
             assertFalse(sched.canAcceptReliable(1000, now + 100L));
         } finally {
