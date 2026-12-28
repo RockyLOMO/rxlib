@@ -4,8 +4,10 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundBuffer;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.socket.DatagramPacket;
+import io.netty.util.Attribute;
 import io.netty.util.ReferenceCountUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.rx.net.NetworkFlowControl;
@@ -25,10 +27,133 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
     private final SocketConfig config;
     private final boolean forceBackpressure;
+    // Cached per-channel Attribute slots eliminate 5 linear DefaultAttributeMap scans per UDP packet.
+    private Attribute<SocketConfig> attrConf;
+    private Attribute<Integer> attrLimitBytes;
+    private Attribute<Integer> attrLimitPackets;
+    private Attribute<AtomicInteger> attrPendingBytes;
+    private Attribute<AtomicInteger> attrPendingPackets;
+    // EventLoop-confined coalesced accounting for voidPromise resolved-recipient writes (0 promise/listener allocs!).
+    private int batchedVoidBytes;
+    private int batchedVoidPackets;
+    private int batchedVoidLimitPackets;
+    private AtomicInteger batchedVoidPendingBytes;
+    private AtomicInteger batchedVoidPendingPackets;
 
     public UdpFinalEgressGuardHandler(SocketConfig config, boolean forceBackpressure) {
         this.config = config;
         this.forceBackpressure = forceBackpressure;
+    }
+
+    @Override
+    public void handlerAdded(ChannelHandlerContext ctx) {
+        Channel ch = ctx.channel();
+        this.attrConf = ch.attr(SocketConfig.ATTR_CONF);
+        this.attrLimitBytes = ch.attr(Sockets.ATTR_UDP_WRITE_LIMIT_BYTES);
+        this.attrLimitPackets = ch.attr(Sockets.ATTR_UDP_WRITE_LIMIT_PACKETS);
+        this.attrPendingBytes = ch.attr(Sockets.ATTR_UDP_PENDING_WRITE_BYTES);
+        this.attrPendingPackets = ch.attr(Sockets.ATTR_UDP_PENDING_WRITE_PACKETS);
+    }
+
+    @Override
+    public void flush(ChannelHandlerContext ctx) {
+        ctx.flush();
+        reconcileBatchedVoidWrites(ctx.channel());
+    }
+
+    @Override
+    public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+        reconcileBatchedVoidWrites(ctx.channel());
+        ctx.fireChannelWritabilityChanged();
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+        releaseAllBatchedVoidWrites();
+        ctx.fireChannelInactive();
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        releaseAllBatchedVoidWrites();
+    }
+
+    private void reconcileBatchedVoidWrites(Channel channel) {
+        if (batchedVoidBytes <= 0 && batchedVoidPackets <= 0) {
+            return;
+        }
+        ChannelOutboundBuffer outBuf = channel.unsafe() != null ? channel.unsafe().outboundBuffer() : null;
+        long stillPending = outBuf == null ? 0L : outBuf.totalPendingWriteBytes();
+        if (stillPending <= 0L) {
+            releaseAllBatchedVoidWrites();
+            return;
+        }
+        if (stillPending < batchedVoidBytes) {
+            int drained = batchedVoidBytes - (int) stillPending;
+            batchedVoidBytes -= drained;
+            if (batchedVoidPendingBytes != null) {
+                batchedVoidPendingBytes.addAndGet(-drained);
+            }
+        }
+    }
+
+    private void releaseAllBatchedVoidWrites() {
+        int b = batchedVoidBytes;
+        int p = batchedVoidPackets;
+        batchedVoidBytes = 0;
+        batchedVoidPackets = 0;
+        if (b > 0 && batchedVoidPendingBytes != null) {
+            batchedVoidPendingBytes.addAndGet(-b);
+        }
+        if (p > 0 && batchedVoidLimitPackets > 0 && batchedVoidPendingPackets != null) {
+            batchedVoidPendingPackets.addAndGet(-p);
+        }
+    }
+
+    private SocketConfig effectiveConfigFast(Channel channel) {
+        SocketConfig conf = attrConf != null ? attrConf.get() : null;
+        return conf != null ? conf : (config != null ? config : Sockets.udpEffectiveConfig(channel, null));
+    }
+
+    private AtomicInteger pendingBytesStateFast(Channel channel) {
+        if (attrPendingBytes != null) {
+            AtomicInteger s = attrPendingBytes.get();
+            if (s != null) {
+                return s;
+            }
+        }
+        return Sockets.udpPendingWriteBytesState(channel);
+    }
+
+    private AtomicInteger pendingPacketsStateFast(Channel channel) {
+        if (attrPendingPackets != null) {
+            AtomicInteger s = attrPendingPackets.get();
+            if (s != null) {
+                return s;
+            }
+        }
+        return Sockets.udpPendingWritePacketsState(channel);
+    }
+
+    private int writeLimitBytesFast(Channel channel, SocketConfig effectiveConfig, UdpBackpressurePolicy udpPolicy) {
+        Integer override = attrLimitBytes != null ? attrLimitBytes.get() : null;
+        int limit = override != null && override > 0 ? override : 0;
+        if (limit <= 0 && effectiveConfig != null && effectiveConfig.getUdpWriteLimitBytes() > 0) {
+            limit = effectiveConfig.getUdpWriteLimitBytes();
+        }
+        if (limit <= 0) {
+            limit = Sockets.udpWriteLimitBytesByWatermark(channel);
+        }
+        int globalLimit = NetworkFlowControl.DEFAULT.config().getUdpMaxPendingBytes();
+        return globalLimit > 0 ? Math.min(limit, globalLimit) : limit;
+    }
+
+    private int writeLimitPacketsFast() {
+        Integer override = attrLimitPackets != null ? attrLimitPackets.get() : null;
+        if (override != null && override > 0) {
+            return override;
+        }
+        return NetworkFlowControl.DEFAULT.config().getUdpMaxPendingPackets();
     }
 
     @Override
@@ -62,7 +187,7 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
 
     private void writeDatagram(ChannelHandlerContext ctx, DatagramPacket packet, ChannelPromise promise, boolean forceFlush) {
         Channel channel = ctx.channel();
-        SocketConfig effectiveConfig = Sockets.udpEffectiveConfig(channel, config);
+        SocketConfig effectiveConfig = effectiveConfigFast(channel);
         String metricPrefix = Sockets.udpFinalMetricPrefix(effectiveConfig);
         String tags = "path=final-egress";
         int bytes = packet.content().readableBytes();
@@ -75,7 +200,8 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
         }
 
         InetSocketAddress recipient = packet.recipient();
-        int limitBytes = Sockets.udpWriteLimitBytes(channel);
+        UdpBackpressurePolicy udpPolicy = NetworkFlowControl.DEFAULT.udpBackpressurePolicy();
+        int limitBytes = writeLimitBytesFast(channel, effectiveConfig, udpPolicy);
         int udpMtu = effectiveConfig != null ? Math.max(0, effectiveConfig.getUdpMtu()) : 0;
         if (!(packet instanceof UdpMtuProbeDatagramPacket) && udpMtu > 0 && bytes > udpMtu) {
             Sockets.releaseUdpPacketByMtu(packet, metricPrefix, tags, bytes, udpMtu);
@@ -84,7 +210,6 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
             return;
         }
 
-        UdpBackpressurePolicy udpPolicy = NetworkFlowControl.DEFAULT.udpBackpressurePolicy();
         boolean unresolved = recipient != null && recipient.isUnresolved();
         boolean trackBackpressure = unresolved || udpPolicy.isEnabled()
                 && (forceBackpressure || udpMtu > 0 || udpPolicy.hasConfiguredPendingLimit());
@@ -93,9 +218,9 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
             return;
         }
 
-        AtomicInteger pendingBytes = Sockets.udpPendingWriteBytesState(channel);
-        AtomicInteger pendingPackets = Sockets.udpPendingWritePacketsState(channel);
-        int limitPackets = udpPolicy.writeLimitPackets(channel);
+        AtomicInteger pendingBytes = pendingBytesStateFast(channel);
+        AtomicInteger pendingPackets = pendingPacketsStateFast(channel);
+        int limitPackets = writeLimitPacketsFast();
         UdpBackpressureDecision decision = udpPolicy.reserve(channel, bytes, pendingBytes, pendingPackets,
                 limitBytes, limitPackets, "final-");
         if (!decision.accepted) {
@@ -121,6 +246,36 @@ public final class UdpFinalEgressGuardHandler extends ChannelDuplexHandler {
 
         if (!unresolved && !decision.tracked && !process.tracked && promise.isVoid()) {
             writeToTransport(ctx, packet, promise, forceFlush);
+            return;
+        }
+
+        // Fast path for resolved voidPromise writes without process-wide limit: coalesce per-channel
+        // pending release across write()..flush() with zero DefaultChannelPromise or listener allocation.
+        if (!unresolved && !process.tracked && promise.isVoid()) {
+            if (decision.tracked) {
+                batchedVoidPendingBytes = pendingBytes;
+                batchedVoidPendingPackets = pendingPackets;
+                batchedVoidLimitPackets = limitPackets;
+                batchedVoidBytes += bytes;
+                batchedVoidPackets++;
+            }
+            try {
+                writeToTransport(ctx, packet, promise, forceFlush);
+                if (forceFlush) {
+                    reconcileBatchedVoidWrites(channel);
+                }
+            } catch (Throwable e) {
+                if (decision.tracked) {
+                    batchedVoidBytes -= bytes;
+                    batchedVoidPackets--;
+                    udpPolicy.release(bytes, pendingBytes, pendingPackets, limitPackets);
+                }
+                ReferenceCountUtil.release(packet);
+                Sockets.recordUdpMetric(metricPrefix, "drop.count",
+                        Sockets.appendUdpMetricTags(tags,
+                                "reason=final-write-throw,limitBucket=" + Sockets.udpLimitBucket(limitBytes)));
+                log.warn("UDP final write throw channel={} recipient={}", channel, packet.recipient(), e);
+            }
             return;
         }
 

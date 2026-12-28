@@ -42,6 +42,7 @@ public final class KcpSegment {
     int rto;
     int fastack;
     int xmit;
+    int dataLen;
     ByteBuf data;
 
     private KcpSegment(Recycler.Handle<KcpSegment> recyclerHandle) {
@@ -74,11 +75,12 @@ public final class KcpSegment {
         seg.fastack = 0;
         seg.xmit = 0;
         seg.data = data;
+        seg.dataLen = data == null ? 0 : data.readableBytes();
         return seg;
     }
 
     int dataLength() {
-        return data == null ? 0 : data.readableBytes();
+        return dataLen;
     }
 
     void unlink() {
@@ -115,6 +117,7 @@ public final class KcpSegment {
     void recycle() {
         ByteBuf buf = data;
         data = null;
+        dataLen = 0;
         if (buf != null) {
             buf.release();
         }

@@ -291,6 +291,35 @@ public class NetworkFlowControlTest {
     }
 
     @Test
+    public void testFinalGuardCoalescedVoidPromiseReleasesOnFlush() {
+        NetworkTrafficConfig config = new NetworkTrafficConfig();
+        config.setUdpMaxPendingBytes(4096);
+        config.setUdpMaxPendingPackets(8);
+        NetworkFlowControl.DEFAULT.refresh(config);
+
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            Sockets.addUdpFinalEgressGuard(channel.pipeline(), new SocketConfig());
+            InetSocketAddress dst = new InetSocketAddress("127.0.0.1", 5353);
+            for (int i = 0; i < 4; i++) {
+                channel.write(new DatagramPacket(Unpooled.wrappedBuffer(new byte[100]), dst), channel.voidPromise());
+            }
+            assertEquals(400, Sockets.udpPendingWriteBytes(channel));
+            assertEquals(4, Sockets.udpPendingWritePackets(channel));
+            channel.flush();
+            assertEquals(0, Sockets.udpPendingWriteBytes(channel));
+            assertEquals(0, Sockets.udpPendingWritePackets(channel));
+            for (int i = 0; i < 4; i++) {
+                DatagramPacket out = channel.readOutbound();
+                assertNotNull(out);
+                out.release();
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     public void testFinalGuardStillEnforcesMtuWhenUdpBackpressureDisabled() {
         NetworkTrafficConfig config = new NetworkTrafficConfig();
         config.setUdpBackpressureEnabled(false);

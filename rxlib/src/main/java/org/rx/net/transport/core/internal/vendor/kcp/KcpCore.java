@@ -19,6 +19,7 @@ package org.rx.net.transport.core.internal.vendor.kcp;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import org.rx.net.transport.core.internal.ReusableHeapScratch;
 
 /**
  * Minimal, zero-allocation-oriented Java 8 port of KCP ({@code ikcpcb}).
@@ -58,6 +59,7 @@ public final class KcpCore {
     public static final int IKCP_FASTACK_LIMIT = 5;   // max times to trigger fastack
 
     private final ByteBufAllocator alloc;
+    private final ReusableHeapScratch txPacketScratch = new ReusableHeapScratch();
     private final int conv;
     private final KcpOutput output;
 
@@ -745,6 +747,7 @@ public final class KcpCore {
         rcvQueueBytes -= segLen;
         ByteBuf payload = seg.data;
         seg.data = null;
+        seg.dataLen = 0;
         seg.recycle();
         if (memoryHook != null && segLen > 0) {
             memoryHook.releaseBytes(segLen);
@@ -852,6 +855,7 @@ public final class KcpCore {
                             remPayload -= takePay;
                         }
                         old.frg = 0;
+                        old.dataLen += extend;
                         sndQueueBytes += extend;
                         totalLen -= extend;
                         sent += extend;
@@ -1360,12 +1364,7 @@ public final class KcpCore {
     }
 
     private ByteBuf allocPacketBuf() {
-        ByteBuf buf = alloc.ioBuffer(wireHeadroom + mtu);
-        if (wireHeadroom > 0) {
-            buf.writerIndex(wireHeadroom);
-            buf.readerIndex(wireHeadroom);
-        }
-        return buf;
+        return txPacketScratch.borrow(wireHeadroom + mtu, wireHeadroom);
     }
 
     private static void encodeHeader(ByteBuf out, int conv, int cmd, int frg, int wnd, int ts, int sn, int una, int len) {
@@ -1823,6 +1822,7 @@ public final class KcpCore {
             return;
         }
         released = true;
+        txPacketScratch.close();
         if (sendGate != null && waitSnd() != 0) {
             sendGate.onBacklogChanged(false);
         }

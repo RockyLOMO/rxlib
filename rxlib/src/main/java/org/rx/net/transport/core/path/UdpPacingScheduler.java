@@ -130,7 +130,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
     }
 
     private long parityHeadroomBytes() {
-        return Math.min(32L * 1024L, Math.max(4L * 1024L, computeDwellCapBytes() / 4L));
+        return Math.min(16L * 1024L, Math.max(4L * 1024L, computeDwellCapBytes() / 8L));
     }
 
     /**
