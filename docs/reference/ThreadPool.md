@@ -158,7 +158,7 @@ app:
     netControlReserve: 16
 ```
 
-1 vCPU / 768 MiB 基线默认预算：Global（`minIdle=1, normalMax=4, compMax=4, hardMax=8`）+ Net（`minIdle=1, normalMax=8, compMax=8, hardMax=16, queueCap=1024, controlReserve=16`），共享总预算上限 `24`；多核环境按 `effectiveCpuCores` 线性扩展。`maxPoolSize` 默认 `1000`，只在它小于上面算出的 `hardMax` 时才把 Global/Net 的硬上限压下来；1 核时 `8` 和 `16` 都小于 `1000`，这项不生效。
+1 vCPU / 896 MiB 基线默认预算：Global（`minIdle=1, normalMax=4, compMax=4, hardMax=8`）+ Net（`minIdle=1, normalMax=8, compMax=8, hardMax=16, queueCap=1024, controlReserve=16`），共享总预算上限 `24`；多核环境按 `effectiveCpuCores` 线性扩展。`maxPoolSize` 默认 `1000`，只在它小于上面算出的 `hardMax` 时才把 Global/Net 的硬上限压下来；1 核时 `8` 和 `16` 都小于 `1000`，这项不生效。
 
 ---
 

@@ -1,6 +1,6 @@
 # UDP 能力使用说明
 
-本文整理 rxlib 当前 UDP 相关能力：基础 UDP channel、SOCKS/SS UDP relay、压缩、多倍发包、端口跳跃、udp2raw、FEC、DNS/NTP 与 MTU/背压。可靠字节流见 [transport.md](transport.md) 的 Transport Core；打洞见 [punch.md](punch.md)。`org.rx.net.transport.UdpClient*`、`KcpClient*`、`org.rx.net.udp.UdpHolePunch*` 和 `org.rx.net.transport.hybrid.*` 已删除或整文件注释，不是现行 API。配置字段 `udpClient` 和类 `UdpClientUpstream` 仍表示外部 UDP 映射，不要和已删除的 `UdpClient` 混用。当前项目按高性能模式维护，默认 Java 8，UDP 热点路径避免阻塞、反射、正则和无意义对象分配。
+本文整理 rxlib 当前 UDP 相关能力：基础 UDP channel、SOCKS/SS UDP relay、压缩、多倍发包、端口跳跃、udp2raw、FEC、DNS/NTP 与 MTU/背压。可靠字节流见 [transport.md](transport.md) 的 Transport Core；打洞见 [punch.md](punch.md)。`org.rx.net.transport.UdpClient*`、`KcpClient*`、`org.rx.net.udp.UdpHolePunch*` 和 `org.rx.net.transport.hybrid.*` 已删除或整文件注释，不是现行 API。配置字段 `udpClient` 和类 `UdpClientUpstream` 仍表示外部 UDP 映射，不要和已删除的 `UdpClient` 混用。当前项目以 Linux 1 vCPU / JDK 21 / 896 MiB 整机内存为性能基线（`master` 保持 Java 8 兼容不报错），UDP 热点路径避免阻塞、反射、正则和无意义对象分配。
 
 ## 两套平面
 
