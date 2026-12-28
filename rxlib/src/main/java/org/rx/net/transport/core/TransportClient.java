@@ -343,7 +343,8 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                             streamCh.localAddress() instanceof InetSocketAddress ? (InetSocketAddress) streamCh.localAddress() : null,
                             targetTcp,
                             config.getMaxFrameBytes(),
-                            null, // Native streams have no legacy adaptive key.
+                            // Native streams have no legacy adaptive key. Keep isAdaptiveUdpNegotiated() false.
+                            null,
                             true,
                             true,
                             false,

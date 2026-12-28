@@ -195,7 +195,7 @@ public final class TransportPipeline {
         }
         int count = 0;
         for (Map.Entry<String, ChannelHandler> e : pipeline) {
-            // Physical rxEgress* framing is not business zlib.
+            // Physical TCP egress ZLIB_STORED framing (rxEgress*) is a separate physical boundary, not business zlib (T5.2).
             if (isPhysicalEgressHandlerName(e.getKey())) {
                 continue;
             }

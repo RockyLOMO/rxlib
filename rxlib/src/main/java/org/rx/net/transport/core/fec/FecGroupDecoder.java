@@ -245,6 +245,7 @@ public final class FecGroupDecoder implements AutoCloseable {
 
         int bodyOffset = pos + FecGroupEncoder.HEADER_BYTES;
         if (!isParity) {
+            // Systematic delivery hands off a retained slice immediately, without waiting for parity or copying.
             // Deliver originals even if buffering for sibling recovery is denied.
             deliverDirect(wirePacket, bodyOffset, len, appOut);
             if (group.shards == null || group.shards[shardIdx] != null) {
@@ -254,6 +255,7 @@ public final class FecGroupDecoder implements AutoCloseable {
         }
         int prefix = isParity ? 0 : 2;
         int allocLen = Math.max(prefix + len, group.shardLen);
+        // Atomically reserve recovery bytes before borrowing or allocating a data or parity shard.
         if (memorySlice != null && !memorySlice.tryReserve(allocLen)) {
             stats.evictedGroups++;
             if (group.memoryBytes == 0) {
@@ -333,6 +335,7 @@ public final class FecGroupDecoder implements AutoCloseable {
                         curBurst = 0;
                     }
                 } else if (i < k) {
+                    // Only missing data needs an output buffer. decodeMissingDataOnly leaves missing parity slots null.
                     rsShards[i] = borrowShard(shardLen);
                     curBurst++;
                     if (curBurst > maxBurst) {

@@ -46,6 +46,8 @@ public abstract class SessionPacketEnvelope {
     private int rxTcpEpoch = 1;
     private UdpSequenceWindow rxTcpReplay;
 
+    // T09: Reusing these event-loop-confined crypto buffers avoids roughly four heap byte[]
+    // allocations per packet once the scratch arrays have grown to fit the payload.
     private final byte[] nonceScratch = new byte[12];
     private final byte[] aadScratch = new byte[ENVELOPE_HEADER_BYTES];
     private byte[] txPlainScratch = new byte[2048];
@@ -122,7 +124,10 @@ public abstract class SessionPacketEnvelope {
         }
     }
 
-    /** The caller retains ownership of the payload. */
+    /**
+     * Seals an outbound packet for {@code epoch}. The caller retains ownership of the payload.
+     * This method borrows {@code payload} without releasing it and returns a packet the caller must release.
+     */
     public final ByteBuf seal(ByteBufAllocator alloc, int pktType, int epoch, ByteBuf payload) {
         return sealInternal(alloc, pktType, epoch, false, 0, payload);
     }
@@ -190,7 +195,13 @@ public abstract class SessionPacketEnvelope {
         }
     }
 
-    /** The caller owns out.payload on success. Rejected packets do not advance either replay window. */
+    /**
+     * Borrows {@code wire} without releasing it, checks authentication and replay protection,
+     * and decrypts the payload into {@code out} when AEAD is enabled.
+     * Returns {@code true} on success. The caller owns {@code out.payload} and must release it.
+     * Returns {@code false} on authentication, version, session or replay failure without leaking a buffer.
+     * Rejected packets do not advance either replay window.
+     */
     public final boolean open(ByteBufAllocator alloc, ByteBuf wire, boolean fromTcp,
                               UdpFirstProtocol.PacketAuth.DecodedPacket out) {
         if (wire == null || wire.readableBytes() < ENVELOPE_OVERHEAD_BYTES) {
@@ -214,6 +225,7 @@ public abstract class SessionPacketEnvelope {
             return false;
         }
 
+        // Check for replay before decryption or payload allocation.
         int trackedEpoch = fromTcp ? rxTcpEpoch : rxUdpEpoch;
         if (epoch < trackedEpoch) {
             return false;
@@ -233,6 +245,7 @@ public abstract class SessionPacketEnvelope {
             return false;
         }
 
+        // Commit the replay window only after cryptographic verification succeeds.
         if (epoch > trackedEpoch) {
             UdpSequenceWindow fresh = new UdpSequenceWindow(replayWindowBits);
             fresh.mark(seq);

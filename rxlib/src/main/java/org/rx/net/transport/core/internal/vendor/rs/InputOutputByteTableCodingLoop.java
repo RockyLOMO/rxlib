@@ -11,6 +11,11 @@ package org.rx.net.transport.core.internal.vendor.rs;
 
 import java.util.Arrays;
 
+/**
+ * Keeps the original public type for callers of the default Reed-Solomon loop.
+ * Each output row is cleared over the requested range, then XORed with the
+ * table products of one input shard at a time.
+ */
 public final class InputOutputByteTableCodingLoop extends CodingLoopBase {
     public static final InputOutputByteTableCodingLoop INSTANCE = new InputOutputByteTableCodingLoop();
 
