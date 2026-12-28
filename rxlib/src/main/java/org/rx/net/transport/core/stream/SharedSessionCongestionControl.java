@@ -23,11 +23,11 @@ import java.util.function.LongSupplier;
  * Event-loop confined to the owning session's EventLoop.</p>
  */
 public final class SharedSessionCongestionControl {
-    // Smooth BBR probe/drain/cruise cycle: +25% probe followed by 0.88x drain to clear micro-queues.
-    private static final double[] PROBE_GAINS = {1.25, 0.88, 1.06, 1.03, 1.00, 1.00};
+    // Balanced BBR probe/drain/cruise cycle: +35% probe followed by 0.92x drain and cruise headroom.
+    private static final double[] PROBE_GAINS = {1.35, 0.92, 1.08, 1.05, 1.02, 1.00};
     private static final double MAX_EFFECTIVE_WIRE_OVERHEAD = 2.35;
     private static final double MAX_CONGESTED_WIRE_OVERHEAD = 1.50;
-    private static final double MAX_HIGH_RATE_PROBE_COMBINED_GAIN = 1.75;
+    private static final double MAX_HIGH_RATE_PROBE_COMBINED_GAIN = 2.15;
     private static final int STARTUP_STALL_ROUNDS_TO_EXIT = 5;
     private static final long SHARED_PACING_FLOOR_BYTES_PER_SEC = 256L * 1024L;
     private static final long PEAK_CAP_MIN_PACING_BYTES_PER_SEC = 1024L * 1024L;

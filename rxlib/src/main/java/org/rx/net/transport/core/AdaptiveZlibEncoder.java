@@ -22,6 +22,7 @@ import java.util.zip.Deflater;
 public final class AdaptiveZlibEncoder extends ZlibEncoder {
     private static final int PROBE_WINDOW_BYTES = 8 * 1024;
     private static final int REPROBE_INTERVAL_BYTES = 512 * 1024;
+    private static final long MAX_REPROBE_INTERVAL_BYTES = 32L * 1024 * 1024;
     private static final int INCOMPRESSIBLE_STRIKES_TO_BYPASS = 2;
     private static final int INCOMPRESSIBLE_RATIO_PCT = 96;
     private static final int REENGAGE_RATIO_PCT = 88;
@@ -40,6 +41,7 @@ public final class AdaptiveZlibEncoder extends ZlibEncoder {
     private long probeCompBytes;
     private int incompressibleStrikes;
     private long storedBytesSinceReprobe;
+    private long currentReprobeIntervalBytes = REPROBE_INTERVAL_BYTES;
     private byte[] inputScratch;
 
     public AdaptiveZlibEncoder(int compressionLevel) {
@@ -173,7 +175,7 @@ public final class AdaptiveZlibEncoder extends ZlibEncoder {
     private void updateAdaptiveLevel(int rawBytes, int compBytes) {
         if (currentLevel == Deflater.NO_COMPRESSION) {
             storedBytesSinceReprobe += rawBytes;
-            if (storedBytesSinceReprobe >= REPROBE_INTERVAL_BYTES) {
+            if (storedBytesSinceReprobe >= currentReprobeIntervalBytes) {
                 storedBytesSinceReprobe = 0L;
                 probeRawBytes = 0L;
                 probeCompBytes = 0L;
@@ -196,9 +198,11 @@ public final class AdaptiveZlibEncoder extends ZlibEncoder {
             reprobing = false;
             if (ratioPct < REENGAGE_RATIO_PCT) {
                 incompressibleStrikes = 0;
+                currentReprobeIntervalBytes = REPROBE_INTERVAL_BYTES;
             } else {
                 currentLevel = Deflater.NO_COMPRESSION;
                 storedBytesSinceReprobe = 0L;
+                currentReprobeIntervalBytes = Math.min(MAX_REPROBE_INTERVAL_BYTES, currentReprobeIntervalBytes << 2);
                 deflater.setLevel(Deflater.NO_COMPRESSION);
                 levelSwitchPending = true;
             }
@@ -209,6 +213,7 @@ public final class AdaptiveZlibEncoder extends ZlibEncoder {
             if (incompressibleStrikes >= INCOMPRESSIBLE_STRIKES_TO_BYPASS) {
                 currentLevel = Deflater.NO_COMPRESSION;
                 storedBytesSinceReprobe = 0L;
+                currentReprobeIntervalBytes = REPROBE_INTERVAL_BYTES;
                 deflater.setLevel(Deflater.NO_COMPRESSION);
                 levelSwitchPending = true;
             }

@@ -14,6 +14,7 @@ package org.rx.net.transport.core.fec;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import org.rx.net.transport.core.internal.ReusableHeapScratch;
 import org.rx.net.transport.core.internal.vendor.rs.ReedSolomon;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
@@ -49,6 +50,7 @@ public final class FecGroupEncoder {
     public static final int VER_FEEDBACK = (VERSION << 4) | FLAG_FEEDBACK;
 
     private final ByteBufAllocator alloc;
+    private final ReusableHeapScratch wireScratch = new ReusableHeapScratch();
     private final RsFecProfile profile;
     private final LongSupplier clockMillis;
     private final FecStats stats;
@@ -98,12 +100,7 @@ public final class FecGroupEncoder {
     }
 
     private ByteBuf allocWire(int bodyBytes) {
-        int cap = wireHeadroom + bodyBytes;
-        ByteBuf buf = alloc.ioBuffer(cap, cap + 16);
-        if (wireHeadroom > 0) {
-            buf.setIndex(wireHeadroom, wireHeadroom);
-        }
-        return buf;
+        return wireScratch.borrow(wireHeadroom + bodyBytes, wireHeadroom);
     }
 
     public void updateMaxPayloadBytes(int maxPayloadBytes) {
@@ -356,6 +353,7 @@ public final class FecGroupEncoder {
 
     public void close() {
         resetEpoch();
+        wireScratch.close();
         Arrays.fill(dataSlots, null);
         Arrays.fill(paritySlots, null);
         if (memorySlice != null && chargedSlotBytes > 0L) {

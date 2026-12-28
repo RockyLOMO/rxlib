@@ -956,11 +956,10 @@ public final class MultiplexTransportSession {
 
     private static SendBudget createSessionSendBudget(RssProfile profile) {
         if (profile == RssProfile.WEAK) {
-            // 8ms / 32 KiB burst (~26 pkts, ~48 KiB sk_buff << 426 KiB kernel rmem on 212 KiB rmem_max):
-            // halves ISP micro-burst policer tail drops and 1-vCPU RX burst spikes while sustaining 10+ MiB/s
-            // at 2-3ms pacing drain cadence.
+            // 15ms / 64 KiB burst (~53 pkts, ~95 KiB sk_buff << 426 KiB kernel rmem on 212 KiB rmem_max) paired
+            // with maxMessagesPerRead=64 & Epoll recvmmsg/sendmmsg prevents 1-vCPU scheduling token-discard starvation.
             return new SendBudget(4L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
-                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 8, 32L * 1024L);
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15, 64L * 1024L);
         }
         if (profile == RssProfile.DAILY) {
             return new SendBudget(8L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
