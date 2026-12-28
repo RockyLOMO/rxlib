@@ -7,7 +7,6 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.compression.JdkZlibDecoder;
-import io.netty.handler.codec.compression.ZlibCodecFactory;
 import io.netty.handler.codec.compression.ZlibWrapper;
 import org.rx.net.CipherDecoder;
 import org.rx.net.CipherEncoder;
@@ -15,6 +14,7 @@ import org.rx.net.EgressCodec;
 import org.rx.net.EgressConfig;
 import org.rx.net.Sockets;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -58,6 +58,24 @@ public final class TransportPipeline {
         EgressCodec.installServer(pipeline, egress, innerProtocol);
     }
 
+    static void installSessionCodecs(ChannelPipeline pipeline, boolean clientRole, TransportConfig config,
+                                     long sessionId, byte[] clientNonce, byte[] serverNonce,
+                                     boolean useAead, boolean useCompress, int negotiatedCompLevel) {
+        if (useAead) {
+            byte[] material = TransportProtocol.deriveAeadKeyMaterial(config.getAuthSecret(), sessionId, clientNonce, serverNonce);
+            try {
+                installStreamAead(pipeline, null, CORE_AEAD, clientRole, material);
+            } finally {
+                Arrays.fill(material, (byte) 0);
+            }
+        }
+        if (useCompress) {
+            int maxInflate = Math.max(config.getMaxFrameBytes() + 64 * 1024, config.getMaxBusinessInflateBytes());
+            installStreamCompression(pipeline, null, CORE_ZIP_DECODER, CORE_ZIP_ENCODER,
+                    true, true, negotiatedCompLevel, maxInflate, false);
+        }
+    }
+
     // ---- Logical Stream AEAD (installed strictly once per logical stream) ----
 
     public static void installStreamAead(ChannelPipeline pipeline, String beforeName, String handlerName,
@@ -72,11 +90,14 @@ public final class TransportPipeline {
         if (hasStreamAead(pipeline) || hasLegacyCipher(pipeline)) {
             throw new IllegalStateException("Duplicate stream encryption detected on pipeline: " + pipeline.names());
         }
-        TransportAeadCodec codec = new TransportAeadCodec(clientRole, keyMaterial);
+        addBeforeOrLast(pipeline, beforeName, name, new TransportAeadCodec(clientRole, keyMaterial));
+    }
+
+    private static void addBeforeOrLast(ChannelPipeline pipeline, String beforeName, String name, ChannelHandler handler) {
         if (beforeName != null && pipeline.context(beforeName) != null) {
-            pipeline.addBefore(beforeName, name, codec);
+            pipeline.addBefore(beforeName, name, handler);
         } else {
-            pipeline.addLast(name, codec);
+            pipeline.addLast(name, handler);
         }
     }
 
@@ -115,31 +136,17 @@ public final class TransportPipeline {
         }
         String decName = decoderName == null ? Sockets.ZIP_DECODER : decoderName;
         String encName = encoderName == null ? Sockets.ZIP_ENCODER : encoderName;
-        if (decode) {
-            if (pipeline.get(decName) == null) {
-                if (countZlibDecoders(pipeline) > 0) {
-                    throw new IllegalStateException("Duplicate stream zlib decoder detected on pipeline: " + pipeline.names());
-                }
-                ChannelHandler dec = newBoundedZlibDecoder(maxInflateBytes);
-                if (beforeName != null && pipeline.context(beforeName) != null) {
-                    pipeline.addBefore(beforeName, decName, dec);
-                } else {
-                    pipeline.addLast(decName, dec);
-                }
+        if (decode && pipeline.get(decName) == null) {
+            if (countZlibDecoders(pipeline) > 0) {
+                throw new IllegalStateException("Duplicate stream zlib decoder detected on pipeline: " + pipeline.names());
             }
+            addBeforeOrLast(pipeline, beforeName, decName, newBoundedZlibDecoder(maxInflateBytes));
         }
-        if (encode) {
-            if (pipeline.get(encName) == null) {
-                if (countZlibEncoders(pipeline) > 0) {
-                    throw new IllegalStateException("Duplicate stream zlib encoder detected on pipeline: " + pipeline.names());
-                }
-                ChannelHandler enc = newStreamZlibEncoder(pipeline.channel(), level, lazyEncoder);
-                if (beforeName != null && pipeline.context(beforeName) != null) {
-                    pipeline.addBefore(beforeName, encName, enc);
-                } else {
-                    pipeline.addLast(encName, enc);
-                }
+        if (encode && pipeline.get(encName) == null) {
+            if (countZlibEncoders(pipeline) > 0) {
+                throw new IllegalStateException("Duplicate stream zlib encoder detected on pipeline: " + pipeline.names());
             }
+            addBeforeOrLast(pipeline, beforeName, encName, newStreamZlibEncoder(pipeline.channel(), level, lazyEncoder));
         }
     }
 
@@ -163,28 +170,11 @@ public final class TransportPipeline {
     // ---- Pipeline Inspection / Verification (T5.5) ----
 
     public static boolean hasStreamAead(ChannelPipeline pipeline) {
-        if (pipeline == null) {
-            return false;
-        }
-        for (Map.Entry<String, ChannelHandler> e : pipeline) {
-            if (e.getValue() instanceof TransportAeadCodec) {
-                return true;
-            }
-        }
-        return false;
+        return pipeline != null && pipeline.get(TransportAeadCodec.class) != null;
     }
 
     public static boolean hasLegacyCipher(ChannelPipeline pipeline) {
-        if (pipeline == null) {
-            return false;
-        }
-        for (Map.Entry<String, ChannelHandler> e : pipeline) {
-            ChannelHandler h = e.getValue();
-            if (h instanceof CipherDecoder || h instanceof CipherEncoder) {
-                return true;
-            }
-        }
-        return false;
+        return pipeline != null && (pipeline.get(CipherDecoder.class) != null || pipeline.get(CipherEncoder.class) != null);
     }
 
     public static boolean hasStreamCompression(ChannelPipeline pipeline) {
@@ -192,37 +182,32 @@ public final class TransportPipeline {
     }
 
     public static int countZlibDecoders(ChannelPipeline pipeline) {
-        if (pipeline == null) {
-            return 0;
-        }
-        int c = 0;
-        for (Map.Entry<String, ChannelHandler> e : pipeline) {
-            // Physical TCP egress ZLIB_STORED framing (rxEgress*) is a separate physical boundary, not business zlib (T5.2).
-            if (isPhysicalEgressHandlerName(e.getKey())) {
-                continue;
-            }
-            if (e.getValue() instanceof JdkZlibDecoder) {
-                c++;
-            }
-        }
-        return c;
+        return countZlib(pipeline, false);
     }
 
     public static int countZlibEncoders(ChannelPipeline pipeline) {
+        return countZlib(pipeline, true);
+    }
+
+    private static int countZlib(ChannelPipeline pipeline, boolean encoder) {
         if (pipeline == null) {
             return 0;
         }
-        int c = 0;
+        int count = 0;
         for (Map.Entry<String, ChannelHandler> e : pipeline) {
+            // Physical rxEgress* framing is not business zlib.
             if (isPhysicalEgressHandlerName(e.getKey())) {
                 continue;
             }
-            ChannelHandler h = e.getValue();
-            if (h instanceof io.netty.handler.codec.compression.ZlibEncoder || h instanceof LazyStreamZlibEncoder) {
-                c++;
+            if (encoder ? isZlibEncoder(e.getValue()) : e.getValue() instanceof JdkZlibDecoder) {
+                count++;
             }
         }
-        return c;
+        return count;
+    }
+
+    private static boolean isZlibEncoder(ChannelHandler handler) {
+        return handler instanceof io.netty.handler.codec.compression.ZlibEncoder || handler instanceof LazyStreamZlibEncoder;
     }
 
     private static boolean isPhysicalEgressHandlerName(String name) {
@@ -247,8 +232,7 @@ public final class TransportPipeline {
                     legacyCipher++;
                 } else if (h instanceof JdkZlibDecoder) {
                     zipDec++;
-                } else if (h instanceof io.netty.handler.codec.compression.ZlibEncoder
-                        || h instanceof LazyStreamZlibEncoder) {
+                } else if (isZlibEncoder(h)) {
                     zipEnc++;
                 }
             }

@@ -141,37 +141,27 @@ public final class TransportConfig implements Serializable {
         return config;
     }
 
+    private static TransportConfig reliableDefaults() {
+        TransportConfig config = new TransportConfig();
+        config.setEnableAdaptiveUdp(false);
+        config.setReliableNative(true);
+        config.setEnableEncryption(true);
+        config.setControlTimingPolicy(ControlTimingPolicy.RPC_DEFAULT);
+        return config;
+    }
+
     /** Creates a Native v4 UDP-first / TCP-fallback reliable-stream client config. */
     public static TransportConfig reliableClient(InetSocketAddress serverEndpoint) {
-        TransportConfig config = new TransportConfig();
+        TransportConfig config = reliableDefaults();
         config.getTcpClientConfig().setServerEndpoint(serverEndpoint);
-        config.setReliableNative(true);
-        config.setEnableAdaptiveUdp(false);
-        config.setSecurityMode(org.rx.net.SecurityMode.FAST);
-        config.setEnableEncryption(true);
-        config.setEnableCompression(false);
-        config.setUdpMtu(DEFAULT_UDP_MTU);
-        config.setFixedUdpTarget(true);
-        config.setControlTimingPolicy(ControlTimingPolicy.RPC_DEFAULT);
-        config.setMaxSessionsPerKey(1);
-        config.setMaxStreamsPerSession(NativeProtocol.DEFAULT_MAX_STREAMS_PER_SESSION);
         return config;
     }
 
     /** Creates a Native v4 UDP-first / TCP-fallback reliable-stream server config binding UDP+TCP on the same port. */
     public static TransportConfig reliableServer(int listenPort) {
-        TransportConfig config = new TransportConfig();
+        TransportConfig config = reliableDefaults();
         config.setTcpServerConfig(new TcpServerConfig(listenPort));
-        config.setReliableNative(true);
-        config.setEnableAdaptiveUdp(false);
-        config.setSecurityMode(org.rx.net.SecurityMode.FAST);
-        config.setEnableEncryption(true);
-        config.setEnableCompression(false);
-        config.setUdpMtu(DEFAULT_UDP_MTU);
         config.setUdpBindPort(listenPort);
-        config.setControlTimingPolicy(ControlTimingPolicy.RPC_DEFAULT);
-        config.setServerMaxParentSessions(32);
-        config.setServerMaxActiveStreams(128);
         return config;
     }
 

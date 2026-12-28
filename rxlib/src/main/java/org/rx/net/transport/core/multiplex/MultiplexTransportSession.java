@@ -206,8 +206,6 @@ public final class MultiplexTransportSession {
     }
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
-    private static final long TICK_INTERVAL_MILLIS = 10L;
-    private static final long OPEN_RETRY_MILLIS = 600L;
     private static final long[] OPEN_RETRY_SCHEDULE_MILLIS = {300L, 500L, 750L, 1_000L};
     private static final int MAX_HOT_OPEN_RETRIES = 16;
     private static final long TCP_LOST_GRACE_MILLIS = 3_000L;
@@ -387,7 +385,6 @@ public final class MultiplexTransportSession {
     private long lastCommittedServerChallenge;
     private int switchAttempts;
     private long nextSwitchRetryMillis = -1L;
-    private long lastActiveProbeSentMillis = -1L;
     private boolean tcpConnecting;
     private long nextTcpDialAllowedMillis;
 
@@ -666,11 +663,9 @@ public final class MultiplexTransportSession {
                 datagramFec.close();
             } catch (Exception ignored) {
             }
-            if (wireAdapter != null) {
-                try {
-                    wireAdapter.close();
-                } catch (Exception ignored) {
-                }
+            try {
+                wireAdapter.close();
+            } catch (Exception ignored) {
             }
         }
     }
@@ -3094,17 +3089,13 @@ public final class MultiplexTransportSession {
             flow.activeTtlMillis = Math.max(20, ttlMillis);
             beginEventBatch();
             try {
-                if (flow.wireAdapter != null) {
-                    flow.wireAdapter.encodeForUdp(payload, flow.maxUdpPayload, unit -> {
-                        try {
-                            flow.datagramFec.encode(unit, false, flow.fecWireOut);
-                        } finally {
-                            unit.release();
-                        }
-                    });
-                } else {
-                    flow.datagramFec.encode(payload, false, flow.fecWireOut);
-                }
+                flow.wireAdapter.encodeForUdp(payload, flow.maxUdpPayload, unit -> {
+                    try {
+                        flow.datagramFec.encode(unit, false, flow.fecWireOut);
+                    } finally {
+                        unit.release();
+                    }
+                });
                 batchNeedsDrain = true;
                 batchNeedsReschedule = true;
             } finally {
@@ -3114,25 +3105,22 @@ public final class MultiplexTransportSession {
             return true;
         }
         if (pathState == PathState.TCP_ACTIVE && tcpPath.isConnected() && tcpPath.isWritable()) {
-            if (flow.wireAdapter != null) {
-                flow.wireAdapter.encodeForTcp(payload, MAX_TCP_FRAME - 64, unit -> {
-                    try {
-                        sendFlowTcpDatagramFrame(flowId, unit, ttlMillis);
-                    } finally {
-                        unit.release();
-                    }
-                });
-                return true;
-            }
-            return sendFlowTcpDatagramFrame(flowId, payload, ttlMillis);
+            flow.wireAdapter.encodeForTcp(payload, MAX_TCP_FRAME - 64, unit -> {
+                try {
+                    sendFlowTcpDatagramFrame(flowId, unit, ttlMillis);
+                } finally {
+                    unit.release();
+                }
+            });
+            return true;
         }
         return false;
     }
 
-    private boolean sendFlowTcpDatagramFrame(int flowId, ByteBuf payload, int ttlMillis) {
+    private void sendFlowTcpDatagramFrame(int flowId, ByteBuf payload, int ttlMillis) {
         int len = payload.readableBytes();
         if (len + 8 + NativeProtocol.ENVELOPE_OVERHEAD_BYTES > MAX_TCP_FRAME) {
-            return false;
+            return;
         }
         ByteBuf body = ByteBufAllocator.DEFAULT.ioBuffer(8 + len);
         try {
@@ -3140,7 +3128,7 @@ public final class MultiplexTransportSession {
             body.writeShort(Math.min(65535, Math.max(20, ttlMillis)));
             body.writeShort(len);
             body.writeBytes(payload, payload.readerIndex(), len);
-            return sendTcpBusinessFrame(NativeProtocol.PKT_DATAGRAM_TCP_DATA, body);
+            sendTcpBusinessFrame(NativeProtocol.PKT_DATAGRAM_TCP_DATA, body);
         } finally {
             body.release();
         }
@@ -3290,14 +3278,10 @@ public final class MultiplexTransportSession {
             return;
         }
         flow.lastActivityMillis = clockMillis.getAsLong();
-        if (flow.wireAdapter != null) {
-            try {
-                flow.wireAdapter.decodeFromUdp(decodedUnit, flow.handle::deliverInbound);
-            } finally {
-                decodedUnit.release();
-            }
-        } else {
-            flow.handle.deliverInbound(decodedUnit);
+        try {
+            flow.wireAdapter.decodeFromUdp(decodedUnit, flow.handle::deliverInbound);
+        } finally {
+            decodedUnit.release();
         }
     }
 
@@ -3399,12 +3383,12 @@ public final class MultiplexTransportSession {
         }
     }
 
-    private boolean sendTcpBusinessFrame(int pktType, ByteBuf payload) {
+    private void sendTcpBusinessFrame(int pktType, ByteBuf payload) {
         if (closed || packetAuth == null || pathState != PathState.TCP_ACTIVE || !tcpPath.isConnected()) {
-            return false;
+            return;
         }
         ByteBuf sealed = packetAuth.seal(ByteBufAllocator.DEFAULT, pktType, activeEpoch, payload);
-        return tcpPath.sendTcpFrame(sealed);
+        tcpPath.sendTcpFrame(sealed);
     }
 
     private void sendProbe(long challenge) {
@@ -3758,14 +3742,10 @@ public final class MultiplexTransportSession {
                         if (len > 0 && payload.readableBytes() >= len) {
                             ByteBuf copy = ByteBufAllocator.DEFAULT.ioBuffer(len);
                             copy.writeBytes(payload, payload.readerIndex(), len);
-                            if (f.wireAdapter != null) {
-                                try {
-                                    f.wireAdapter.decodeFromTcp(copy, f.handle::deliverInbound);
-                                } finally {
-                                    copy.release();
-                                }
-                            } else {
-                                f.handle.deliverInbound(copy);
+                            try {
+                                f.wireAdapter.decodeFromTcp(copy, f.handle::deliverInbound);
+                            } finally {
+                                copy.release();
                             }
                         }
                     }
@@ -4937,19 +4917,13 @@ public final class MultiplexTransportSession {
                 return false;
             }
             nettyWriteCount++;
+            if (pendingFlushChannel != null && pendingFlushChannel != out) {
+                flushUdp();
+            }
             if (eventBatchDepth > 0 || pacingScheduler.isDraining()) {
-                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
-                    pendingFlushChannel.flush();
-                    nettyFlushCount++;
-                }
                 out.write(new DatagramPacket(packet, dst), out.voidPromise());
                 pendingFlushChannel = out;
             } else {
-                if (pendingFlushChannel != null && pendingFlushChannel != out && pendingFlushChannel.isActive()) {
-                    pendingFlushChannel.flush();
-                    nettyFlushCount++;
-                    pendingFlushChannel = null;
-                }
                 out.writeAndFlush(new DatagramPacket(packet, dst), out.voidPromise());
                 nettyFlushCount++;
                 if (pendingFlushChannel == out) {

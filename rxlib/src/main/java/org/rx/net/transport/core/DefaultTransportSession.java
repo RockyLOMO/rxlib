@@ -5,7 +5,10 @@ import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelPromise;
+import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DuplexChannel;
 import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
@@ -37,7 +40,6 @@ final class DefaultTransportSession implements TransportSession {
     private final InetSocketAddress localEndpoint;
     private final InetSocketAddress remoteEndpoint;
     private final int maxFrameBytes;
-    private final boolean adaptiveNegotiated;
     private final AdaptiveTcpHandler adaptiveHandler;
     private final byte[] adaptiveUdpKey;
     private final boolean authenticated;
@@ -54,20 +56,10 @@ final class DefaultTransportSession implements TransportSession {
     private volatile BiConsumer<TransportSession, ByteBuf> receiveHandler;
 
     DefaultTransportSession(long sessionId, String localPeerId, String remotePeerId, Channel channel,
-                            int maxFrameBytes, boolean adaptiveNegotiated, AdaptiveTcpHandler adaptiveHandler,
-                            byte[] adaptiveUdpKey, boolean authenticated, boolean encrypted, boolean compressed,
-                            EgressCodec egressCodec) {
-        this(sessionId, localPeerId, remotePeerId, channel, null, null, null, null,
-                maxFrameBytes, adaptiveNegotiated, adaptiveHandler, adaptiveUdpKey,
-                authenticated, encrypted, compressed, egressCodec);
-    }
-
-    DefaultTransportSession(long sessionId, String localPeerId, String remotePeerId, Channel channel,
                             MultiplexStreamChannel nativeStreamChannel, FrameMemoryBudget outboundBudget,
                             InetSocketAddress localEndpointOverride, InetSocketAddress remoteEndpointOverride,
-                            int maxFrameBytes, boolean adaptiveNegotiated, AdaptiveTcpHandler adaptiveHandler,
-                            byte[] adaptiveUdpKey, boolean authenticated, boolean encrypted, boolean compressed,
-                            EgressCodec egressCodec) {
+                            int maxFrameBytes, byte[] adaptiveUdpKey, boolean authenticated,
+                            boolean encrypted, boolean compressed, EgressCodec egressCodec) {
         this.sessionId = sessionId;
         this.localPeerId = localPeerId;
         this.remotePeerId = remotePeerId;
@@ -79,8 +71,7 @@ final class DefaultTransportSession implements TransportSession {
         this.remoteEndpoint = remoteEndpointOverride != null ? remoteEndpointOverride
                 : (channel.remoteAddress() instanceof InetSocketAddress ? (InetSocketAddress) channel.remoteAddress() : null);
         this.maxFrameBytes = maxFrameBytes;
-        this.adaptiveNegotiated = adaptiveNegotiated;
-        this.adaptiveHandler = adaptiveHandler;
+        this.adaptiveHandler = adaptiveUdpKey == null ? null : channel.pipeline().get(AdaptiveTcpHandler.class);
         this.adaptiveUdpKey = adaptiveUdpKey;
         this.authenticated = authenticated;
         this.encrypted = encrypted;
@@ -123,7 +114,7 @@ final class DefaultTransportSession implements TransportSession {
 
     @Override
     public boolean isAdaptiveUdpNegotiated() {
-        return adaptiveNegotiated;
+        return adaptiveUdpKey != null;
     }
 
     @Override
@@ -189,10 +180,6 @@ final class DefaultTransportSession implements TransportSession {
     @Override
     public long lastValidRxNanos() {
         return lastValidRxNanos;
-    }
-
-    void markReady() {
-        lastValidRxNanos = System.nanoTime();
     }
 
     void recordValidRx() {
@@ -407,16 +394,90 @@ final class DefaultTransportSession implements TransportSession {
         this.receiveHandler = handler;
     }
 
-    void dispatchData(ByteBuf payload, BiConsumer<TransportSession, ByteBuf> fallbackHandler) {
-        try {
-            BiConsumer<TransportSession, ByteBuf> handler = this.receiveHandler;
-            if (handler != null) {
-                handler.accept(this, payload);
-            } else if (fallbackHandler != null) {
-                fallbackHandler.accept(this, payload);
+    // Resume after the physical egress handlers, at the first negotiated record decoder.
+    void forwardLeftover(ByteBuf leftover) {
+        if (leftover == null) {
+            return;
+        }
+        ChannelPipeline pipeline = channel.pipeline();
+        String first = isAdaptiveUdpNegotiated() ? "rssAdaptiveLength"
+                : encrypted ? TransportPipeline.CORE_AEAD
+                : compressed ? TransportPipeline.CORE_ZIP_DECODER : "coreFrameDecoder";
+        String previous = null;
+        for (String name : pipeline.names()) {
+            if (first.equals(name)) {
+                break;
             }
-        } finally {
-            ReferenceCountUtil.safeRelease(payload);
+            previous = name;
+        }
+        ChannelHandlerContext ctx = previous == null ? null : pipeline.context(previous);
+        if (ctx != null) {
+            ctx.fireChannelRead(leftover);
+        } else {
+            pipeline.fireChannelRead(leftover);
+        }
+    }
+
+    abstract static class InboundHandler extends SimpleChannelInboundHandler<ByteBuf> {
+        final DefaultTransportSession session;
+
+        InboundHandler(DefaultTransportSession session) {
+            super(ByteBuf.class, false);
+            this.session = session;
+        }
+
+        // Clients are ready before receiving frames. Servers publish readiness on the first known frame.
+        void ensureReady() {
+        }
+
+        abstract BiConsumer<TransportSession, ByteBuf> fallbackHandler();
+
+        @Override
+        protected final void channelRead0(ChannelHandlerContext ctx, ByteBuf frame) {
+            if (!frame.isReadable()) {
+                frame.release();
+                return;
+            }
+            session.recordValidRx();
+            byte type = frame.readByte();
+            switch (type) {
+                case TransportProtocol.FRAME_READY:
+                    frame.release();
+                    ensureReady();
+                    break;
+                case TransportProtocol.FRAME_DATA:
+                    try {
+                        ensureReady();
+                        BiConsumer<TransportSession, ByteBuf> fallback = fallbackHandler();
+                        BiConsumer<TransportSession, ByteBuf> handler = session.receiveHandler;
+                        if (handler == null) {
+                            handler = fallback;
+                        }
+                        if (handler != null) {
+                            handler.accept(session, frame);
+                        }
+                    } finally {
+                        ReferenceCountUtil.safeRelease(frame);
+                    }
+                    break;
+                case TransportProtocol.FRAME_PING:
+                case TransportProtocol.FRAME_PONG:
+                    try {
+                        ensureReady();
+                        if (frame.readableBytes() >= 8) {
+                            if (type == TransportProtocol.FRAME_PING) {
+                                session.handlePing(frame.readLong());
+                            } else {
+                                session.handlePong(frame.readLong());
+                            }
+                        }
+                    } finally {
+                        frame.release();
+                    }
+                    break;
+                default:
+                    frame.release();
+            }
         }
     }
 

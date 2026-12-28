@@ -57,7 +57,6 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     private boolean inStartup = true;
     private int startupStallRounds;
     private double startupBestRate;
-    private int consecutiveCongestedTimeouts;
 
     public BdpPacingCongestionControl(SendBudget sendBudget, double bdpGain,
                                       int minCwnd, int maxCwnd, boolean lowLatencyMode) {
@@ -144,7 +143,6 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         this.hasSeenFirstAck = false;
         this.roundAppLimited = false;
         this.roundHadFullFlight = false;
-        this.consecutiveCongestedTimeouts = 0;
         this.startupStallRounds = 0;
         this.initialized = false;
     }
@@ -262,7 +260,6 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             roundStartMillis = now;
             roundAppLimited = false;
             roundHadFullFlight = false;
-            consecutiveCongestedTimeouts = 0;
         }
 
         advanceCycleIfDue(now, rtt);
@@ -287,7 +284,6 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     @Override
     public void onTimeout(KcpCore kcp, int priorCwnd) {
         if (isQueueCongested()) {
-            consecutiveCongestedTimeouts++;
             inStartup = false;
             probeCycleIndex = 1;
             int backedOff = Math.max(minCwnd, priorCwnd / 2);

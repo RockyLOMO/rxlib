@@ -353,11 +353,6 @@ public final class SharedSessionCongestionControl {
         }
 
         @Override
-        public void onPacketSent(KcpCore kcp, int sn, int ts, int len, int inflight, int xmit) {
-            // Outer wire bytes are charged exclusively by UdpPacingScheduler at UDP exit.
-        }
-
-        @Override
         public void onAck(KcpCore kcp, int ackedSegs, int ackedBytes, int priorInFlight) {
             if (!initialized) {
                 init(kcp);

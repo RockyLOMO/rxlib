@@ -16,6 +16,8 @@ import org.rx.net.transport.core.path.TransportPathManager;
 import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
 import org.rx.net.transport.core.path.UdpPacingScheduler;
+import org.rx.net.transport.core.path.UdpPacingScheduler.Lane;
+import org.rx.net.transport.core.path.UdpPacingScheduler.WireKind;
 import org.rx.net.transport.core.path.UdpPath;
 
 import java.net.InetSocketAddress;
@@ -183,6 +185,56 @@ public class R4PacingAndBdpWindowTest {
         assertEquals(0, cap.availableBulkBytes(5_000L));
         long waitMs = cap.millisUntilBytesAvailable(1000, 5_000L);
         assertEquals(10L, waitMs, "At 100,000 B/s, 1000B deficit must wait exactly 10ms");
+    }
+
+    @Test
+    void interactiveFirstCopiesBorrowAtMostOneMtuWithoutSpendingControl() {
+        UdpPath path = new UdpPath() {
+            @Override public UdpCarrierMode carrierMode() { return UdpCarrierMode.DIRECT; }
+            @Override public int wireMtu() { return 1300; }
+            @Override public boolean sendUdp(ByteBuf packet) { packet.release(); return true; }
+        };
+        SendBudget budget = new SendBudget(100_000L, 64_000L, 100_000L, 20);
+        RecoveryMemoryBudget memory = new RecoveryMemoryBudget(8192);
+        try (UdpPacingScheduler scheduler = new UdpPacingScheduler(path, budget,
+                new RecoveryMemoryBudget.Slice(memory, 8192))) {
+            long now = 10_000L;
+            budget.chargeBulk((int) budget.maxBurstBytes(), now);
+            assertTrue(scheduler.submit(Lane.INTERACTIVE, WireKind.INTERACTIVE,
+                    Unpooled.buffer(200).writeZero(200), 50, now));
+            assertEquals(200L, budget.totalInteractiveChargedBytes(), "no bulk backlog needed");
+            ByteBuf copy = Unpooled.buffer(300).writeZero(300);
+            assertFalse(scheduler.submit(Lane.INTERACTIVE, WireKind.PARITY_OR_COPY, copy, 50, now));
+            assertEquals(0, copy.refCnt());
+            assertEquals(1L, scheduler.shedParityDrops());
+            assertTrue(scheduler.submit(Lane.INTERACTIVE, WireKind.INTERACTIVE,
+                    Unpooled.buffer(1100).writeZero(1100), 50, now));
+            assertEquals(path.wireMtu(), budget.totalInteractiveChargedBytes());
+            assertEquals(0L, budget.totalParityChargedBytes());
+            assertTrue(budget.hasControlTokens(8192, now));
+            assertTrue(scheduler.submit(Lane.BULK, WireKind.BULK_DATA,
+                    Unpooled.buffer(1000).writeZero(1000), 0, now));
+            assertTrue(scheduler.submit(Lane.INTERACTIVE, WireKind.INTERACTIVE,
+                    Unpooled.buffer(200).writeZero(200), 50, now));
+            assertEquals(2L, scheduler.nextDelayMillis(now));
+            scheduler.drain(now + 1);
+            assertEquals(1300L, budget.totalInteractiveChargedBytes());
+            assertEquals(1L, scheduler.nextDelayMillis(now + 1));
+            scheduler.drain(now + 2);
+            assertEquals(1500L, budget.totalInteractiveChargedBytes());
+            assertEquals(0L, budget.totalControlChargedBytes());
+            ByteBuf stale = Unpooled.buffer(200).writeZero(200);
+            assertTrue(scheduler.submit(Lane.INTERACTIVE, WireKind.INTERACTIVE, stale, 20, now + 2));
+            scheduler.drain(now + 30);
+            assertEquals(1L, scheduler.sentBulkPackets());
+            assertEquals(1L, scheduler.expiredInteractiveDrops());
+            assertEquals(0, stale.refCnt());
+            assertTrue(scheduler.submit(Lane.INTERACTIVE, WireKind.PARITY_OR_COPY,
+                    Unpooled.buffer(300).writeZero(300), 50, now + 30));
+            assertEquals(300L, budget.totalParityChargedBytes());
+            assertEquals(0L, memory.usedBytes());
+            assertEquals(-1L, scheduler.nextDelayMillis(now + 30));
+        }
     }
 
     /**

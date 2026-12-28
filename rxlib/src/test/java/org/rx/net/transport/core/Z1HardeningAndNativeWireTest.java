@@ -2,12 +2,14 @@ package org.rx.net.transport.core;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 import org.rx.net.EgressCodec;
 import org.rx.net.EgressConfig;
 import org.rx.net.SecurityMode;
 import org.rx.net.TransportFlags;
+import org.rx.net.transport.core.internal.SessionPacketEnvelope;
 import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
 import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
@@ -96,6 +98,98 @@ public class Z1HardeningAndNativeWireTest {
         ByteBuf empty = Unpooled.EMPTY_BUFFER;
         assertThrows(IllegalStateException.class, () ->
                 auth.seal(Unpooled.buffer().alloc(), UdpFirstProtocol.PKT_KCP_DATA, 1, empty));
+    }
+
+    private static SessionPacketEnvelope envelope(int version, boolean aead, boolean server) {
+        byte[] clientNonce = filled(UdpFirstProtocol.CLIENT_NONCE_BYTES, 0x41);
+        byte[] serverNonce = filled(UdpFirstProtocol.SERVER_NONCE_BYTES, 0x42);
+        return version == 3
+                ? UdpFirstProtocol.PacketAuth.derive(SECRET, 99L, 2, UdpCarrierMode.DIRECT, aead, server, clientNonce, serverNonce)
+                : NativeProtocol.SessionPacketAuth.derive(SECRET, 99L, 2, UdpCarrierMode.DIRECT, aead, server, clientNonce, serverNonce);
+    }
+
+    @Test
+    void sessionEnvelopesKeepWireVersionAndBorrowPayloadAcrossScratchGrowth() {
+        for (int version = 3; version <= 4; version++) {
+            for (boolean aead : new boolean[]{false, true}) {
+                SessionPacketEnvelope sender = envelope(version, aead, false);
+                SessionPacketEnvelope receiver = envelope(version, aead, true);
+                SessionPacketEnvelope other = envelope(7 - version, aead, true);
+                for (int size : new int[]{4097, 0, 3}) {
+                    ByteBuf src = Unpooled.wrappedBuffer(filled(size + 1, 0xab)).skipBytes(1);
+                    ByteBuf wire = sender.seal(src.alloc(), 17, 1, src);
+                    UdpFirstProtocol.PacketAuth.DecodedPacket out = new UdpFirstProtocol.PacketAuth.DecodedPacket();
+                    try {
+                        assertEquals(1, src.readerIndex());
+                        assertEquals(1, src.refCnt());
+                        assertEquals(38 + size, wire.readableBytes());
+                        assertEquals((version << 4) | (aead ? 1 : 0), wire.getUnsignedByte(0));
+                        assertFalse(other.open(src.alloc(), wire, false, out));
+                        assertTrue(receiver.open(src.alloc(), wire, false, out));
+                        assertEquals(0, wire.readerIndex());
+                        assertEquals(17, out.pktType);
+                        assertEquals(sender.txSeq(), out.seq);
+                        assertEquals(src, out.payload);
+                        assertEquals(version == 3 ? Integer.MAX_VALUE : Math.max(1, size), out.payload.maxCapacity());
+                    } finally {
+                        if (out.payload != null) out.payload.release();
+                        wire.release();
+                        src.release();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void sessionEnvelopesCommitOnlyAuthenticatedEpochsAndKeepSeparateCarrierWindows() {
+        for (int version = 3; version <= 4; version++) {
+            for (boolean aead : new boolean[]{false, true}) {
+                checkReplayWindow(version, aead, version == 3 ? 512 : 1024);
+            }
+        }
+    }
+
+    private static void checkReplayWindow(int version, boolean aead, int window) {
+        SessionPacketEnvelope sender = envelope(version, aead, false);
+        SessionPacketEnvelope receiver = envelope(version, aead, true);
+        UnpooledByteBufAllocator alloc = UnpooledByteBufAllocator.DEFAULT;
+        ByteBuf outside = sender.seal(alloc, 17, 1, null);
+        ByteBuf inside = sender.seal(alloc, 17, 1, null);
+        sender.setTxSeqForTest(window);
+        ByteBuf newest = sender.seal(alloc, 17, 1, null);
+        ByteBuf next = sender.seal(alloc, 17, 2, null);
+        try {
+            int last = next.writerIndex() - 1;
+            next.setByte(last, next.getByte(last) ^ 1);
+            assertOpen(receiver, next, false, false);
+            assertOpen(receiver, newest, false, true);
+            assertOpen(receiver, outside, false, false);
+            assertOpen(receiver, inside, false, true);
+            assertOpen(receiver, inside, false, false);
+            next.setByte(last, next.getByte(last) ^ 1);
+            assertOpen(receiver, next, false, true);
+            assertOpen(receiver, next, false, false);
+            assertOpen(receiver, outside, true, true);
+            receiver.advanceRxEpoch(2);
+            assertOpen(receiver, inside, true, false);
+            assertOpen(receiver, next, true, true);
+        } finally {
+            outside.release();
+            inside.release();
+            newest.release();
+            next.release();
+        }
+    }
+
+    private static void assertOpen(SessionPacketEnvelope receiver, ByteBuf wire, boolean tcp, boolean expected) {
+        UdpFirstProtocol.PacketAuth.DecodedPacket out = new UdpFirstProtocol.PacketAuth.DecodedPacket();
+        try {
+            assertEquals(expected, receiver.open(wire.alloc(), wire, tcp, out));
+            assertEquals(expected, out.payload != null);
+        } finally {
+            if (out.payload != null) out.payload.release();
+        }
     }
 
     @Test

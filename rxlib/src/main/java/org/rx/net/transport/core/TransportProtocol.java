@@ -140,11 +140,6 @@ final class TransportProtocol {
         return hasAuthSecret(authSecret) ? authSecret.getBytes(StandardCharsets.UTF_8) : null;
     }
 
-    static byte[] computeHelloAuthTag(String authSecret, int flags, byte egressCode, int compLevel,
-                                      int udpMtu, long sessionId, byte[] clientNonce, String peerId) {
-        return computeHelloAuthTag(secretBytes(authSecret), flags, egressCode, compLevel, udpMtu, sessionId, clientNonce, peerId);
-    }
-
     static byte[] computeHelloAuthTag(byte[] authSecretBytes, int flags, byte egressCode, int compLevel,
                                       int udpMtu, long sessionId, byte[] clientNonce, String peerId) {
         byte[] peerBytes = peerId == null ? new byte[0] : peerId.getBytes(StandardCharsets.UTF_8);
@@ -173,9 +168,6 @@ final class TransportProtocol {
     }
 
     static boolean verifyHelloAuth(String authSecret, Hello hello) {
-        if (!hasAuthSecret(authSecret)) {
-            return false;
-        }
         return verifyHelloAuth(secretBytes(authSecret), hello);
     }
 
@@ -189,13 +181,6 @@ final class TransportProtocol {
         byte[] expected = computeHelloAuthTag(authSecretBytes, hello.flags, hello.egressCode, hello.compressionLevel,
                 hello.udpMtu, hello.sessionId, hello.clientNonce, hello.peerId);
         return MessageDigest.isEqual(expected, hello.authTag);
-    }
-
-    static byte[] computeHelloAckAuthTag(String authSecret, int flags, byte egressCode, int compLevel,
-                                         int udpMtu, int serverUdpPort, long sessionId,
-                                         byte[] clientNonce, byte[] serverNonce, String peerId) {
-        return computeHelloAckAuthTag(secretBytes(authSecret), flags, egressCode, compLevel,
-                udpMtu, serverUdpPort, serverUdpPort, sessionId, clientNonce, serverNonce, peerId);
     }
 
     static byte[] computeHelloAckAuthTag(byte[] authSecretBytes, int flags, byte egressCode, int compLevel,
@@ -282,9 +267,6 @@ final class TransportProtocol {
     }
 
     static boolean verifyHelloAckAuth(String authSecret, byte[] clientNonce, HelloAck ack) {
-        if (!hasAuthSecret(authSecret)) {
-            return false;
-        }
         return verifyHelloAckAuth(secretBytes(authSecret), clientNonce, ack);
     }
 

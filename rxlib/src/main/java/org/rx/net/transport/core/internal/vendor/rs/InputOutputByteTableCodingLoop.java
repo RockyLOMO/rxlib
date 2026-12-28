@@ -11,10 +11,6 @@ package org.rx.net.transport.core.internal.vendor.rs;
 
 import java.util.Arrays;
 
-/**
- * Keeps the original public type for callers of the default Reed-Solomon loop.
- * After clearing the requested range, each pass accumulates two input shards per output write.
- */
 public final class InputOutputByteTableCodingLoop extends CodingLoopBase {
     public static final InputOutputByteTableCodingLoop INSTANCE = new InputOutputByteTableCodingLoop();
 
@@ -36,18 +32,11 @@ public final class InputOutputByteTableCodingLoop extends CodingLoopBase {
     private static void codeRow(byte[] row, byte[][] inputs, int count, byte[] out, int offset, int end) {
         final byte[][] table = Galois.MULTIPLICATION_TABLE;
         Arrays.fill(out, offset, end, (byte) 0);
-        int i = 0;
-        for (; i + 1 < count; i += 2) {
-            byte[] a = inputs[i], b = inputs[i + 1];
-            byte[] ta = table[row[i] & 0xFF], tb = table[row[i + 1] & 0xFF];
+        for (int i = 0; i < count; i++) {
+            byte[] in = inputs[i];
+            byte[] products = table[row[i] & 0xFF];
             for (int j = offset; j < end; j++) {
-                out[j] ^= ta[a[j] & 0xFF] ^ tb[b[j] & 0xFF];
-            }
-        }
-        if (i < count) {
-            byte[] in = inputs[i], t = table[row[i] & 0xFF];
-            for (int j = offset; j < end; j++) {
-                out[j] ^= t[in[j] & 0xFF];
+                out[j] ^= products[in[j] & 0xFF];
             }
         }
     }

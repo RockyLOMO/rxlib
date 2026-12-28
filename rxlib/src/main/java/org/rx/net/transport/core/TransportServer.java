@@ -256,7 +256,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
                         request.openId, localPeerId, parentSession.peerId(),
                         streamChannel, streamChannel, outboundBudget,
                         observedLocal, observedRemote,
-                        config.getMaxFrameBytes(), false, null, null,
+                        config.getMaxFrameBytes(), null,
                         true, true, false, parentSession.fallbackTcpEgressCodec());
                 if (sessionsById.putIfAbsent(request.openId, created) != null) {
                     releaseSlotOnce.run();
@@ -720,8 +720,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
                 } while (sessionsById.containsKey(sessionId));
             }
             AdaptiveUdpPort udp = adaptiveUdpPort;
-            boolean useAdaptive = !localCarrier && udp != null && (hello.flags & TransportProtocol.FLAG_ADAPTIVE_UDP) != 0;
-            boolean deferredAdaptive = localCarrier && config.isEnableAdaptiveUdp()
+            boolean useAdaptive = (localCarrier ? config.isEnableAdaptiveUdp() : udp != null)
                     && (hello.flags & TransportProtocol.FLAG_ADAPTIVE_UDP) != 0;
             boolean useAead = clientWantsAead;
             boolean useCompress = (hello.flags & TransportProtocol.FLAG_COMPRESS) != 0 && config.isEnableCompression();
@@ -729,10 +728,10 @@ public final class TransportServer extends Disposable implements EventPublisher<
                     ? Math.max(1, Math.min(9, hello.compressionLevel > 0 ? hello.compressionLevel : config.getCompressionLevel()))
                     : 0;
             int negotiatedMtu = RssUdpMtuBudget.negotiate(config.getUdpMtu(), hello.udpMtu);
-            int serverUdpPort = useAdaptive ? udp.port() : 0;
+            int serverUdpPort = useAdaptive && !localCarrier ? udp.port() : 0;
             int ackFlags = 0;
             int negotiatedProfile = org.rx.net.rss.profile.RssProfile.DAILY_ID;
-            if (useAdaptive || deferredAdaptive) {
+            if (useAdaptive) {
                 negotiatedProfile = TransportProtocol.decodeProfileFlag(hello.flags);
                 ackFlags |= TransportProtocol.FLAG_ADAPTIVE_UDP
                         | TransportProtocol.FLAG_UDP_FIRST
@@ -755,50 +754,28 @@ public final class TransportServer extends Disposable implements EventPublisher<
             ByteBuf leftover = in.isReadable() ? in.readRetainedSlice(in.readableBytes()) : null;
 
             byte[] adaptiveKey = null;
-            AdaptiveTcpHandler adaptiveHandler = null;
             if (useAdaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
                         sessionId, hello.clientNonce, serverNonce);
-                AdaptiveTcpHandler.install(ch, sessionId, adaptiveKey, udp, serverUdpPort, serverUdpPort,
-                        negotiatedProfile, false, null, negotiatedMtu);
-                adaptiveHandler = p.get(AdaptiveTcpHandler.class);
-            } else if (deferredAdaptive) {
-                adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
-                        sessionId, hello.clientNonce, serverNonce);
-                AdaptiveTcpHandler.installDeferred(ch, sessionId, adaptiveKey, true, negotiatedMtu);
-                adaptiveHandler = p.get(AdaptiveTcpHandler.class);
-            }
-
-            if (useAead) {
-                byte[] aeadMaterial = TransportProtocol.deriveAeadKeyMaterial(config.getAuthSecret(),
-                        sessionId, hello.clientNonce, serverNonce);
-                try {
-                    TransportPipeline.installStreamAead(p, null, TransportPipeline.CORE_AEAD, false, aeadMaterial);
-                } finally {
-                    Arrays.fill(aeadMaterial, (byte) 0);
+                if (localCarrier) {
+                    AdaptiveTcpHandler.installDeferred(ch, sessionId, adaptiveKey, true, negotiatedMtu);
+                } else {
+                    AdaptiveTcpHandler.install(ch, sessionId, adaptiveKey, udp, serverUdpPort, serverUdpPort,
+                            negotiatedProfile, false, null, negotiatedMtu);
                 }
             }
-            if (useCompress) {
-                int maxInflate = Math.max(config.getMaxFrameBytes() + 64 * 1024, config.getMaxBusinessInflateBytes());
-                TransportPipeline.installStreamCompression(p, null,
-                        TransportPipeline.CORE_ZIP_DECODER, TransportPipeline.CORE_ZIP_ENCODER,
-                        true, true, negotiatedCompLevel, maxInflate, false);
-            }
+            TransportPipeline.installSessionCodecs(p, false, config, sessionId, hello.clientNonce,
+                    serverNonce, useAead, useCompress, negotiatedCompLevel);
 
             DefaultTransportSession session = new DefaultTransportSession(sessionId, localPeerId,
                     hello.peerId, ch, null, config.getOutboundFrameBudget(), null, null,
-                    config.getMaxFrameBytes(), useAdaptive || deferredAdaptive, adaptiveHandler,
-                    adaptiveKey, requireAuth, useAead, useCompress, selectedEgress);
+                    config.getMaxFrameBytes(), adaptiveKey, requireAuth, useAead, useCompress, selectedEgress);
             p.addLast("coreFrameDecoder", new CoreFrameDecoder(config.getMaxFrameBytes(), config.getInboundFrameBudget()));
             p.addLast("coreSession", new ServerSessionHandler(session, admitted, null, false));
             admitted = false; // ownership transferred to ServerSessionHandler
 
-            String firstPostHandler = (useAdaptive || deferredAdaptive) ? "rssAdaptiveLength"
-                    : (useAead ? "coreAead" : (useCompress ? "coreZipDecoder" : "coreFrameDecoder"));
             p.remove(this);
-            if (leftover != null) {
-                TransportClient.forwardToHandler(p, firstPostHandler, leftover);
-            }
+            session.forwardLeftover(leftover);
         }
 
         private void rejectAndClose(ChannelHandlerContext ctx, ByteBuf in) {
@@ -833,8 +810,7 @@ public final class TransportServer extends Disposable implements EventPublisher<
         }
     }
 
-    private final class ServerSessionHandler extends SimpleChannelInboundHandler<ByteBuf> {
-        private final DefaultTransportSession session;
+    private final class ServerSessionHandler extends DefaultTransportSession.InboundHandler {
         private final Runnable releaseNativeSlot;
         private final boolean nativeStream;
         private boolean admitted;
@@ -842,19 +818,19 @@ public final class TransportServer extends Disposable implements EventPublisher<
 
         ServerSessionHandler(DefaultTransportSession session, boolean admitted,
                              Runnable releaseNativeSlot, boolean nativeStream) {
-            super(false);
-            this.session = session;
+            super(session);
             this.admitted = admitted;
             this.releaseNativeSlot = releaseNativeSlot;
             this.nativeStream = nativeStream;
         }
 
-        private void ensureReady() {
+        @Override
+        void ensureReady() {
             if (ready) {
                 return;
             }
             ready = true;
-            session.markReady();
+            session.recordValidRx();
             if (!nativeStream) {
                 sessionsById.put(session.sessionId(), session);
             } else {
@@ -868,46 +844,8 @@ public final class TransportServer extends Disposable implements EventPublisher<
         }
 
         @Override
-        protected void channelRead0(ChannelHandlerContext ctx, ByteBuf frame) {
-            if (!frame.isReadable()) {
-                frame.release();
-                return;
-            }
-            session.recordValidRx();
-            byte type = frame.readByte();
-            switch (type) {
-                case TransportProtocol.FRAME_READY:
-                    frame.release();
-                    ensureReady();
-                    break;
-                case TransportProtocol.FRAME_DATA:
-                    ensureReady();
-                    session.dispatchData(frame, receiveHandler);
-                    break;
-                case TransportProtocol.FRAME_PING:
-                    ensureReady();
-                    try {
-                        if (frame.readableBytes() >= 8) {
-                            session.handlePing(frame.readLong());
-                        }
-                    } finally {
-                        frame.release();
-                    }
-                    break;
-                case TransportProtocol.FRAME_PONG:
-                    ensureReady();
-                    try {
-                        if (frame.readableBytes() >= 8) {
-                            session.handlePong(frame.readLong());
-                        }
-                    } finally {
-                        frame.release();
-                    }
-                    break;
-                default:
-                    frame.release();
-                    break;
-            }
+        BiConsumer<TransportSession, ByteBuf> fallbackHandler() {
+            return receiveHandler;
         }
 
         @Override

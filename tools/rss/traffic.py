@@ -268,7 +268,9 @@ def transfer(open_stream, seed, data, direction, seconds, mb=None):
                 errors=errors, complete=[n == chunks*BLOCK for n in totals] if mb else None)
 
 
-def udp_round(port, encode, decode, size, count, deadline):
+def udp_round(port, encode, decode, size, count, deadline, interval=.01):
+    if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0:
+        raise ValueError("UDP interval must be positive and finite")
     result = dict(size=size, planned=count, sent=0, received=0, duplicate=0, reordered=0,
                   late=0, invalid=0, initFailed=True, rtt=[])
     ident = os.urandom(8)
@@ -311,7 +313,7 @@ def udp_round(port, encode, decode, size, count, deadline):
                 t = now()
                 if sock.sendto(packet, peer) == len(packet):
                     sent[seq] = t
-                drain(min(t+.01, deadline))
+                drain(min(t+interval, deadline))
             deadline = min(now()+2, deadline)
             drain(deadline)
     except OSError as exc:

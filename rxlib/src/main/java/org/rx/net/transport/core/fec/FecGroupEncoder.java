@@ -151,15 +151,13 @@ public final class FecGroupEncoder {
         if (profile.paddingGuard() && count >= 4) {
             int candidateMax = Math.max(maxShardLen, encodedShardLen);
             int candidateMin = Math.min(minShardLen, encodedShardLen);
-            long candidatePadding = (long) (candidateMax - candidateMin) * (count + 1);
-            if (candidateMax > candidateMin * 2 && candidatePadding > 256L * (count + 1)) {
+            if (candidateMax > candidateMin * 2 && candidateMax - candidateMin > 256) {
                 flushParity(false, wireOut);
             }
         }
 
-        long now = clockMillis.getAsLong();
         if (count == 0) {
-            firstPacketMillis = now;
+            firstPacketMillis = clockMillis.getAsLong();
             maxShardLen = 0;
             minShardLen = Integer.MAX_VALUE;
         }

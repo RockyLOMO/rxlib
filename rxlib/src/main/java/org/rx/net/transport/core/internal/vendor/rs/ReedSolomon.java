@@ -42,7 +42,6 @@ public final class ReedSolomon {
     private final int dataShardCount;
     private final int parityShardCount;
     private final int totalShardCount;
-    private final Matrix matrix;
     private final CodingLoop codingLoop;
     private final byte[][] parityRows;
 
@@ -96,10 +95,10 @@ public final class ReedSolomon {
         this.parityShardCount = parityShardCount;
         this.codingLoop = codingLoop == null ? InputOutputByteTableCodingLoop.INSTANCE : codingLoop;
         this.totalShardCount = dataShardCount + parityShardCount;
-        this.matrix = buildMatrix(dataShardCount, this.totalShardCount);
+        Matrix matrix = buildMatrix(dataShardCount, this.totalShardCount);
         this.parityRows = new byte[parityShardCount][];
         for (int i = 0; i < parityShardCount; i++) {
-            this.parityRows[i] = this.matrix.getRow(dataShardCount + i);
+            this.parityRows[i] = matrix.getRow(dataShardCount + i);
         }
     }
 

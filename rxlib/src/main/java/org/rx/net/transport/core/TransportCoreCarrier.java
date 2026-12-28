@@ -11,9 +11,6 @@ import io.netty.channel.ChannelPromise;
 import io.netty.channel.PendingWriteQueue;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.codec.CorruptedFrameException;
-import io.netty.handler.codec.compression.JdkZlibDecoder;
-import io.netty.handler.codec.compression.ZlibCodecFactory;
-import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.handler.codec.socksx.v5.DefaultSocks5PasswordAuthResponse;
 import io.netty.handler.codec.socksx.v5.Socks5AuthMethod;
 import io.netty.handler.codec.socksx.v5.Socks5CommandType;
@@ -305,16 +302,45 @@ public final class TransportCoreCarrier {
         return codec == null ? EgressCodec.NONE : codec;
     }
 
-    private static void forwardLeftover(ChannelPipeline pipeline, String firstPostHandlerName, ByteBuf leftover) {
+    // Raw streams require strict insertion before the handshake, never an idempotent append.
+    private static String installCarrierCodecs(ChannelHandlerContext ctx, boolean clientRole, byte[] secret,
+                                               long sessionId, byte[] clientNonce, byte[] serverNonce,
+                                               boolean aead, int compressionLevel, int maxInflateBytes) {
+        ChannelPipeline pipeline = ctx.pipeline();
+        if (aead) {
+            byte[] material = TransportProtocol.deriveAeadKeyMaterial(secret, sessionId, clientNonce, serverNonce);
+            try {
+                pipeline.addBefore(ctx.name(), AEAD_HANDLER_NAME, new TransportAeadCodec(clientRole, material));
+            } finally {
+                Arrays.fill(material, (byte) 0);
+            }
+            ctx.channel().attr(ATTR_AEAD_AUTHENTICATED).set(Boolean.TRUE);
+        }
+        if (compressionLevel > 0) {
+            pipeline.addBefore(ctx.name(), Sockets.ZIP_DECODER, TransportPipeline.newBoundedZlibDecoder(maxInflateBytes));
+            pipeline.addBefore(ctx.name(), Sockets.ZIP_ENCODER, TransportPipeline.newStreamZlibEncoder(compressionLevel));
+        }
+        return aead ? AEAD_HANDLER_NAME : compressionLevel > 0 ? Sockets.ZIP_DECODER : null;
+    }
+
+    // Takes ownership of the retained tail. Re-enter immediately before the first newly installed codec.
+    private static void finishHandshake(ChannelHandlerContext ctx, List<Object> out, String firstPostHandlerName, ByteBuf leftover) {
+        ChannelPipeline pipeline = ctx.pipeline();
+        if (firstPostHandlerName == null && leftover != null) {
+            out.add(leftover);
+            leftover = null;
+        }
+        try {
+            pipeline.remove(ctx.handler());
+        } catch (Throwable failure) {
+            ReferenceCountUtil.release(leftover);
+            throw failure;
+        }
         if (leftover == null) {
             return;
         }
         if (!leftover.isReadable() || !pipeline.channel().isOpen()) {
             leftover.release();
-            return;
-        }
-        if (firstPostHandlerName == null) {
-            pipeline.fireChannelRead(leftover);
             return;
         }
         List<String> names = pipeline.names();
@@ -333,10 +359,6 @@ public final class TransportCoreCarrier {
         } else {
             leftover.release();
         }
-    }
-
-    private static ChannelHandler newBoundedZlibDecoder(int maxInflateBytes) {
-        return TransportPipeline.newBoundedZlibDecoder(maxInflateBytes);
     }
 
     /** Bounded anti-replay cache for 20-byte client handshake nonces (O(1) insert/evict, zero background threads). */
@@ -663,39 +685,15 @@ public final class TransportCoreCarrier {
                     completed = true;
                     cancelDeadline();
 
-                    ChannelPipeline pipeline = ctx.pipeline();
-                    String selfName = ctx.name();
-                    String firstPostHandler = null;
-
                     if (ackAdaptive) {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                                 opts.authSecretBytes, sessionId, clientNonce, ack.serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), sessionId, adaptiveKey, null,
                                 ack.serverUdpPort, ack.serverUdpAliasPort, ackProfile, ackUdpHop, ackUdp2raw,
                                 opts.adaptiveUdpTarget, ack.udpMtu, opts.udpHealthListener);
-                        firstPostHandler = "rssAdaptiveLength";
                     }
-                    if (ackAead) {
-                        byte[] aeadMaterial = TransportProtocol.deriveAeadKeyMaterial(
-                                opts.authSecretBytes, sessionId, clientNonce, ack.serverNonce);
-                        try {
-                            pipeline.addBefore(selfName, AEAD_HANDLER_NAME, new TransportAeadCodec(true, aeadMaterial));
-                        } finally {
-                            Arrays.fill(aeadMaterial, (byte) 0);
-                        }
-                        ctx.channel().attr(ATTR_AEAD_AUTHENTICATED).set(Boolean.TRUE);
-                        if (firstPostHandler == null) {
-                            firstPostHandler = AEAD_HANDLER_NAME;
-                        }
-                    }
-                    if (ackCompress) {
-                        pipeline.addBefore(selfName, Sockets.ZIP_DECODER, newBoundedZlibDecoder(opts.maxInflateBytes));
-                        pipeline.addBefore(selfName, Sockets.ZIP_ENCODER,
-                                TransportPipeline.newStreamZlibEncoder(opts.compressionLevel));
-                        if (firstPostHandler == null) {
-                            firstPostHandler = Sockets.ZIP_DECODER;
-                        }
-                    }
+                    String firstCodec = installCarrierCodecs(ctx, true, opts.authSecretBytes, sessionId,
+                            clientNonce, ack.serverNonce, ackAead, opts.compressionLevel, opts.maxInflateBytes);
 
                     // Drain queued outbound writes through newly installed ZIP_ENCODER -> AEAD -> Adaptive -> Egress
                     PendingWriteQueue queued = pending;
@@ -707,15 +705,8 @@ public final class TransportCoreCarrier {
                         ctx.flush();
                     }
 
-                    if (firstPostHandler == null && leftover != null) {
-                        transferredLeftover = true;
-                        out.add(leftover);
-                    }
-                    pipeline.remove(this);
-                    if (firstPostHandler != null && leftover != null) {
-                        transferredLeftover = true;
-                        forwardLeftover(pipeline, firstPostHandler, leftover);
-                    }
+                    transferredLeftover = true;
+                    finishHandshake(ctx, out, ackAdaptive ? "rssAdaptiveLength" : firstCodec, leftover);
                 } finally {
                     if (leftover != null && !transferredLeftover) {
                         leftover.release();
@@ -983,48 +974,17 @@ public final class TransportCoreCarrier {
                     // Write HelloAck BEFORE installing post-handshake codecs so ack traverses physical egress in plaintext.
                     ctx.writeAndFlush(ackBuf).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
 
-                    ChannelPipeline pipeline = ctx.pipeline();
-                    String selfName = ctx.name();
-                    String firstPostHandler = null;
-
                     if (enableAdaptive) {
                         byte[] adaptiveKey = TransportProtocol.deriveAdaptiveKey(
                                 authSecretBytes, hello.sessionId, hello.clientNonce, serverNonce);
                         AdaptiveTcpHandler.install(ctx.channel(), hello.sessionId, adaptiveKey, opts.adaptivePort,
                                 primaryPort, aliasPort, profile, effectiveHop, effectiveUdp2raw, null, negotiatedMtu, null);
-                        firstPostHandler = "rssAdaptiveLength";
                     }
-                    if (wantAead) {
-                        byte[] aeadMaterial = TransportProtocol.deriveAeadKeyMaterial(
-                                authSecretBytes, hello.sessionId, hello.clientNonce, serverNonce);
-                        try {
-                            pipeline.addBefore(selfName, AEAD_HANDLER_NAME, new TransportAeadCodec(false, aeadMaterial));
-                        } finally {
-                            Arrays.fill(aeadMaterial, (byte) 0);
-                        }
-                        ctx.channel().attr(ATTR_AEAD_AUTHENTICATED).set(Boolean.TRUE);
-                        if (firstPostHandler == null) {
-                            firstPostHandler = AEAD_HANDLER_NAME;
-                        }
-                    }
-                    if (enableCompress) {
-                        pipeline.addBefore(selfName, Sockets.ZIP_DECODER, newBoundedZlibDecoder(opts.maxInflateBytes));
-                        pipeline.addBefore(selfName, Sockets.ZIP_ENCODER,
-                                TransportPipeline.newStreamZlibEncoder(compLevel));
-                        if (firstPostHandler == null) {
-                            firstPostHandler = Sockets.ZIP_DECODER;
-                        }
-                    }
+                    String firstCodec = installCarrierCodecs(ctx, false, authSecretBytes, hello.sessionId,
+                            hello.clientNonce, serverNonce, wantAead, compLevel, opts.maxInflateBytes);
 
-                    if (firstPostHandler == null && leftover != null) {
-                        transferredLeftover = true;
-                        out.add(leftover);
-                    }
-                    pipeline.remove(this);
-                    if (firstPostHandler != null && leftover != null) {
-                        transferredLeftover = true;
-                        forwardLeftover(pipeline, firstPostHandler, leftover);
-                    }
+                    transferredLeftover = true;
+                    finishHandshake(ctx, out, enableAdaptive ? "rssAdaptiveLength" : firstCodec, leftover);
                 } finally {
                     if (leftover != null && !transferredLeftover) {
                         leftover.release();
@@ -1046,22 +1006,14 @@ public final class TransportCoreCarrier {
             String selfName = ctx.name();
             String firstPost = null;
             if (opts.fallbackCompressRead) {
-                pipeline.addBefore(selfName, Sockets.ZIP_DECODER, newBoundedZlibDecoder(opts.maxInflateBytes));
+                pipeline.addBefore(selfName, Sockets.ZIP_DECODER, TransportPipeline.newBoundedZlibDecoder(opts.maxInflateBytes));
                 firstPost = Sockets.ZIP_DECODER;
             }
             if (opts.fallbackCompressWrite) {
                 pipeline.addBefore(selfName, Sockets.ZIP_ENCODER,
                         TransportPipeline.newStreamZlibEncoder(opts.serverCompressionLevel));
             }
-            if (firstPost == null) {
-                ByteBuf leftover = in.readRetainedSlice(in.readableBytes());
-                out.add(leftover);
-                pipeline.remove(this);
-            } else {
-                ByteBuf leftover = in.readRetainedSlice(in.readableBytes());
-                pipeline.remove(this);
-                forwardLeftover(pipeline, firstPost, leftover);
-            }
+            finishHandshake(ctx, out, firstPost, in.readRetainedSlice(in.readableBytes()));
         }
 
         private void cancelDeadline() {
@@ -1254,16 +1206,13 @@ public final class TransportCoreCarrier {
     }
 
     private static String installBusinessZlibAtCanonicalAnchor(ChannelPipeline pipeline, int compLevel, int maxInflateBytes) {
-        ChannelHandler decoder = newBoundedZlibDecoder(maxInflateBytes);
+        ChannelHandler decoder = TransportPipeline.newBoundedZlibDecoder(maxInflateBytes);
         ChannelHandler encoder = TransportPipeline.newStreamZlibEncoder(compLevel);
-        if (pipeline.context("rssAdaptive") != null) {
-            pipeline.addAfter("rssAdaptive", Sockets.ZIP_DECODER, decoder);
-            pipeline.addAfter(Sockets.ZIP_DECODER, Sockets.ZIP_ENCODER, encoder);
-        } else if (pipeline.context(EgressCodec.INNER_ANCHOR) != null) {
-            pipeline.addAfter(EgressCodec.INNER_ANCHOR, Sockets.ZIP_DECODER, decoder);
-            pipeline.addAfter(Sockets.ZIP_DECODER, Sockets.ZIP_ENCODER, encoder);
-        } else if (pipeline.context(RssSocksCarrier.TCP_HANDLER) != null) {
-            pipeline.addAfter(RssSocksCarrier.TCP_HANDLER, Sockets.ZIP_DECODER, decoder);
+        String anchor = pipeline.context("rssAdaptive") != null ? "rssAdaptive"
+                : pipeline.context(EgressCodec.INNER_ANCHOR) != null ? EgressCodec.INNER_ANCHOR
+                : pipeline.context(RssSocksCarrier.TCP_HANDLER) != null ? RssSocksCarrier.TCP_HANDLER : null;
+        if (anchor != null) {
+            pipeline.addAfter(anchor, Sockets.ZIP_DECODER, decoder);
             pipeline.addAfter(Sockets.ZIP_DECODER, Sockets.ZIP_ENCODER, encoder);
         } else {
             pipeline.addFirst(Sockets.ZIP_ENCODER, encoder);
@@ -1519,15 +1468,8 @@ public final class TransportCoreCarrier {
                         }
                     }
 
-                    if (firstPostHandler == null && leftover != null) {
-                        transferredLeftover = true;
-                        out.add(leftover);
-                    }
-                    pipeline.remove(this);
-                    if (firstPostHandler != null && leftover != null) {
-                        transferredLeftover = true;
-                        forwardLeftover(pipeline, firstPostHandler, leftover);
-                    }
+                    transferredLeftover = true;
+                    finishHandshake(ctx, out, firstPostHandler, leftover);
                 } finally {
                     if (leftover != null && !transferredLeftover) {
                         leftover.release();

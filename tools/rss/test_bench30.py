@@ -66,6 +66,23 @@ class BenchTest(unittest.TestCase):
             ("OLD", "direct", 165), ("BASE", "direct", 330), ("FIX", "direct", 495),
             ("H", "direct", 585), ("drain", "none", 600)))
 
+    def test_game_direct_only_budget_and_drain(self):
+        m = dict(manifest(), schedule="game", budget=300, upstreams={"direct": ["one"]})
+        del m["artifacts"]["OLD"]
+        self.assertEqual(bench.validate(m, 300), (
+            ("BASE", "direct", 112), ("H", "direct", 180), ("FIX", "direct", 292),
+            ("drain", "none", 300)))
+        for invalid, limit in ((m, 301), (dict(m, budget=600), 300),
+                               (dict(m, upstreams={"direct": ["one", "two"]}), 300)):
+            with self.assertRaises(ValueError):
+                bench.validate(invalid, limit)
+        with tempfile.TemporaryDirectory() as d:
+            driver = Driver()
+            bench.run(m, 300, driver, Path(d), lambda: driver.now, lambda _: None)
+            # The simulated first-slot overrun skips H without extending FIX or drain.
+            self.assertEqual(driver.deadlines, [212, 392, 400])
+            self.assertTrue(driver.closed)
+
     def test_compare_adds_no_historical_dependencies(self):
         m = dict(manifest(), schedule="compare", profile="weak", upstreams={"direct": ["one"]})
         del m["artifacts"]["OLD"]
@@ -163,6 +180,40 @@ class BenchTest(unittest.TestCase):
             r = traffic.udp_round(8080, None, None, 256, 100, 1)
         self.assertTrue(r["initFailed"])
         self.assertEqual(bench.udp_summary([r]), dict(planned=100, zero=1, success=0))
+
+    def test_udp_interval_deadline_and_echo_rtt(self):
+        for interval in (0, -.01, True, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                traffic.udp_round(8080, None, None, 256, 3, 1, interval)
+
+        def send(packet, peer):
+            sent.append(clock)
+            pending.append((packet, peer))
+            return len(packet)
+
+        def receive(_):
+            nonlocal clock
+            if pending:
+                clock += delay
+                return pending.pop()
+            clock += sock.settimeout.call_args[0][0]
+            raise socket.timeout()
+
+        for options, delay, expected in (({}, .003, [0, .01, .02]), ({"interval": .02}, .003, [0, .02]),
+                                         ({"interval": .0001}, .0001, [0, .0001, .0002])):
+            clock, sent, pending = 0, [], []
+            with patch.object(traffic, "now", lambda: clock), patch.object(socket, "socket") as factory:
+                sock = factory.return_value.__enter__.return_value
+                sock.sendto.side_effect = send
+                sock.recvfrom.side_effect = receive
+                result = traffic.udp_round(8080, bytes, bytes, 256, 3, .025, **options)
+            self.assertEqual(len(sent), len(expected))
+            for actual, planned in zip(sent, expected):
+                self.assertAlmostEqual(actual, planned)
+            self.assertEqual((result["planned"], result["sent"], result["received"]), (3, len(sent), len(sent)))
+            self.assertEqual(len(result["rtt"]), len(sent))
+            for rtt in result["rtt"]:
+                self.assertAlmostEqual(rtt, delay*1000)
 
 
 class Stream:
