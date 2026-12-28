@@ -1108,11 +1108,25 @@ public class R4PacingAndBdpWindowTest {
             assertEquals(peakBefore, cc.deliveryRateBytesPerSec(), 1.0,
                     "Queue jitter without loss congestion must NOT cap deliveryRate peak");
 
-            // After the 10s normal minRtt window elapses without loss congestion, minRtt refreshes cleanly.
+            // After the 10s normal minRtt window elapses under standing bloat (srtt > 1.5x minRtt),
+            // minRtt steps up smoothly (+25% max per window) instead of jumping straight to 650ms.
             now.addAndGet(10_500L);
             adapter.onRtt(kcp, 650);
-            assertEquals(650, cc.minRttMillis(),
-                    "Normal 10s minRtt window must refresh when not in loss congestion");
+            assertEquals(393, cc.minRttMillis(),
+                    "Expired minRtt under standing bloat must step up smoothly (+25%) instead of jumping to 650ms");
+
+            // Once deliveryRate >= 2 MiB/s in cruise, a +30% ACK burst must NOT re-enter 2.0x Startup.
+            for (int r = 0; r < 6; r++) {
+                now.addAndGet(400L);
+                adapter.onRtt(kcp, 393);
+                adapter.onAck(kcp, 1800, 1800 * mss, 200);
+            }
+            now.addAndGet(400L);
+            adapter.onRtt(kcp, 393);
+            adapter.onAck(kcp, 2500, 2500 * mss, 200);
+            assertTrue(cc.pacingRateBytesPerSec() <= Math.round(cc.deliveryRateBytesPerSec() * 1.65),
+                    "High-rate cruise must probe smoothly (<=1.65x) rather than re-entering 2.0x Startup; rate="
+                            + cc.pacingRateBytesPerSec() + " peak=" + cc.deliveryRateBytesPerSec());
         } finally {
             kcp.release();
         }

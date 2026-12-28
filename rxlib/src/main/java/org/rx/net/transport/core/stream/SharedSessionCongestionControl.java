@@ -186,8 +186,10 @@ public final class SharedSessionCongestionControl {
                     }
                 }
             } else if (!congestedNow && !signals.isElevatedLoss(mss)
-                    && prevMax > 0.0 && deliveryRate.peak() >= prevMax * 1.25) {
-                // Newly discovered headroom during clean cruise/probe: re-enter startup cleanly to ramp quickly.
+                    && prevMax > 0.0 && prevMax < IDLE_REENTER_STARTUP_THRESHOLD_BPS
+                    && deliveryRate.peak() >= prevMax * 1.25) {
+                // Only re-enter 2.0x Startup when climbing out of a low-rate floor (< 2 MiB/s);
+                // at higher speeds, PROBE_GAINS[0] (+35% per cycle) ramps smoothly without 3x router blasts.
                 inStartup = true;
                 startupBestRate = deliveryRate.peak();
                 startupStallRounds = 0;
@@ -232,7 +234,12 @@ public final class SharedSessionCongestionControl {
                 ? sendBudget.structuralWireOverheadMultiplier()
                 : sendBudget.wireOverheadMultiplier();
         double wireMult = Math.min(wireCap, rawWireMult);
-        long targetRate = Math.round(deliveryRate.peak() * wireMult * pacingGain);
+        double combinedGain = wireMult * pacingGain;
+        if (inStartup && !congested) {
+            // Prevent Startup 2.0x * wireMult (up to 2.35x) from blasting 4.7x into a bottleneck router.
+            combinedGain = Math.min(2.4, combinedGain);
+        }
+        long targetRate = Math.round(deliveryRate.peak() * combinedGain);
         if (inStartup && !congested) {
             targetRate = Math.max(targetRate, sendBudget.rateBytesPerSec());
         }
