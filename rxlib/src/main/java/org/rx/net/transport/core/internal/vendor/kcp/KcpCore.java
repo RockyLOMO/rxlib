@@ -177,6 +177,8 @@ public final class KcpCore {
     private OutputKind currentOutput;
     private int minRtt = Integer.MAX_VALUE;
     private int lastAckedDelay;
+    private int lastAckedAt;
+    private boolean hasRttSample;
 
     public KcpCore(int conv, KcpOutput output, ByteBufAllocator alloc) {
         if (output == null) {
@@ -879,12 +881,15 @@ public final class KcpCore {
     }
 
     private void updateAck(int rtt) {
-        if (rtt < 0) {
+        // Same receive time and delay imply the same echo, even across ACK datagrams.
+        if (rtt < 0 || (strictRttSampling && hasRttSample && current == lastAckedAt && rtt == lastAckedDelay)) {
             return;
         }
         if (rtt > 0 && rtt < minRtt) {
             minRtt = rtt;
         }
+        hasRttSample = true;
+        lastAckedAt = current;
         lastAckedDelay = rtt;
         if (rxSrtt == 0) {
             rxSrtt = rtt;
@@ -1117,7 +1122,6 @@ public final class KcpCore {
         int ackCmdCount = 0;
         int maxack = 0;
         int latestTs = 0;
-        int lastSampledRtt = -1;
         boolean hasDeferredUna = false;
         int deferredUna = 0;
         ackedlen = 0;
@@ -1167,13 +1171,9 @@ public final class KcpCore {
                     hasDeferredUna = true;
                     deferredUna = una;
                 }
-                // With one receive time, adjacent identical echoes are one RTT observation.
                 // Keep Karn's first-sample exception independent of the fast-ACK timestamp.
-                int rtt = itimediff(current, ts);
-                boolean eligible = ackedXmit == 1 || (ackedXmit > 0 && rxSrtt == 0);
-                if (rtt >= 0 && (!strictRttSampling || (eligible && rtt != lastSampledRtt))) {
-                    updateAck(rtt);
-                    lastSampledRtt = rtt;
+                if (!strictRttSampling || ackedXmit == 1 || (ackedXmit > 0 && rxSrtt == 0)) {
+                    updateAck(itimediff(current, ts));
                 }
             } else {
                 newlyAckedSegs += parseUna(una);
