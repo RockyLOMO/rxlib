@@ -1,12 +1,45 @@
 # RSS 交接
 
+## 当前交接 · RSS KCP 性能追近 Hy2 与运行基线收口（2026-12-28）
+
+2026-12-28，`D:\projs\rxlib`。**统一开发与验收基线已落入 [AGENTS.md](../../AGENTS.md)**：性能开发、调优、原生加速与实网验收统一以 **Linux、1 vCPU（单线程 CPU）、JDK 21、896 MiB 整机 OS 内存** 为准；`master` 对 **JDK 8 仅要求编译与基本运行兼容不报错**。下方各历史交接节保留原样作追溯。
+
+### 代码与验证结论
+
+- `master`（`3d37afd1d` → **`ef59b5f2a`**）已干净合入 `rss-21`（**`61e2e4606`**），未推送、未替换生产服务。能力目录已同步至 [transport.md](../../docs/reference/net/transport.md)。
+- 核心改动：① `org.rx.codec.NativeCrypto` 统一收口 6 处 AES-GCM/HMAC 至 AWS-LC（`AmazonCorrettoCryptoProvider:2.6.0:linux-x86_64`，不全局注册，`-Dapp.net.nativeCrypto=false` 可回退 SunJCE）；② `PathCongestionSignals` + `DeliveryRateWindow` 消除高吞吐 Startup 反复重入锯齿与 `minRtt` 漂移；③ `UdpPacingScheduler.canAcceptParity` 校验缓冲带 + `FecEngine.setParityAcceptGate` 预检门控 + 流通道低丢包 `20:1/20:2` 限档 + `InputOutputByteTableCodingLoop` `code2Rows/code3Rows` 与 `0/1` XOR；④ 基于 `vps247` JFR 剖析新增 `ReusableHeapScratch`（消除逐包 `PoolArena`/`LongAdder` 分配并激活 `SessionPacketEnvelope` 4 B 前缀零拷贝 AEAD 路径）、`KcpSegment.dataLen`、`UdpFinalEgressGuardHandler` `voidPromise` 批量计数及 `AdaptiveZlibEncoder` 指数退避复探。
+- **验证与 3 分钟实网对照（`run3min-steady4`，`rx-linux` ↔ `vps247`，两端确认 AWS-LC `selfTest=PASSED` 且清理/恢复完全通过）**：
+  - 定向单测：`master` 13 类 **104/104 PASS**、`rss-21` 打包 4 类 **40/40 PASS**，均 JDK 21 + `PARANOID LEAK: 0`；可执行包 `SHA-256: 41be77cae837924ec671617e3a1da243fada5c8f566e93594196901d6683ffe4`。
+  - 90s RSS KCP vs 90s Hy2（服务端 `-Xms48m -Xmx112m -XX:+UseSerialGC`）：**四流下载 `6,317.7 KiB/s`（65.7% Hy2，`t≥12s` 稳态 `6,756.0 = 70.2%`，末 6s `8,075 = 83.9%`，Jain `1.000`，0 丢包，CPU `119.73 s/GiB`、Loop `94.9`、GC `0.7`）**；**单流上传 `3,792.0 KiB/s`（99.5% Hy2，vs Hy2 `3,810.3 KiB/s`）**。
+- **待确认项**：是否将生产 [start.sh](../../deploy/rss-svr/start.sh) 的 `GC_OPTIONS` 收口为 `-XX:+UseSerialGC`（1-vCPU 896M 实测 GC CPU -96%）；另有下节保留的游戏小包尾延迟专项待续。
+
+## 历史交接 · 轻量 Transport Core 和游戏延迟
+
+2026-12-28，`D:\projs\rxlib`。优先保证游戏小包按时交付，关注负载下的 P95、P99 和抖动。其次看流量成本，吞吐只作回归对照。允许增加能降低延迟的 CPU 或内存开销，服务端仍按单核、768 MiB 整机核算。精简处理流程、重复实现和缺少实测收益的逻辑，保留设计注释。下面各节按历史阶段保留，以本节为当前目标。
+
+### 代码和取舍
+
+- `master@f31186906` 精简，合入 `rss-21@f9c18ae47` 做实测。此后 `fda430cd9` 把设计说明补在共享实现旁，合入 `rss-21@0cfe1ff1f` 重打包。相对 `0bf640807`，Core 生产代码扣除空白和注释净减 706 行，纯注释行由 1798 增至 1822。未推送、发布或替换生产服务。
+- 实现位于 `rxlib/src/main/java/org/rx/net/transport/core`。两端共用 `DefaultTransportSession.InboundHandler` 和 `TransportPipeline.installSessionCodecs`，v3/v4 共用 `internal/SessionPacketEnvelope`。保留两种线格式、密钥派生、认证及重放状态隔离。原公开方法可继承调用，外部反射若只看声明方法需核对。清除死状态、重复分片元数据、常驻构造矩阵和只在局部基准获益的 RS 成对展开。见[公共能力目录](../../docs/reference/net/transport.md)。
+- `UdpPacingScheduler` 与 `SendBudget` 复用既有普通额度，交互首份最多预支一个路径 MTU，控制预算独立。固定时钟复现普通额度恰好耗尽且队列为空时应发 200 字节、旧版实发 0。这个修复仅有确定性的准入证据，不能代表公网尾延迟改善。
+
+### 验证结果与边界
+
+- JDK 8、21 各 21 类 169 项，收尾注释后各再跑 5 类 45 项，JDK 21 打包通过。公网包与重打包的 11 个变动类经 `javap -p -s -c -constants` 比对一致。Python 离线 15 项通过。独立 QA 复核 Java 66、Python 15 项通过。未跑全量。见[五分钟实测及包摘要 §21](../../docs/test-benchmarks.md#21-2026-12-28--轻量-transport-core-与游戏延迟对照)。
+- rx-linux → vps247，单次 300 秒 `rxperf-2812-1247` 已结束，测试目录、进程、端口均已清理，内核上限已恢复。临时证据在 `%TEMP%\ai\20261228\rss-lean\rxperf-2812-1247`，勿上传原始目录或配置。基线为 §20.6 的 POST。128 B、目标 50 Hz，按精简前 / 精简后 / Hy2 排列，小包 P95 分别为只发小包 357 / 210 / 156 ms，四流 502 / 677 / 286 ms，上传 417 / 740 / 178 ms。上传时 250 ms 内到达率分别为 61.7% / 45.1% / 77.0%。**有负载时尾延迟退化，游戏目标尚未达到。**
+- 各阶段换本地 UDP 端口，首次建路、预热残留、短窗口和不同饱和速率都会影响结果。新版上传开始前接收队列约 2.3 MiB，服务端编译线程在两个负载窗口各占约四成单核。现有探针跟踪 WEAK 多路会话，游戏走独立的 [Shadowsocks 增强 UDP](../../docs/reference/net/socks.md#普通-udp-出口与首包)，还无法确定卡顿由哪一段主导。
+
+### 续接入口
+
+> 先读 rxlib 的 AGENTS、当前交接和实测 §21，核对分支与工作树。复用 `tools/rss/traffic.py`、`RssUdpColdStartTest` 和 `NativeDatagramFixture`，在本地用同一游戏 socket 贯穿空载、定速下载、定速上传和排空，与换端口建路对照。单列首包及持续游戏 P95、P99、抖动和未交付。沿 `SocksUdpUpstream.initUdpFirstDatagramAsync → RssUdpFirstSession → TransportPathManager` 核对首次握手、队列和实际发送时刻。限核串行，先证明等待发生在哪一段再改共享实现。现有公网预算已用完。
+
 ## 单核启动、发送复用与上传超时
 
 - 本轮唯一 600 秒 `rxperf-2812-1151` 已用完。rx-linux 和 vps247 都已核验监听、进程、目录清理及内核原值。见[实机及回放结果 §20](../../docs/test-benchmarks.md#20-2026-12-28--单核启动kcp-发送开销与上传重传)。本机临时证据在 `T:\TEMP\ai\20261228\rss-single`，其中配置和原始日志勿上传。
 - `master@e0bc5bf99` 去除启动阶段网卡和整份配置输出，跳过禁用的诊断，用现有 Lazy 首次异步访问 /hf 才建立 HTTP 客户端。两条传输路径复用 KCP 分包分类、RS 原包前缀和严格模式单包 RTT 观测。BASE / Hy2 / FIX 为 `0e0c08d6e`、两端原二进制、`188740945`。vps247 就绪 45.99 / 1.46 / 40.31 秒，四流 2267 / 11019 / 2894 KiB/s，上传 2997 / 5554 / 2889 KiB/s。FIX 单位 CPU 四流下降 21.81%，上传增加 10.85%，未过推广门槛。
 - 上传 36 秒，JIT 和 GC/VM 线程合计 102.33 → 132.48 CPU 秒/GiB，事件循环 141.78 → 137.12。测试 socket 丢弃 2407 → 9209。后 24 秒会话级超时占首发 37.78% → 48.08%，快速重传 31.34% → 18.55%，合计略降。FIX 仍有两个流对象，现有探针不能按上传流精确归因。两个 RSS 包均已实测脚本生效，接收 4 MiB。保留现有内核、RTO 和拥塞控制参数。
-- 公网后 `master@8c0cf9b5f` 将同一收发时刻的严格 RTT 观测跨报文合并，`55ba2f76b` 修复 TCP_PREPARE 早于首次拨号时间发布的测试竞态。JDK 8、21 各 139 项，改动测试同步后另跑 JDK 8 该类 4 项，独立 QA 75 + 4 通过。最新包为 `rss-21@41d224506`，仅 KcpCore.class 与 FIX 有差异。固定时钟 64 段、每包 16 条 ACK 训练，228 ms 返回确认且只丢末段时，重传 17 → 1。
-- 受限接收端的隔离单流回放，8 秒预热加 16 秒计量的四次合并，POST 吞吐比 FIX 低 16.82%，超时几乎持平。24 秒预热加 36 秒计量的一组反序对照，POST 吞吐高 5.80%，超时 1.93% → 1.55%。预热影响很大，保留短时回归。尚未验证 POST 公网上传，未推送或部署。后续优先让只读探针按流记录交付、补发和计时信息，关联接收队列及编译 CPU，再验证是否需要收紧发送节奏。
+- 公网后 `master@8c0cf9b5f` 将同一收发时刻的严格 RTT 观测跨报文合并，`55ba2f76b` 修复 TCP_PREPARE 早于首次拨号时间发布的测试竞态。JDK 8、21 各 139 项，改动测试同步后另跑 JDK 8 该类 4 项，独立 QA 75 + 4 通过。当时收尾包为 `rss-21@41d224506`，仅 KcpCore.class 与 FIX 有差异。固定时钟 64 段、每包 16 条 ACK 训练，228 ms 返回确认且只丢末段时，重传 17 → 1。
+- 受限接收端的隔离单流回放，8 秒预热加 16 秒计量的四次合并，POST 吞吐比 FIX 低 16.82%，超时几乎持平。24 秒预热加 36 秒计量的一组反序对照，POST 吞吐高 5.80%，超时 1.93% → 1.55%。预热影响很大，保留短时回归。POST 后续已作为 §21 的公网基线，上传只计量 7 秒，较长窗口仍未验证。
 
 ## Hy2 就绪、四流与上传同窗口对照
 
