@@ -415,6 +415,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
         }
         drainCalls++;
         sendBudget.refill(nowMillis);
+        // Expire stale datagrams and optional bulk packets even while the carrier is unwritable.
         pruneExpired(interactiveQueue, true, nowMillis);
         pruneExpired(bulkQueue, false, nowMillis);
 
@@ -426,8 +427,11 @@ public final class UdpPacingScheduler implements AutoCloseable {
         boolean prevDraining = draining;
         draining = true;
         try {
+            // 1. Give control frames first use of their dedicated allowance.
             drainLane(Lane.CONTROL, controlQueue, nowMillis);
+            // 2. Send interactive traffic ahead of bulk. Only originals may borrow up to one MTU of bulk tokens.
             drainLane(Lane.INTERACTIVE, interactiveQueue, nowMillis);
+            // 3. Pace bulk packets with the remaining SendBudget tokens, charging the full sealed wire size.
             drainLane(Lane.BULK, bulkQueue, nowMillis);
         } finally {
             draining = prevDraining;
@@ -470,6 +474,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
                 }
             }
             if (lane != Lane.CONTROL) {
+                // A newly exposed head may already be past its TTL. Reliable bulk packets have no expiry.
                 pruneExpired(queue, lane == Lane.INTERACTIVE, nowMillis);
             }
         }

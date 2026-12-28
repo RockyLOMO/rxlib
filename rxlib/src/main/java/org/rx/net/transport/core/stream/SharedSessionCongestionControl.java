@@ -298,6 +298,8 @@ public final class SharedSessionCongestionControl {
         return Math.max(1, bounded);
     }
 
+    // Inherit the no-op onPacketSent to avoid double charging. Only UdpPacingScheduler charges
+    // sealed outer wire bytes at UDP exit, after the carrier accepts the packet.
     private final class StreamAdapter implements KcpCongestionControl {
         private int streamMaxCap;
         private boolean initialized;

@@ -100,6 +100,7 @@ public final class Galois {
         for (int i = 1; i < FIELD_SIZE; i++) {
             int log = logTable[i];
             result[log] = (byte) i;
+            // Repeat the second half so multiply() can index the sum of two logs without checking for wraparound.
             result[log + FIELD_SIZE - 1] = (byte) i;
         }
         return result;
