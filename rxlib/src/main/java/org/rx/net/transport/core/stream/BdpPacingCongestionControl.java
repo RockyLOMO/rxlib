@@ -211,7 +211,8 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             boolean effectiveAppLimited = deliveryRate.recordRound(roundDeliveredBytes, elapsed, mss,
                     roundAppLimited || !roundHadFullFlight);
             boolean congestedNow = signals.isCongested(mss);
-            if (signals.isLossCongested(mss) && !effectiveAppLimited) {
+            if (signals.isLossCongested(mss) && !effectiveAppLimited
+                    && sendBudget.rateBytesPerSec() >= 1024L * 1024L) {
                 deliveryRate.capPeakOnCongestion(roundRate);
             }
             if (inStartup) {
