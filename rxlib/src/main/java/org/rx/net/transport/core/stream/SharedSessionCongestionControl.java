@@ -29,6 +29,7 @@ public final class SharedSessionCongestionControl {
     private static final double MAX_CONGESTED_WIRE_OVERHEAD = 1.50;
     private static final int STARTUP_STALL_ROUNDS_TO_EXIT = 5;
     private static final long SHARED_PACING_FLOOR_BYTES_PER_SEC = 256L * 1024L;
+    private static final long PEAK_CAP_MIN_PACING_BYTES_PER_SEC = 1024L * 1024L;
     private static final double IDLE_REENTER_STARTUP_THRESHOLD_BPS = 2.0 * 1024.0 * 1024.0;
 
     private final SendBudget sendBudget;
@@ -162,12 +163,15 @@ public final class SharedSessionCongestionControl {
             boolean effectiveAppLimited = deliveryRate.recordRound(roundDeliveredBytes, elapsed, mss,
                     roundAppLimited || !roundHadFullFlight);
             boolean congestedNow = isCongested(mss);
-            if (signals.isLossCongested(mss) && !effectiveAppLimited) {
+            if (signals.isLossCongested(mss) && !effectiveAppLimited
+                    && sendBudget.rateBytesPerSec() >= PEAK_CAP_MIN_PACING_BYTES_PER_SEC) {
                 deliveryRate.capPeakOnCongestion(roundRate);
             }
             if (inStartup) {
                 boolean rateGrowing = deliveryRate.peak() >= startupBestRate * 1.15;
-                if (congestedNow || signals.isStartupLossExit(mss, !rateGrowing && !effectiveAppLimited)) {
+                boolean startupAboveFloor = deliveryRate.peak() >= PEAK_CAP_MIN_PACING_BYTES_PER_SEC;
+                if (congestedNow || (startupAboveFloor
+                        && signals.isStartupLossExit(mss, !rateGrowing && !effectiveAppLimited))) {
                     inStartup = false;
                     probeCycleIndex = 1; // enter drain immediately after startup overshoot
                 } else if (rateGrowing) {
