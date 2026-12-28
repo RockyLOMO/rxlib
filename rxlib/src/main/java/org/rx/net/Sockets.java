@@ -229,7 +229,7 @@ public final class Sockets {
     public static final int UDP_MAX_MESSAGES_PER_READ = 64;
     private static final int UDP_RECVMMSG_BATCH_BUFFER_BYTES = 32 * 1024;
     private static final FixedRecvByteBufAllocator UDP_RECV_ALLOCATOR = udpRecvAllocator(65536);
-    private static final int UDP_SOCKET_BUF_BYTES = 2 * 1024 * 1024;
+    public static final int UDP_SOCKET_BUF_BYTES = 2 * 1024 * 1024;
 
     public static FixedRecvByteBufAllocator udpRecvAllocator(int bufferSize) {
         return (FixedRecvByteBufAllocator) new FixedRecvByteBufAllocator(bufferSize)

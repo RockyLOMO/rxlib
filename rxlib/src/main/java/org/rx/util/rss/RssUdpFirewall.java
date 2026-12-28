@@ -2,11 +2,9 @@ package org.rx.util.rss;
 
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
-import java.util.Scanner;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -86,11 +84,7 @@ final class RssUdpFirewall {
     }
 
     static Handle startHandle(int first, int last, String ownerTag, String allowedSelfUdpPorts, int targetUdpPort) throws IOException {
-        String script;
-        try (InputStream resource = RssUdpFirewall.class.getResourceAsStream("/rss-udp-hops.sh");
-             Scanner scanner = new Scanner(resource, "UTF-8")) {
-            script = scanner.useDelimiter("\\A").next().replace("\r", "");
-        }
+        String script = RssLinux.script("/rss-udp-hops.sh");
         int effectiveTarget = targetUdpPort >= first && targetUdpPort <= last ? targetUdpPort : first;
         Process process = new ProcessBuilder("sh", "-c", script, "rss-udp-hops",
                 Integer.toString(first), Integer.toString(last),

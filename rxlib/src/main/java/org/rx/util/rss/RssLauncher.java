@@ -24,11 +24,12 @@ public final class RssLauncher {
 
             Map<String, String> options = Sys.mainOptions(args);
             Integer port = Reflects.convertQuietly(options.get("port"), Integer.class);
-            if (port == null) {
+            if (port == null || port < 0 || port > 65535) {
                 log.info("Invalid port arg");
                 return;
             }
 
+            RssLinux.tuneRmem();
             String mode = options.get("shadowMode");
             if (eq(mode, "1")) {
                 RssServer.launch(options, port);
