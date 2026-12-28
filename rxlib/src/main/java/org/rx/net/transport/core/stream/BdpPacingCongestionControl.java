@@ -211,7 +211,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             boolean effectiveAppLimited = deliveryRate.recordRound(roundDeliveredBytes, elapsed, mss,
                     roundAppLimited || !roundHadFullFlight);
             boolean congestedNow = signals.isCongested(mss);
-            if (congestedNow && !effectiveAppLimited) {
+            if (signals.isLossCongested(mss) && !effectiveAppLimited) {
                 deliveryRate.capPeakOnCongestion(roundRate);
             }
             if (inStartup) {
@@ -247,13 +247,14 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         // Under pure random loss (low queue delay and normal retransmit ratio), DO NOT halve cwnd!
         // Only trim mildly if queue delay or sustained retransmit ratio confirms congestion.
         int mss = Math.max(1, kcp.mss());
-        if (signals.isCongested(mss) || (inStartup && signals.isStartupLossExit(mss, false))) {
+        boolean lossCongested = signals.isLossCongested(mss) || (inStartup && signals.isStartupLossExit(mss, false));
+        if (lossCongested || signals.isQueueCongested()) {
             int trimmed = Math.max(minCwnd, (priorCwnd * 7) / 8);
             kcp.setCwnd(trimmed);
             kcp.setIncr(trimmed * mss);
             inStartup = false;
-            probeCycleIndex = 1; // enter drain phase
-            if (deliveryRate.peak() > 0) {
+            probeCycleIndex = lossCongested ? 1 : 2;
+            if (lossCongested && deliveryRate.peak() > 0) {
                 sendBudget.backoffRateBytesPerSec(Math.round(
                         deliveryRate.peak() * sendBudget.structuralWireOverheadMultiplier() * 0.80));
             }

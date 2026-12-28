@@ -15,8 +15,8 @@ package org.rx.net.transport.core.stream;
  * </p>
  */
 final class PathCongestionSignals {
-    private static final long MIN_RTT_WINDOW_MILLIS = 30_000L;
-    private static final long MAX_CONGESTED_MIN_RTT_HOLD_MILLIS = 60_000L;
+    private static final long MIN_RTT_WINDOW_MILLIS = 10_000L;
+    private static final long MAX_CONGESTED_MIN_RTT_HOLD_MILLIS = 30_000L;
     private static final double QUEUE_BACKED_RETX_RATIO = 0.22;
     private static final double SUSTAINED_OVERFLOW_RETX_RATIO = 0.28;
     private static final double EXTREME_OVERFLOW_RETX_RATIO = 0.36;
@@ -104,8 +104,8 @@ final class PathCongestionSignals {
         }
 
         long age = minRttObservedMillis < 0L ? Long.MAX_VALUE : (nowMillis - minRttObservedMillis);
-        boolean congestedNow = isQueueCongested() || isLossCongested(mss);
-        boolean expired = age >= (congestedNow ? MAX_CONGESTED_MIN_RTT_HOLD_MILLIS : MIN_RTT_WINDOW_MILLIS);
+        boolean lossCongestedNow = isLossCongested(mss);
+        boolean expired = age >= (lossCongestedNow ? MAX_CONGESTED_MIN_RTT_HOLD_MILLIS : MIN_RTT_WINDOW_MILLIS);
         if (minRttObservedMillis < 0L || rtt <= minRttMillis || expired) {
             minRttMillis = rtt;
             minRttObservedMillis = nowMillis;

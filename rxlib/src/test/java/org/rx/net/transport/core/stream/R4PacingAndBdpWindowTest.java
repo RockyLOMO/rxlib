@@ -1073,6 +1073,51 @@ public class R4PacingAndBdpWindowTest {
         }
     }
 
+    @Test
+    void sharedCcQueueJitterWithoutOverflowPreservesDeliveryPeakAndRefreshesMinRtt() {
+        AtomicLong now = new AtomicLong(1_000L);
+        SendBudget budget = new SendBudget(4L * 1024L * 1024L, 15L, 64L * 1024L, 25);
+        SharedSessionCongestionControl cc = new SharedSessionCongestionControl(
+                budget, 2.0, 16, 4096, false, now::get, () -> 4);
+        KcpCore kcp = new KcpCore(101, (buf, k) -> buf.release(), ByteBufAllocator.DEFAULT);
+        try {
+            kcp.nodelay(1, 10, 2, 1);
+            kcp.wndSize(1024, 1024);
+            KcpCongestionControl adapter = cc.newStreamAdapter(1024);
+            adapter.init(kcp);
+            int mss = kcp.mss();
+
+            // Establish a 6 MiB/s delivery peak at 315ms RTT.
+            adapter.onRtt(kcp, 315);
+            adapter.onAck(kcp, 40, 40 * mss, 200);
+            now.addAndGet(320L);
+            adapter.onRtt(kcp, 315);
+            adapter.onAck(kcp, 1800, 1800 * mss, 200);
+            double peakBefore = cc.deliveryRateBytesPerSec();
+            assertTrue(peakBefore >= 5.0 * 1024 * 1024, "Expected >=5 MiB/s initial peak, got " + peakBefore);
+
+            // Simulate 1-vCPU WAN queue jitter (srtt ~850ms vs 315ms minRtt) with low retx (~5%) and 0 drops.
+            for (int r = 0; r < 4; r++) {
+                now.addAndGet(350L);
+                for (int i = 0; i < 20; i++) {
+                    adapter.onPacketSent(kcp, r * 30 + i, (int) now.get(), mss, 200, i == 0 ? 2 : 1);
+                }
+                adapter.onRtt(kcp, 850);
+                adapter.onAck(kcp, 600, 600 * mss, 200);
+            }
+            assertEquals(peakBefore, cc.deliveryRateBytesPerSec(), 1.0,
+                    "Queue jitter without loss congestion must NOT cap deliveryRate peak");
+
+            // After the 10s normal minRtt window elapses without loss congestion, minRtt refreshes cleanly.
+            now.addAndGet(10_500L);
+            adapter.onRtt(kcp, 650);
+            assertEquals(650, cc.minRttMillis(),
+                    "Normal 10s minRtt window must refresh when not in loss congestion");
+        } finally {
+            kcp.release();
+        }
+    }
+
     private static String padded(String prefix, int len) {
         StringBuilder sb = new StringBuilder(len);
         sb.append(prefix);
