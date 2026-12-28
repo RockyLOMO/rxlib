@@ -106,8 +106,17 @@ final class PathCongestionSignals {
         long age = minRttObservedMillis < 0L ? Long.MAX_VALUE : (nowMillis - minRttObservedMillis);
         boolean lossCongestedNow = isLossCongested(mss);
         boolean expired = age >= (lossCongestedNow ? MAX_CONGESTED_MIN_RTT_HOLD_MILLIS : MIN_RTT_WINDOW_MILLIS);
-        if (minRttObservedMillis < 0L || rtt <= minRttMillis || expired) {
+        if (minRttObservedMillis < 0L || rtt <= minRttMillis) {
             minRttMillis = rtt;
+            minRttObservedMillis = nowMillis;
+        } else if (expired) {
+            // Step minRtt upward smoothly (+25% max per window) while the path is still bloated (>1.5x minRtt)
+            // so transient ISP standing queues cannot jump minRtt 5x in one shot and inflate BDP cwnd.
+            int nextMin = rtt;
+            if (minRttMillis > 0 && rtt > (minRttMillis * 3) / 2 && latestSrttMillis > (minRttMillis * 3) / 2) {
+                nextMin = Math.min(rtt, Math.max(minRttMillis + 25, (minRttMillis * 5) / 4));
+            }
+            minRttMillis = nextMin;
             minRttObservedMillis = nowMillis;
         }
 
