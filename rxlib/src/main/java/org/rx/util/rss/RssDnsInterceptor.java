@@ -275,8 +275,8 @@ final class RssDnsInterceptor extends DnsQueryUpstream {
         RssUpstreamManager manager = gen.upstreamManager;
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(resolveDnsDeadlineMillis(gen.conf));
         long selecting = DiagnosticMetrics.startNanos();
-        List<UpstreamSupport> candidates = manager.selectDnsCandidates(effectiveUser, tcp,
-                MAX_PROXY_UPSTREAM_ATTEMPTS, ctx.decision.upstreamId);
+        List<UpstreamSupport> candidates = manager.selectDnsCandidatesForIds(effectiveUser, tcp,
+                MAX_PROXY_UPSTREAM_ATTEMPTS, ctx.decision.upstreamIds);
         DiagnosticMetrics.recordElapsedMillis("rx.dns.proxy.select.ms", selecting,
                 candidates.isEmpty() ? "outcome=empty" : "outcome=ok");
         if (candidates.isEmpty()) {

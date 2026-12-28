@@ -21,7 +21,8 @@ rxlib 自研的高性能远程过程调用框架。构建在共享传输内核 `
   - `Remoting.dispatchPublishComputeAsync` 的 `COMPUTE_ARGS` 超时任务耗尽调度重试时，先按计算 ID 和上下文身份移除等待项，与正常应答竞争一次完成权。只有获胜者把 Promise 交给 GLOBAL，拒绝时回退到 `Tasks.dispatchCriticalFinalization` 有界重试。即使工作线程阻塞，内部清理也不等待用户回调。见 `FinalizerSaturationV4Test`。
 
 - **`RemotingCodec` / `RemotingCodecFactory` / `FuryRemotingCodecFactory`**:
-  RPC 应用层编解码接口与工厂。默认基于 `Fury` 将 `MethodMessage` / `EventMessage` / `MetadataMessage` 编码为 `ByteBuf` 交由 Transport Core 传输；Core 本身只处理原始字节帧，不感知序列化或 RPC 协议语义。
+  RPC 应用层编解码接口与工厂。默认基于 `Fury` 将 `MethodMessage` / `EventMessage` / `MetadataMessage` 编码为 `ByteBuf` 交由 Transport Core 传输；热路径通过 `FuryCodecSupport.sharedFuryPool(...)` 复用跨线程有界 `FurySupport.FuryPool`（避免空闲超时的短命网络线程重复构造 `Fury` 并刷屏日志），Core 本身只处理原始字节帧，不感知序列化或 RPC 协议语义。回归见 `FuryRemotingCodecTest.remotingCodecReusesPooledFuryAcrossEphemeralThreads`。
+  - `Remoting` 的 `statefulMode` 事件订阅在首次建连尚未就绪时记入 `ClientRef.deferredEvents`，在首次 `onClientSessionReady`（含首连失败后的自动重连）时原子补发 `SUBSCRIBE`（`detachEvent` 同步清理），消除服务端晚启动导致的持久事件订阅丢失。回归见 `RemotingTest.statefulReliableNativeClientReconnectsAfterStartupFailureAndReplaysDeferredSubscription`。
 
 - **`RemotingContext`**:
   RPC 调用上下文，在单次调用生命周期中持有 `TransportSession`、Trace ID 及扩展参数，支持链路追踪与客户端句柄获取。

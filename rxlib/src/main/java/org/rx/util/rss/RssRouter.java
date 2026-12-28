@@ -145,8 +145,8 @@ final class RssRouter {
         if (routes == null) {
             throw new InvalidException("No socks upstream snapshot available for {}", dstEp);
         }
-        UpstreamSupport next = routes.selectCompatibleUpstream(currentConf, e, profile, tcp,
-                sourceSteeringEnabled.get(), decision.upstreamId);
+        UpstreamSupport next = routes.selectCompatibleUpstreamForIds(currentConf, e, profile, tcp,
+                sourceSteeringEnabled.get(), decision.upstreamIds);
         SocksConfig outboundConf = RssClient.outboundForRoute(profile, standardConf, next, tcp);
         e.setUpstream(tcp
                 ? new SocksTcpUpstream(dstEp, outboundConf, next)

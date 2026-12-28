@@ -27,10 +27,11 @@ ddnsLocalCommands:
   - ['python3', '/home/rss/ddns-dynadot.py']
 ddnsLocalCommandTimeoutSeconds: 10
 publicIpEndpoints:
-  - https://myip.ipip.net/json
   - https://ip.3322.net/
-  - https://api.ipify.org/
+  - https://icanhazip.com/
   - https://checkip.amazonaws.com/
+  - https://ifconfig.me/ip
+  - https://myip.ipip.net/json
 ```
 
 Do not replace the rest of the configuration with this snippet. Identity/writer/local-command fields default to empty/off; do not set them on other RSS clients. The writer and command arguments are omitted from JSON diagnostics and toString; changes to them still trigger reload. Retain them in the private YAML rather than round-tripping a redacted diagnostic JSON. Public IP endpoint arrays are cloned on initial load and live reload to the shared `app.net.publicIpEndpoints` setting.
@@ -65,7 +66,7 @@ The root-owned `/srv/wow/wow-realm-wan-sync.py` local hook runs under the existi
 
 ## Existing timing and operational checks
 
-DDNS uses the same selected persistent RPC connection first: `getObservedPublicIp(WowEndpointObservation)` authenticates all three credentials, derives this call's real peer IPv4, refreshes the registry and preserves readiness. It never uses a pool socket or returns an old cached peer. If this RPC is unavailable, DDNS falls back to `Sockets.getPublicIp(false)`: ordered independent HTTPS sources must provide two matching public IPv4 observations; domestic agreement stops before overseas fallback. Only the explicit `myip.ipip.net/json` endpoint parses `data.ip`; others require the entire trimmed body to be one IPv4 literal. Error pages, IPv6 and private addresses are rejected. A dedicated client verifies CA and HTTPS hostname, uses an IPv4-only Netty DNS resolver and NO_PROXY; no global network or JVM properties are changed. The parameterless `Sockets.getPublicIp()` delegates to the cached overload and retains its 120-second TTL.
+DDNS uses the same selected persistent RPC connection first: `getObservedPublicIp(WowEndpointObservation)` authenticates all three credentials, derives this call's real peer IPv4, refreshes the registry and preserves readiness. It never uses a pool socket or returns an old cached peer. If this RPC is unavailable, DDNS falls back to `Sockets.getPublicIp(false)`: ordered independent HTTPS sources must provide two matching public IPv4 observations; `PublicIpObserver.BackoffState` puts failing sources on per-endpoint cooldown (`60s -> 180s -> 600s`, cleared immediately on recovery, with 60s rate-limited WARN including host and suppressed count) and queries healthy sources first in Pass 1 before falling back to cooling-down sources in Pass 2 if fewer than two votes agree (`PublicIpObserverTest`). Only the explicit `myip.ipip.net/json` endpoint parses `data.ip`; others require the entire trimmed body to be one IPv4 literal. Error pages, IPv6 and private addresses are rejected. A dedicated client verifies CA and HTTPS hostname, uses an IPv4-only Netty DNS resolver and NO_PROXY; no global network or JVM properties are changed. The parameterless `Sockets.getPublicIp()` delegates to the cached overload and retains its 120-second TTL.
 
 The DDNS worker is non-reentrant and runs configured local commands (`ddnsLocalCommands`) sequentially with per-command error isolation and timeout. The legacy built-in Dynadot provider has been removed; external DNS updates run as a local command alongside the WoW WAN sync hook.
 

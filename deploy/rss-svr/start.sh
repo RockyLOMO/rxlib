@@ -77,7 +77,8 @@ JVM_MAX_DIRECT=${JVM_MAX_DIRECT:-160m}
 REACTOR_THREADS=${REACTOR_THREADS:-1}
 NETTY_MAX_ORDER=${NETTY_MAX_ORDER:-8}
 MEM_OPTIONS="-Xms${JVM_XMS} -Xmx${JVM_XMX} -Xss256k -XX:MaxMetaspaceSize=${JVM_MAX_METASPACE} -XX:ReservedCodeCacheSize=${JVM_CODE_CACHE} -XX:MaxDirectMemorySize=${JVM_MAX_DIRECT} -XX:+UseCompressedClassPointers"
-GC_OPTIONS="-XX:+UseG1GC -XX:MaxGCPauseMillis=30 -XX:ParallelGCThreads=1 -XX:ConcGCThreads=1 -XX:G1ReservePercent=15 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ParallelRefProcEnabled -XX:+ExplicitGCInvokesConcurrent -XX:-OmitStackTraceInFastThrow"
+# S11: SerialGC cuts 1-vCPU 896M GC CPU by ~96% and avoids G1 1MiB Humongous/RSet overhead; override via GC_OPTIONS.
+GC_OPTIONS="${GC_OPTIONS:--XX:+UseSerialGC -XX:-OmitStackTraceInFastThrow}"
 DIAGNOSTIC_OPTIONS="-Dapp.diagnostic.enabled=false -Dapp.diagnostic.h2.enabled=false -Dapp.diagnostic.disk.scan.enabled=false -Dapp.diagnostic.nmt.enabled=false -Dapp.trace.keepDays=0"
 FLOW_DEBUG_OPTIONS="-Dapp.net.flowDebug.flags=${FLOW_DEBUG_FLAGS}"
 DNS_CACHE_OPTIONS="-Dapp.net.dns.cacheEnabled=${DNS_CACHE_ENABLED} -Dapp.net.dns.prefetch=${DNS_CACHE_PREFETCH} -Dapp.net.dns.serveExpired=${DNS_CACHE_SERVE_EXPIRED} -Dapp.net.dns.cacheStorage=${DNS_CACHE_STORAGE} -Dapp.net.dns.cacheMaximumSize=${DNS_CACHE_MAXIMUM_SIZE} -Dapp.net.dns.cacheMaximumBytes=${DNS_CACHE_MAXIMUM_BYTES} -Dapp.net.dns.serveExpiredTtlSeconds=${DNS_CACHE_SERVE_EXPIRED_TTL_SECONDS} -Dapp.net.dns.serveExpiredReplyTtlSeconds=${DNS_CACHE_SERVE_EXPIRED_REPLY_TTL_SECONDS} -Dapp.net.dns.serveExpiredClientTimeoutMillis=${DNS_CACHE_SERVE_EXPIRED_CLIENT_TIMEOUT_MILLIS} -Dapp.net.dns.prefetchThresholdPercent=${DNS_CACHE_PREFETCH_THRESHOLD_PERCENT}"

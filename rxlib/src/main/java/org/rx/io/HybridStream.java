@@ -16,6 +16,7 @@ public final class HybridStream extends DuplexStream implements Serializable {
     private static final long serialVersionUID = 2137331266386948293L;
 
     public static final int NON_MEMORY_SIZE = 0;
+    public static final int DEFAULT_INITIAL_CAPACITY = 4096;
     private final int maxMemorySize;
     private final String tempFilePath;
     private MemoryStream memoryStream;
@@ -86,7 +87,7 @@ public final class HybridStream extends DuplexStream implements Serializable {
     }
 
     public HybridStream() {
-        this(Constants.MAX_HEAP_BUF_SIZE, false);
+        this(Constants.MAX_HEAP_BUF_SIZE, false, null, DEFAULT_INITIAL_CAPACITY);
     }
 
     public HybridStream(int maxMemorySize, boolean directMemory) {
@@ -143,6 +144,10 @@ public final class HybridStream extends DuplexStream implements Serializable {
 
     synchronized long getMemoryLength() {
         return memoryStream == null ? 0 : Math.min(length, maxMemorySize);
+    }
+
+    synchronized int getMemoryCapacity() {
+        return memoryStream == null ? 0 : memoryStream.getBuffer().capacity();
     }
 
     synchronized long getFileLength() {

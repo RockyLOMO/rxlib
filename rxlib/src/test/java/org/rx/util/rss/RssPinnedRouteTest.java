@@ -82,6 +82,72 @@ class RssPinnedRouteTest {
         }
     }
 
+    @Test
+    void keywordRuleAndMultiUpstreamSubsetRouteTcpUdpAndDnsWithoutLeak() throws Throwable {
+        RssClientConf c = config();
+        c.socksServers = Arrays.asList(
+                new RssClientConf.SocksServer("v6a", 10, AuthenticEndpoint.valueOf("u:p@127.0.0.1:18001")),
+                new RssClientConf.SocksServer("v6b", 10, AuthenticEndpoint.valueOf("u:p@127.0.0.1:18002")),
+                new RssClientConf.SocksServer("main", 1, AuthenticEndpoint.valueOf("u:p@127.0.0.1:18003")));
+        c.defaultRoute.rules = Arrays.asList(
+                "keyword:gemini proxy:main",
+                "default proxy:v6a,v6b");
+
+        ShadowUser u = c.shadowUsers.get(0);
+        u.setSocksServers(Arrays.asList("v6a", "v6b", "main"));
+        assertTrue(RssClient.normalizeAndValidateRssConfig(c));
+
+        // Invalid multi-upstream syntax or unauthorized/duplicate IDs must fail validation.
+        u.setRoute(new UserRule());
+        for (String bad : Arrays.asList("proxy:v6a,", "proxy:,v6a", "proxy:v6a,v6a", "proxy:v6a,missing")) {
+            u.getRoute().rules = Collections.singletonList("default " + bad);
+            assertFalse(RssClient.normalizeAndValidateRssConfig(c), bad);
+        }
+        u.setRoute(null);
+        assertTrue(RssClient.normalizeAndValidateRssConfig(c));
+
+        RssUpstreamManager manager = RssUpstreamManager.build(c);
+        try {
+            RssRuntime.RuntimeGeneration gen = new RssRuntime.RuntimeGeneration(c, manager, null,
+                    new RssTransportPolicy(c, new SocksConfig()), RssClient.standardSocksConfig(c));
+            UpstreamSupport v6a = manager.socksServers.readOnlySnapshot().get(0);
+            UpstreamSupport v6b = manager.socksServers.readOnlySnapshot().get(1);
+            UpstreamSupport main = manager.socksServers.readOnlySnapshot().get(2);
+
+            for (boolean tcp : new boolean[]{true, false}) {
+                assertEquals(18003, route(gen, "gemini.google.com", tcp));
+                assertEquals(18003, route(gen, "My-Gemini-API.example.com", tcp));
+                assertEquals(Collections.singletonList(main),
+                        manager.selectDnsCandidatesForIds(u, tcp, 3, Collections.singletonList("main")));
+
+                for (int i = 0; i < 20; i++) {
+                    int port = route(gen, "sub" + i + ".github.com", tcp);
+                    assertTrue(port == 18001 || port == 18002, "Unexpected leak to main port=" + port);
+                }
+                java.util.List<UpstreamSupport> dnsSubset = manager.selectDnsCandidatesForIds(u, tcp, 3, Arrays.asList("v6a", "v6b"));
+                assertEquals(2, dnsSubset.size());
+                assertFalse(dnsSubset.contains(main));
+            }
+
+            // Failover inside subset (v6a down -> v6b), still never leaking to main.
+            v6a.setHealthy(false);
+            for (boolean tcp : new boolean[]{true, false}) {
+                assertEquals(18002, route(gen, "github.com", tcp));
+                assertEquals(Collections.singletonList(v6b),
+                        manager.selectDnsCandidatesForIds(u, tcp, 3, Arrays.asList("v6a", "v6b")));
+            }
+
+            // Both subset peers down -> fail closed for subset, while gemini still routes to main.
+            v6b.setHealthy(false);
+            assertThrows(InvalidException.class, () -> route(gen, "github.com", true));
+            assertThrows(InvalidException.class, () -> route(gen, "github.com", false));
+            assertTrue(manager.selectDnsCandidatesForIds(u, false, 3, Arrays.asList("v6a", "v6b")).isEmpty());
+            assertEquals(18003, route(gen, "gemini.google.com", true));
+        } finally {
+            manager.closeQuietly();
+        }
+    }
+
     private static int route(RssRuntime.RuntimeGeneration gen, String domain, boolean tcp) throws Throwable {
         SocksContext ctx = SocksContext.getCtx(new InetSocketAddress("127.0.0.1", 41234),
                 InetSocketAddress.createUnresolved(domain, 8443));

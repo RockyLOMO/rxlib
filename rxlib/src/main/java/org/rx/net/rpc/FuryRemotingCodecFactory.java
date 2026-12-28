@@ -81,6 +81,7 @@ public class FuryRemotingCodecFactory implements RemotingCodecFactory {
         private static final long serialVersionUID = 2863199051413105376L;
         final List<String> allowedPrefixes;
         transient volatile FastThreadLocal<Fury> furyLocal;
+        transient volatile org.rx.io.FurySupport.FuryPool furyPool;
 
         FuryRemotingCodec(List<String> allowedPrefixes) {
             this.allowedPrefixes = allowedPrefixes;
@@ -88,7 +89,9 @@ public class FuryRemotingCodecFactory implements RemotingCodecFactory {
 
         @Override
         public void warmUp() {
-            fury();
+            org.rx.io.FurySupport.FuryPool pool = furyPool();
+            Fury f = pool.borrow();
+            pool.release(f);
         }
 
         @Override
@@ -102,13 +105,14 @@ public class FuryRemotingCodecFactory implements RemotingCodecFactory {
                 int lengthIndex = payload.writerIndex();
                 payload.writeInt(0);
                 int payloadStart = payload.writerIndex();
-                Fury fury = fury();
+                org.rx.io.FurySupport.FuryPool pool = furyPool();
+                Fury fury = pool.borrow();
                 try {
                     try (ByteBufOutputStream stream = new ByteBufOutputStream(payload)) {
                         fury.serializeJavaObjectAndClass(stream, packet);
                     }
                 } finally {
-                    fury.reset();
+                    pool.release(fury);
                 }
                 payload.setInt(lengthIndex, payload.writerIndex() - payloadStart);
                 success = true;
@@ -143,13 +147,31 @@ public class FuryRemotingCodecFactory implements RemotingCodecFactory {
                 throw new InvalidException("Fury frame payload length mismatch payload={} actual={}", payloadLength, payload.readableBytes());
             }
 
-            Fury fury = fury();
+            org.rx.io.FurySupport.FuryPool pool = furyPool();
+            Fury fury = pool.borrow();
             try {
                 return fury.deserializeJavaObjectAndClass(toMemoryBuffer(payload, payloadLength));
             } finally {
-                fury.reset();
+                pool.release(fury);
                 payload.skipBytes(payloadLength);
             }
+        }
+
+        org.rx.io.FurySupport.FuryPool furyPool() {
+            org.rx.io.FurySupport.FuryPool pool = furyPool;
+            if (pool != null) {
+                return pool;
+            }
+            synchronized (this) {
+                pool = furyPool;
+                if (pool == null) {
+                    final FuryRemotingSupport support = new FuryRemotingSupport(allowedPrefixes);
+                    pool = FuryCodecSupport.sharedFuryPool(FuryRemotingCodecFactory.class, "remoting-core",
+                            allowedPrefixes, support::registerTypes);
+                    furyPool = pool;
+                }
+            }
+            return pool;
         }
 
         Fury fury() {

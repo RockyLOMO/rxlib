@@ -870,6 +870,12 @@ final class RssUpstreamManager {
 
     UpstreamSupport selectCompatibleUpstream(RssClientConf conf, SocksContext e, SocksConfig profile,
                                              boolean tcp, boolean allowSourceSteering, String upstreamId) {
+        return selectCompatibleUpstreamForIds(conf, e, profile, tcp, allowSourceSteering,
+                upstreamId == null ? Collections.emptyList() : Collections.singletonList(upstreamId));
+    }
+
+    UpstreamSupport selectCompatibleUpstreamForIds(RssClientConf conf, SocksContext e, SocksConfig profile,
+                                                   boolean tcp, boolean allowSourceSteering, List<String> upstreamIds) {
         InetAddress srcHost = RssClient.sourceAddress(e.getSource());
         InetSocketAddress dstEp = e.getFirstDestination();
         RandomList<UpstreamSupport> servers = resolveUserServers(e.getUser());
@@ -881,7 +887,8 @@ final class RssUpstreamManager {
                     username, srcHost, dstEp, tcp);
         }
         UpstreamSupport.Capability capability = tcp ? UpstreamSupport.Capability.TCP : UpstreamSupport.Capability.UDP;
-        if (upstreamId != null) {
+        if (upstreamIds != null && upstreamIds.size() == 1) {
+            String upstreamId = upstreamIds.get(0);
             // A pin is strict even with fail-open enabled. Only the selected peer may change transport.
             UpstreamSupport peer = pinnedPeer(compatible, upstreamId);
             if (peer == null || !peer.isCapabilityHealthy(capability)) {
@@ -889,10 +896,18 @@ final class RssUpstreamManager {
             }
             return peer;
         }
+        RandomList<UpstreamSupport> pool = compatible;
+        if (upstreamIds != null && upstreamIds.size() > 1) {
+            // A multi-upstream pin is strict even with fail-open enabled: filter by capability health.
+            pool = pinnedPeers(compatible, upstreamIds, capability);
+            if (pool.isEmpty()) {
+                throw new InvalidException("Unavailable route upstreams {} for {}", upstreamIds, capability);
+            }
+        }
         boolean preferAdaptiveUdp = tcp && profile.isAdaptiveTcp();
         UpstreamSupport next;
         try {
-            next = nextUpstream(compatible, srcHost, dstEp, allowSourceSteering,
+            next = nextUpstream(pool, srcHost, dstEp, allowSourceSteering,
                     RssClient.sourceSteeringTtl(e.getUser(), conf), capability, preferAdaptiveUdp);
         } catch (InvalidException ex) {
             String username = e.getUser() == null ? "anonymous" : e.getUser().getUsername();
@@ -913,6 +928,26 @@ final class RssUpstreamManager {
             }
         }
         return null;
+    }
+
+    private static RandomList<UpstreamSupport> pinnedPeers(RandomList<UpstreamSupport> servers, List<String> ids,
+                                                           UpstreamSupport.Capability capability) {
+        RandomList<UpstreamSupport> subset = new RandomList<>();
+        List<UpstreamSupport> peers = servers.readOnlySnapshot();
+        for (int i = 0; i < peers.size(); i++) {
+            UpstreamSupport peer = peers.get(i);
+            if (peer == null || peer.isClosed() || peer.getConfiguredWeight() <= 0 || !ids.contains(peer.getRouteId())) {
+                continue;
+            }
+            if (capability != null && !peer.isCapabilityHealthy(capability)) {
+                continue;
+            }
+            int weight = runtimeWeight(servers, peer);
+            if (weight > 0) {
+                subset.add(peer, weight);
+            }
+        }
+        return subset;
     }
 
     RandomList<UpstreamSupport> compatibleUpstreams(RandomList<UpstreamSupport> servers, String userKey,
@@ -950,6 +985,11 @@ final class RssUpstreamManager {
      * DNS_UDP/DNS_TCP for standard SOCKS5).
      */
     List<UpstreamSupport> selectDnsCandidates(TrafficUser user, boolean tcp, int maxAttempts, String upstreamId) {
+        return selectDnsCandidatesForIds(user, tcp, maxAttempts,
+                upstreamId == null ? Collections.emptyList() : Collections.singletonList(upstreamId));
+    }
+
+    List<UpstreamSupport> selectDnsCandidatesForIds(TrafficUser user, boolean tcp, int maxAttempts, List<String> upstreamIds) {
         if (maxAttempts <= 0) {
             return Collections.emptyList();
         }
@@ -957,10 +997,16 @@ final class RssUpstreamManager {
         if (servers == null || servers.isEmpty()) {
             return Collections.emptyList();
         }
-        if (upstreamId != null) {
-            UpstreamSupport peer = pinnedPeer(servers, upstreamId);
+        if (upstreamIds != null && upstreamIds.size() == 1) {
+            UpstreamSupport peer = pinnedPeer(servers, upstreamIds.get(0));
             return peer != null && peer.isDnsCapable() && (isPrimaryDnsHealthy(peer, tcp) || canRetryDnsTcp(peer, tcp))
                     ? Collections.singletonList(peer) : Collections.emptyList();
+        }
+        if (upstreamIds != null && upstreamIds.size() > 1) {
+            servers = pinnedPeers(servers, upstreamIds, null);
+            if (servers.isEmpty()) {
+                return Collections.emptyList();
+            }
         }
         List<UpstreamSupport> all = servers.readOnlySnapshot();
         List<UpstreamSupport> primary = new ArrayList<>(all.size());

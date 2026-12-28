@@ -499,12 +499,19 @@ public final class RxConfig {
     @ToString
     public static class NetConfig {
         boolean enableLog;
+        private static final String[] DEFAULT_PUBLIC_IP_ENDPOINTS = new String[]{
+                "https://ip.3322.net/",
+                "https://icanhazip.com/",
+                "https://checkip.amazonaws.com/",
+                "https://ifconfig.me/ip",
+                "https://myip.ipip.net/json"
+        };
         @Getter(lombok.AccessLevel.NONE)
         @Setter(lombok.AccessLevel.NONE)
-        private volatile String[] publicIpEndpoints = new String[]{"https://myip.ipip.net/json", "https://ip.3322.net/", "https://api.ipify.org/", "https://checkip.amazonaws.com/"};
+        private volatile String[] publicIpEndpoints = DEFAULT_PUBLIC_IP_ENDPOINTS.clone();
         public String[] getPublicIpEndpoints() { return publicIpEndpoints.clone(); }
         public void setPublicIpEndpoints(String[] value) { publicIpEndpoints = value == null || value.length == 0
-                ? new String[]{"https://myip.ipip.net/json", "https://ip.3322.net/", "https://api.ipify.org/", "https://checkip.amazonaws.com/"} : value.clone(); }
+                ? DEFAULT_PUBLIC_IP_ENDPOINTS.clone() : value.clone(); }
         int reactorThreadAmount;
         boolean shareTcpAcceptLoop;
         int connectTimeoutMillis;

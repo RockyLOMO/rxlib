@@ -18,17 +18,66 @@ public class FurySerializer implements Serializer {
     public static final FurySerializer DEFAULT = new FurySerializer();
     final Set<String> allowedClassPrefixes = FurySupport.defaultAllowedClassPrefixes();
     transient volatile FastThreadLocal<Fury> furyLocal;
+    transient volatile FurySupport.FuryPool furyPool;
 
     public FurySerializer allowPrefix(String prefix) {
         FurySupport.allowPrefix(allowedClassPrefixes, prefix);
         furyLocal = null;
+        furyPool = null;
         return this;
     }
 
     public FurySerializer allowClass(Class<?> type) {
         FurySupport.allowClass(allowedClassPrefixes, type);
         furyLocal = null;
+        furyPool = null;
         return this;
+    }
+
+    @Override
+    public <T> byte[] serializeToBytes(T obj) {
+        byte[] payload = serializePayload(obj);
+        byte[] framed = new byte[8 + payload.length];
+        framed[0] = (byte) (FurySupport.FRAME_MAGIC >>> 8);
+        framed[1] = (byte) FurySupport.FRAME_MAGIC;
+        framed[2] = FurySupport.FRAME_VERSION;
+        framed[3] = FurySupport.CODEC_ID_FURY;
+        int len = payload.length;
+        framed[4] = (byte) (len >>> 24);
+        framed[5] = (byte) (len >>> 16);
+        framed[6] = (byte) (len >>> 8);
+        framed[7] = (byte) len;
+        System.arraycopy(payload, 0, framed, 8, len);
+        return framed;
+    }
+
+    @SneakyThrows
+    @Override
+    public <T> T deserializeFromBytes(byte[] data) {
+        if (data == null || data.length < 8) {
+            throw new EOFException("Fury frame too short");
+        }
+        short magic = (short) (((data[0] & 0xFF) << 8) | (data[1] & 0xFF));
+        int version = data[2] & 0xFF;
+        int codecId = data[3] & 0xFF;
+        int payloadLength = ((data[4] & 0xFF) << 24)
+                | ((data[5] & 0xFF) << 16)
+                | ((data[6] & 0xFF) << 8)
+                | (data[7] & 0xFF);
+        validateFrame(magic, version, codecId, payloadLength);
+        if (data.length - 8 < payloadLength) {
+            throw new EOFException("Fury frame truncated");
+        }
+        MemoryBuffer memoryBuffer = payloadLength == 0
+                ? MemoryBuffer.fromByteArray(new byte[0])
+                : MemoryBuffer.fromByteArray(data, 8, payloadLength);
+        FurySupport.FuryPool pool = furyPool();
+        Fury fury = pool.borrow();
+        try {
+            return (T) fury.deserializeJavaObjectAndClass(memoryBuffer);
+        } finally {
+            pool.release(fury);
+        }
     }
 
     @SneakyThrows
@@ -59,11 +108,12 @@ public class FurySerializer implements Serializer {
             int payloadLength = stream.readInt();
             validateFrame(magic, version, codecId, payloadLength);
 
-            Fury fury = fury();
+            FurySupport.FuryPool pool = furyPool();
+            Fury fury = pool.borrow();
             try {
                 return (T) fury.deserializeJavaObjectAndClass(readPayload(stream, payloadLength));
             } finally {
-                fury.reset();
+                pool.release(fury);
             }
         } finally {
             if (!leveOpen) {
@@ -89,6 +139,23 @@ public class FurySerializer implements Serializer {
         return local.get();
     }
 
+    FurySupport.FuryPool furyPool() {
+        FurySupport.FuryPool pool = furyPool;
+        if (pool != null) {
+            return pool;
+        }
+        synchronized (this) {
+            pool = furyPool;
+            if (pool == null) {
+                pool = FurySupport.sharedFuryPool(FurySerializer.class, "serializer",
+                        new ArrayList<String>(allowedClassPrefixes),
+                        fury -> registerTypes(fury));
+                furyPool = pool;
+            }
+        }
+        return pool;
+    }
+
     Fury newFury(List<String> allowedPrefixes) {
         return FurySupport.newFury(FurySerializer.class, allowedPrefixes, fury -> registerTypes(fury));
     }
@@ -104,7 +171,8 @@ public class FurySerializer implements Serializer {
 
     @SneakyThrows
     private byte[] serializePayload(Object obj) {
-        Fury fury = fury();
+        FurySupport.FuryPool pool = furyPool();
+        Fury fury = pool.borrow();
         try {
             byte[] payload = fury.serializeJavaObjectAndClass(obj);
             if (payload.length > Constants.MAX_HEAP_BUF_SIZE) {
@@ -112,7 +180,7 @@ public class FurySerializer implements Serializer {
             }
             return payload;
         } finally {
-            fury.reset();
+            pool.release(fury);
         }
     }
 

@@ -189,6 +189,7 @@ public final class Remoting {
         final FastThreadLocal<Boolean> isCompute = new FastThreadLocal<Boolean>();
         final $<TransportClient> sync = $();
         final Set<String> subscribedEvents = ConcurrentHashMap.newKeySet();
+        final Set<String> deferredEvents = ConcurrentHashMap.newKeySet();
 
         ClientRef(RpcClientConfig<?> config, RemotingCodec codec) {
             this.config = config;
@@ -456,6 +457,7 @@ public final class Remoting {
                         setReturnValue(clientBean, invokeSuper(m, p));
                         String eventName = (String) args[0];
                         ref.subscribedEvents.remove(eventName);
+                        ref.deferredEvents.remove(eventName);
                         if (DiagnosticMetrics.isEnabled()) {
                             DiagnosticMetrics.record("rx.rpc.event.subscribe.count", (double) ref.subscribedEvents.size(), "op=remove");
                         }
@@ -579,7 +581,19 @@ public final class Remoting {
                 if (isMethodCall) {
                     throw e;
                 } else if (isSubscriptionPacket(pack)) {
-                    log.info("clientSide event subscription deferred until reconnect");
+                    String eventName = ((EventMessage) pack).eventName;
+                    ref.deferredEvents.add(eventName);
+                    TransportSession reconnected = client.session();
+                    if (reconnected != null && reconnected.isConnected() && ref.deferredEvents.remove(eventName)) {
+                        try {
+                            sendEncoded(reconnected, ref.codec, pack);
+                        } catch (ClientDisconnectedException ignored) {
+                            ref.deferredEvents.add(eventName);
+                            log.info("clientSide event subscription deferred until reconnect");
+                        }
+                    } else {
+                        log.info("clientSide event subscription deferred until reconnect");
+                    }
                 } else {
                     throw e;
                 }
@@ -914,7 +928,18 @@ public final class Remoting {
             }
         }
         if (previous != null) {
+            ref.deferredEvents.clear();
             resendSubscriptions(session, ref.codec, replayEvents);
+        } else if (!ref.deferredEvents.isEmpty()) {
+            List<String> deferredToSend = new ArrayList<String>();
+            for (String eventName : replayEvents) {
+                if (ref.deferredEvents.remove(eventName)) {
+                    deferredToSend.add(eventName);
+                }
+            }
+            if (!deferredToSend.isEmpty()) {
+                resendSubscriptions(session, ref.codec, deferredToSend);
+            }
         }
         resendPending(client, ref.codec, session);
     }

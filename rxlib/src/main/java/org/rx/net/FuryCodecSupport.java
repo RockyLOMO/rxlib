@@ -40,6 +40,11 @@ public final class FuryCodecSupport {
         return FurySupport.sharedFuryLocal(ownerType, purpose, allowedPrefixes, registerAction);
     }
 
+    public static FurySupport.FuryPool sharedFuryPool(Class<?> ownerType, String purpose,
+            List<String> allowedPrefixes, Consumer<Fury> registerAction) {
+        return FurySupport.sharedFuryPool(ownerType, purpose, allowedPrefixes, registerAction);
+    }
+
     public static void registerDateTime(Fury fury, short registerId) {
         FurySupport.registerDateTime(fury, registerId);
     }

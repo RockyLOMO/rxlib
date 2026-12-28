@@ -74,6 +74,34 @@ class FuryRemotingCodecTest {
         second.fury();
 
         assertSame(first.furyLocal, second.furyLocal);
+        assertSame(first.furyPool(), second.furyPool());
+    }
+
+    @Test
+    void remotingCodecReusesPooledFuryAcrossEphemeralThreads() throws Exception {
+        FuryRemotingCodecFactory factory = FuryRemotingCodecFactory.createDefault()
+                .allowPrefix("org.rx.test.poolcheck.remoting");
+        FuryRemotingCodecFactory.FuryRemotingCodec codec =
+                (FuryRemotingCodecFactory.FuryRemotingCodec) factory.newCodec();
+        org.rx.io.FurySupport.FuryPool pool = codec.furyPool();
+        int before = pool.createdCount();
+        for (int i = 0; i < 12; i++) {
+            final int idx = i;
+            final Throwable[] err = new Throwable[1];
+            Thread worker = new Thread(() -> {
+                try {
+                    Object decoded = roundTrip(codec, new MethodMessage(100 + idx, "echo", new Object[]{"msg-" + idx}, "t-" + idx));
+                    MethodMessage pack = assertInstanceOf(MethodMessage.class, decoded);
+                    assertEquals("msg-" + idx, pack.parameters[0]);
+                } catch (Throwable t) {
+                    err[0] = t;
+                }
+            }, "fury-remoting-ephemeral-" + i);
+            worker.start();
+            worker.join(5000);
+            assertNull(err[0], () -> "Worker failed: " + err[0]);
+        }
+        assertEquals(before + 1, pool.createdCount(), "Sequential ephemeral threads must reuse one pooled Fury instance");
     }
 
     @Test

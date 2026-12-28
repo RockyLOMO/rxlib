@@ -949,4 +949,76 @@ public class RemotingTest extends AbstractTester {
             server.close();
         }
     }
+
+    @Test
+    @Order(9)
+    @Timeout(30)
+    void statefulReliableNativeClientReconnectsAfterStartupFailureAndReplaysDeferredSubscription() throws Exception {
+        int port = freeTcpUdpPort();
+        InetSocketAddress endpoint = new InetSocketAddress("127.0.0.1", port);
+        String secret = "remoting-native-deferred-sub-secret";
+
+        org.rx.net.transport.core.TransportConfig cliTc = org.rx.net.transport.core.TransportConfig.reliableClient(endpoint);
+        cliTc.setAuthSecret(secret);
+        cliTc.setServiceId("rpc/1");
+        cliTc.setPeerId("rpc-cli-deferred-sub");
+        cliTc.getTcpClientConfig().setConnectTimeoutMillis(600);
+
+        AtomicInteger initCalls = new AtomicInteger();
+        AtomicInteger callbacks = new AtomicInteger();
+        RpcClientConfig<UserManager> cliCfg = RpcClientConfig.statefulMode(cliTc, 0);
+        cliCfg.setRequestTimeoutMillis(2000);
+        cliCfg.setInitHandler((p, c) -> initCalls.incrementAndGet());
+
+        UserManager facade = Remoting.createFacade(UserManager.class, cliCfg);
+        UserManagerImpl impl = new UserManagerImpl();
+        TransportServer server = null;
+        try {
+            // Subscribe while server is still offline: initial native connect fails, subscription is deferred.
+            facade.<UserEventArgs>attachEvent("onCreate", (s, e) -> callbacks.incrementAndGet(), false);
+            assertEquals(0, initCalls.get());
+
+            // Bring reliable native server online afterwards.
+            org.rx.net.transport.core.TransportConfig svrTc = org.rx.net.transport.core.TransportConfig.reliableServer(port);
+            svrTc.setAuthSecret(secret);
+            svrTc.setServiceId("rpc/1");
+            svrTc.setPeerId("rpc-svr-deferred-sub");
+            server = Remoting.register(impl, new RpcServerConfig(svrTc));
+
+            awaitEquals(initCalls, 1, 10000);
+            awaitCompute(facade, 2, 10000);
+            awaitTrue(() -> {
+                Remoting.ServerBean sb = Remoting.serverBeans.get(impl);
+                Remoting.ServerBean.EventBean eb = sb == null ? null : sb.eventBeans.get("onCreate");
+                return eb != null && eb.subscribePacketCount.get() == 1;
+            }, 5000);
+            awaitCallbackAfterCreate(impl, callbacks, 1, 5000);
+        } finally {
+            facade.close();
+            if (server != null) {
+                server.close();
+            }
+        }
+    }
+
+    private static int freeTcpUdpPort() throws Exception {
+        for (int i = 0; i < 256; i++) {
+            int port = java.util.concurrent.ThreadLocalRandom.current().nextInt(10000, 48000);
+            try (ServerSocket tcp = new ServerSocket()) {
+                tcp.setReuseAddress(false);
+                tcp.bind(new InetSocketAddress(port));
+                java.net.DatagramSocket udp = new java.net.DatagramSocket(null);
+                try {
+                    udp.setReuseAddress(false);
+                    udp.bind(new InetSocketAddress(port));
+                    return port;
+                } finally {
+                    udp.close();
+                }
+            } catch (java.io.IOException busy) {
+                // retry
+            }
+        }
+        throw new IllegalStateException("No free TCP+UDP port");
+    }
 }

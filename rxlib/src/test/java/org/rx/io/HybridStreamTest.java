@@ -204,6 +204,22 @@ public class HybridStreamTest {
         }
     }
 
+    @Test
+    public void defaultConstructorAllocatesSmallInitialBufferKeepingMaxMemoryBoundary() {
+        try (HybridStream stream = new HybridStream()) {
+            assertTrue(stream.getMemoryCapacity() <= HybridStream.DEFAULT_INITIAL_CAPACITY,
+                    "Default HybridStream should not eagerly allocate 16 MiB, actual=" + stream.getMemoryCapacity());
+            byte[] payload = range(16384);
+            stream.write(payload);
+            assertFalse(stream.hasFileStream(), "16 KiB write must remain in memory under 16 MiB cap");
+            assertEquals(payload.length, stream.getLength());
+            stream.rewind();
+            byte[] actual = new byte[payload.length];
+            assertEquals(payload.length, stream.read(actual));
+            assertArrayEquals(payload, actual);
+        }
+    }
+
     private static byte[] range(int length) {
         byte[] data = new byte[length];
         for (int i = 0; i < data.length; i++) {
