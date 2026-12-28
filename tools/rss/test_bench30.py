@@ -43,6 +43,23 @@ class Driver:
 
 
 class BenchTest(unittest.TestCase):
+    def test_proxy_and_sink_must_both_listen_with_their_own_pids(self):
+        required = [("udp", 18445, 123), ("tcp", 18080, 456)]
+        proxy = 'udp UNCONN 0 0 [::]:18445 [::]:* users:(("hy2",pid=123,fd=6))\n'
+        sink = 'tcp LISTEN 0 5 127.0.0.1:18080 0.0.0.0:* users:(("python3",pid=456,fd=4))'
+        self.assertFalse(traffic.listeners_ready(proxy, iter(required)))
+        self.assertFalse(traffic.listeners_ready(proxy + sink, iter(())))
+        self.assertFalse(traffic.listeners_ready("", required))
+        self.assertTrue(traffic.listeners_ready("\n" + proxy + sink, iter(required)))
+        shared = sink.replace('(("python3"', '(("parent",pid=789,fd=4),("python3"')
+        self.assertTrue(traffic.listeners_ready(proxy + shared, required + [("tcp", 18080, 789)]))
+        for wrong in (sink.replace("456", "123"), sink.replace("456", "4567"),
+                      sink.replace("18080", "8080").replace("0.0.0.0:*", "0.0.0.0:18080"),
+                      sink.replace("tcp LISTEN", "udp UNCONN"), sink.replace("LISTEN", "ESTAB")):
+            self.assertFalse(traffic.listeners_ready(proxy + wrong, required), wrong)
+        self.assertFalse(traffic.listeners_ready(proxy.replace("UNCONN", "ESTAB") + sink, required))
+        self.assertFalse(traffic.listeners_ready(sink, [("tcp", 8080, 456)]))
+
     def test_four_uses_direct_only_and_reserves_drain(self):
         m = dict(manifest(), schedule="four", upstreams={"direct": ["one"]})
         self.assertEqual(bench.validate(m, 600), (

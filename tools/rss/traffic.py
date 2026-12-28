@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import socket
 import socketserver
 import struct
@@ -15,6 +16,23 @@ now = time.monotonic
 LOOP = "127.0.0.1"
 WINDOW_MODES = {"download": b"d", "upload": b"u", "four": b"f"}
 _output_lock = threading.Lock()
+
+
+def listeners_ready(text, required):
+    """Match all (protocol, local port, owner PID) triples in one ss -Hlnutp snapshot."""
+    pending = {(proto, str(port), str(pid)) for proto, port, pid in required}
+    if not pending:
+        return False
+    for line in text.splitlines():
+        fields = line.split(None, 6)
+        if len(fields) != 7 or (fields[0], fields[1]) not in (("tcp", "LISTEN"), ("udp", "UNCONN")):
+            continue
+        port = fields[4].rpartition(":")[2]
+        for pid in re.findall(r"\bpid=(\d+)(?=[,)\s]|$)", fields[6]):
+            pending.discard((fields[0], port, pid))
+        if not pending:
+            return True
+    return False
 
 
 def blocks(seed):
