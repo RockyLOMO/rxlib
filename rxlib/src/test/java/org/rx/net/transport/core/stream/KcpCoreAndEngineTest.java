@@ -565,6 +565,50 @@ public class KcpCoreAndEngineTest {
     }
 
     @Test
+    void strictRttIsIndependentOfAckDatagramBoundaries() {
+        try (AckFlights together = new AckFlights(16)) {
+            together.ack(272, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            for (int size : new int[]{4, 1}) {
+                try (AckFlights split = new AckFlights(16)) {
+                    int[] sns = new int[size];
+                    for (int start = 0; start < 16; start += size) {
+                        for (int i = 0; i < size; i++) sns[i] = start + i;
+                        split.ack(272, sns);
+                    }
+                    assertEquals(0, split.sender.waitSnd());
+                    assertEquals(together.sender.deliveredBytes(), split.sender.deliveredBytes());
+                    assertEquals(together.sender.rto(), split.sender.rto(), "ACKs per datagram: " + size);
+                }
+            }
+        }
+    }
+
+    @Test
+    void strictRttAcceptsZeroAndDistinctReceiveTimesAcrossWrap() {
+        try (AckFlights flights = new AckFlights(0)) {
+            KcpCore sender = flights.sender;
+            assertEquals(0, sender.lastAckedDelay());
+            sender.seedInitialRtt(172);
+            sender.setCurrent(0);
+            sendFlight(flights, 1, 1);
+            flights.peer.flushAcksNow();
+            assertNotEquals(172, sender.srtt(), "The first (0, 0) observation is valid");
+
+            int start = Integer.MAX_VALUE - 50;
+            sender.setCurrent(start);
+            sendFlight(flights, 2, 0);
+            flights.ack(start + 100, 1);
+            assertEquals(100, sender.lastAckedDelay());
+            flights.ack(start + 101, 2);
+            assertEquals(101, sender.lastAckedDelay(), "Same echo, different receive time");
+            int variance = sender.rttVar();
+            sendFlight(flights, 1, 0);
+            flights.ack(start + 202, 3);
+            assertNotEquals(variance, sender.rttVar(), "Equal RTT from a new send and receive pair");
+        }
+    }
+
+    @Test
     void mixedTimestampAckBatchSamplesOnlyTheFirstTransmission() {
         try (AckFlights single = new AckFlights(1); AckFlights mixed = new AckFlights(1)) {
             single.sender.seedInitialRtt(172);
