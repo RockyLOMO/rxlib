@@ -55,12 +55,26 @@ class RssLinuxTest {
     }
 
     @Test
+    void readsCompleteSysctlValueWithoutWritePath() throws Exception {
+        String script = fixture();
+        String probe = script.substring(0, script.indexOf("[ \"$current\" -ge"));
+        assertTrue(probe.contains("/bin/cat \"$limit\""));
+        assertFalse(probe.contains(">"));
+        if (System.getProperty("os.name", "").startsWith("Linux")) {
+            probe = probe.replace("limit=rmem_max", "limit=/proc/sys/kernel/pid_max");
+        } else {
+            Files.write(dir.resolve("rmem_max"), "4194304\n".getBytes(US_ASCII));
+        }
+        assertEquals(0, RssLinux.run(shell(), probe + "[ \"$current\" -gt 9 ] || exit 6\n", 3000));
+    }
+
+    @Test
     void unavailableOrMalformedValueIsNeverOverwritten() throws Exception {
         Path file = dir.resolve("rmem_max");
         String script = fixture();
         assertEquals(3, RssLinux.run(shell(), script, 3000));
         assertFalse(Files.exists(file));
-        for (String invalid : new String[]{"", "-1\n", "12x\n", "9999999999999999999999999\n"}) {
+        for (String invalid : new String[]{"", "-1\n", "12x\n", "12\n34\n", "9999999999999999999999999\n"}) {
             Files.write(file, invalid.getBytes(US_ASCII));
             assertEquals(3, RssLinux.run(shell(), script, 3000));
             assertEquals(invalid, new String(Files.readAllBytes(file), US_ASCII));
