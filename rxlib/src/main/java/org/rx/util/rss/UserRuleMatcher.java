@@ -41,10 +41,16 @@ public final class UserRuleMatcher {
     static final class Decision {
         final RouteAction action;
         final String upstreamId;
+        final List<String> upstreamIds;
 
         private Decision(RouteAction action, String upstreamId) {
+            this(action, upstreamId, upstreamId == null ? Collections.emptyList() : Collections.singletonList(upstreamId));
+        }
+
+        private Decision(RouteAction action, String upstreamId, List<String> upstreamIds) {
             this.action = action;
             this.upstreamId = upstreamId;
+            this.upstreamIds = upstreamIds;
         }
     }
 
@@ -123,9 +129,10 @@ public final class UserRuleMatcher {
 
     void validateUpstreams(Predicate<String> allowed) {
         for (CompiledRule rule : rules) {
-            String id = rule.decision.upstreamId;
-            if (id != null && !allowed.test(id)) {
-                throw new InvalidException("Unknown, disabled or unauthorized route upstream '{}'", id);
+            for (String id : rule.decision.upstreamIds) {
+                if (!allowed.test(id)) {
+                    throw new InvalidException("Unknown, disabled or unauthorized route upstream '{}'", id);
+                }
             }
         }
     }
@@ -429,7 +436,20 @@ public final class UserRuleMatcher {
             return PROXY;
         }
         if (startsWithIgnoreCase(actionText, "proxy:") && actionText.length() > 6) {
-            return new Decision(RouteAction.PROXY, actionText.substring(6));
+            String rawIds = actionText.substring(6);
+            if (rawIds.indexOf(',') < 0) {
+                return new Decision(RouteAction.PROXY, rawIds);
+            }
+            String[] parts = rawIds.split(",", -1);
+            ArrayList<String> ids = new ArrayList<String>(parts.length);
+            java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<String>(parts.length);
+            for (String part : parts) {
+                if (part.isEmpty() || !seen.add(part)) {
+                    return null;
+                }
+                ids.add(part);
+            }
+            return new Decision(RouteAction.PROXY, rawIds, Collections.unmodifiableList(ids));
         }
         return null;
     }

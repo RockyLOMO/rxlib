@@ -518,6 +518,67 @@ class TransportCoreTest {
         }
     }
 
+    @Test
+    @Timeout(25)
+    void reliableNativeClientReconnectsAfterInitialConnectFailure() throws Exception {
+        int port = freeTcpUdpPort();
+        InetSocketAddress ep = new InetSocketAddress("127.0.0.1", port);
+        String secret = "native-initial-reconnect-secret";
+
+        TransportConfig cliCfg = TransportConfig.reliableClient(ep);
+        cliCfg.setAuthSecret(secret);
+        cliCfg.setServiceId("rpc/1");
+        cliCfg.setPeerId("native-cli-init-retry");
+        cliCfg.getTcpClientConfig().setEnableReconnect(true);
+        cliCfg.getTcpClientConfig().setConnectTimeoutMillis(600);
+
+        BlockingQueue<String> rx = new LinkedBlockingQueue<String>();
+        TransportServer server = null;
+        try (TransportClient client = new TransportClient(cliCfg)) {
+            client.setReceiveHandler((s, buf) -> rx.offer(buf.toString(StandardCharsets.UTF_8)));
+
+            assertThrows(java.util.concurrent.TimeoutException.class, () -> client.connect(ep, 600));
+            assertFalse(client.isConnected());
+
+            TransportConfig svrCfg = TransportConfig.reliableServer(port);
+            svrCfg.setAuthSecret(secret);
+            svrCfg.setServiceId("rpc/1");
+            svrCfg.setPeerId("native-svr-init-retry");
+            server = new TransportServer(svrCfg);
+            server.setReceiveHandler((s, buf) -> s.send(buf.retainedSlice()));
+            server.start();
+
+            awaitTrue(client::isConnected, 10000, "Reliable native client must reconnect after initial connect failure");
+            client.send(Unpooled.copiedBuffer("recovered-native", StandardCharsets.UTF_8));
+            assertEquals("recovered-native", rx.poll(5, TimeUnit.SECONDS));
+        } finally {
+            if (server != null) {
+                server.close();
+            }
+        }
+    }
+
+    private static int freeTcpUdpPort() throws Exception {
+        for (int i = 0; i < 256; i++) {
+            int port = ThreadLocalRandom.current().nextInt(10000, 48000);
+            try (ServerSocket tcp = new ServerSocket()) {
+                tcp.setReuseAddress(false);
+                tcp.bind(new InetSocketAddress(port));
+                java.net.DatagramSocket udp = new java.net.DatagramSocket(null);
+                try {
+                    udp.setReuseAddress(false);
+                    udp.bind(new InetSocketAddress(port));
+                    return port;
+                } finally {
+                    udp.close();
+                }
+            } catch (java.io.IOException busy) {
+                // retry
+            }
+        }
+        throw new IllegalStateException("No free TCP+UDP port");
+    }
+
     private static byte[] randomBytes(int len) {
         byte[] out = new byte[len];
         ThreadLocalRandom.current().nextBytes(out);

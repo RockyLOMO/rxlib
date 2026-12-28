@@ -28,10 +28,20 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 public final class FurySupport {
+    static {
+        try {
+            org.apache.fury.logging.LoggerFactory.useSlf4jLogging(true);
+        } catch (Throwable ignored) {
+            // Fall back to Fury's default logger when SLF4J bridge is unavailable.
+        }
+    }
+
     public static final short FRAME_MAGIC = (short) 0x5258;
     public static final byte FRAME_VERSION = 1;
     public static final byte CODEC_ID_FURY = 1;
@@ -39,8 +49,12 @@ public final class FurySupport {
     public static final short INET4_ADDRESS_REGISTER_ID_OFFSET = 2;
     public static final short INET6_ADDRESS_REGISTER_ID_OFFSET = 3;
     public static final short INET_SOCKET_ADDRESS_REGISTER_ID_OFFSET = 4;
+    private static final int DEFAULT_POOL_MAX_SIZE =
+            Math.max(4, Math.min(32, Runtime.getRuntime().availableProcessors() * 2));
     private static final ConcurrentMap<FuryLocalKey, FastThreadLocal<Fury>> SHARED_LOCALS =
             new ConcurrentHashMap<FuryLocalKey, FastThreadLocal<Fury>>();
+    private static final ConcurrentMap<FuryLocalKey, FuryPool> SHARED_POOLS =
+            new ConcurrentHashMap<FuryLocalKey, FuryPool>();
 
     public static Set<String> defaultAllowedClassPrefixes() {
         LinkedHashSet<String> prefixes = new LinkedHashSet<>();
@@ -105,6 +119,65 @@ public final class FurySupport {
         };
         FastThreadLocal<Fury> old = SHARED_LOCALS.putIfAbsent(key, created);
         return old == null ? created : old;
+    }
+
+    /**
+     * Bounded pool shared across ephemeral worker threads so thread idle expiry never triggers
+     * repeated {@code Fury} construction, metadata rebuilding, or builder warning spam.
+     */
+    public static FuryPool sharedFuryPool(Class<?> ownerType, String purpose,
+            List<String> allowedPrefixes, Consumer<Fury> registerAction) {
+        final FuryLocalKey key = new FuryLocalKey(ownerType, purpose, allowedPrefixes);
+        FuryPool pool = SHARED_POOLS.get(key);
+        if (pool != null) {
+            return pool;
+        }
+        FuryPool created = new FuryPool(ownerType, key.allowedPrefixes, registerAction, DEFAULT_POOL_MAX_SIZE);
+        FuryPool old = SHARED_POOLS.putIfAbsent(key, created);
+        return old == null ? created : old;
+    }
+
+    public static final class FuryPool {
+        private final Class<?> ownerType;
+        private final List<String> allowedPrefixes;
+        private final Consumer<Fury> registerAction;
+        private final int maxSize;
+        private final ConcurrentLinkedDeque<Fury> idle = new ConcurrentLinkedDeque<Fury>();
+        private final AtomicInteger idleCount = new AtomicInteger();
+        private final AtomicInteger createdCount = new AtomicInteger();
+
+        FuryPool(Class<?> ownerType, List<String> allowedPrefixes, Consumer<Fury> registerAction, int maxSize) {
+            this.ownerType = ownerType;
+            this.allowedPrefixes = allowedPrefixes;
+            this.registerAction = registerAction;
+            this.maxSize = Math.max(1, maxSize);
+        }
+
+        public Fury borrow() {
+            Fury fury = idle.pollFirst();
+            if (fury != null) {
+                idleCount.decrementAndGet();
+                return fury;
+            }
+            createdCount.incrementAndGet();
+            return newFury(ownerType, allowedPrefixes, registerAction);
+        }
+
+        public void release(Fury fury) {
+            if (fury == null) {
+                return;
+            }
+            fury.reset();
+            if (idleCount.incrementAndGet() <= maxSize) {
+                idle.offerFirst(fury);
+            } else {
+                idleCount.decrementAndGet();
+            }
+        }
+
+        public int createdCount() {
+            return createdCount.get();
+        }
     }
 
     public static void registerDateTime(Fury fury, short registerId) {

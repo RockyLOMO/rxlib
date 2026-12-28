@@ -1,6 +1,31 @@
 # RSS 交接
 
-## 当前交接 · RSS KCP 性能追近 Hy2 与运行基线收口（2026-12-28）
+## 当前交接 · 生产日志专项优化（流复位降噪、Humongous GC/Fury/Caffeine 治理、首连重连与公网 IP 冷却、多上游子集路由）（2026-12-28）
+
+2026-12-28，`D:\projs\rxlib`（`master`）。针对线上 `rssClient` / `rssServer-main` / `rssServer-vps247` 日志巡检与 JFR 剖析结果，完成三类根因优化与多上游子集路由增强，并在 `rssClient` 线上完成 `gemini` 路由热更新验证。
+
+### 代码改动与验证
+
+- **问题 1（Native v4 正常流复位刷屏）**：`MultiplexStreamChannel.StreamResetException` 在 `reasonCode == 0` 正常关闭时跳过栈帧采集，`TransportServer` / `TransportClient.handleError` 将正常关闭降级为 `DEBUG`（保留 `onError` 事件与关闭语义），非零复位码保留堆栈与 `ERROR`。
+- **问题 2（16 MiB Humongous GC、Fury 线程churn、Caffeine 拒绝与 SerialGC）**：
+  - `HybridStream()` 与 `Serializer.serialize(...)` 默认按 `DEFAULT_INITIAL_CAPACITY = 4096` 惰性分配并按需扩容至 16 MiB（保留显式 2/3 参容量契约）；`FurySerializer.serializeToBytes` / `deserializeFromBytes` 直编 8 字节帧头绕过 `HybridStream`/`ByteBuf`。
+  - `FurySupport` 静态切换 SLF4J 并新增跨线程有界 `FuryPool`（`FurySerializer`、`FuryRemotingCodecFactory` 经 `FuryCodecSupport.sharedFuryPool` 复用），消除空闲超时线程重复构造 `Fury` 与刷屏 stdout。
+  - `MemoryCache.CAFFEINE_EXECUTOR` 优先 `Tasks.tryExecute`，被 `GLOBAL` 拒绝时内联执行防止 `RejectedExecutionException` 与 `policyMap` 泄漏。
+  - `deploy/rss-svr/start.sh` 默认 `GC_OPTIONS` 切为 `-XX:+UseSerialGC -XX:-OmitStackTraceInFastThrow`（支持环境变量覆盖）。
+- **问题 3（首连失败永久离线、延迟订阅与公网 IP 退避）**：
+  - `TransportClient.beginNativeConnect` 首连失败（`reconnect=false`）且 `isShouldReconnect()` 为真时调度指数退避重连，且 `awaitReady` 在 `isShouldReconnect()` 为真时不取消底层建连 `Future`。
+  - `Remoting.ClientRef.deferredEvents` 记录首连离线期被延迟的 `SUBSCRIBE`，在首次 `onClientSessionReady` 原子补发（含竞态保护与 `detachEvent` 清理）。
+  - `RxConfig.NetConfig` 更新默认 `publicIpEndpoints`（去除不可达 `api.ipify.org`，将 `ip.3322.net` / `icanhazip.com` / `checkip.amazonaws.com` 前置）；`PublicIpObserver.BackoffState` 对失败源执行 `60s -> 180s -> 600s` 冷却与 60s 限频 WARN，Pass 1 优先健康源、Pass 2 兜底。
+- **多上游子集路由增强**：`UserRuleMatcher` 新增逗号分隔 `proxy:<id1>,<id2>` 解析与校验，`RssUpstreamManager` 新增 `selectCompatibleUpstreamForIds` / `selectDnsCandidatesForIds` / `pinnedPeers`（严格按能力健康过滤与 fail-closed，不越界泄露到子集外上游）。
+- **线上 `rssClient` 实时配置（热重载生效，未重启进程）**：`/home/rss/conf.yml`（备份 `/home/rss/conf.yml.bak.20261228_gemini_route`）已新增 `main-udp2raw`、为 `6896 (rGrey)` 和 `6898 (zangshuyuan)` 配置 `keyword:gemini` 路由至 `main`/`main-udp2raw` 并更新 `publicIpEndpoints`，已端到端验证通过并登记于 `d:\projs\rss-env\AGENTS.md` 与 `d:\projs\rss-env\rss\readme.md`。
+- **验证结果（本地 Claude CLI 串行执行）**：
+  - `bash -n deploy/rss-svr/start.sh`：PASS。
+  - `mvn -pl rxlib,rxlib-x -DskipTests=false test-compile`（JDK 21 `--release 8`）：BUILD SUCCESS。
+  - 定向单测 20 个测试类（Batch A+Z2 98/98 + Batch B 55/55，去重共 **150 项**）：全部 PASS（0 fail / 0 error / 0 skip）。
+  - 能力目录已同步更新至 [rss-transport.md](../../docs/rss-transport.md)、[transport.md](../../docs/reference/net/transport.md)、[rpc.md](../../docs/reference/net/rpc.md)、[IO.md](../../docs/reference/IO.md) 与 [rss-wow-endpoint.md](../../docs/rss-wow-endpoint.md)。
+- **待确认项**：尚未合入 `rss-21`（注意 `rss-21` 当前检出在独立 worktree `C:/Users/Youfan-PC/.codex/worktrees/rss-whitelist-fix/rxlib`）、尚未 `git push` 或重新打包部署生产 JAR。
+
+## 历史交接 · RSS KCP 性能追近 Hy2 与运行基线收口（2026-12-28）
 
 2026-12-28，`D:\projs\rxlib`。**统一开发与验收基线已落入 [AGENTS.md](../../AGENTS.md)**：性能开发、调优、原生加速与实网验收统一以 **Linux、1 vCPU（单线程 CPU）、JDK 21、896 MiB 整机 OS 内存** 为准；`master` 对 **JDK 8 仅要求编译与基本运行兼容不报错**。下方各历史交接节保留原样作追溯。
 

@@ -29,7 +29,10 @@ public interface Serializer {
     }
 
     default <T> HybridStream serialize(T obj, int maxMemorySize, boolean directMemory) {
-        HybridStream stream = new HybridStream(maxMemorySize, directMemory);
+        int initialCapacity = maxMemorySize <= HybridStream.NON_MEMORY_SIZE
+                ? HybridStream.NON_MEMORY_SIZE
+                : Math.min(maxMemorySize, HybridStream.DEFAULT_INITIAL_CAPACITY);
+        HybridStream stream = new HybridStream(maxMemorySize, directMemory, null, initialCapacity);
         serialize(obj, stream);
         return stream.rewind();
     }

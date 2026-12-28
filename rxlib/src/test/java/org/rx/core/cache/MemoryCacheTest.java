@@ -2,10 +2,15 @@ package org.rx.core.cache;
 
 import org.junit.jupiter.api.Test;
 import org.rx.core.CachePolicy;
+import org.rx.core.Tasks;
 
 import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -52,5 +57,25 @@ public class MemoryCacheTest {
         cache.clear();
 
         assertFalse(cache.policyMap.containsKey("k"));
+    }
+
+    @Test
+    void caffeineExecutorExecutesNormallyAndFromGlobalWorkerWithoutThrowing() throws Exception {
+        assertDoesNotThrow(() -> MemoryCache.CAFFEINE_EXECUTOR.execute(null));
+
+        CountDownLatch externalLatch = new CountDownLatch(1);
+        MemoryCache.CAFFEINE_EXECUTOR.execute(externalLatch::countDown);
+        assertTrue(externalLatch.await(5, TimeUnit.SECONDS));
+
+        AtomicInteger insideRuns = new AtomicInteger();
+        CountDownLatch insideLatch = new CountDownLatch(1);
+        Tasks.run(() -> {
+            MemoryCache.CAFFEINE_EXECUTOR.execute(() -> {
+                insideRuns.incrementAndGet();
+                insideLatch.countDown();
+            });
+        }).get(5, TimeUnit.SECONDS);
+        assertTrue(insideLatch.await(5, TimeUnit.SECONDS));
+        assertEquals(1, insideRuns.get());
     }
 }

@@ -180,8 +180,44 @@ public final class MultiplexStreamChannel extends AbstractChannel implements Dup
         }
     }
 
+    public static final class StreamResetException extends IOException {
+        private static final long serialVersionUID = 1L;
+        private final int streamId;
+        private final int reasonCode;
+
+        StreamResetException(int streamId, int reasonCode) {
+            super("Native v4 stream " + streamId + " reset: code=" + reasonCode);
+            this.streamId = streamId;
+            this.reasonCode = reasonCode;
+            if (reasonCode != 0) {
+                super.fillInStackTrace();
+            }
+        }
+
+        public int streamId() {
+            return streamId;
+        }
+
+        public int reasonCode() {
+            return reasonCode;
+        }
+
+        public boolean isNormalClose() {
+            return reasonCode == 0;
+        }
+
+        @Override
+        public synchronized Throwable fillInStackTrace() {
+            return this;
+        }
+    }
+
+    public static boolean isNormalStreamReset(Throwable cause) {
+        return cause instanceof StreamResetException && ((StreamResetException) cause).isNormalClose();
+    }
+
     void onStreamReset(int reasonCode) {
-        onFatalError(new IOException("Native v4 stream " + streamId + " reset: code=" + reasonCode));
+        onFatalError(new StreamResetException(streamId, reasonCode));
     }
 
     void onFatalError(Throwable cause) {

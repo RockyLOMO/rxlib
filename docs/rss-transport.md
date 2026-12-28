@@ -60,7 +60,7 @@ RSS 上游作为完整逻辑对象同时具备 TCP 与 UDP 能力，配置在 `s
 
 ### 2.1 按域名选择 RSS Server
 
-在 Client 的 `conf.yml` 里用 `proxy:<id>` 引用 `socksServers[].id`。下面的示例使用文档保留地址，请替换为实际端点和认证信息。
+在 Client 的 `conf.yml` 里用 `proxy:<id>` 或逗号分隔子集 `proxy:<id1>,<id2>` 引用 `socksServers[].id`。下面的示例使用文档保留地址，请替换为实际端点和认证信息。
 
 ```yaml
 socksServers:
@@ -74,6 +74,7 @@ socksServers:
     rpcEndpoint: "192.0.2.12:9901"
 defaultRoute:
   rules:
+    - "keyword:gemini proxy:server1"
     - "domain:google.com proxy:server1"
     - "domain:github.com proxy:server2"
     - "geosite:cn direct"
@@ -81,12 +82,12 @@ defaultRoute:
     - "default proxy"
 ```
 
-- 按顺序取首条命中。域名规则匹配根域及其子域，忽略大小写。更具体的规则放在前面。收到 IP 字面量时按 IP 匹配，不根据 DNS 结果反推域名。所有现有目标规则都可使用新动作。
-- 启用且非空的 `shadowUsers[].route.rules` 整组覆盖 `defaultRoute.rules`。指定的 ID 区分大小写，不含空白，必须启用且在用户的 `socksServers` 许可范围内。未知、停用或越权的目标会使配置校验失败，热重载保留旧配置。
-- 指定 ID 的新 TCP 连接、UDP 会话仅使用该上游。源地址亲和及权重不会改写显式选择。允许同一上游内部的传输切换，目标不健康或不兼容时拒绝请求。普通 `proxy` 保留原加权、亲和与故障处理。存量连接和已有 UDP 流按原生命周期结束。
-- 代理 DNS 依据问题域名选路，沿用本地 hosts 和内置特殊域名策略。内置 DNS 使用全局规则，认证用户的 53 端口拦截使用用户规则。指定上游不可用时返回 `SERVFAIL`。缓存、在途合并和后台刷新按代际与目标隔离。
+- 按顺序取首条命中。域名规则匹配根域及其子域（`keyword:` 执行忽略大小写子串匹配），更具体的规则放在前面。收到 IP 字面量时按 IP 匹配，不根据 DNS 结果反推域名。所有现有目标规则都可使用新动作。
+- 启用且非空的 `shadowUsers[].route.rules` 整组覆盖 `defaultRoute.rules`。指定的 ID 区分大小写，不含空白或重复/空段，必须启用且在用户的 `socksServers` 许可范围内。未知、停用或越权的目标会使配置校验失败，热重载保留旧配置。
+- 单 ID `proxy:<id>` 的新 TCP 连接、UDP 会话仅使用该上游；多 ID `proxy:<id1>,<id2>` 仅在指定子集内按权重与亲和选路，绝不越界回退到子集外上游。允许同一上游内部的传输切换，子集内全部目标不健康或不兼容时严格 fail-closed 拒绝请求（不受 fail-open 影响）。普通 `proxy` 保留原加权、亲和与故障处理。存量连接和已有 UDP 流按原生命周期结束。
+- 代理 DNS 依据问题域名选路，沿用本地 hosts 和内置特殊域名策略。内置 DNS 使用全局规则，认证用户的 53 端口拦截使用用户规则。指定上游（或子集）不可用时返回 `SERVFAIL`。缓存、在途合并和后台刷新按代际与目标隔离。
 
-实现入口为 `rxlib/src/main/java/org/rx/util/rss/` 的 `UserRuleMatcher.decide`、`RssRouter.routeSocks`、`RssUpstreamManager.pinnedPeer` 和 `RssDnsInterceptor.dnsDecision`。新增匹配条件只需扩展已有规则编译器。回归见同包 `RssPinnedRouteTest`、`RssUpstreamManagerTest` 及 `RssStandardSocks5DnsTest.pinnedProxyDnsIsolatedAcrossPeersFailuresAndReload`。
+实现入口为 `rxlib/src/main/java/org/rx/util/rss/` 的 `UserRuleMatcher.decide`（`Decision.upstreamIds`）、`RssRouter.routeSocks`、`RssUpstreamManager.selectCompatibleUpstreamForIds` / `selectDnsCandidatesForIds` / `pinnedPeers` 和 `RssDnsInterceptor.dnsDecision`。新增匹配条件只需扩展已有规则编译器。回归见同包 `RssPinnedRouteTest`、`RssUpstreamManagerTest` 及 `RssStandardSocks5DnsTest.pinnedProxyDnsIsolatedAcrossPeersFailuresAndReload`。
 
 ## 3. 全模式 DNS AOP、端口 Codec 策略与 PSK AES-128-GCM
 

@@ -10,7 +10,7 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 import static org.rx.core.Extends.as;
@@ -64,6 +64,16 @@ public class MemoryCache<TK, TV> implements Cache<TK, TV> {
         }
     }
 
+    static final Executor CAFFEINE_EXECUTOR = command -> {
+        if (command == null) {
+            return;
+        }
+        // Avoid self-pool RejectedExecutionException when GLOBAL workers run Caffeine cleanup & removal callbacks.
+        if (!Tasks.tryExecute(command)) {
+            command.run();
+        }
+    };
+
     static Scheduler scheduler;
 
     static {
@@ -83,10 +93,7 @@ public class MemoryCache<TK, TV> implements Cache<TK, TV> {
 
     public static <TK, TV> Caffeine<TK, TV> rootBuilder() {
         Caffeine<Object, Object> builder = Caffeine.newBuilder();
-        ExecutorService executor = Tasks.executor();
-        if (executor != null) {
-            builder.executor(executor);
-        }
+        builder.executor(CAFFEINE_EXECUTOR);
         if (scheduler != null) {
             builder.scheduler(scheduler);
         }

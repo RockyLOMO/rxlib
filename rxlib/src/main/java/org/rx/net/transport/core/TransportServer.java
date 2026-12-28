@@ -572,7 +572,11 @@ public final class TransportServer extends Disposable implements EventPublisher<
     }
 
     private void handleError(ChannelHandlerContext ctx, Throwable cause) {
-        log.error("transport server error {}", ctx.channel().remoteAddress(), cause);
+        if (MultiplexStreamChannel.isNormalStreamReset(cause)) {
+            log.debug("transport server stream reset {}: {}", ctx.channel().remoteAddress(), cause.getMessage());
+        } else {
+            log.error("transport server error {}", ctx.channel().remoteAddress(), cause);
+        }
         if (!ctx.channel().isActive()) {
             return;
         }

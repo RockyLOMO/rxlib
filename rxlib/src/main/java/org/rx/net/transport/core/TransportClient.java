@@ -371,7 +371,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                 if (attemptGen == sessionGeneration.get()) {
                     onConnectFailure(targetTcp, reconnect, err);
                     readyFuture.completeExceptionally(err);
-                    if (reconnect && isShouldReconnect()) {
+                    if (!readyFuture.isCancelled() && isShouldReconnect()) {
                         scheduleNativeReconnect(targetTcp, err);
                     }
                 } else {
@@ -478,7 +478,9 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             ex.initCause(cause);
             throw ex;
         } catch (TimeoutException e) {
-            future.cancel(true);
+            if (!isShouldReconnect()) {
+                future.cancel(true);
+            }
             throw e;
         } catch (CancellationException e) {
             TimeoutException ex = new TimeoutException(MessageFormatter.format("{} connect {} cancelled", this, target).getMessage());
@@ -765,7 +767,11 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
     }
 
     private void handleError(ChannelHandlerContext ctx, Throwable cause) {
-        log.error("transport client error {}", ctx.channel().remoteAddress(), cause);
+        if (org.rx.net.transport.core.multiplex.MultiplexStreamChannel.isNormalStreamReset(cause)) {
+            log.debug("transport client stream reset {}: {}", ctx.channel().remoteAddress(), cause.getMessage());
+        } else {
+            log.error("transport client error {}", ctx.channel().remoteAddress(), cause);
+        }
         if (!ctx.channel().isActive()) {
             return;
         }
