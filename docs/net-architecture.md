@@ -1,6 +1,6 @@
 # `org.rx.net` 整体架构介绍
 
-> 面向 **JDK 8 / JDK 21** 的高性能 Netty 底层网络与传输栈。严格遵循零分配热点、堆外 `PooledByteBufAllocator`、EventLoop 线程亲和与单核 / 768 MiB RSS Server 内存预算基线。
+> 面向 **Linux / 1 vCPU / JDK 21 / 896 MiB 整机内存** 性能基线的高性能 Netty 底层网络与传输栈（`master` 对 JDK 8 保持编译与基本运行兼容不报错）。遵循零分配热点、池化/可复用缓冲、EventLoop 线程亲和与有界内存预算。
 
 ![org.rx.net 整体架构总览](org-rx-net-architecture.png)
 
