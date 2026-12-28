@@ -37,7 +37,8 @@ public final class UdpPacingScheduler implements AutoCloseable {
         CONTROL,
         INTERACTIVE,
         BULK_DATA,
-        PARITY_OR_COPY
+        PARITY_OR_COPY,
+        CONTROL_COPY
     }
 
     private static final int MAX_CONTROL_QUEUE = 256;
@@ -199,6 +200,17 @@ public final class UdpPacingScheduler implements AutoCloseable {
         reservedReliableSliceBytes = 0;
     }
 
+    /** Check before sealing an optional copy. Submit rechecks in case UDP writability changed. */
+    public boolean canSendControlCopy(int wireBytes, long nowMillis) {
+        return !closed && canSendControlNow(wireBytes, nowMillis, true);
+    }
+
+    private boolean canSendControlNow(int wireBytes, long nowMillis, boolean copy) {
+        return controlQueue.isEmpty() && udpPath.isActive() && udpPath.isWritable()
+                && (copy ? sendBudget.hasControlTokens(wireBytes, nowMillis)
+                         : sendBudget.canSendControl(wireBytes, nowMillis));
+    }
+
     /**
      * Submits a sealed outer UDP packet (ownership of {@code sealedPacket} transfers to this scheduler).
      *
@@ -222,11 +234,10 @@ public final class UdpPacingScheduler implements AutoCloseable {
             return false;
         }
         int wireBytes = sealedPacket.readableBytes();
-        boolean udpWritable = udpPath.isActive() && udpPath.isWritable();
 
         if (lane == Lane.CONTROL) {
-            // Fast path: send control immediately when control queue is empty, socket writable, and allowance permits.
-            if (udpWritable && controlQueue.isEmpty() && sendBudget.canSendControl(wireBytes, nowMillis)) {
+            boolean copy = kind == WireKind.CONTROL_COPY;
+            if (canSendControlNow(wireBytes, nowMillis, copy)) {
                 boolean sent = sendNow(Lane.CONTROL, WireKind.CONTROL, sealedPacket, wireBytes, nowMillis);
                 if (sent) {
                     fastPathSends++;
@@ -234,6 +245,10 @@ public final class UdpPacingScheduler implements AutoCloseable {
                     sendNowRejectedDrops++;
                 }
                 return sent;
+            }
+            if (copy) {
+                sealedPacket.release();
+                return false;
             }
             if (controlQueue.size() >= MAX_CONTROL_QUEUE) {
                 if (!evictOldestNonCriticalControl()) {
@@ -257,6 +272,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
             return true;
         }
 
+        boolean udpWritable = udpPath.isActive() && udpPath.isWritable();
         if (lane == Lane.INTERACTIVE) {
             if (udpWritable && controlQueue.isEmpty() && interactiveQueue.isEmpty()
                     && canSendInteractiveNow(wireBytes, nowMillis)) {
