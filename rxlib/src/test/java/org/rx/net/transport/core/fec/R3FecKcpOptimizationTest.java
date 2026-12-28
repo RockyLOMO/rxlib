@@ -230,6 +230,45 @@ public class R3FecKcpOptimizationTest {
     }
 
     @Test
+    public void pairedCodingReusesOnlyRequestedRangesAndChecksCorruption() {
+        InputOutputByteTableCodingLoop loop = InputOutputByteTableCodingLoop.INSTANCE;
+        byte[][] rows = {{0, 1, -1, -128, 127}, {1, 0, 2, 3, -1}, {-128, 127, 0, 1, -1}};
+        int offset = 3, length = 1148, size = offset + length + 2;
+        byte[][] inputs = new byte[5][size];
+        byte[][] actual = new byte[rows.length + 1][size];
+        byte[][] expected = new byte[actual.length][];
+        byte[] scratch = new byte[size];
+        Random random = new Random(20261228L);
+        for (byte[] input : inputs) {
+            random.nextBytes(input);
+        }
+        for (int r = 0; r < actual.length; r++) {
+            random.nextBytes(actual[r]);
+            expected[r] = actual[r].clone();
+        }
+        loop.codeSomeShards(rows, inputs, 0, actual, rows.length, offset, length);
+        loop.codeSomeShards(rows, inputs, 5, actual, 0, offset, length);
+        loop.codeSomeShards(rows, inputs, 5, actual, rows.length, offset, 0);
+        assertArrayEquals(expected, actual);
+        for (int k = 1; k <= inputs.length; k++) {
+            OutputInputByteTableCodingLoop.INSTANCE.codeSomeShards(rows, inputs, k, expected, rows.length, offset, length);
+            loop.codeSomeShards(rows, inputs, k, actual, rows.length, offset, length);
+            assertArrayEquals(expected, actual, "Reused outputs including guards and spare row, k=" + k);
+            Arrays.fill(scratch, (byte) 77);
+            for (byte[] temp : new byte[][]{null, scratch}) {
+                assertTrue(loop.checkSomeShards(rows, inputs, k, actual, rows.length, offset, length, temp));
+                byte[] last = actual[rows.length - 1];
+                last[offset + length - 1] ^= 1;
+                assertFalse(loop.checkSomeShards(rows, inputs, k, actual, rows.length, offset, length, temp));
+                last[offset + length - 1] ^= 1;
+            }
+            assertEquals(77, scratch[offset - 1]);
+            assertEquals(77, scratch[offset + length]);
+            assertArrayEquals(expected, actual);
+        }
+    }
+
+    @Test
     public void p03_weakStreamKcpOnlyDiagnosticIsWireCompatibleAndLeavesDatagramUntouched() {
         String prev = System.getProperty(RsFecProfile.PROP_WEAK_STREAM_FEC_MODE);
         AtomicLong now = new AtomicLong(1000L);
