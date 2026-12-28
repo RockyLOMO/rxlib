@@ -597,6 +597,211 @@ public class R4PacingAndBdpWindowTest {
         assertTrue(fecRandom.p95Ms <= 120L && repRandom.p95Ms <= 120L, "P95 latency must stay low on 50ms one-way");
     }
 
+    /**
+     * R5: Deterministic regression reproducing receiver-limited upload overflow (170ms RTT, 4.5 MB/s RX cap,
+     * 400ms deep SO_RCVBUF &amp; 60ms shallow buffer) through {@link SharedSessionCongestionControl} +
+     * {@link SendBudget} + {@link KcpEngine} + {@link ReedSolomonFecEngine}. Verifies bounded wire amplification,
+     * bounded retransmit rate, and zero runaway SendBudget lock.
+     */
+    @Test
+    void sharedCcPreventsReceiverOverflowRetransmitAmplificationStorm() throws Exception {
+        for (long maxQueueMs : new long[]{400L, 60L}) {
+            ByteBufAllocator alloc = ByteBufAllocator.DEFAULT;
+            RecoveryMemoryBudget mem = new RecoveryMemoryBudget(32L * 1024 * 1024);
+            AtomicLong now = new AtomicLong(10_000L);
+            Random rng = new Random(20261228L);
+            PriorityQueue<WireFlight> pq = new PriorityQueue<>(Comparator.comparingLong(f -> f.deliverAt));
+            long[] busyUs = {0L};
+            long[] totalWireTx = {0L};
+            long[] rxDrops = {0L};
+            long rxWireCapBps = 4_500_000L;
+            long oneWayMs = 85L;
+
+            SendBudget cBudget = new SendBudget(4L * 1024 * 1024, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                    SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15, 64L * 1024);
+            SharedSessionCongestionControl sharedCc = new SharedSessionCongestionControl(
+                    cBudget, 2.0, 8, 2048, false, now::get, () -> 1);
+            UdpPacingScheduler cSched = new UdpPacingScheduler(new UdpPath() {
+                @Override public UdpCarrierMode carrierMode() { return UdpCarrierMode.DIRECT; }
+                @Override public int wireMtu() { return 1300; }
+                @Override public boolean sendUdp(ByteBuf packet) {
+                    int len = packet.readableBytes();
+                    totalWireTx[0] += len + 28;
+                    long nowUs = now.get() * 1000L;
+                    long startUs = Math.max(nowUs, busyUs[0]);
+                    if ((startUs - nowUs) > maxQueueMs * 1000L) {
+                        rxDrops[0]++;
+                        packet.release();
+                        return true;
+                    }
+                    long serUs = Math.max(1L, (len * 1_000_000L) / rxWireCapBps);
+                    busyUs[0] = startUs + serUs;
+                    pq.add(new WireFlight((busyUs[0] + 999L) / 1000L + oneWayMs, true, packet));
+                    return true;
+                }
+            }, cBudget);
+
+            org.rx.net.transport.core.fec.FecEngine cFec = FecEngineFactory.forStream(RssProfile.WEAK, alloc, now::get, true, mem);
+            org.rx.net.transport.core.fec.FecEngine sFec = FecEngineFactory.forStream(RssProfile.WEAK, alloc, now::get, true, mem);
+            cFec.setWireHeadroom(4);
+            sFec.setWireHeadroom(4);
+            org.rx.net.transport.core.wire.NativeProtocol.SessionPacketAuth cAuth =
+                    org.rx.net.transport.core.wire.NativeProtocol.SessionPacketAuth.derive(
+                            SECRET, 3001L, RssProfile.WEAK.adaptiveId, UdpCarrierMode.DIRECT, true, false, C_NONCE, S_NONCE);
+            org.rx.net.transport.core.wire.NativeProtocol.SessionPacketAuth sAuth =
+                    org.rx.net.transport.core.wire.NativeProtocol.SessionPacketAuth.derive(
+                            SECRET, 3001L, RssProfile.WEAK.adaptiveId, UdpCarrierMode.DIRECT, true, true, C_NONCE, S_NONCE);
+
+            int kcpMtu = 1300 - org.rx.net.transport.core.wire.NativeProtocol.ENVELOPE_OVERHEAD_BYTES - 4 - 10;
+            KcpProfileParams weakMux = KcpProfileParams.weak().withWindowBounds(1024, 2048, 1024, 2048);
+            AtomicLong rxDeliv = new AtomicLong();
+            KcpEngine client = new KcpEngine(1, kcpMtu, weakMux, (pkt, core) -> {
+                try {
+                    if (core.isLastOutputControlOnly()) {
+                        ByteBuf s = cAuth.sealTaggedWithHeadroom(alloc,
+                                org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_KCP_CTRL, 1, 1, pkt);
+                        cSched.submit(Lane.CONTROL, WireKind.CONTROL, s, 0, now.get());
+                    } else {
+                        cFec.encodeKcp(pkt, core.isLastOutputRetransmitOnly(), fOut -> {
+                            try {
+                                boolean parity = cFec.isParityOrExtraCopy(fOut);
+                                ByteBuf s = cAuth.sealTaggedWithHeadroom(alloc,
+                                        org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_KCP_DATA, 1, 1, fOut);
+                                cSched.submit(Lane.BULK, parity ? WireKind.PARITY_OR_COPY : WireKind.BULK_DATA, s, 0, now.get());
+                            } finally {
+                                fOut.release();
+                            }
+                        });
+                    }
+                } finally {
+                    pkt.release();
+                }
+            }, ByteBuf::release, alloc, mem, now::get);
+            client.setWireHeadroom(cFec.kcpHeadroomBytes());
+            client.setCongestionControl(sharedCc.newStreamAdapter(2048));
+            client.setSendGate(new KcpCore.SendGate() {
+                @Override public boolean canEmit(int bytes) {
+                    return cSched.tryReserveReliable(bytes + 52, now.get());
+                }
+                @Override public void onFlushComplete() {
+                    cSched.releaseUnspentReliableReservations();
+                }
+            });
+            KcpEngine server = new KcpEngine(1, kcpMtu, weakMux, (pkt, core) -> {
+                try {
+                    ByteBuf s = sAuth.sealTaggedWithHeadroom(alloc,
+                            org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_KCP_CTRL, 1, 1, pkt);
+                    pq.add(new WireFlight(now.get() + oneWayMs, false, s));
+                } finally {
+                    pkt.release();
+                }
+            }, d -> { rxDeliv.addAndGet(d.readableBytes()); d.release(); }, alloc, mem, now::get);
+            server.setWireHeadroom(sFec.kcpHeadroomBytes());
+
+            UdpFirstProtocol.PacketAuth.DecodedPacket dec = new UdpFirstProtocol.PacketAuth.DecodedPacket();
+            ByteBuf src = alloc.directBuffer(16384).writeZero(16384);
+            long startMs = now.get(), nextBdp = startMs + 250L, nextSample = startMs + 200L;
+            long budgetSum = 0L, budgetSamples = 0L;
+            try {
+                while ((now.get() - startMs) < 12_000L) {
+                    while (client.isWritable()) {
+                        src.setIndex(0, 16384);
+                        if (client.write(src) <= 0) break;
+                    }
+                    client.tick(now.get());
+                    cFec.tick(now.get(), fOut -> {
+                        try {
+                            ByteBuf s = cAuth.sealTaggedWithHeadroom(alloc,
+                                    org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_KCP_DATA, 1, 1, fOut);
+                            cSched.submit(Lane.BULK, WireKind.PARITY_OR_COPY, s, 0, now.get());
+                        } finally { fOut.release(); }
+                    }, null);
+                    cSched.drain(now.get());
+                    server.tick(now.get());
+                    sFec.tick(now.get(), null, ctrl -> {
+                        try {
+                            ByteBuf s = sAuth.sealTaggedWithHeadroom(alloc,
+                                    org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_FEC_CTRL, 1, 1, ctrl);
+                            pq.add(new WireFlight(now.get() + oneWayMs, false, s));
+                        } finally { ctrl.release(); }
+                    });
+                    if (now.get() >= nextBdp) {
+                        nextBdp += 250L;
+                        client.coordinateBdpWindow(sharedCc.deliveryRateBytesPerSec(), sharedCc.effectiveSrttMillis(), now.get());
+                        server.coordinateBdpWindow(sharedCc.deliveryRateBytesPerSec(), sharedCc.effectiveSrttMillis(), now.get());
+                    }
+                    while (!pq.isEmpty() && pq.peek().deliverAt <= now.get()) {
+                        WireFlight f = pq.poll();
+                        try {
+                            if (f.toServer) {
+                                if (sAuth.open(alloc, f.data, false, dec)) {
+                                    try {
+                                        dec.payload.skipBytes(4);
+                                        if (dec.pktType == org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_KCP_DATA) {
+                                            sFec.decode(dec.payload, kIn -> {
+                                                try { server.inputWire(kIn); } finally { kIn.release(); }
+                                            }, ctrl -> {
+                                                try {
+                                                    ByteBuf s = sAuth.sealTaggedWithHeadroom(alloc,
+                                                            org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_FEC_CTRL, 1, 1, ctrl);
+                                                    pq.add(new WireFlight(now.get() + oneWayMs, false, s));
+                                                } finally { ctrl.release(); }
+                                            });
+                                        } else {
+                                            server.inputWire(dec.payload);
+                                        }
+                                    } finally { dec.payload.release(); }
+                                }
+                            } else if (cAuth.open(alloc, f.data, false, dec)) {
+                                try {
+                                    dec.payload.skipBytes(4);
+                                    if (dec.pktType == org.rx.net.transport.core.wire.NativeProtocol.PKT_STREAM_FEC_CTRL) {
+                                        cFec.onControl(dec.payload, null);
+                                    } else {
+                                        client.inputWire(dec.payload);
+                                    }
+                                } finally { dec.payload.release(); }
+                            }
+                        } finally { f.data.release(); }
+                    }
+                    if (now.get() >= nextSample) {
+                        nextSample += 200L;
+                        budgetSum += cBudget.rateBytesPerSec();
+                        budgetSamples++;
+                    }
+                    now.addAndGet(2L);
+                }
+                double ipMult = (double) totalWireTx[0] / Math.max(1L, rxDeliv.get());
+                double goodputKiBps = (rxDeliv.get() / 1024.0) / 12.0;
+                double avgBudgetKiBps = (budgetSum / Math.max(1L, budgetSamples)) / 1024.0;
+                long txData = client.kcp().txDataBytes();
+                long txRetx = client.kcp().txRetransmitBytes() + client.kcp().txFastRetransmitBytes();
+                double retxPct = txRetx * 100.0 / Math.max(1L, txData - txRetx);
+                assertTrue(goodputKiBps >= 2_800.0,
+                        "buf=" + maxQueueMs + "ms goodput must utilize receiver cap cleanly, got=" + goodputKiBps);
+                assertTrue(ipMult <= 1.55,
+                        "buf=" + maxQueueMs + "ms IP amplification must stay bounded (was 1.72-2.25x), got=" + ipMult);
+                assertTrue(avgBudgetKiBps <= 5_600.0,
+                        "buf=" + maxQueueMs + "ms SendBudget must track 4.4MiB/s receiver cap, got=" + avgBudgetKiBps);
+                assertTrue(retxPct <= 35.0,
+                        "buf=" + maxQueueMs + "ms retransmit ratio must stay bounded (was 40-88%), got=" + retxPct);
+                if (maxQueueMs >= 400L) {
+                    assertTrue(rxDrops[0] <= 200L,
+                            "400ms buffer must avoid socket overflow storm (was 11,200 drops), got=" + rxDrops[0]);
+                }
+            } finally {
+                src.release();
+                while (!pq.isEmpty()) pq.poll().data.release();
+                cSched.close();
+                client.close();
+                server.close();
+                cFec.close();
+                sFec.close();
+            }
+            assertEquals(0L, mem.usedBytes(), "RecoveryMemoryBudget must return to 0");
+        }
+    }
+
     private static final class TransferResult {
         final double goodputKiBps;
         final int peakSndWnd;

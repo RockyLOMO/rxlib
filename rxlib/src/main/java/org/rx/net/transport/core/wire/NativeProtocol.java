@@ -2,6 +2,7 @@ package org.rx.net.transport.core.wire;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import org.rx.codec.NativeCrypto;
 import org.rx.net.transport.core.internal.SessionPacketEnvelope;
 import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
@@ -1152,7 +1153,7 @@ public final class NativeProtocol {
                 byte[] km = deriveEarlyKeyAndNonce(earlySecret, sessionId, clientNonce);
                 SecretKeySpec key = new SecretKeySpec(km, 0, 16, "AES");
                 byte[] nonce = Arrays.copyOfRange(km, 16, 28);
-                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                Cipher cipher = NativeCrypto.newAesGcmCipher();
                 cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, nonce));
                 if (headerAad != null && headerAad.length > 0) {
                     cipher.updateAAD(headerAad);
@@ -1173,7 +1174,7 @@ public final class NativeProtocol {
                 byte[] km = deriveEarlyKeyAndNonce(earlySecret, sessionId, clientNonce);
                 SecretKeySpec key = new SecretKeySpec(km, 0, 16, "AES");
                 byte[] nonce = Arrays.copyOfRange(km, 16, 28);
-                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                Cipher cipher = NativeCrypto.newAesGcmCipher();
                 cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, nonce));
                 if (headerAad != null && headerAad.length > 0) {
                     cipher.updateAAD(headerAad);
@@ -1186,7 +1187,7 @@ public final class NativeProtocol {
 
         private static byte[] deriveEarlyKeyAndNonce(byte[] earlySecret, long sessionId, byte[] clientNonce)
                 throws GeneralSecurityException {
-            Mac mac = Mac.getInstance("HmacSHA256");
+            Mac mac = NativeCrypto.newHmacSha256();
             mac.init(new SecretKeySpec(earlySecret, "HmacSHA256"));
             mac.update(EARLY_KEY_DOMAIN);
             byte[] sid = new byte[8];
@@ -1214,7 +1215,7 @@ public final class NativeProtocol {
                 throw new IllegalArgumentException("secret required");
             }
             try {
-                Mac mac = Mac.getInstance("HmacSHA256");
+                Mac mac = NativeCrypto.newHmacSha256();
                 mac.init(new SecretKeySpec(secret, "HmacSHA256"));
                 byte[] c2s = deriveBlock(mac, (byte) 1, sessionId, profileId, carrierMode.wireId, aead, clientNonce, serverNonce);
                 byte[] s2c = deriveBlock(mac, (byte) 2, sessionId, profileId, carrierMode.wireId, aead, clientNonce, serverNonce);
@@ -1249,11 +1250,20 @@ public final class NativeProtocol {
         }
 
         /**
-         * P05a: Seals a 4-byte tagged payload ({@code [tag:4B][payload]}) directly into scratch without
+         * P05a: Seals a 4-byte tagged payload ({@code [tag:4B][payload]}) directly without
          * allocating or copying an intermediate tagged {@link ByteBuf}. Wire-identical to {@link #seal}.
          */
         public ByteBuf sealTagged(ByteBufAllocator alloc, int pktType, int epoch, int tag, ByteBuf payload) {
-            return sealInternal(alloc, pktType, epoch, true, tag, payload);
+            return sealInternal(alloc, pktType, epoch, true, tag, payload, false);
+        }
+
+        /**
+         * Like {@link #sealTagged}, but when {@code payload} is an exclusively-owned heap-backed buffer with
+         * {@code readerIndex >= 4}, stamps {@code tag} into the 4 reserved headroom bytes and encrypts directly
+         * from {@code payload.array()} without copying into {@code txPlainScratch}.
+         */
+        public ByteBuf sealTaggedWithHeadroom(ByteBufAllocator alloc, int pktType, int epoch, int tag, ByteBuf payload) {
+            return sealInternal(alloc, pktType, epoch, true, tag, payload, true);
         }
     }
 

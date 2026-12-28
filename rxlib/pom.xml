@@ -218,6 +218,12 @@
             <artifactId>lz4-java</artifactId>
             <version>1.11.4</version>
         </dependency>
+        <dependency>
+            <groupId>software.amazon.cryptools</groupId>
+            <artifactId>AmazonCorrettoCryptoProvider</artifactId>
+            <version>2.6.0</version>
+            <classifier>linux-x86_64</classifier>
+        </dependency>
         <!--        <dependency>-->
         <!--            <groupId>javax.validation</groupId>-->
         <!--            <artifactId>validation-api</artifactId>-->

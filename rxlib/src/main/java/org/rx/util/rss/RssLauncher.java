@@ -1,6 +1,7 @@
 package org.rx.util.rss;
 
 import lombok.extern.slf4j.Slf4j;
+import org.rx.codec.NativeCrypto;
 import org.rx.core.Reflects;
 import org.rx.core.Sys;
 import org.rx.diagnostic.DiagnosticMonitor;
@@ -15,6 +16,7 @@ public final class RssLauncher {
 
     static void bootstrapRuntime() throws ClassNotFoundException {
         Class.forName(Sys.class.getName());
+        NativeCrypto.warmup();
         DiagnosticMonitor.startDefaultIfEnabled();
     }
 

@@ -1285,4 +1285,102 @@ public class KcpCoreAndEngineTest {
             b.release();
         }
     }
+
+    @Test
+    public void sendFramedInputOwnedAndFrameDecoderCopyOnWritePreserveExactBytesWithZeroLeaks() {
+        ByteBufAllocator alloc = ByteBufAllocator.DEFAULT;
+        List<ByteBuf> wireA = new ArrayList<>();
+        KcpCore a = new KcpCore(55, (pkt, k) -> wireA.add(pkt), alloc);
+        KcpCore b = new KcpCore(55, (pkt, k) -> pkt.release(), alloc);
+        StreamResumeBuffer rb = new StreamResumeBuffer(alloc, 256 * 1024);
+        StreamFrameCodec.Decoder dec = new StreamFrameCodec.Decoder(alloc);
+        List<ByteBuf> retainedDelivered = new ArrayList<>();
+        List<byte[]> expectedChunks = new ArrayList<>();
+        try {
+            a.nodelay(1, 10, 2, 1);
+            b.nodelay(1, 10, 2, 1);
+            a.setStream(true);
+            b.setStream(true);
+            a.setMtu(124); // mss = 100
+            b.setMtu(124);
+            a.wndSize(128, 128);
+            b.wndSize(128, 128);
+            a.update(100);
+            b.update(100);
+
+            Random rng = new Random(20261228L);
+            byte[] hdr = new byte[3];
+            int[] sizes = {37, 350, 200, 13, 412, 100, 55};
+            for (int sz : sizes) {
+                byte[] data = new byte[sz];
+                rng.nextBytes(data);
+                expectedChunks.add(data);
+                ByteBuf src = Unpooled.wrappedBuffer(data);
+                try {
+                    StreamResumeBuffer.Chunk chunk = rb.appendOutboundChunk(src);
+                    assertNotNull(chunk);
+                    hdr[0] = (byte) StreamFrameCodec.TYPE_DATA_CONT;
+                    hdr[1] = (byte) (sz >>> 8);
+                    hdr[2] = (byte) sz;
+                    assertEquals(3 + sz, a.sendFramed(hdr, 3, chunk.payload(), chunk.payload().readerIndex(), sz, true));
+                    assertEquals(0, chunk.payload().readerIndex(), "sendFramed must not mutate payload readerIndex");
+                } finally {
+                    src.release();
+                }
+            }
+            a.flushNow(110);
+            assertFalse(wireA.isEmpty());
+            for (ByteBuf pkt : wireA) {
+                try {
+                    assertEquals(0, b.inputOwned(pkt));
+                } finally {
+                    pkt.release();
+                }
+            }
+            wireA.clear();
+
+            // Retain EVERY delivered slice across subsequent StreamFrameCodec.Decoder.feed() calls
+            // (including partial frames & acc growth/compaction > 4096B) to verify copy-on-write safety!
+            StreamFrameCodec.FrameListener listener = new StreamFrameCodec.FrameListener() {
+                @Override
+                public void onData(long offset, ByteBuf payload) {
+                    ByteBuf delivered = rb.acceptInbound(offset, payload);
+                    if (delivered != null) {
+                        retainedDelivered.add(delivered);
+                    }
+                }
+                @Override public void onDeliveryAck(long d, boolean f) {}
+                @Override public void onFin(long f) {}
+                @Override public void onReset(int r) {}
+            };
+            ByteBuf seg;
+            while ((seg = b.pollRecvBuf()) != null) {
+                try {
+                    // Split into odd 7-byte pieces to heavily exercise acc growth + compaction while slices are held!
+                    while (seg.isReadable()) {
+                        int step = Math.min(7, seg.readableBytes());
+                        ByteBuf piece = seg.readSlice(step);
+                        dec.feed(piece, listener);
+                    }
+                } finally {
+                    seg.release();
+                }
+            }
+            // Now verify ALL retained slices STILL match original bytes bit-for-bit!
+            assertEquals(expectedChunks.size(), retainedDelivered.size());
+            for (int i = 0; i < expectedChunks.size(); i++) {
+                ByteBuf got = retainedDelivered.get(i);
+                byte[] actual = new byte[got.readableBytes()];
+                got.getBytes(got.readerIndex(), actual);
+                assertArrayEquals(expectedChunks.get(i), actual, "Retained slice corrupted at chunk " + i);
+            }
+        } finally {
+            retainedDelivered.forEach(ByteBuf::release);
+            wireA.forEach(ByteBuf::release);
+            dec.close();
+            rb.close();
+            a.release();
+            b.release();
+        }
+    }
 }

@@ -2,6 +2,7 @@ package org.rx.net.transport.core.internal;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import org.rx.codec.NativeCrypto;
 import org.rx.io.Bytes;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
 import org.rx.net.udp.UdpSequenceWindow;
@@ -72,12 +73,12 @@ public abstract class SessionPacketEnvelope {
         this.rxSalt = rxSalt;
         try {
             if (aead) {
-                this.txCipher = Cipher.getInstance("AES/GCM/NoPadding");
-                this.rxCipher = Cipher.getInstance("AES/GCM/NoPadding");
+                this.txCipher = NativeCrypto.newAesGcmCipher();
+                this.rxCipher = NativeCrypto.newAesGcmCipher();
             } else {
-                this.txMac = Mac.getInstance("HmacSHA256");
+                this.txMac = NativeCrypto.newHmacSha256();
                 this.txMac.init(this.txKey);
-                this.rxMac = Mac.getInstance("HmacSHA256");
+                this.rxMac = NativeCrypto.newHmacSha256();
                 this.rxMac.init(this.rxKey);
             }
         } catch (GeneralSecurityException e) {
@@ -129,11 +130,16 @@ public abstract class SessionPacketEnvelope {
      * This method borrows {@code payload} without releasing it and returns a packet the caller must release.
      */
     public final ByteBuf seal(ByteBufAllocator alloc, int pktType, int epoch, ByteBuf payload) {
-        return sealInternal(alloc, pktType, epoch, false, 0, payload);
+        return sealInternal(alloc, pktType, epoch, false, 0, payload, false);
     }
 
     protected final ByteBuf sealInternal(ByteBufAllocator alloc, int pktType, int epoch,
                                          boolean hasTag, int tag, ByteBuf payload) {
+        return sealInternal(alloc, pktType, epoch, hasTag, tag, payload, false);
+    }
+
+    protected final ByteBuf sealInternal(ByteBufAllocator alloc, int pktType, int epoch,
+                                         boolean hasTag, int tag, ByteBuf payload, boolean useTagHeadroom) {
         if (epoch < 1) {
             throw new IllegalArgumentException("epoch must be >= 1");
         }
@@ -148,15 +154,27 @@ public abstract class SessionPacketEnvelope {
         int payloadLen = (hasTag ? 4 : 0) + bodyLen;
         int verFlags = ((version & 0x0F) << 4) | (aead ? FLAG_AEAD : 0);
 
-        ByteBuf out = alloc.ioBuffer(ENVELOPE_HEADER_BYTES + payloadLen + AUTH_TAG_BYTES);
-        out.writeByte(verFlags);
-        out.writeByte(pktType);
-        out.writeLong(sessionId);
-        out.writeInt(epoch);
-        out.writeLong(seq);
+        aadScratch[0] = (byte) verFlags;
+        aadScratch[1] = (byte) pktType;
+        Bytes.writeLong(aadScratch, 2, sessionId);
+        Bytes.writeInt(aadScratch, 10, epoch);
+        Bytes.writeLong(aadScratch, 14, seq);
 
-        out.getBytes(out.readerIndex(), aadScratch, 0, ENVELOPE_HEADER_BYTES);
-        if (payloadLen > 0) {
+        ByteBuf out = alloc.ioBuffer(ENVELOPE_HEADER_BYTES + payloadLen + AUTH_TAG_BYTES);
+        byte[] plainArr;
+        int plainOff;
+        if (payloadLen == 0) {
+            plainArr = txPlainScratch;
+            plainOff = 0;
+        } else if (!hasTag && payload.hasArray()) {
+            plainArr = payload.array();
+            plainOff = payload.arrayOffset() + payload.readerIndex();
+        } else if (hasTag && useTagHeadroom && bodyLen > 0 && payload.hasArray()
+                && payload.readerIndex() >= 4 && !payload.isReadOnly()) {
+            plainArr = payload.array();
+            plainOff = payload.arrayOffset() + payload.readerIndex() - 4;
+            Bytes.writeInt(plainArr, plainOff, tag);
+        } else {
             txPlainScratch = ensureCap(txPlainScratch, payloadLen);
             int off = 0;
             if (hasTag) {
@@ -166,9 +184,11 @@ public abstract class SessionPacketEnvelope {
             if (bodyLen > 0) {
                 payload.getBytes(payload.readerIndex(), txPlainScratch, off, bodyLen);
             }
+            plainArr = txPlainScratch;
+            plainOff = 0;
         }
         try {
-            sealPayload(out, epoch, seq, payloadLen);
+            sealPayload(out, epoch, seq, plainArr, plainOff, payloadLen);
             return out;
         } catch (GeneralSecurityException e) {
             out.release();
@@ -176,21 +196,24 @@ public abstract class SessionPacketEnvelope {
         }
     }
 
-    private void sealPayload(ByteBuf out, int epoch, long seq, int payloadLen) throws GeneralSecurityException {
+    private void sealPayload(ByteBuf out, int epoch, long seq, byte[] plainArr, int plainOff,
+                             int payloadLen) throws GeneralSecurityException {
         if (aead) {
             fillNonce(epoch ^ txSalt, seq);
             txCipher.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, nonceScratch));
             txCipher.updateAAD(aadScratch);
-            int needed = version == UdpFirstProtocol.VERSION
-                    ? txCipher.getOutputSize(payloadLen) : payloadLen + AUTH_TAG_BYTES;
+            int needed = (version == UdpFirstProtocol.VERSION
+                    ? txCipher.getOutputSize(payloadLen) : payloadLen + AUTH_TAG_BYTES) + ENVELOPE_HEADER_BYTES;
             txCipherScratch = ensureCap(txCipherScratch, needed);
-            int written = txCipher.doFinal(txPlainScratch, 0, payloadLen, txCipherScratch, 0);
-            out.writeBytes(txCipherScratch, 0, written);
+            System.arraycopy(aadScratch, 0, txCipherScratch, 0, ENVELOPE_HEADER_BYTES);
+            int written = txCipher.doFinal(plainArr, plainOff, payloadLen, txCipherScratch, ENVELOPE_HEADER_BYTES);
+            out.writeBytes(txCipherScratch, 0, ENVELOPE_HEADER_BYTES + written);
         } else {
+            out.writeBytes(aadScratch, 0, ENVELOPE_HEADER_BYTES);
             if (payloadLen > 0) {
-                out.writeBytes(txPlainScratch, 0, payloadLen);
+                out.writeBytes(plainArr, plainOff, payloadLen);
             }
-            computeMac(txMac, txPlainScratch, payloadLen);
+            computeMac(txMac, plainArr, plainOff, payloadLen);
             out.writeBytes(macDigestScratch, 0, AUTH_TAG_BYTES);
         }
     }
@@ -208,19 +231,20 @@ public abstract class SessionPacketEnvelope {
             return false;
         }
         int pos = wire.readerIndex();
-        int verFlags = wire.getUnsignedByte(pos);
+        wire.getBytes(pos, aadScratch, 0, ENVELOPE_HEADER_BYTES);
+        int verFlags = aadScratch[0] & 0xFF;
         int ver = (verFlags >>> 4) & 0x0F;
         boolean pktAead = (verFlags & FLAG_AEAD) != 0;
         if (ver != version || pktAead != aead) {
             return false;
         }
-        int pktType = wire.getUnsignedByte(pos + 1);
-        long sid = wire.getLong(pos + 2);
+        int pktType = aadScratch[1] & 0xFF;
+        long sid = Bytes.readLong(aadScratch, 2);
         if (sid != sessionId) {
             return false;
         }
-        int epoch = wire.getInt(pos + 10);
-        long seq = wire.getLong(pos + 14);
+        int epoch = Bytes.readInt(aadScratch, 10);
+        long seq = Bytes.readLong(aadScratch, 14);
         if (epoch < 1 || seq < 1) {
             return false;
         }
@@ -267,7 +291,11 @@ public abstract class SessionPacketEnvelope {
         ByteBuf payloadBuf = version == UdpFirstProtocol.VERSION
                 ? alloc.ioBuffer(actualPlainLen) : alloc.ioBuffer(actualPlainLen, Math.max(1, actualPlainLen));
         if (actualPlainLen > 0) {
-            payloadBuf.writeBytes(rxPlainScratch, 0, actualPlainLen);
+            if (!aead && wire.hasArray()) {
+                payloadBuf.writeBytes(wire.array(), wire.arrayOffset() + pos + ENVELOPE_HEADER_BYTES, actualPlainLen);
+            } else {
+                payloadBuf.writeBytes(rxPlainScratch, 0, actualPlainLen);
+            }
         }
         out.pktType = pktType;
         out.sessionId = sid;
@@ -278,26 +306,43 @@ public abstract class SessionPacketEnvelope {
     }
 
     private int openPayload(ByteBuf wire, int pos, int epoch, long seq) throws GeneralSecurityException {
-        wire.getBytes(pos, aadScratch, 0, ENVELOPE_HEADER_BYTES);
         int bodyAndTagLen = wire.readableBytes() - ENVELOPE_HEADER_BYTES;
         int payloadLen = bodyAndTagLen - AUTH_TAG_BYTES;
         if (aead) {
             fillNonce(epoch ^ rxSalt, seq);
-            rxCipherScratch = ensureCap(rxCipherScratch, bodyAndTagLen);
-            wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxCipherScratch, 0, bodyAndTagLen);
+            byte[] cipherArr;
+            int cipherOff;
+            if (wire.hasArray()) {
+                cipherArr = wire.array();
+                cipherOff = wire.arrayOffset() + pos + ENVELOPE_HEADER_BYTES;
+            } else {
+                rxCipherScratch = ensureCap(rxCipherScratch, bodyAndTagLen);
+                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxCipherScratch, 0, bodyAndTagLen);
+                cipherArr = rxCipherScratch;
+                cipherOff = 0;
+            }
             rxCipher.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, nonceScratch));
             rxCipher.updateAAD(aadScratch);
-            int needed = version == UdpFirstProtocol.VERSION
-                    ? Math.max(payloadLen, rxCipher.getOutputSize(bodyAndTagLen)) : Math.max(1, payloadLen);
-            rxPlainScratch = ensureCap(rxPlainScratch, needed);
-            return rxCipher.doFinal(rxCipherScratch, 0, bodyAndTagLen, rxPlainScratch, 0);
+            int needed = Math.max(payloadLen, rxCipher.getOutputSize(bodyAndTagLen));
+            rxPlainScratch = ensureCap(rxPlainScratch, Math.max(1, needed));
+            return rxCipher.doFinal(cipherArr, cipherOff, bodyAndTagLen, rxPlainScratch, 0);
         }
-        if (payloadLen > 0) {
+        byte[] plainArr;
+        int plainOff;
+        if (payloadLen == 0) {
+            plainArr = rxPlainScratch;
+            plainOff = 0;
+        } else if (wire.hasArray()) {
+            plainArr = wire.array();
+            plainOff = wire.arrayOffset() + pos + ENVELOPE_HEADER_BYTES;
+        } else {
             rxPlainScratch = ensureCap(rxPlainScratch, payloadLen);
             wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxPlainScratch, 0, payloadLen);
+            plainArr = rxPlainScratch;
+            plainOff = 0;
         }
         wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, rxTagScratch, 0, AUTH_TAG_BYTES);
-        computeMac(rxMac, rxPlainScratch, payloadLen);
+        computeMac(rxMac, plainArr, plainOff, payloadLen);
         int diff = 0;
         for (int i = 0; i < AUTH_TAG_BYTES; i++) {
             diff |= (macDigestScratch[i] ^ rxTagScratch[i]);
@@ -305,11 +350,11 @@ public abstract class SessionPacketEnvelope {
         return diff == 0 ? payloadLen : -1;
     }
 
-    private void computeMac(Mac mac, byte[] plain, int len) throws GeneralSecurityException {
+    private void computeMac(Mac mac, byte[] plain, int off, int len) throws GeneralSecurityException {
         mac.reset();
         mac.update(aadScratch);
         if (len > 0) {
-            mac.update(plain, 0, len);
+            mac.update(plain, off, len);
         }
         mac.doFinal(macDigestScratch, 0);
     }

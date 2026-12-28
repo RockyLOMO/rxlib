@@ -127,7 +127,16 @@ public final class StreamFrameCodec {
             } else {
                 int add = chunk.readableBytes();
                 reserveAccBytes(add);
-                acc.writeBytes(chunk, chunk.readerIndex(), add);
+                if (acc.refCnt() > 1) {
+                    int oldRem = acc.readableBytes();
+                    ByteBuf fresh = alloc.ioBuffer(oldRem + add);
+                    fresh.writeBytes(acc, acc.readerIndex(), oldRem);
+                    fresh.writeBytes(chunk, chunk.readerIndex(), add);
+                    acc.release();
+                    acc = fresh;
+                } else {
+                    acc.writeBytes(chunk, chunk.readerIndex(), add);
+                }
                 buf = acc;
             }
 
@@ -181,7 +190,15 @@ public final class StreamFrameCodec {
                 return;
             }
             if (acc.readerIndex() > 4096) {
-                acc.discardSomeReadBytes();
+                if (acc.refCnt() == 1) {
+                    acc.discardSomeReadBytes();
+                } else {
+                    int rem = acc.readableBytes();
+                    ByteBuf fresh = alloc.ioBuffer(Math.max(256, rem));
+                    fresh.writeBytes(acc, acc.readerIndex(), rem);
+                    acc.release();
+                    acc = fresh;
+                }
             }
             int cur = acc.readableBytes();
             if (memorySlice != null && chargedAccBytes > cur) {

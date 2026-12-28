@@ -33,13 +33,13 @@ public class AESUtil {
     private static final FastThreadLocal<Cipher> ENC_CIPHER = new FastThreadLocal<Cipher>() {
         @Override
         protected Cipher initialValue() throws Exception {
-            return Cipher.getInstance(AES_ALGORITHM);
+            return NativeCrypto.newAesGcmCipher();
         }
     };
     private static final FastThreadLocal<Cipher> DEC_CIPHER = new FastThreadLocal<Cipher>() {
         @Override
         protected Cipher initialValue() throws Exception {
-            return Cipher.getInstance(AES_ALGORITHM);
+            return NativeCrypto.newAesGcmCipher();
         }
     };
     private static final FastThreadLocal<MessageDigest> KEY_DIGEST = new FastThreadLocal<MessageDigest>() {

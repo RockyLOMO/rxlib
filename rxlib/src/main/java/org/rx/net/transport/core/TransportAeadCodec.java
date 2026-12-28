@@ -5,6 +5,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.ByteToMessageCodec;
 import io.netty.handler.codec.CorruptedFrameException;
+import org.rx.codec.NativeCrypto;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
@@ -106,7 +107,7 @@ final class TransportAeadCodec extends ByteToMessageCodec<ByteBuf> {
     }
 
     private static final class Direction {
-        private final Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        private final Cipher cipher = NativeCrypto.newAesGcmCipher();
         private final SecretKeySpec key;
         private final byte[] nonce = new byte[12];
         private final byte[] aad = new byte[3];

@@ -1,5 +1,6 @@
 package org.rx.net.rss.udp;
 
+import org.rx.codec.NativeCrypto;
 import org.rx.net.udp.UdpSequenceWindow;
 
 import io.netty.buffer.ByteBuf;
@@ -47,7 +48,7 @@ final class RssDatagramCipher {
         }
         replay = new UdpSequenceWindow((features & (RssDatagramHandler.FEC | RssDatagramHandler.GAME | RssDatagramHandler.GAME_FEC)) != 0 ? UdpSequenceWindow.FEC_SIZE : 64);
         try {
-            Mac derive = Mac.getInstance("HmacSHA256");
+            Mac derive = NativeCrypto.newHmacSha256();
             derive.init(new SecretKeySpec(secret, "HmacSHA256"));
             byte[] context = ByteBuffer.allocate(LABEL.length + 34).put(LABEL).putLong(token.getMostSignificantBits())
                     .putLong(token.getLeastSignificantBits()).putLong(salt.getMostSignificantBits())
@@ -57,8 +58,8 @@ final class RssDatagramCipher {
             SecretKeySpec down = derive(derive, context);
             txKey = server ? down : up;
             rxKey = server ? up : down;
-            tx = Cipher.getInstance("AES/GCM/NoPadding");
-            rx = Cipher.getInstance("AES/GCM/NoPadding");
+            tx = NativeCrypto.newAesGcmCipher();
+            rx = NativeCrypto.newAesGcmCipher();
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("UDP AES-128-GCM unavailable", e);
         }

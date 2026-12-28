@@ -37,4 +37,28 @@ final class DeliveryRateWindow {
         }
         return limited;
     }
+
+    /**
+     * Pulls down stale pre-congestion peaks when a full round completes under standing queue or heavy loss,
+     * allowing pacing to converge onto the bottleneck's true sustainable delivery rate within 2-3 RTTs.
+     */
+    void capPeakOnCongestion(double sustainableRate) {
+        if (sustainableRate <= 0.0 || sustainableRate >= peak) {
+            return;
+        }
+        double ceiling = Math.max(sustainableRate * 1.05, peak * 0.85);
+        if (ceiling >= peak) {
+            return;
+        }
+        double nextPeak = 0.0;
+        for (int i = 0; i < samples.length; i++) {
+            if (samples[i] > ceiling) {
+                samples[i] = ceiling;
+            }
+            if (samples[i] > nextPeak) {
+                nextPeak = samples[i];
+            }
+        }
+        peak = nextPeak;
+    }
 }

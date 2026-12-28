@@ -588,4 +588,62 @@ public class R4CongestionCopyAndZlibTest {
             kcp.release();
         }
     }
+
+    @Test
+    public void r5_wireOverheadMultiplierBoundsRetransmitInflationAndSealTaggedWithHeadroomIsBitExact() {
+        SendBudget budget = new SendBudget(4L * 1024L * 1024L, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15, 64L * 1024L);
+        long t = 20_000L;
+        // Heavy self-congestion overflow: 185k bulk (67% retx), 34k parity, 5k ctrl, only 100k uniquely delivered.
+        // wire/delivered = 2.24x, structural wire/bulk = 1.21x -> multiplier must NOT amplify to 2.24x!
+        budget.chargeBulk(185_000, t);
+        budget.chargeParityOrCopy(34_000, t);
+        budget.chargeControl(5_000, t);
+        budget.recordDeliveredBytes(100_000, t);
+        double mult = budget.wireOverheadMultiplier();
+        assertTrue(mult <= 1.60 && mult >= 1.20,
+                "Retransmit inflation must be bounded near structural*1.30 (<=1.60x), not 2.24x; got=" + mult);
+
+        // Verify sealTaggedWithHeadroom produces bit-identical wire bytes to seal & sealTagged (AEAD & HMAC)
+        byte[] secret = "r5-headroom-seal-secret-01234567".getBytes(StandardCharsets.UTF_8);
+        byte[] cNonce = new byte[NativeProtocol.CLIENT_NONCE_BYTES];
+        byte[] sNonce = new byte[NativeProtocol.SERVER_NONCE_BYTES];
+        new Random(51L).nextBytes(cNonce);
+        new Random(52L).nextBytes(sNonce);
+        byte[] bodyBytes = new byte[1180];
+        new Random(53L).nextBytes(bodyBytes);
+        int streamId = 0x11223344;
+        for (boolean aead : new boolean[]{true, false}) {
+            NativeProtocol.SessionPacketAuth txRef = NativeProtocol.SessionPacketAuth.derive(
+                    secret, 8888L, RssProfile.WEAK.adaptiveId, UdpCarrierMode.DIRECT, aead, false, cNonce, sNonce);
+            NativeProtocol.SessionPacketAuth txFast = NativeProtocol.SessionPacketAuth.derive(
+                    secret, 8888L, RssProfile.WEAK.adaptiveId, UdpCarrierMode.DIRECT, aead, false, cNonce, sNonce);
+            NativeProtocol.SessionPacketAuth rx = NativeProtocol.SessionPacketAuth.derive(
+                    secret, 8888L, RssProfile.WEAK.adaptiveId, UdpCarrierMode.DIRECT, aead, true, cNonce, sNonce);
+
+            ByteBuf refBody = ByteBufAllocator.DEFAULT.heapBuffer(bodyBytes.length).writeBytes(bodyBytes);
+            ByteBuf headroomBody = ByteBufAllocator.DEFAULT.heapBuffer(4 + bodyBytes.length);
+            headroomBody.writeZero(4).writeBytes(bodyBytes).readerIndex(4);
+            ByteBuf wRef = txRef.sealTagged(ByteBufAllocator.DEFAULT, NativeProtocol.PKT_STREAM_KCP_DATA, 1, streamId, refBody);
+            ByteBuf wFast = txFast.sealTaggedWithHeadroom(ByteBufAllocator.DEFAULT, NativeProtocol.PKT_STREAM_KCP_DATA, 1, streamId, headroomBody);
+            UdpFirstProtocol.PacketAuth.DecodedPacket dec = new UdpFirstProtocol.PacketAuth.DecodedPacket();
+            try {
+                assertEquals(wRef, wFast, "sealTaggedWithHeadroom must be bit-identical to sealTagged (aead=" + aead + ")");
+                assertEquals(4, headroomBody.readerIndex(), "headroom readerIndex must stay unchanged");
+                assertTrue(rx.open(ByteBufAllocator.DEFAULT, wFast, false, dec));
+                assertEquals(streamId, dec.payload.readInt());
+                byte[] actual = new byte[dec.payload.readableBytes()];
+                dec.payload.readBytes(actual);
+                assertArrayEquals(bodyBytes, actual);
+            } finally {
+                if (dec.payload != null) {
+                    dec.payload.release();
+                }
+                wRef.release();
+                wFast.release();
+                refBody.release();
+                headroomBody.release();
+            }
+        }
+    }
 }

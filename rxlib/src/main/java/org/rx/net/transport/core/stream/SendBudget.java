@@ -286,6 +286,10 @@ public final class SendBudget {
      * Rolling ratio of total outer wire bytes (bulk + retransmits + FEC parity/copies + interactive + control)
      * to uniquely delivered inner payload bytes (or KCP bulk bytes when delivered tracking is unused)
      * across matched dual buckets.
+     *
+     * <p>Caps the {@code bulk/delivered} component at {@code 1.30x} above structural {@code wire/bulk} overhead
+     * so normal framing + modest random-loss retransmits stay funded without turning heavy receiver-overflow
+     * retransmissions into a self-reinforcing pacing rate multiplier.</p>
      */
     public double wireOverheadMultiplier() {
         long bulk = prevBulkWindowBytes + curBulkWindowBytes;
@@ -298,11 +302,25 @@ public final class SendBudget {
         double effective = bulkRatio;
         if (delivered >= 16L * 1024L) {
             double deliveredRatio = (double) wire / (double) delivered;
-            if (deliveredRatio > effective) {
-                effective = Math.min(3.0, deliveredRatio);
+            double lossBounded = bulk > 0L ? Math.min(deliveredRatio, bulkRatio * 1.30) : deliveredRatio;
+            if (lossBounded > effective) {
+                effective = Math.min(3.0, lossBounded);
             }
         }
         return Math.max(1.05, Math.min(4.0, effective));
+    }
+
+    /**
+     * Structural outer-wire overhead ({@code wire / bulk}, covering FEC parity/copies, interactive, and control)
+     * excluding retransmit inflation — used when backing off under queue or loss congestion.
+     */
+    double structuralWireOverheadMultiplier() {
+        long bulk = prevBulkWindowBytes + curBulkWindowBytes;
+        long wire = prevWireWindowBytes + curWireWindowBytes;
+        if (wire <= 0L || bulk <= 0L) {
+            return 1.15;
+        }
+        return Math.max(1.05, Math.min(4.0, (double) wire / (double) bulk));
     }
 
     public long totalBulkChargedBytes() {

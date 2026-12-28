@@ -474,6 +474,7 @@ public final class MultiplexTransportSession {
                     memoryBudget,
                     clockMillis
             );
+            this.streamFec.setWireHeadroom(4);
             this.kcpEngine.setWireHeadroom(this.streamFec.kcpHeadroomBytes());
             final int outerOverhead = TAGGED_OVERHEAD + this.streamFec.maxOverheadBytes();
             if (sharedCc != null) {
@@ -638,6 +639,7 @@ public final class MultiplexTransportSession {
                     : new org.rx.net.transport.core.datagram.CoreDatagramWireAdapter(alloc, sessionBudgetSlice, true);
             this.datagramFec = FecEngineFactory.create(profile, true, alloc, clockMillis, false, memoryBudget,
                     TAGGED_OVERHEAD, null);
+            this.datagramFec.setWireHeadroom(4);
             this.maxUdpPayload = configureFecPayloadLimit(datagramFec, true);
             this.fecWireOut = buf -> sendFlowFecPacket(this, buf);
             this.fecAppOut = buf -> deliverFlowDatagram(this, buf);
@@ -3337,7 +3339,7 @@ public final class MultiplexTransportSession {
         if (closed || packetAuth == null) {
             return false;
         }
-        ByteBuf sealed = packetAuth.sealTagged(ByteBufAllocator.DEFAULT, pktType, epoch, tag, payload);
+        ByteBuf sealed = packetAuth.sealTaggedWithHeadroom(ByteBufAllocator.DEFAULT, pktType, epoch, tag, payload);
         return dispatchSealedUdp(sealed, lane, kind, ttlMillis, critical);
     }
 
