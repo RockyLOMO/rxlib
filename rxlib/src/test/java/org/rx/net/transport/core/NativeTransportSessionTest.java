@@ -333,11 +333,13 @@ public class NativeTransportSessionTest {
                     start = System.nanoTime();
                     relay.dropServerToClient.set(true);
                 }
-                while (client.session().isUsingUdp()) {
+                MultiplexTransportSession session = pool.snapshotSessions().get(0);
+                // TCP_PREPARE is visible before the first dial timestamp is published.
+                while (client.session().isUsingUdp() || session.firstTcpDialNanos() == 0L) {
                     remaining(start);
                     Thread.sleep(10);
                 }
-                assertDial(pool.snapshotSessions().get(0), start, 850);
+                assertDial(session, start, 850);
                 assertEquals(stableSessionId, client.session().sessionId());
                 held.get(remaining(start), TimeUnit.NANOSECONDS).run();
                 assertEquals("request-1", inFlight.get(remaining(start), TimeUnit.NANOSECONDS));
