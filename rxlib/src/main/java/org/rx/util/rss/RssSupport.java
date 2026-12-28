@@ -6,7 +6,6 @@ import org.rx.net.AuthenticEndpoint;
 import org.rx.net.EgressConfig;
 import org.rx.net.OptimalSettings;
 import org.rx.net.SecurityMode;
-import org.rx.net.http.HttpClient;
 import org.rx.net.socks.RssSocksCarrier;
 import org.rx.net.socks.SocksRpcContract;
 import org.rx.net.socks.UdpManager;
@@ -68,9 +67,6 @@ public final class RssSupport {
             "releaseCarrierLease",
             "carrierStatus"
     )));
-
-    /** /hf 等复用，避免每次 new HttpClient */
-    static final HttpClient MAIN_HTTP_CLIENT = new HttpClient();
 
     private RssSupport() {
     }

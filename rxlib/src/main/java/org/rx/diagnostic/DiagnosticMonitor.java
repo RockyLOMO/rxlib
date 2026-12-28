@@ -77,6 +77,16 @@ public class DiagnosticMonitor implements EventPublisher<DiagnosticMonitor>, Aut
         }
     }
 
+    private static boolean isEnabled(DiagnosticConfig config) {
+        return config.isEnabled() && config.getLevel() != DiagnosticLevel.OFF;
+    }
+
+    /** Returns null when diagnostics are disabled, without allocating the samplers or store. */
+    public static DiagnosticMonitor startDefaultIfEnabled() {
+        DiagnosticConfig config = RxConfig.INSTANCE.getDiagnostic();
+        return config == null || isEnabled(config) ? startDefault() : null;
+    }
+
     public static DiagnosticMonitor startDefault() {
         DiagnosticMonitor monitor = new DiagnosticMonitor(RxConfig.INSTANCE.getDiagnostic());
         monitor.start();
@@ -88,7 +98,7 @@ public class DiagnosticMonitor implements EventPublisher<DiagnosticMonitor>, Aut
     }
 
     public void start() {
-        if (!config.isEnabled() || config.getLevel() == DiagnosticLevel.OFF) {
+        if (!isEnabled(config)) {
             return;
         }
         if (!running.compareAndSet(false, true)) {

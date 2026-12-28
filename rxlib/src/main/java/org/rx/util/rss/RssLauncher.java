@@ -15,7 +15,7 @@ public final class RssLauncher {
 
     static void bootstrapRuntime() throws ClassNotFoundException {
         Class.forName(Sys.class.getName());
-        DiagnosticMonitor.startDefault();
+        DiagnosticMonitor.startDefaultIfEnabled();
     }
 
     public static void main(String[] args) {

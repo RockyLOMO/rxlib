@@ -77,6 +77,18 @@ public final class ReedSolomonFecEngine implements FecEngine {
     }
 
     @Override
+    public int kcpHeadroomBytes() {
+        return encoder.kcpHeadroomBytes();
+    }
+
+    @Override
+    public void encodeKcp(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut) {
+        if (!closed) {
+            encoder.encode(payload, bypassFec, wireOut, true);
+        }
+    }
+
+    @Override
     public void decode(ByteBuf wirePacket, Consumer<ByteBuf> appOut, Consumer<ByteBuf> controlOut) {
         if (closed) {
             return;

@@ -182,6 +182,8 @@ egress:
 | Server | `app.net.socks.fakeEndpointRecoverWaitMillis` | `FAKE_ENDPOINT_RECOVER_WAIT_MILLIS` | 1200 | 未知 fakeHost 时等待 Client 恢复回应的毫秒 |
 ## 6. 核心监控指标与堆外内存基线
 
+`RssLauncher.bootstrapRuntime` 通过 `DiagnosticMonitor.startDefaultIfEnabled` 跳过已禁用或 OFF 的监控器构造。需要取得监控器对象的调用方仍使用 `startDefault`。共享 `Sys` 启动日志保留环境摘要，不再为日志枚举网卡或序列化全部配置。`RssServer.registerHttpRoutes` 仅在首次处理 `/hf` 时通过 `Lazy<HttpClient>` 创建出站 HTTP 客户端。后续请求复用该客户端，首次初始化由 `requestAsync` 业务线程承担。测试见 `DiagnosticMonitorTest` 和 `RssServerStartupTest`。
+
 启用诊断后，建议持续采集以下核心指标（按 1 vCPU / 768 MiB 服务端预算基线对照进程 RSS 与 Netty 堆外内存）：
 
 | 指标 | 含义 |

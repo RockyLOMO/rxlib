@@ -451,7 +451,7 @@ public final class MultiplexTransportSession {
                     streamId,
                     effectiveKcpMtu,
                     kcpParams,
-                    (kcpPacket, core) -> onStreamKcpWireOutput(this, kcpPacket),
+                    (kcpPacket, core) -> onStreamKcpWireOutput(this, kcpPacket, core),
                     new KcpEngine.Listener() {
                         @Override
                         public void onData(ByteBuf data) {
@@ -477,6 +477,7 @@ public final class MultiplexTransportSession {
                     memoryBudget,
                     clockMillis
             );
+            this.kcpEngine.setWireHeadroom(this.streamFec.kcpHeadroomBytes());
             final int outerOverhead = TAGGED_OVERHEAD + this.streamFec.maxOverheadBytes();
             if (sharedCc != null) {
                 int mss = Math.max(1, effectiveKcpMtu - KcpCore.IKCP_OVERHEAD);
@@ -3177,12 +3178,12 @@ public final class MultiplexTransportSession {
 
     // ---- Per-Stream / Per-Flow Wire Output Hooks ----
 
-    private void onStreamKcpWireOutput(StreamEntry entry, ByteBuf kcpPacket) {
+    private void onStreamKcpWireOutput(StreamEntry entry, ByteBuf kcpPacket, KcpCore core) {
         try {
             if (closed || entry.closed || !pathState.isUdpDataPath()) {
                 return;
             }
-            if (isKcpControlOnly(kcpPacket)) {
+            if (core.isLastOutputControlOnly()) {
                 boolean accepted = sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
                         UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
                 int bytes = kcpPacket.readableBytes();
@@ -3194,8 +3195,7 @@ public final class MultiplexTransportSession {
             } else {
                 // P03: Pure KCP retransmissions bypass RS parity (existing FLAG_BYPASS wire format);
                 // first-transmitted and mixed packets retain adaptive RS protection.
-                boolean bypassRetxFec = entry.kcpEngine.kcp().isLastOutputRetransmitOnly();
-                entry.streamFec.encode(kcpPacket, bypassRetxFec, entry.fecWireOut);
+                entry.streamFec.encodeKcp(kcpPacket, core.isLastOutputRetransmitOnly(), entry.fecWireOut);
             }
         } finally {
             kcpPacket.release();
@@ -5269,23 +5269,5 @@ public final class MultiplexTransportSession {
             return 150;
         }
         return profile == RssProfile.WEAK ? 1000 : 500;
-    }
-
-    private static boolean isKcpControlOnly(ByteBuf kcpPacket) {
-        int pos = kcpPacket.readerIndex();
-        int rem = kcpPacket.readableBytes();
-        if (rem < KcpCore.IKCP_OVERHEAD) {
-            return false;
-        }
-        while (rem >= KcpCore.IKCP_OVERHEAD) {
-            int cmd = kcpPacket.getUnsignedByte(pos + 4);
-            int len = kcpPacket.getIntLE(pos + 20);
-            if (cmd == KcpCore.IKCP_CMD_PUSH || len > 0) {
-                return false;
-            }
-            pos += KcpCore.IKCP_OVERHEAD + len;
-            rem -= KcpCore.IKCP_OVERHEAD + len;
-        }
-        return true;
     }
 }

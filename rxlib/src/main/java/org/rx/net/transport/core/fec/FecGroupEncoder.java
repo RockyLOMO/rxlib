@@ -17,6 +17,7 @@ import io.netty.buffer.ByteBufAllocator;
 import org.rx.net.transport.core.internal.vendor.rs.ReedSolomon;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -86,6 +87,10 @@ public final class FecGroupEncoder {
         this.wireHeadroom = Math.max(0, wireHeadroom);
     }
 
+    int kcpHeadroomBytes() {
+        return wireHeadroom + HEADER_BYTES;
+    }
+
     private ByteBuf allocWire(int bodyBytes) {
         int cap = wireHeadroom + bodyBytes;
         ByteBuf buf = alloc.ioBuffer(cap, cap + 16);
@@ -115,12 +120,16 @@ public final class FecGroupEncoder {
     }
 
     public void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut) {
+        encode(payload, bypassFec, wireOut, false);
+    }
+
+    void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut, boolean reservedPrefix) {
         int origLen = payload.readableBytes();
         stats.rawPackets++;
         stats.rawBytes += origLen;
 
         if (bypassFec || origLen == 0 || origLen > maxPayloadBytes) {
-            emitBypass(payload, origLen, 0, wireOut);
+            wireOut.accept(originalWire(payload, reservedPrefix, VER_BYPASS, 0, 0));
             return;
         }
         if (profile.targetM() == 0) {
@@ -133,7 +142,7 @@ public final class FecGroupEncoder {
                     bypassProbeSeq = 1;
                 }
             }
-            emitBypass(payload, origLen, seq, wireOut);
+            wireOut.accept(originalWire(payload, reservedPrefix, VER_BYPASS, seq, 0));
             return;
         }
 
@@ -156,18 +165,8 @@ public final class FecGroupEncoder {
         }
 
         int idx = count;
-        int gid = groupId;
-
         // 1. Emit systematic original packet IMMEDIATELY (zero added latency, zero padding on wire).
-        ByteBuf dataWire = allocWire(HEADER_BYTES + origLen);
-        dataWire.writeByte(VER_DATA);
-        dataWire.writeInt(gid);
-        dataWire.writeByte(0);
-        dataWire.writeByte(0);
-        dataWire.writeByte(idx);
-        dataWire.writeShort(origLen);
-        dataWire.writeBytes(payload, payload.readerIndex(), origLen);
-        wireOut.accept(dataWire);
+        wireOut.accept(originalWire(payload, reservedPrefix, VER_DATA, groupId, idx));
 
         // 2. Stage [origLen:2B][payload] into reusable slot buffer for RS parity generation.
         byte[] slot = dataSlots[idx];
@@ -292,12 +291,7 @@ public final class FecGroupEncoder {
 
         for (int p = 0; p < actualM; p++) {
             ByteBuf parityWire = allocWire(HEADER_BYTES + shardLen);
-            parityWire.writeByte(VER_PARITY);
-            parityWire.writeInt(gid);
-            parityWire.writeByte(actualK);
-            parityWire.writeByte(actualM);
-            parityWire.writeByte(actualK + p);
-            parityWire.writeShort(shardLen);
+            writeHeader(parityWire, VER_PARITY, gid, actualK, actualM, actualK + p, shardLen);
             parityWire.writeBytes(paritySlots[p], 0, shardLen);
             stats.parityPackets++;
             stats.parityBytes += HEADER_BYTES + shardLen;
@@ -305,18 +299,30 @@ public final class FecGroupEncoder {
         }
     }
 
-    private void emitBypass(ByteBuf payload, int origLen, int probeSeq, Consumer<ByteBuf> wireOut) {
-        ByteBuf wire = allocWire(HEADER_BYTES + origLen);
-        wire.writeByte(VER_BYPASS);
-        wire.writeInt(probeSeq);
-        wire.writeByte(0);
-        wire.writeByte(0);
-        wire.writeByte(0);
-        wire.writeShort(origLen);
-        if (origLen > 0) {
-            wire.writeBytes(payload, payload.readerIndex(), origLen);
+    private ByteBuf originalWire(ByteBuf payload, boolean reservedPrefix, int flags, int gid, int idx) {
+        int len = payload.readableBytes();
+        int start = payload.readerIndex() - kcpHeadroomBytes();
+        boolean prepend = reservedPrefix && start >= 0 && !payload.isReadOnly()
+                && payload.order() == ByteOrder.BIG_ENDIAN && payload.nioBufferCount() == 1;
+        ByteBuf wire = prepend
+                ? payload.retainedSlice(start, kcpHeadroomBytes() + len).setIndex(wireHeadroom, wireHeadroom)
+                : allocWire(HEADER_BYTES + len);
+        writeHeader(wire, flags, gid, 0, 0, idx, len);
+        if (prepend) {
+            wire.writerIndex(wire.writerIndex() + len);
+        } else {
+            wire.writeBytes(payload, payload.readerIndex(), len);
         }
-        wireOut.accept(wire);
+        return wire;
+    }
+
+    private static void writeHeader(ByteBuf wire, int flags, int gid, int k, int m, int idx, int len) {
+        wire.writeByte(flags);
+        wire.writeInt(gid);
+        wire.writeByte(k);
+        wire.writeByte(m);
+        wire.writeByte(idx);
+        wire.writeShort(len);
     }
 
     public void resetEpoch() {
