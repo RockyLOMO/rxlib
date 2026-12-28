@@ -9,7 +9,7 @@
 
   - **UDP 传输入口**。`org/rx/net/Sockets.java` 的 `transportUdpBootstrap(group, maxDatagramSize)` 绑定调用方事件循环，关闭地址复用，沿用 `configureUdpRecvBatching` 的批读规则。调用方安装 pipeline 后自行 bind。供 `TransportServer`、`RssUdpFirstHub`、`MultiplexTransportSession`、`RssUdpFirstSession` 使用。与普通 `udpBootstrap` 共用通道选择及收发缓冲请求，普通入口仍保留地址复用和 64 KiB 读取分配器。内核实际接收缓冲需读回 `SO_RCVBUF`，与读批大小分开计量。见 `R2EventLoopBatchingTest`。
 
-  - **Linux RSS 接收缓冲**。`org/rx/util/rss/RssLauncher.java` 在客户端与服务端创建监听器前各启动一次检查。`RssLinux.tuneRmem` 用系统 `/bin/sh` 执行内置 `rss-net.sh`，仅当 `net.core.rmem_max` 低于 `Sockets.UDP_SOCKET_BUF_BYTES`（2 MiB）时提高到该值并读回。当前网络命名空间的其他程序也可申请更大的接收缓冲。保留更高值，不改默认缓冲、发送上限和持久配置。无权限、只读、读取异常或等待超时（1 秒）时记录警告并继续启动。使用 `-Dapp.rss.tuneRmem=false` 关闭检查，已提高的上限不会随 RSS 退出而还原。脚本加载与换行处理和 `RssUdpFirewall` 共用，临时文件验证见 `RssLinuxTest`。
+  - **Linux RSS 接收缓冲**。`org/rx/util/rss/RssLauncher.java` 在客户端或服务端创建监听器前执行一次检查。`RssLinux.tuneRmem` 用系统 `/bin/sh` 执行内置 `rss-net.sh`，用固定的 `/bin/cat` 完整读取系统参数。仅当 `net.core.rmem_max` 低于 `Sockets.UDP_SOCKET_BUF_BYTES`（2 MiB）时提高到该值并读回。当前网络命名空间的其他程序也可申请更大的接收缓冲。保留更高值，不改默认缓冲、发送上限和持久配置。无权限、只读、读取异常或等待超时（1 秒）时记录警告并继续启动。使用 `-Dapp.rss.tuneRmem=false` 关闭检查，已提高的上限不会随 RSS 退出而还原。脚本加载与换行处理和 `RssUdpFirewall` 共用。`RssLinuxTest` 用临时文件验证写入，Linux 另对 `pid_max` 做只读验证。
 
 - **`NetObjectPool<T>`**:
   位于 `org.rx.net` 的薄网络对象池层（V4 新增，V5 强化），以组合方式委托给核心零网络依赖的 `org.rx.core.ObjectPool<T>`：
