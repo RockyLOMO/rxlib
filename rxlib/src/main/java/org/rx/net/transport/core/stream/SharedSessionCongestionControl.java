@@ -23,8 +23,8 @@ import java.util.function.LongSupplier;
  * Event-loop confined to the owning session's EventLoop.</p>
  */
 public final class SharedSessionCongestionControl {
-    // Balanced BBR probe/drain/cruise cycle: +25% probe followed by 0.90x drain and cruise/tail balance.
-    private static final double[] PROBE_GAINS = {1.25, 0.90, 1.05, 1.02, 1.00, 0.96};
+    // Balanced BBR probe/drain/cruise cycle: +35% probe followed by 0.92x drain and cruise headroom.
+    private static final double[] PROBE_GAINS = {1.35, 0.92, 1.08, 1.05, 1.02, 1.00};
     private static final double MAX_EFFECTIVE_WIRE_OVERHEAD = 2.35;
     private static final double MAX_CONGESTED_WIRE_OVERHEAD = 1.50;
     private static final int STARTUP_STALL_ROUNDS_TO_EXIT = 5;
@@ -162,7 +162,7 @@ public final class SharedSessionCongestionControl {
             boolean effectiveAppLimited = deliveryRate.recordRound(roundDeliveredBytes, elapsed, mss,
                     roundAppLimited || !roundHadFullFlight);
             boolean congestedNow = isCongested(mss);
-            if (congestedNow && !effectiveAppLimited) {
+            if (signals.isLossCongested(mss) && !effectiveAppLimited) {
                 deliveryRate.capPeakOnCongestion(roundRate);
             }
             if (inStartup) {
@@ -345,14 +345,23 @@ public final class SharedSessionCongestionControl {
         @Override
         public void onFastRetransmit(KcpCore kcp, int fastRetrans, int inflight, int priorCwnd) {
             int mss = Math.max(1, kcp.mss());
-            if (isCongested(mss) || (inStartup && signals.isStartupLossExit(mss, false))) {
+            boolean lossCongested = signals.isLossCongested(mss) || (inStartup && signals.isStartupLossExit(mss, false));
+            if (lossCongested || signals.isQueueCongested()) {
                 int trimmed = Math.max(minStreamCwnd, (priorCwnd * 7) / 8);
                 kcp.setCwnd(trimmed);
                 kcp.setIncr(trimmed * mss);
                 inStartup = false;
-                probeCycleIndex = 1;
-                if (deliveryRate.peak() > 0.0) {
-                    sendBudget.backoffRateBytesPerSec(sharedPacingTarget(true, mss));
+                if (lossCongested) {
+                    long now = clockMillis.getAsLong();
+                    long cooldown = Math.max(200L, effectiveMinRtt());
+                    probeCycleIndex = 1;
+                    if (deliveryRate.peak() > 0.0
+                            && (lastTimeoutBackoffMillis < 0L || (now - lastTimeoutBackoffMillis) >= cooldown)) {
+                        lastTimeoutBackoffMillis = now;
+                        sendBudget.backoffRateBytesPerSec(sharedPacingTarget(true, mss));
+                    }
+                } else {
+                    probeCycleIndex = 2;
                 }
             } else {
                 int cwnd = computeFairStreamCwnd(kcp, streamMaxCap, 0);
