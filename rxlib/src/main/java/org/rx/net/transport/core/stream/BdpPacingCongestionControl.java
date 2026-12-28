@@ -22,8 +22,7 @@ import java.util.function.LongSupplier;
  * </p>
  */
 public final class BdpPacingCongestionControl implements KcpCongestionControl {
-    private static final int MIN_RTT_WINDOW_MILLIS = 10_000;
-    private static final double[] PROBE_GAINS = {1.50, 1.25, 0.90, 1.0, 1.0, 1.0};
+    private static final double[] PROBE_GAINS = {1.35, 0.85, 1.05, 1.02, 1.00, 0.98};
 
     private final SendBudget sendBudget;
     private final double bdpGain;
@@ -34,16 +33,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     private boolean externalWireAccounting;
 
     private final DeliveryRateWindow deliveryRate = new DeliveryRateWindow();
-
-    private int minRttMillis = Integer.MAX_VALUE;
-    private int minRttObservedAt;
-    private int latestSrttMillis;
-    private int latestQueueDelayMillis;
-    // R4.12: 2-slot sliding recent-min RTT window isolates standing queue delay from random-loss RS tail RTTs.
-    private int curWindowMinRtt = Integer.MAX_VALUE;
-    private int prevWindowMinRtt = Integer.MAX_VALUE;
-    private int curWindowStartMillis;
-    private boolean hasCurWindow;
+    private final PathCongestionSignals signals;
 
     private long roundDeliveredBytes;
     private int roundStartMillis;
@@ -51,6 +41,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     private boolean roundAppLimited;
     private boolean roundHadFullFlight;
     private boolean initialized;
+    private int lastKnownMss = 1100;
 
     private int probeCycleIndex;
     private int lastCycleAdvanceMillis;
@@ -72,6 +63,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         this.maxCwnd = Math.max(this.minCwnd, maxCwnd);
         this.lowLatencyMode = lowLatencyMode;
         this.clockMillis = clockMillis;
+        this.signals = new PathCongestionSignals(lowLatencyMode, false);
     }
 
     /**
@@ -95,18 +87,15 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     }
 
     public int minRttMillis() {
-        return minRttMillis == Integer.MAX_VALUE ? 0 : minRttMillis;
+        return signals.minRttMillis();
     }
 
     public int effectiveSrttMillis() {
-        if (latestSrttMillis > 0) {
-            return latestSrttMillis;
-        }
-        return minRttMillis == Integer.MAX_VALUE ? 0 : minRttMillis;
+        return signals.effectiveSrttMillis();
     }
 
     public int queueDelayMillis() {
-        return latestQueueDelayMillis;
+        return signals.queueDelayMillis();
     }
 
     public long pacingRateBytesPerSec() {
@@ -118,7 +107,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     }
 
     public long bdpBytes() {
-        int rtt = effectiveMinRtt();
+        int rtt = signals.effectiveMinRtt();
         return Math.round((deliveryRate.peak() * rtt) / 1000.0);
     }
 
@@ -130,7 +119,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
     @Override
     public void setMaxCwnd(int newMaxCwnd) {
         int next = Math.max(this.minCwnd, newMaxCwnd);
-        if (next > this.maxCwnd && !isQueueCongested()) {
+        if (next > this.maxCwnd && !signals.isCongested(lastKnownMss)) {
             this.startupStallRounds = 0;
             this.probeCycleIndex = 0;
         }
@@ -145,6 +134,7 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         this.roundHadFullFlight = false;
         this.startupStallRounds = 0;
         this.initialized = false;
+        this.signals.resetLossWindow();
     }
 
     @Override
@@ -157,45 +147,15 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         this.roundStartMillis = kcp.current();
         this.hasSeenFirstAck = false;
         this.lastCycleAdvanceMillis = kcp.current();
-        this.minRttObservedAt = kcp.current();
         this.initialized = true;
         return true;
     }
 
     @Override
     public void onRtt(KcpCore kcp, int rtt) {
-        if (rtt <= 0) {
-            return;
-        }
-        int now = kcp.current();
-        latestSrttMillis = kcp.srtt() > 0 ? kcp.srtt() : rtt;
-        boolean expired = KcpCore.itimediff(now, minRttObservedAt) >= MIN_RTT_WINDOW_MILLIS;
-        if (expired || rtt <= minRttMillis) {
-            minRttMillis = rtt;
-            minRttObservedAt = now;
-        }
-        int winMs = Math.max(200, Math.min(500, effectiveMinRtt()));
-        if (!hasCurWindow) {
-            hasCurWindow = true;
-            curWindowStartMillis = now;
-            curWindowMinRtt = rtt;
-            prevWindowMinRtt = Integer.MAX_VALUE;
-        } else {
-            int winElapsed = KcpCore.itimediff(now, curWindowStartMillis);
-            if (winElapsed >= winMs * 2 || winElapsed < 0) {
-                curWindowStartMillis = now;
-                prevWindowMinRtt = Integer.MAX_VALUE;
-                curWindowMinRtt = rtt;
-            } else if (winElapsed >= winMs) {
-                prevWindowMinRtt = curWindowMinRtt;
-                curWindowMinRtt = rtt;
-                curWindowStartMillis = now;
-            } else if (rtt < curWindowMinRtt) {
-                curWindowMinRtt = rtt;
-            }
-        }
-        int recentMin = Math.min(curWindowMinRtt, prevWindowMinRtt);
-        latestQueueDelayMillis = recentMin == Integer.MAX_VALUE ? 0 : Math.max(0, recentMin - minRttMillis);
+        int mss = Math.max(1, kcp.mss());
+        lastKnownMss = mss;
+        signals.recordRtt(rtt, kcp.srtt(), nowMillis(kcp), mss);
     }
 
     @Override
@@ -205,8 +165,10 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
 
     @Override
     public void onPacketSent(KcpCore kcp, int sn, int ts, int len, int inflight, int xmit) {
+        long nowMs = nowMillis(kcp);
+        signals.recordPacketSent(len, xmit, nowMs);
         if (!externalWireAccounting) {
-            sendBudget.chargeBulk(len + KcpCore.IKCP_OVERHEAD, nowMillis(kcp));
+            sendBudget.chargeBulk(len + KcpCore.IKCP_OVERHEAD, nowMs);
         }
     }
 
@@ -219,8 +181,10 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             return;
         }
         int now = kcp.current();
-        sendBudget.recordDeliveredBytes(ackedBytes, nowMillis(kcp));
+        long nowMs = nowMillis(kcp);
+        sendBudget.recordDeliveredBytes(ackedBytes, nowMs);
         int mss = Math.max(1, kcp.mss());
+        lastKnownMss = mss;
         boolean bulkFlight = DeliveryRateWindow.isBulkFlight(priorInFlight, kcp.cwnd(), ackedBytes, mss);
         if (!hasSeenFirstAck) {
             // Anchor delivery-rate measurement on the first returning ACK so initial 1-RTT propagation wait
@@ -238,24 +202,36 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         }
         roundDeliveredBytes += ackedBytes;
 
-        int rtt = effectiveMinRtt();
+        int rtt = signals.effectiveMinRtt();
         int elapsed = KcpCore.itimediff(now, roundStartMillis);
         int sampleWindow = Math.max(40, Math.min(Math.max(rtt, 50), 500));
 
         if (elapsed >= sampleWindow) {
+            double roundRate = roundDeliveredBytes * 1000.0 / elapsed;
             boolean effectiveAppLimited = deliveryRate.recordRound(roundDeliveredBytes, elapsed, mss,
                     roundAppLimited || !roundHadFullFlight);
+            boolean congestedNow = signals.isCongested(mss);
+            if (congestedNow && !effectiveAppLimited) {
+                deliveryRate.capPeakOnCongestion(roundRate);
+            }
             if (inStartup) {
-                if (deliveryRate.peak() >= startupBestRate * 1.15) {
+                boolean rateGrowing = deliveryRate.peak() >= startupBestRate * 1.15;
+                if (congestedNow || signals.isStartupLossExit(mss, !rateGrowing && !effectiveAppLimited)) {
+                    inStartup = false;
+                    probeCycleIndex = 1;
+                } else if (rateGrowing) {
                     startupBestRate = deliveryRate.peak();
                     startupStallRounds = 0;
                 } else if (!effectiveAppLimited) {
                     startupStallRounds++;
                     if (startupStallRounds >= 3) {
                         inStartup = false;
+                        probeCycleIndex = 2;
+                        lastCycleAdvanceMillis = now;
                     }
                 }
             }
+            signals.onDeliveryRoundComplete(nowMs);
             roundDeliveredBytes = 0;
             roundStartMillis = now;
             roundAppLimited = false;
@@ -268,14 +244,19 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
 
     @Override
     public void onFastRetransmit(KcpCore kcp, int fastRetrans, int inflight, int priorCwnd) {
-        // Under pure random loss (low queue delay), DO NOT halve cwnd!
-        // Only trim mildly if queue delay confirms real bottleneck congestion.
-        if (isQueueCongested()) {
+        // Under pure random loss (low queue delay and normal retransmit ratio), DO NOT halve cwnd!
+        // Only trim mildly if queue delay or sustained retransmit ratio confirms congestion.
+        int mss = Math.max(1, kcp.mss());
+        if (signals.isCongested(mss) || (inStartup && signals.isStartupLossExit(mss, false))) {
             int trimmed = Math.max(minCwnd, (priorCwnd * 7) / 8);
             kcp.setCwnd(trimmed);
-            kcp.setIncr(trimmed * Math.max(1, kcp.mss()));
+            kcp.setIncr(trimmed * mss);
             inStartup = false;
             probeCycleIndex = 1; // enter drain phase
+            if (deliveryRate.peak() > 0) {
+                sendBudget.backoffRateBytesPerSec(Math.round(
+                        deliveryRate.peak() * sendBudget.structuralWireOverheadMultiplier() * 0.80));
+            }
         } else {
             updateWindowAndPacing(kcp, 0);
         }
@@ -283,20 +264,22 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
 
     @Override
     public void onTimeout(KcpCore kcp, int priorCwnd) {
-        if (isQueueCongested()) {
+        int mss = Math.max(1, kcp.mss());
+        if (signals.isCongested(mss) || (inStartup && signals.isStartupLossExit(mss, false))) {
             inStartup = false;
             probeCycleIndex = 1;
             int backedOff = Math.max(minCwnd, priorCwnd / 2);
             kcp.setCwnd(backedOff);
-            kcp.setIncr(backedOff * Math.max(1, kcp.mss()));
+            kcp.setIncr(backedOff * mss);
             if (deliveryRate.peak() > 0) {
-                sendBudget.backoffRateBytesPerSec(Math.round(deliveryRate.peak() * sendBudget.wireOverheadMultiplier() * 0.70));
+                sendBudget.backoffRateBytesPerSec(Math.round(
+                        deliveryRate.peak() * sendBudget.structuralWireOverheadMultiplier() * 0.70));
             }
         } else {
-            // Random-loss timeout without standing queue: trim gently, never collapse to 1!
+            // Random-loss timeout without standing queue or loss storm: trim gently, never collapse to 1!
             int gentle = Math.max(minCwnd, (priorCwnd * 7) / 8);
             kcp.setCwnd(gentle);
-            kcp.setIncr(gentle * Math.max(1, kcp.mss()));
+            kcp.setIncr(gentle * mss);
         }
     }
 
@@ -329,24 +312,6 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
         }
     }
 
-    private boolean isQueueCongested() {
-        int rtt = effectiveMinRtt();
-        int threshold = lowLatencyMode
-                ? Math.max(12, rtt / 5)
-                : Math.max(25, rtt / 3);
-        return latestQueueDelayMillis > threshold;
-    }
-
-    private int effectiveMinRtt() {
-        if (minRttMillis != Integer.MAX_VALUE && minRttMillis > 0) {
-            return minRttMillis;
-        }
-        if (latestSrttMillis > 0) {
-            return latestSrttMillis;
-        }
-        return 50;
-    }
-
     private void updateWindowAndPacing(KcpCore kcp, int ackedSegs) {
         int mss = Math.max(1, kcp.mss());
         int startupGrow = Math.max(2, ackedSegs);
@@ -357,9 +322,10 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             return;
         }
 
+        boolean congested = signals.isCongested(mss);
         double pacingGain;
         double cwndGain;
-        if (isQueueCongested()) {
+        if (congested) {
             pacingGain = lowLatencyMode ? 0.70 : 0.80;
             cwndGain = 1.0;
         } else if (inStartup) {
@@ -367,19 +333,25 @@ public final class BdpPacingCongestionControl implements KcpCongestionControl {
             cwndGain = Math.min(2.75, bdpGain * 1.25);
         } else {
             pacingGain = PROBE_GAINS[probeCycleIndex];
+            if (pacingGain > 1.05 && signals.isElevatedLoss(mss)) {
+                pacingGain = 1.05;
+            }
             cwndGain = probeCycleIndex == 0 ? Math.min(2.75, bdpGain * 1.25) : bdpGain;
         }
 
-        long targetRate = Math.round(deliveryRate.peak() * sendBudget.wireOverheadMultiplier() * pacingGain);
-        if (inStartup && !isQueueCongested()) {
+        double wireMult = congested
+                ? sendBudget.structuralWireOverheadMultiplier()
+                : sendBudget.wireOverheadMultiplier();
+        long targetRate = Math.round(deliveryRate.peak() * wireMult * pacingGain);
+        if (inStartup && !congested) {
             targetRate = Math.max(targetRate, SendBudget.DEFAULT_INITIAL_RATE_BYTES_PER_SEC);
         }
         sendBudget.setRateBytesPerSec(targetRate);
 
-        int rtt = Math.max(20, effectiveMinRtt());
+        int rtt = Math.max(20, signals.effectiveMinRtt());
         double bdpBytes = (deliveryRate.peak() * rtt) / 1000.0;
         int targetCwnd = (int) Math.ceil((bdpBytes * cwndGain) / mss) + 4;
-        if (inStartup && !isQueueCongested()) {
+        if (inStartup && !congested) {
             targetCwnd = Math.max(targetCwnd, Math.min(kcp.sndWnd(), kcp.cwnd() + startupGrow));
         }
         int bounded = Math.max(minCwnd, Math.min(maxCwnd, Math.min(kcp.sndWnd(), targetCwnd)));

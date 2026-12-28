@@ -792,6 +792,36 @@ public final class KcpCore {
         if (released || mss <= 0 || len < 0 || (src != null && len > src.readableBytes())) {
             return -1;
         }
+        int res = sendInternal(null, 0, src, src != null ? src.readerIndex() : 0, len, false);
+        if (res > 0 && src != null) {
+            src.skipBytes(res);
+        }
+        return res;
+    }
+
+    /**
+     * Streams a small header prefix plus {@code payload} slice directly into KCP segments without
+     * allocating an intermediate framed buffer. Does not mutate {@code payload.readerIndex()}.
+     * When {@code shareFullMssPayload} is {@code true} and {@code stream} mode is active, full-{@code mss}
+     * segments strictly inside {@code payload} retain zero-copy slices (safe because full-{@code mss}
+     * segments are never coalesced/mutated in {@code sndQueue}).
+     */
+    public int sendFramed(byte[] header, int headerLen, ByteBuf payload, int payloadReaderIndex,
+                          int payloadLen, boolean shareFullMssPayload) {
+        if (released || mss <= 0 || headerLen < 0 || payloadLen < 0
+                || (headerLen > 0 && (header == null || headerLen > header.length))
+                || (payloadLen > 0 && payload == null)) {
+            return -1;
+        }
+        return sendInternal(header, headerLen, payload, payloadReaderIndex, payloadLen, shareFullMssPayload);
+    }
+
+    private int sendInternal(byte[] header, int headerLen, ByteBuf payload, int payloadPos,
+                             int payloadLen, boolean shareFullMssPayload) {
+        int hdrPos = 0;
+        int remHdr = headerLen;
+        int remPayload = payloadLen;
+        int totalLen = remHdr + remPayload;
         int sent = 0;
 
         // Append to previous segment in streaming mode (matches ikcp_send).
@@ -800,37 +830,44 @@ public final class KcpCore {
                 KcpSegment old = sndQueue.prev;
                 int oldLen = old.dataLength();
                 if (oldLen < mss) {
-                    int capacity = mss - oldLen;
-                    int extend = Math.min(len, capacity);
+                    int extend = Math.min(totalLen, mss - oldLen);
                     if (extend > 0) {
                         if (old.data == null) {
                             old.data = alloc.ioBuffer(Math.max(extend, Math.min(mss, oldLen + extend)));
                         }
-                        if (src != null) {
-                            old.data.writeBytes(src, extend);
-                        } else {
-                            old.data.writeZero(extend);
+                        int takeHdr = Math.min(extend, remHdr);
+                        if (takeHdr > 0) {
+                            old.data.writeBytes(header, hdrPos, takeHdr);
+                            hdrPos += takeHdr;
+                            remHdr -= takeHdr;
+                        }
+                        int takePay = extend - takeHdr;
+                        if (takePay > 0) {
+                            if (payload != null) {
+                                old.data.writeBytes(payload, payloadPos, takePay);
+                            } else {
+                                old.data.writeZero(takePay);
+                            }
+                            payloadPos += takePay;
+                            remPayload -= takePay;
                         }
                         old.frg = 0;
                         sndQueueBytes += extend;
-                        len -= extend;
+                        totalLen -= extend;
                         sent += extend;
                     }
                 }
             }
-            if (len <= 0) {
+            if (totalLen <= 0) {
                 return sent;
             }
         }
 
-        int count = len <= mss ? 1 : (len + mss - 1) / mss;
+        int count = totalLen <= mss ? 1 : (totalLen + mss - 1) / mss;
         if (!stream && count >= IKCP_WND_RCV) {
             return -2;
         }
         if (stream && count >= IKCP_WND_RCV) {
-            // In stream mode, cap single call cleanly at (IKCP_WND_RCV - 1) * mss or process all?
-            // Keep exact ikcp_send behavior for C differential parity when len is huge in one call:
-            // caller in KcpEngine chunks writes to mss / window anyway.
             if (sent > 0) {
                 return sent;
             }
@@ -842,13 +879,31 @@ public final class KcpCore {
 
         boolean wasIdle = waitSnd() == 0;
         for (int i = 0; i < count; i++) {
-            int size = Math.min(len, mss);
-            ByteBuf segBuf = alloc.ioBuffer(size);
-            if (size > 0) {
-                if (src != null) {
-                    segBuf.writeBytes(src, size);
-                } else {
-                    segBuf.writeZero(size);
+            int size = Math.min(totalLen, mss);
+            ByteBuf segBuf;
+            if (shareFullMssPayload && stream && remHdr == 0 && size == mss && payload != null) {
+                segBuf = payload.retainedSlice(payloadPos, size);
+                payloadPos += size;
+                remPayload -= size;
+            } else {
+                segBuf = alloc.ioBuffer(size);
+                if (size > 0) {
+                    int takeHdr = Math.min(size, remHdr);
+                    if (takeHdr > 0) {
+                        segBuf.writeBytes(header, hdrPos, takeHdr);
+                        hdrPos += takeHdr;
+                        remHdr -= takeHdr;
+                    }
+                    int takePay = size - takeHdr;
+                    if (takePay > 0) {
+                        if (payload != null) {
+                            segBuf.writeBytes(payload, payloadPos, takePay);
+                        } else {
+                            segBuf.writeZero(takePay);
+                        }
+                        payloadPos += takePay;
+                        remPayload -= takePay;
+                    }
                 }
             }
             KcpSegment seg = KcpSegment.newSegment(segBuf);
@@ -856,7 +911,7 @@ public final class KcpCore {
             KcpSegment.addTail(seg, sndQueue);
             nsndQue++;
             sndQueueBytes += size;
-            len -= size;
+            totalLen -= size;
             sent += size;
         }
         if (wasIdle && sendGate != null) {
@@ -1107,6 +1162,18 @@ public final class KcpCore {
      * @return {@code 0} on success, negative error code on malformed packet.
      */
     public int input(ByteBuf packet) {
+        return inputInternal(packet, false);
+    }
+
+    /**
+     * Like {@link #input(ByteBuf)}, but allows retaining a zero-copy slice of {@code packet} when it is an
+     * exclusively owned tight-capacity single-segment buffer whose backing bytes will never be mutated afterwards.
+     */
+    public int inputOwned(ByteBuf packet) {
+        return inputInternal(packet, true);
+    }
+
+    private int inputInternal(ByteBuf packet, boolean allowRetainSlice) {
         if (released || packet == null) {
             return -1;
         }
@@ -1191,9 +1258,15 @@ public final class KcpCore {
                             probe |= IKCP_ASK_TELL;
                         } else {
                             ackPush(sn, ts);
-                            ByteBuf segBuf = alloc.ioBuffer(len);
-                            if (len > 0) {
-                                segBuf.writeBytes(packet, pos, len);
+                            ByteBuf segBuf;
+                            if (allowRetainSlice && len > 0 && remaining == len
+                                    && packet.capacity() <= Math.max(256, len + 128)) {
+                                segBuf = packet.retainedSlice(pos, len);
+                            } else {
+                                segBuf = alloc.ioBuffer(len);
+                                if (len > 0) {
+                                    segBuf.writeBytes(packet, pos, len);
+                                }
                             }
                             KcpSegment seg = KcpSegment.newSegment(segBuf);
                             seg.conv = segConv;

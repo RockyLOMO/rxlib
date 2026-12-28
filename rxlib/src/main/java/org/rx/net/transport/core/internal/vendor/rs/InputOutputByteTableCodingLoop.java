@@ -9,12 +9,9 @@
  */
 package org.rx.net.transport.core.internal.vendor.rs;
 
-import java.util.Arrays;
-
 /**
- * Keeps the original public type for callers of the default Reed-Solomon loop.
- * Each output row is cleared over the requested range, then XORed with the
- * table products of one input shard at a time.
+ * Default GF(256) Reed-Solomon coding loop pairing two inputs per output pass and writing the
+ * first pair directly without a prior {@code Arrays.fill} pass.
  */
 public final class InputOutputByteTableCodingLoop extends CodingLoopBase {
     public static final InputOutputByteTableCodingLoop INSTANCE = new InputOutputByteTableCodingLoop();
@@ -36,12 +33,38 @@ public final class InputOutputByteTableCodingLoop extends CodingLoopBase {
 
     private static void codeRow(byte[] row, byte[][] inputs, int count, byte[] out, int offset, int end) {
         final byte[][] table = Galois.MULTIPLICATION_TABLE;
-        Arrays.fill(out, offset, end, (byte) 0);
-        for (int i = 0; i < count; i++) {
-            byte[] in = inputs[i];
-            byte[] products = table[row[i] & 0xFF];
+        int i;
+        if (count >= 2) {
+            byte[] in0 = inputs[0];
+            byte[] in1 = inputs[1];
+            byte[] t0 = table[row[0] & 0xFF];
+            byte[] t1 = table[row[1] & 0xFF];
             for (int j = offset; j < end; j++) {
-                out[j] ^= products[in[j] & 0xFF];
+                out[j] = (byte) (t0[in0[j] & 0xFF] ^ t1[in1[j] & 0xFF]);
+            }
+            i = 2;
+        } else {
+            byte[] in0 = inputs[0];
+            byte[] t0 = table[row[0] & 0xFF];
+            for (int j = offset; j < end; j++) {
+                out[j] = t0[in0[j] & 0xFF];
+            }
+            i = 1;
+        }
+        for (; i + 1 < count; i += 2) {
+            byte[] in0 = inputs[i];
+            byte[] in1 = inputs[i + 1];
+            byte[] t0 = table[row[i] & 0xFF];
+            byte[] t1 = table[row[i + 1] & 0xFF];
+            for (int j = offset; j < end; j++) {
+                out[j] ^= (byte) (t0[in0[j] & 0xFF] ^ t1[in1[j] & 0xFF]);
+            }
+        }
+        if (i < count) {
+            byte[] in0 = inputs[i];
+            byte[] t0 = table[row[i] & 0xFF];
+            for (int j = offset; j < end; j++) {
+                out[j] ^= t0[in0[j] & 0xFF];
             }
         }
     }

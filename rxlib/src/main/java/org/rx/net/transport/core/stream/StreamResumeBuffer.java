@@ -135,20 +135,33 @@ public final class StreamResumeBuffer implements AutoCloseable {
         if (closed || localFin || reset || data == null) {
             return -1L;
         }
-        int len = data.readableBytes();
-        if (len == 0) {
+        if (!data.isReadable()) {
             return txNextOffset;
         }
-        if (bufferedBytes + len > maxBufferedBytes) {
-            return -1L;
+        Chunk chunk = appendOutboundChunk(data);
+        return chunk == null ? -1L : chunk.offset;
+    }
+
+    /**
+     * Package-private helper returning the newly appended immutable pooled heap {@link Chunk}
+     * so {@link KcpEngine} can retain full-MSS zero-copy slices directly into {@code KcpCore}.
+     */
+    Chunk appendOutboundChunk(ByteBuf data) {
+        if (closed || localFin || reset || data == null) {
+            return null;
+        }
+        int len = data.readableBytes();
+        if (len == 0 || bufferedBytes + len > maxBufferedBytes) {
+            return null;
         }
         ByteBuf copy = alloc.ioBuffer(len);
         copy.writeBytes(data, data.readerIndex(), len);
         long startOffset = txNextOffset;
-        unconfirmed.addLast(new Chunk(startOffset, copy));
+        Chunk chunk = new Chunk(startOffset, copy);
+        unconfirmed.addLast(chunk);
         txNextOffset += len;
         bufferedBytes += len;
-        return startOffset;
+        return chunk;
     }
 
     /**
@@ -273,10 +286,8 @@ public final class StreamResumeBuffer implements AutoCloseable {
         }
         int skip = (int) (rxDeliveredOffset - offset);
         int deliverLen = len - skip;
-        ByteBuf out = alloc.ioBuffer(deliverLen);
-        out.writeBytes(payload, payload.readerIndex() + skip, deliverLen);
         rxDeliveredOffset += deliverLen;
-        return out;
+        return payload.retainedSlice(payload.readerIndex() + skip, deliverLen);
     }
 
     /**

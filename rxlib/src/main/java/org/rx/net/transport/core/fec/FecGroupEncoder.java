@@ -185,7 +185,11 @@ public final class FecGroupEncoder {
         }
         slot[0] = (byte) ((origLen >>> 8) & 0xFF);
         slot[1] = (byte) (origLen & 0xFF);
-        payload.getBytes(payload.readerIndex(), slot, 2, origLen);
+        if (payload.hasArray()) {
+            System.arraycopy(payload.array(), payload.arrayOffset() + payload.readerIndex(), slot, 2, origLen);
+        } else {
+            payload.getBytes(payload.readerIndex(), slot, 2, origLen);
+        }
         dataSlotLens[idx] = encodedShardLen;
         if (encodedShardLen > maxShardLen) {
             maxShardLen = encodedShardLen;

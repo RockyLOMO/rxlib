@@ -52,6 +52,7 @@ public final class ReedSolomonFecEngine implements FecEngine {
         return decoder;
     }
 
+    @Override
     public void setWireHeadroom(int wireHeadroom) {
         encoder.setWireHeadroom(wireHeadroom);
     }
@@ -169,7 +170,9 @@ public final class ReedSolomonFecEngine implements FecEngine {
             }
             return;
         }
-        if (lossRate < 0.04 && maxBurst <= 2) {
+        if (lossRate < 0.02 && maxBurst <= 1) {
+            profile.setTarget(20, 1);
+        } else if (lossRate < 0.04 && maxBurst <= 2) {
             profile.setTarget(20, 2);
         } else if (lossRate < 0.11 && maxBurst <= 3) {
             profile.setTarget(20, 3);

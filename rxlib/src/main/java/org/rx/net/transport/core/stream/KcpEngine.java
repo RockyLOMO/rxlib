@@ -69,6 +69,7 @@ public final class KcpEngine implements AutoCloseable {
     private long pendingReplayCursor = -1L;
     private boolean pendingReplayFin;
 
+    private final byte[] dataFrameHeaderScratch = new byte[11];
     private long lastAckedDeliveredOffset;
     private boolean lastAckedRemoteFin;
     private long deliveryAckDueMillis = -1L;
@@ -550,8 +551,8 @@ public final class KcpEngine implements AutoCloseable {
             boolean kcpOwned = false;
             try {
                 ByteBuf view = src.readSlice(chunkLen);
-                long offset = resumeBuffer.appendOutbound(view);
-                if (offset < 0) {
+                StreamResumeBuffer.Chunk chunk = resumeBuffer.appendOutboundChunk(view);
+                if (chunk == null) {
                     src.readerIndex(src.readerIndex() - chunkLen);
                     break;
                 }
@@ -559,7 +560,8 @@ public final class KcpEngine implements AutoCloseable {
                 if (totalAccepted == 0 && deliveryAckDueMillis >= 0) {
                     enqueueDeliveryAckNoFlush();
                 }
-                enqueuePreReservedDataFrameToKcp(offset, view, view.readerIndex(), chunkLen);
+                ByteBuf stored = chunk.payload();
+                enqueuePreReservedDataFrameToKcp(chunk.offset(), stored, stored.readerIndex(), chunkLen, true);
                 kcpOwned = true;
                 totalAccepted += chunkLen;
             } finally {
@@ -625,19 +627,60 @@ public final class KcpEngine implements AutoCloseable {
         return freed;
     }
 
-    private void enqueuePreReservedDataFrameToKcp(long offset, ByteBuf payload, int readerIndex, int len) {
-        int headerBytes = needExplicitOffset ? 11 : 3;
-        ByteBuf frame = alloc.ioBuffer(headerBytes + len);
-        try {
-            if (needExplicitOffset) {
-                StreamFrameCodec.writeDataAt(frame, offset, payload, readerIndex, len);
-                needExplicitOffset = false;
-            } else {
-                StreamFrameCodec.writeDataCont(frame, payload, readerIndex, len);
+    private void enqueuePreReservedDataFrameToKcp(long offset, ByteBuf payload, int readerIndex, int len,
+                                                  boolean shareFullMss) {
+        if (len <= 0 || len > StreamFrameCodec.MAX_CHUNK_BYTES) {
+            throw new IllegalArgumentException("Invalid chunk length: " + len);
+        }
+        int headerBytes;
+        if (needExplicitOffset) {
+            dataFrameHeaderScratch[0] = (byte) StreamFrameCodec.TYPE_DATA_AT;
+            dataFrameHeaderScratch[1] = (byte) (offset >>> 56);
+            dataFrameHeaderScratch[2] = (byte) (offset >>> 48);
+            dataFrameHeaderScratch[3] = (byte) (offset >>> 40);
+            dataFrameHeaderScratch[4] = (byte) (offset >>> 32);
+            dataFrameHeaderScratch[5] = (byte) (offset >>> 24);
+            dataFrameHeaderScratch[6] = (byte) (offset >>> 16);
+            dataFrameHeaderScratch[7] = (byte) (offset >>> 8);
+            dataFrameHeaderScratch[8] = (byte) offset;
+            dataFrameHeaderScratch[9] = (byte) (len >>> 8);
+            dataFrameHeaderScratch[10] = (byte) len;
+            headerBytes = 11;
+            needExplicitOffset = false;
+        } else {
+            dataFrameHeaderScratch[0] = (byte) StreamFrameCodec.TYPE_DATA_CONT;
+            dataFrameHeaderScratch[1] = (byte) (len >>> 8);
+            dataFrameHeaderScratch[2] = (byte) len;
+            headerBytes = 3;
+        }
+        sendFramedFullyToKcp(dataFrameHeaderScratch, headerBytes, payload, readerIndex, len, shareFullMss);
+    }
+
+    private void sendFramedFullyToKcp(byte[] header, int headerLen, ByteBuf payload, int readerIndex, int len,
+                                      boolean shareFullMss) {
+        int maxCall = Math.max(1, (KcpCore.IKCP_WND_RCV - 2) * kcp.mss());
+        if (headerLen + len <= maxCall) {
+            int res = kcp.sendFramed(header, headerLen, payload, readerIndex, len, shareFullMss);
+            if (res < 0) {
+                throw new IllegalStateException("kcp.sendFramed failed: " + res);
             }
-            sendFullyToKcp(frame);
-        } finally {
-            frame.release();
+            return;
+        }
+        int firstPayload = Math.max(0, maxCall - headerLen);
+        int res = kcp.sendFramed(header, headerLen, payload, readerIndex, firstPayload, shareFullMss);
+        if (res < 0) {
+            throw new IllegalStateException("kcp.sendFramed failed: " + res);
+        }
+        int pos = readerIndex + firstPayload;
+        int rem = len - firstPayload;
+        while (rem > 0) {
+            int step = Math.min(rem, maxCall);
+            res = kcp.sendFramed(null, 0, payload, pos, step, shareFullMss);
+            if (res < 0) {
+                throw new IllegalStateException("kcp.sendFramed failed: " + res);
+            }
+            pos += step;
+            rem -= step;
         }
     }
 
@@ -766,7 +809,7 @@ public final class KcpEngine implements AutoCloseable {
                 }
                 boolean sent = false;
                 try {
-                    enqueuePreReservedDataFrameToKcp(offset, buf, readerIndex, length);
+                    enqueuePreReservedDataFrameToKcp(offset, buf, readerIndex, length, true);
                     sent = true;
                     nextCursor[0] = offset + length;
                 } finally {
@@ -814,7 +857,7 @@ public final class KcpEngine implements AutoCloseable {
         boolean firstPacket = !receivedAnyPacket;
         receivedAnyPacket = true;
         kcp.setCurrent((int) now);
-        int rc = kcp.input(wirePacket);
+        int rc = kcp.inputOwned(wirePacket);
         if (rc < 0) {
             return rc;
         }

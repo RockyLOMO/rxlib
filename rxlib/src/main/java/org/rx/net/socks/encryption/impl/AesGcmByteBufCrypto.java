@@ -5,6 +5,7 @@ import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.handler.codec.DecoderException;
 import io.netty.util.concurrent.FastThreadLocal;
 import org.rx.codec.CodecUtil;
+import org.rx.codec.NativeCrypto;
 import org.rx.io.Bytes;
 import org.rx.net.socks.encryption.AeadCrypto;
 import org.rx.net.socks.encryption.ShadowSocksKey;
@@ -47,13 +48,13 @@ abstract class AesGcmByteBufCrypto extends AeadCrypto implements AutoCloseable {
     private static final FastThreadLocal<Cipher> UDP_ENC_CIPHER = new FastThreadLocal<Cipher>() {
         @Override
         protected Cipher initialValue() throws Exception {
-            return Cipher.getInstance(CIPHER_NAME);
+            return NativeCrypto.newAesGcmCipher();
         }
     };
     private static final FastThreadLocal<Cipher> UDP_DEC_CIPHER = new FastThreadLocal<Cipher>() {
         @Override
         protected Cipher initialValue() throws Exception {
-            return Cipher.getInstance(CIPHER_NAME);
+            return NativeCrypto.newAesGcmCipher();
         }
     };
 
@@ -159,7 +160,7 @@ abstract class AesGcmByteBufCrypto extends AeadCrypto implements AutoCloseable {
                 encSubkey = new byte[keyLength];
                 deriveSubkey(salt, saltLength, encSubkey, keyLength);
                 encKeySpec = new SecretKeySpec(encSubkey, 0, keyLength, AES);
-                encCipher = Cipher.getInstance(CIPHER_NAME);
+                encCipher = NativeCrypto.newAesGcmCipher();
             }
 
             while (in.isReadable()) {
@@ -241,7 +242,7 @@ abstract class AesGcmByteBufCrypto extends AeadCrypto implements AutoCloseable {
         receivedTcpSalt(salt, saltLength);
         deriveSubkey(salt, saltLength, decSubkey, keyLength);
         decKeySpec = new SecretKeySpec(decSubkey, 0, keyLength, AES);
-        decCipher = Cipher.getInstance(CIPHER_NAME);
+        decCipher = NativeCrypto.newAesGcmCipher();
         resetDecryptState();
         return true;
     }

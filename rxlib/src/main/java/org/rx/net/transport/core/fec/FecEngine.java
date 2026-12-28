@@ -25,6 +25,10 @@ public interface FecEngine extends AutoCloseable {
      */
     void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut);
 
+    /** Reserves outer prefix bytes before this engine's own wire header (e.g. RXU4 4-byte stream/flow tag). */
+    default void setWireHeadroom(int wireHeadroom) {
+    }
+
     /** Total prefix to reserve before KCP output, including any outer framing space. */
     default int kcpHeadroomBytes() {
         return 0;

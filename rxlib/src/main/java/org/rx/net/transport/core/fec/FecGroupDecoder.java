@@ -266,7 +266,11 @@ public final class FecGroupDecoder implements AutoCloseable {
             return true;
         }
         byte[] buf = borrowShard(allocLen);
-        wirePacket.getBytes(bodyOffset, buf, prefix, len);
+        if (wirePacket.hasArray()) {
+            System.arraycopy(wirePacket.array(), wirePacket.arrayOffset() + bodyOffset, buf, prefix, len);
+        } else {
+            wirePacket.getBytes(bodyOffset, buf, prefix, len);
+        }
         group.shards[shardIdx] = buf;
         group.memoryBytes += allocLen;
         bufferedBytes += allocLen;
