@@ -23,10 +23,11 @@ import java.util.function.LongSupplier;
  * Event-loop confined to the owning session's EventLoop.</p>
  */
 public final class SharedSessionCongestionControl {
-    // Balanced BBR probe/drain/cruise cycle: +35% probe followed by 0.92x drain and cruise headroom.
-    private static final double[] PROBE_GAINS = {1.35, 0.92, 1.08, 1.05, 1.02, 1.00};
+    // Smooth BBR probe/drain/cruise cycle: +25% probe followed by 0.88x drain to clear micro-queues.
+    private static final double[] PROBE_GAINS = {1.25, 0.88, 1.06, 1.03, 1.00, 1.00};
     private static final double MAX_EFFECTIVE_WIRE_OVERHEAD = 2.35;
     private static final double MAX_CONGESTED_WIRE_OVERHEAD = 1.50;
+    private static final double MAX_HIGH_RATE_PROBE_COMBINED_GAIN = 1.75;
     private static final int STARTUP_STALL_ROUNDS_TO_EXIT = 5;
     private static final long SHARED_PACING_FLOOR_BYTES_PER_SEC = 256L * 1024L;
     private static final long PEAK_CAP_MIN_PACING_BYTES_PER_SEC = 1024L * 1024L;
@@ -238,6 +239,10 @@ public final class SharedSessionCongestionControl {
         if (inStartup && !congested) {
             // Prevent Startup 2.0x * wireMult (up to 2.35x) from blasting 4.7x into a bottleneck router.
             combinedGain = Math.min(2.4, combinedGain);
+        } else if (!congested && deliveryRate.peak() >= IDLE_REENTER_STARTUP_THRESHOLD_BPS) {
+            // Bound PROBE_BW wire overshoot at high speeds (>= 2 MiB/s) so parity+retx wireMult * probeGain
+            // never blasts 2x+ above link capacity and triggers full-flight RTO storms.
+            combinedGain = Math.min(MAX_HIGH_RATE_PROBE_COMBINED_GAIN, combinedGain);
         }
         long targetRate = Math.round(deliveryRate.peak() * combinedGain);
         if (inStartup && !congested) {

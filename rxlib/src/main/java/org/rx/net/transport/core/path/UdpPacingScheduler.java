@@ -79,6 +79,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
     private int controlQueuedBytes;
     private int interactiveQueuedBytes;
     private int bulkQueuedBytes;
+    private int bulkParityQueuedBytes;
 
     // P01: Atomic single-EventLoop reservation held between KCP pre-flight gate and submit(BULK_DATA).
     private int reservedReliableBytes;
@@ -128,6 +129,28 @@ public final class UdpPacingScheduler implements AutoCloseable {
         return Math.max(4L * 1024L, Math.min(192L * 1024L, (rate * dwellMs) / 1000L));
     }
 
+    private long parityHeadroomBytes() {
+        return Math.min(32L * 1024L, Math.max(4L * 1024L, computeDwellCapBytes() / 4L));
+    }
+
+    /**
+     * Pre-flight check used by FEC encoders and {@link #submit} so optional parity is skipped BEFORE
+     * spending RS matrix-multiply and AEAD seal CPU when the bulk pacing queue or memory slice is saturated.
+     */
+    public boolean canAcceptParity(int estimatedWireBytes) {
+        if (closed || !udpPath.isActive()) {
+            return false;
+        }
+        int need = Math.max(1, estimatedWireBytes);
+        long parityQueueLimit = computeDwellCapBytes() + parityHeadroomBytes();
+        if (bulkQueue.size() + reservedReliablePackets >= MAX_BULK_SOFT_PACKETS
+                || (long) bulkQueuedBytes + reservedReliableBytes + need > parityQueueLimit) {
+            return false;
+        }
+        return memorySlice == null
+                || memorySlice.remainingBytes() >= Math.max((long) need + 16384L, (long) need * 2L);
+    }
+
     /**
      * Read-only pre-flight check (compatible with legacy callers/tests).
      */
@@ -146,10 +169,12 @@ public final class UdpPacingScheduler implements AutoCloseable {
 
     private long reliableShortfall(int need, boolean writable) {
         int packets = bulkQueue.size() + reservedReliablePackets;
-        long bytes = (long) bulkQueuedBytes + reservedReliableBytes + need;
         long cap = packets >= 3 ? computeDwellCapBytes() : MAX_BULK_HARD_BYTES;
+        long reliableBytes = (long) (bulkQueuedBytes - bulkParityQueuedBytes) + reservedReliableBytes + need;
+        long totalCap = packets >= 3 ? (cap + parityHeadroomBytes()) : MAX_BULK_HARD_BYTES;
+        long totalBytes = (long) bulkQueuedBytes + reservedReliableBytes + need;
         int limit = writable ? MAX_BULK_HARD_PACKETS : MAX_BULK_SOFT_PACKETS;
-        return Math.max(bytes - cap, packets >= limit ? 1L : 0L);
+        return Math.max(Math.max(reliableBytes - cap, totalBytes - totalCap), packets >= limit ? 1L : 0L);
     }
 
     /**
@@ -344,16 +369,12 @@ public final class UdpPacingScheduler implements AutoCloseable {
         }
 
         boolean droppable = (kind == WireKind.PARITY_OR_COPY || ttlMillis > 0);
-        // P01c: Proactive optional parity shedding so parity bursts never inflate reliable dwell or starve BULK_DATA!
-        if (kind == WireKind.PARITY_OR_COPY) {
-            long parityQueueLimit = Math.max(computeDwellCapBytes() * 2L, 32L * 1024L);
-            if (bulkQueue.size() + reservedReliablePackets >= MAX_BULK_SOFT_PACKETS
-                    || bulkQueuedBytes + reservedReliableBytes + wireBytes > parityQueueLimit
-                    || (memorySlice != null && memorySlice.remainingBytes() < Math.max(wireBytes + 16384L, wireBytes * 2L))) {
-                sealedPacket.release();
-                shedParityDrops++;
-                return false;
-            }
+        // P01c: Proactive optional parity shedding aligned with canAcceptParity() so accepted parity fits cleanly
+        // inside the dedicated parity cushion without being evicted 1us later by the next reliable BULK_DATA packet.
+        if (kind == WireKind.PARITY_OR_COPY && !canAcceptParity(wireBytes)) {
+            sealedPacket.release();
+            shedParityDrops++;
+            return false;
         }
         long hardShortfall = (long) bulkQueuedBytes + wireBytes - MAX_BULK_HARD_BYTES;
         if (bulkQueue.size() >= MAX_BULK_HARD_PACKETS || hardShortfall > 0) {
@@ -398,6 +419,9 @@ public final class UdpPacingScheduler implements AutoCloseable {
         pacedBulkEnqueues++;
         bulkQueue.addLast(new QueuedPacket(sealedPacket, kind, nowMillis, ttlMillis, wireBytes, false, false));
         bulkQueuedBytes += wireBytes;
+        if (kind == WireKind.PARITY_OR_COPY) {
+            bulkParityQueuedBytes += wireBytes;
+        }
         return true;
     }
 
@@ -460,6 +484,9 @@ public final class UdpPacingScheduler implements AutoCloseable {
                     break;
                 }
                 bulkQueuedBytes -= len;
+                if (head.kind == WireKind.PARITY_OR_COPY) {
+                    bulkParityQueuedBytes -= len;
+                }
                 long dwell = Math.max(0L, nowMillis - head.enqueuedMillis);
                 bulkQueueDwellSamples++;
                 bulkQueueDwellSumMillis += dwell;
@@ -512,6 +539,9 @@ public final class UdpPacingScheduler implements AutoCloseable {
                 it.remove();
                 int len = q.sealed.readableBytes();
                 bulkQueuedBytes -= len;
+                if (q.kind == WireKind.PARITY_OR_COPY) {
+                    bulkParityQueuedBytes -= len;
+                }
                 reclaimed += len;
                 releaseQueuedPacket(q);
                 if (q.kind == WireKind.PARITY_OR_COPY) {
@@ -562,6 +592,9 @@ public final class UdpPacingScheduler implements AutoCloseable {
                     interactiveQueuedBytes -= len;
                 } else {
                     bulkQueuedBytes -= len;
+                    if (head.kind == WireKind.PARITY_OR_COPY) {
+                        bulkParityQueuedBytes -= len;
+                    }
                 }
                 releaseQueuedPacket(head);
                 expiredInteractiveDrops++;
@@ -757,6 +790,7 @@ public final class UdpPacingScheduler implements AutoCloseable {
         controlQueuedBytes = 0;
         interactiveQueuedBytes = 0;
         bulkQueuedBytes = 0;
+        bulkParityQueuedBytes = 0;
     }
 
     private void releaseQueue(Deque<QueuedPacket> q) {

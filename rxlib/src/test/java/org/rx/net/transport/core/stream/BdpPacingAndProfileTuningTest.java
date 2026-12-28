@@ -200,8 +200,28 @@ public class BdpPacingAndProfileTuningTest {
             assertEquals(20, profile.targetK());
             assertEquals(1, profile.targetM());
 
+            // Rare outlier burst (burst=4) at low 1.5% loss on stream lane caps at 20:2 (never jumps to 20:4/20:6)
+            ByteBuf fb1Outlier = makeFeedback(6, 315, 320, 5, 4);
+            try {
+                engine.onControl(fb1Outlier, ByteBuf::release);
+            } finally {
+                fb1Outlier.release();
+            }
+            assertEquals(20, profile.targetK());
+            assertEquals(2, profile.targetM());
+
+            // Feed 3.1% loss with rare burst=5 -> caps at 20:3 (never jumps to 20:6/20:10)
+            ByteBuf fb3Outlier = makeFeedback(7, 310, 320, 8, 5);
+            try {
+                engine.onControl(fb3Outlier, ByteBuf::release);
+            } finally {
+                fb3Outlier.release();
+            }
+            assertEquals(20, profile.targetK());
+            assertEquals(3, profile.targetM());
+
             // Feed 5% loss window -> P03 scales to light-overhead 20:3
-            ByteBuf fb5 = makeFeedback(6, 304, 320, 16, 2);
+            ByteBuf fb5 = makeFeedback(8, 304, 320, 16, 2);
             try {
                 engine.onControl(fb5, ByteBuf::release);
             } finally {
@@ -211,7 +231,7 @@ public class BdpPacingAndProfileTuningTest {
             assertEquals(3, profile.targetM());
 
             // Feed 19% loss window -> P03 scales to 20:6
-            ByteBuf fb19 = makeFeedback(7, 259, 320, 50, 4);
+            ByteBuf fb19 = makeFeedback(9, 259, 320, 50, 4);
             try {
                 engine.onControl(fb19, ByteBuf::release);
             } finally {
@@ -221,7 +241,7 @@ public class BdpPacingAndProfileTuningTest {
             assertEquals(6, profile.targetM());
 
             // Feed 32% severe burst loss window -> scales up to max 20:10
-            ByteBuf fb32 = makeFeedback(8, 218, 320, 90, 7);
+            ByteBuf fb32 = makeFeedback(10, 218, 320, 90, 7);
             try {
                 engine.onControl(fb32, ByteBuf::release);
             } finally {

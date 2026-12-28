@@ -3,6 +3,7 @@ package org.rx.net.transport.core.fec;
 import io.netty.buffer.ByteBuf;
 
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 
 /**
  * Common event-loop-confined FEC / packet replication interface shared by KCP reliable streams
@@ -73,6 +74,13 @@ public interface FecEngine extends AutoCloseable {
      * Updates carrier writability hint (used by replication/adaptive FEC to suppress extra copies under backpressure).
      */
     default void setWritable(boolean writable) {
+    }
+
+    /**
+     * Optional pre-flight parity admission gate queried before computing/sealing stream-lane parity shards
+     * (prevents wasting RS encode and AEAD seal CPU when the carrier pacing queue would shed parity).
+     */
+    default void setParityAcceptGate(IntPredicate gate) {
     }
 
     /**
