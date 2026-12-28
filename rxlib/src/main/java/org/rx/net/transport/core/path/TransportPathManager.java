@@ -294,6 +294,7 @@ public final class TransportPathManager implements AutoCloseable {
                 budget,
                 this.clockMillis
         );
+        this.kcpEngine.setWireHeadroom(this.streamFec.kcpHeadroomBytes());
         this.tcpStreamDecoder = new StreamFrameCodec.Decoder(this.alloc, this.kcpEngine.memorySlice());
         this.datagramWireAdapter = new org.rx.net.transport.core.datagram.CoreDatagramWireAdapter(
                 this.alloc, this.kcpEngine.memorySlice(), true);
@@ -976,36 +977,16 @@ public final class TransportPathManager implements AutoCloseable {
                 overlapSendViolations++;
                 return;
             }
-            boolean ackOrProbeOnly = isKcpControlOnly(kcpPacket);
-            if (ackOrProbeOnly) {
+            if (kcp.isLastOutputControlOnly()) {
                 // Control / ACK-only frames bypass FEC group wait and enter CONTROL lane (§6 & Item 07)
                 sendSealedUdpPacket(UdpFirstProtocol.PKT_KCP_CTRL, kcpPacket, false,
                         UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0);
             } else {
-                boolean bypassRetxFec = kcp != null && kcp.isLastOutputRetransmitOnly();
-                streamFec.encode(kcpPacket, bypassRetxFec, streamFecWireOut);
+                streamFec.encodeKcp(kcpPacket, kcp.isLastOutputRetransmitOnly(), streamFecWireOut);
             }
         } finally {
             kcpPacket.release();
         }
-    }
-
-    private static boolean isKcpControlOnly(ByteBuf kcpPacket) {
-        int pos = kcpPacket.readerIndex();
-        int rem = kcpPacket.readableBytes();
-        if (rem < KcpCore.IKCP_OVERHEAD) {
-            return false;
-        }
-        while (rem >= KcpCore.IKCP_OVERHEAD) {
-            int cmd = kcpPacket.getUnsignedByte(pos + 4);
-            int len = kcpPacket.getIntLE(pos + 20);
-            if (cmd == KcpCore.IKCP_CMD_PUSH || len > 0) {
-                return false;
-            }
-            pos += KcpCore.IKCP_OVERHEAD + len;
-            rem -= KcpCore.IKCP_OVERHEAD + len;
-        }
-        return true;
     }
 
     private void sendSealedKcpPacket(ByteBuf fecPayload) {

@@ -40,14 +40,30 @@ public class R3FecKcpOptimizationTest {
     @Test
     public void p03_kcpRetransmitOnlyFlagDistinguishesInitialMixedAndPureRetransmit() {
         List<Boolean> retxFlags = new ArrayList<>();
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(1024 * 1024);
+        FecEngine fec = new ReedSolomonFecEngine(ByteBufAllocator.DEFAULT, RsFecProfile.weakAdaptive(), () -> 0L, budget);
         KcpCore kcp = new KcpCore(101, (buf, core) -> {
             try {
-                retxFlags.add(core.isLastOutputRetransmitOnly());
+                boolean bypass = core.isLastOutputRetransmitOnly();
+                retxFlags.add(bypass);
+                assertEquals(FecGroupEncoder.HEADER_BYTES, buf.readerIndex());
+                fec.encodeKcp(buf, bypass, packet -> {
+                    try {
+                        assertEquals(2, buf.refCnt());
+                        assertEquals(bypass ? FecGroupEncoder.VER_BYPASS : FecGroupEncoder.VER_DATA,
+                                packet.readUnsignedByte());
+                    } finally {
+                        packet.release();
+                    }
+                });
+                assertEquals(1, buf.refCnt());
+                assertEquals(FecGroupEncoder.HEADER_BYTES, buf.readerIndex());
             } finally {
                 buf.release();
             }
         }, ByteBufAllocator.DEFAULT);
         try {
+            kcp.setWireHeadroom(fec.kcpHeadroomBytes());
             kcp.nodelay(1, 10, 2, 1);
             kcp.setMtu(1200);
             kcp.wndSize(64, 64);
@@ -83,6 +99,76 @@ public class R3FecKcpOptimizationTest {
             assertFalse(retxFlags.get(2), "Mixed initial+retransmit KCP packet must conservatively retain RS FEC");
         } finally {
             kcp.release();
+            fec.close();
+        }
+        assertEquals(0, budget.usedBytes());
+    }
+
+    @Test
+    public void queuedKcpViewsPreserveOuterPrefixAndMatchCopiedDataParityAndBypass() {
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(1024 * 1024);
+        List<ByteBuf> copied = new ArrayList<>(), queued = new ArrayList<>();
+        try (ReedSolomonFecEngine ref = new ReedSolomonFecEngine(ByteBufAllocator.DEFAULT, RsFecProfile.weakAdaptive(), () -> 0L, budget);
+             ReedSolomonFecEngine fec = new ReedSolomonFecEngine(ByteBufAllocator.DEFAULT, RsFecProfile.weakAdaptive(), () -> 0L, budget)) {
+            int outer = 4;
+            ref.setWireHeadroom(outer);
+            fec.setWireHeadroom(outer);
+            int prefix = fec.kcpHeadroomBytes();
+            assertEquals(outer + FecGroupEncoder.HEADER_BYTES, prefix);
+            for (int i = 0; i < 21; i++) {
+                ByteBuf payload = ByteBufAllocator.DEFAULT.directBuffer(256);
+                try {
+                    payload.writeInt(12345).writeZero(prefix - outer).writeInt(i).writeZero(120 + i).readerIndex(prefix);
+                    int end = payload.writerIndex();
+                    boolean bypass = i == 10;
+                    ref.encode(payload, bypass, copied::add);
+                    assertEquals(1, payload.refCnt());
+                    assertEquals(0, payload.getLong(outer), "borrowed encode must not stamp a header");
+                    assertEquals(0, payload.getShort(prefix - 2));
+                    fec.encodeKcp(payload, bypass, queued::add);
+                    assertEquals(2, payload.refCnt(), "queued wire must share the original storage");
+                    assertEquals(12345, payload.getInt(0));
+                    assertEquals(prefix, payload.readerIndex());
+                    assertEquals(end, payload.writerIndex());
+                } finally {
+                    payload.release();
+                }
+            }
+            assertEquals(3, fec.stats().parityPackets);
+            assertEquals(24, queued.size());
+            assertEquals(copied, queued);
+            for (ByteBuf packet : queued) {
+                assertEquals(outer, packet.readerIndex());
+            }
+        } finally {
+            copied.forEach(ByteBuf::release);
+            queued.forEach(ByteBuf::release);
+        }
+        assertEquals(0, budget.usedBytes());
+    }
+
+    @Test
+    public void kcpPrefixFallbackCopiesReadOnlyAndShortReservations() {
+        try (ReedSolomonFecEngine fec = new ReedSolomonFecEngine(ByteBufAllocator.DEFAULT,
+                RsFecProfile.weakAdaptive(), () -> 0L, new RecoveryMemoryBudget(1024 * 1024))) {
+            fec.setWireHeadroom(4);
+            for (boolean readOnly : new boolean[]{true, false}) {
+                int prefix = fec.kcpHeadroomBytes() - (readOnly ? 0 : 1);
+                ByteBuf payload = Unpooled.buffer().writeZero(prefix).writeInt(37).readerIndex(prefix);
+                List<ByteBuf> packets = new ArrayList<>();
+                try {
+                    fec.encodeKcp(readOnly ? payload.asReadOnly() : payload, true, packets::add);
+                    assertEquals(1, packets.size());
+                    ByteBuf wire = packets.get(0);
+                    assertEquals(1, payload.refCnt());
+                    assertEquals(4, wire.readerIndex());
+                    assertEquals(37, wire.skipBytes(FecGroupEncoder.HEADER_BYTES).readInt());
+                    assertEquals(0, payload.getUnsignedByte(prefix - 1));
+                } finally {
+                    packets.forEach(ByteBuf::release);
+                    payload.release();
+                }
+            }
         }
     }
 

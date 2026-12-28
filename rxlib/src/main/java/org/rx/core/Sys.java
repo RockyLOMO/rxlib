@@ -114,8 +114,8 @@ public final class Sys extends SystemUtils {
         });
 
         RxConfig conf = RxConfig.INSTANCE;
-        log.info("RxMeta {} {}_{}_{} @ {} & {}\n{}", JAVA_VERSION, OS_NAME, OS_VERSION, OS_ARCH,
-                new File(Strings.EMPTY).getAbsolutePath(), Sockets.getLocalAddresses(false), JSON.toJSONString(conf));
+        log.info("RxMeta {} {}_{}_{} @ {}", JAVA_VERSION, OS_NAME, OS_VERSION, OS_ARCH,
+                new File(Strings.EMPTY).getAbsolutePath());
 
 //        ObjectChangeTracker.DEFAULT.watch(conf, true)
 //                .register(Sys.class)

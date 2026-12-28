@@ -173,8 +173,8 @@ public final class KcpCore {
     private long rxDupSegments;
     private long rxBudgetDrops;
     private long zeroWindowProbes;
-    private boolean lastOutputHasInitial;
-    private boolean lastOutputHasRetransmit;
+    private enum OutputKind { CONTROL, RETRANSMIT, INITIAL }
+    private OutputKind currentOutput;
     private int minRtt = Integer.MAX_VALUE;
     private int lastAckedDelay;
 
@@ -503,13 +503,18 @@ public final class KcpCore {
         return zeroWindowProbes;
     }
 
+    /** True only during an output callback for a packet containing no PUSH segments. */
+    public boolean isLastOutputControlOnly() {
+        return currentOutput == OutputKind.CONTROL;
+    }
+
     /**
      * P03: Returns {@code true} when the KCP packet currently being emitted contains ONLY
      * retransmitted segments (no first-transmitted segments), allowing reliable stream FEC
      * to bypass redundant parity while conservatively keeping FEC on initial or mixed packets.
      */
     public boolean isLastOutputRetransmitOnly() {
-        return lastOutputHasRetransmit && !lastOutputHasInitial;
+        return currentOutput == OutputKind.RETRANSMIT;
     }
 
     public void setMemoryBudgetHook(MemoryBudgetHook hook) {
@@ -1112,6 +1117,7 @@ public final class KcpCore {
         int ackCmdCount = 0;
         int maxack = 0;
         int latestTs = 0;
+        int lastSampledRtt = -1;
         boolean hasDeferredUna = false;
         int deferredUna = 0;
         ackedlen = 0;
@@ -1161,10 +1167,13 @@ public final class KcpCore {
                     hasDeferredUna = true;
                     deferredUna = una;
                 }
-                // Karn's algorithm when strictRttSampling is enabled: sample only first-transmission ACKs (xmit==1),
-                // except when rxSrtt==0 (first RTT bootstrap on links where RTT > initial 200ms RTO, since KCP echoes exact ts).
-                if ((!strictRttSampling || ackedXmit == 1 || (ackedXmit > 0 && rxSrtt == 0)) && itimediff(current, ts) >= 0) {
-                    updateAck(itimediff(current, ts));
+                // With one receive time, adjacent identical echoes are one RTT observation.
+                // Keep Karn's first-sample exception independent of the fast-ACK timestamp.
+                int rtt = itimediff(current, ts);
+                boolean eligible = ackedXmit == 1 || (ackedXmit > 0 && rxSrtt == 0);
+                if (rtt >= 0 && (!strictRttSampling || (eligible && rtt != lastSampledRtt))) {
+                    updateAck(rtt);
+                    lastSampledRtt = rtt;
                 }
             } else {
                 newlyAckedSegs += parseUna(una);
@@ -1268,16 +1277,9 @@ public final class KcpCore {
             return;
         }
         probe &= ~IKCP_ASK_TELL;
-        ByteBuf out = allocPacketBuf();
         try {
-            encodeHeader(out, conv, IKCP_CMD_WINS, 0, wndUnused(), 0, 0, rcvNxt, 0);
-            out = flushPacket(out);
+            flushPacket(appendControl(null, IKCP_CMD_WINS, wndUnused(), 0, 0, rcvNxt), OutputKind.CONTROL);
         } finally {
-            lastOutputHasInitial = false;
-            lastOutputHasRetransmit = false;
-            if (out != null) {
-                out.release();
-            }
             if (sendGate != null) {
                 sendGate.onFlushComplete();
             }
@@ -1304,12 +1306,15 @@ public final class KcpCore {
         out.writeIntLE(len);
     }
 
-    private ByteBuf flushPacket(ByteBuf out) {
-        if (out != null && out.readableBytes() > 0) {
+    private void flushPacket(ByteBuf out, OutputKind kind) {
+        // The callback owns the packet, and may synchronously emit another one.
+        OutputKind previous = currentOutput;
+        currentOutput = kind;
+        try {
             output.output(out, this);
-            return null;
+        } finally {
+            currentOutput = previous;
         }
-        return out;
     }
 
     /**
@@ -1319,30 +1324,9 @@ public final class KcpCore {
         if (released || ackcount == 0) {
             return;
         }
-        int wnd = wndUnused();
-        int una = rcvNxt;
-        ByteBuf out = null;
         try {
-            int count = ackcount;
-            for (int i = 0; i < count; i++) {
-                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
-                    out = flushPacket(out);
-                }
-                if (out == null) {
-                    out = allocPacketBuf();
-                }
-                int base = i * 2;
-                encodeHeader(out, conv, IKCP_CMD_ACK, 0, wnd, acklist[base + 1], acklist[base], una, 0);
-                txAckCount++;
-            }
-            ackcount = 0;
-            out = flushPacket(out);
+            flushPacket(writeAcks(wndUnused(), rcvNxt), OutputKind.CONTROL);
         } finally {
-            lastOutputHasInitial = false;
-            lastOutputHasRetransmit = false;
-            if (out != null) {
-                out.release();
-            }
             if (sendGate != null) {
                 sendGate.onFlushComplete();
             }
@@ -1374,7 +1358,7 @@ public final class KcpCore {
         ByteBuf out = null;
         try {
             // 1-3. Flush ACKs & window probe commands (extracted to keep hot flush() small for C2 JIT)
-            out = flushControlCommands(out, now, wnd, una);
+            out = flushControlCommands(now, wnd, una);
 
             // 4-5. Calculate effective window & move segments from sndQueue -> sndBuf
             // R4.10: When a pacing/BDP CC is installed (cc != null), separate receiver flow-control window
@@ -1399,8 +1383,7 @@ public final class KcpCore {
 
             // 7-8. Flush data & retransmit segments
             int rtomin = nodelay == 0 ? (rxRto >> 3) : 0;
-            boolean outHasInitial = false;
-            boolean outHasRetransmit = false;
+            OutputKind kind = OutputKind.CONTROL;
 
             boolean needFullScan = hasFastRetransmitPending || (hasMinResendTs && itimediff(now, minResendTs) >= 0);
             KcpSegment startSeg = needFullScan ? sndBuf.next : (firstUnsent != null ? firstUnsent : sndBuf);
@@ -1478,19 +1461,18 @@ public final class KcpCore {
                     }
 
                     if (out != null && out.readableBytes() + need > mtu) {
-                        lastOutputHasInitial = outHasInitial;
-                        lastOutputHasRetransmit = outHasRetransmit;
-                        out = flushPacket(out);
-                        outHasInitial = false;
-                        outHasRetransmit = false;
+                        ByteBuf packet = out;
+                        out = null;
+                        flushPacket(packet, kind);
+                        kind = OutputKind.CONTROL;
                     }
                     if (out == null) {
                         out = allocPacketBuf();
                     }
                     if (sendKind == 1) {
-                        outHasInitial = true;
-                    } else {
-                        outHasRetransmit = true;
+                        kind = OutputKind.INITIAL;
+                    } else if (kind == OutputKind.CONTROL) {
+                        kind = OutputKind.RETRANSMIT;
                     }
 
                     encodeHeader(out, segment.conv, segment.cmd, segment.frg,
@@ -1528,14 +1510,12 @@ public final class KcpCore {
             }
 
             // 8. Flush remaining buffer
-            lastOutputHasInitial = outHasInitial;
-            lastOutputHasRetransmit = outHasRetransmit;
-            out = flushPacket(out);
-            lastOutputHasInitial = false;
-            lastOutputHasRetransmit = false;
+            if (out != null) {
+                ByteBuf packet = out;
+                out = null;
+                flushPacket(packet, kind);
+            }
         } finally {
-            lastOutputHasInitial = false;
-            lastOutputHasRetransmit = false;
             if (out != null) {
                 out.release();
             }
@@ -1550,22 +1530,37 @@ public final class KcpCore {
         }
     }
 
-    private ByteBuf flushControlCommands(ByteBuf out, int now, int wnd, int una) {
-        int count = ackcount;
-        if (count > 0) {
-            for (int i = 0; i < count; i++) {
-                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
-                    out = flushPacket(out);
-                }
-                if (out == null) {
-                    out = allocPacketBuf();
-                }
-                int base = i * 2;
-                encodeHeader(out, conv, IKCP_CMD_ACK, 0, wnd, acklist[base + 1], acklist[base], una, 0);
-                txAckCount++;
-            }
-            ackcount = 0;
+    private ByteBuf appendControl(ByteBuf out, int cmd, int wnd, int ts, int sn, int una) {
+        if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
+            flushPacket(out, OutputKind.CONTROL);
+            out = null;
         }
+        if (out == null) {
+            out = allocPacketBuf();
+        }
+        try {
+            encodeHeader(out, conv, cmd, 0, wnd, ts, sn, una, 0);
+            return out;
+        } catch (RuntimeException | Error e) {
+            out.release();
+            throw e;
+        }
+    }
+
+    private ByteBuf writeAcks(int wnd, int una) {
+        ByteBuf out = null;
+        int count = ackcount;
+        for (int i = 0; i < count; i++) {
+            int base = i * 2;
+            out = appendControl(out, IKCP_CMD_ACK, wnd, acklist[base + 1], acklist[base], una);
+            txAckCount++;
+        }
+        ackcount = 0;
+        return out;
+    }
+
+    private ByteBuf flushControlCommands(int now, int wnd, int una) {
+        ByteBuf out = writeAcks(wnd, una);
         if (rmtWnd == 0) {
             if (probeWait == 0) {
                 probeWait = IKCP_PROBE_INIT;
@@ -1588,22 +1583,10 @@ public final class KcpCore {
         }
         if (probe != 0) {
             if ((probe & IKCP_ASK_SEND) != 0) {
-                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
-                    out = flushPacket(out);
-                }
-                if (out == null) {
-                    out = allocPacketBuf();
-                }
-                encodeHeader(out, conv, IKCP_CMD_WASK, 0, wnd, 0, 0, una, 0);
+                out = appendControl(out, IKCP_CMD_WASK, wnd, 0, 0, una);
             }
             if ((probe & IKCP_ASK_TELL) != 0) {
-                if (out != null && out.readableBytes() + IKCP_OVERHEAD > mtu) {
-                    out = flushPacket(out);
-                }
-                if (out == null) {
-                    out = allocPacketBuf();
-                }
-                encodeHeader(out, conv, IKCP_CMD_WINS, 0, wnd, 0, 0, una, 0);
+                out = appendControl(out, IKCP_CMD_WINS, wnd, 0, 0, una);
             }
             probe = 0;
         }

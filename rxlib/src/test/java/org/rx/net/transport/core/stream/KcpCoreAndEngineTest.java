@@ -357,6 +357,88 @@ public class KcpCoreAndEngineTest {
     }
 
     @Test
+    void outputClassificationMatchesWireAcrossControlAndDataBoundaries() {
+        List<String> packets = new ArrayList<>();
+        KcpCore kcp = new KcpCore(7, (buf, core) -> {
+            try {
+                StringBuilder commands = new StringBuilder();
+                boolean control = true;
+                for (int pos = buf.readerIndex(); pos < buf.writerIndex();) {
+                    int cmd = buf.getUnsignedByte(pos + 4);
+                    int len = buf.getIntLE(pos + 20);
+                    control &= cmd != KcpCore.IKCP_CMD_PUSH && len == 0;
+                    commands.append((char) cmd);
+                    pos += KcpCore.IKCP_OVERHEAD + len;
+                }
+                assertEquals(control, core.isLastOutputControlOnly());
+                packets.add(commands.toString() + (core.isLastOutputRetransmitOnly() ? "*" : ""));
+            } finally {
+                buf.release();
+            }
+        }, ByteBufAllocator.DEFAULT);
+        try (AckFlights peer = new AckFlights(1)) {
+            kcp.nodelay(1, 10, 2, 1);
+            kcp.setMtu(72);
+            kcp.setWireHeadroom(10);
+            peer.sender.setAdvertisedWndCap(0);
+            peer.sender.flushWindowUpdateNow();
+            assertEquals(0, kcp.input(peer.packets.get(1)));
+            kcp.update(100);
+            kcp.flushNow(100 + KcpCore.IKCP_PROBE_INIT);
+            for (int i = 0; i < 11; i++) {
+                assertEquals(0, kcp.input(peer.packets.get(0)));
+                if (i == 6) kcp.flushAcksNow();
+            }
+            kcp.send(new byte[8], 0, 8);
+            kcp.send(new byte[48], 0, 48);
+            kcp.flushNow(5200);
+            kcp.flushNow(5500);
+            // KCP command bytes Q/R/S are PUSH/ACK/WASK. An asterisk marks pure retransmits.
+            assertEquals(java.util.Arrays.asList("S", "RRR", "RRR", "R", "RRR", "RQ", "Q", "Q*", "Q*"), packets);
+            assertFalse(kcp.isLastOutputControlOnly());
+            assertFalse(kcp.isLastOutputRetransmitOnly());
+        } finally {
+            kcp.release();
+        }
+    }
+
+    @Test
+    void nestedWindowOutputRestoresRetransmitClassificationOnFailure() {
+        IllegalStateException failure = new IllegalStateException("nested output");
+        AtomicInteger outputs = new AtomicInteger();
+        KcpCore kcp = new KcpCore(8, (buf, core) -> {
+            try {
+                outputs.incrementAndGet();
+                if (buf.getUnsignedByte(buf.readerIndex() + 4) == KcpCore.IKCP_CMD_WINS) {
+                    assertTrue(core.isLastOutputControlOnly());
+                    assertFalse(core.isLastOutputRetransmitOnly());
+                    throw failure;
+                }
+                assertFalse(core.isLastOutputControlOnly());
+                if (core.isLastOutputRetransmitOnly()) {
+                    core.setAdvertisedWndCap(0);
+                    assertSame(failure, assertThrows(IllegalStateException.class, core::flushWindowUpdateNow));
+                    assertTrue(core.isLastOutputRetransmitOnly());
+                    throw failure;
+                }
+            } finally {
+                buf.release();
+            }
+        }, ByteBufAllocator.DEFAULT);
+        try {
+            kcp.nodelay(1, 10, 2, 1);
+            kcp.send(new byte[8], 0, 8);
+            kcp.update(100);
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> kcp.flushNow(400)));
+            assertEquals(3, outputs.get());
+            assertFalse(kcp.isLastOutputControlOnly());
+            assertFalse(kcp.isLastOutputRetransmitOnly());
+        } finally {
+            kcp.release();
+        }
+    }
+
+    @Test
     void timeoutConsumesFastAckEvidenceOnlyAfterGateOpens() {
         try (AckFlights flights = new AckFlights(4)) {
             KcpCore sender = flights.sender;
@@ -431,6 +513,79 @@ public class KcpCoreAndEngineTest {
             assertFalse(sender.hasUnsentInSndBuf());
             assertEquals(28, sender.txRetransmitSegments(), "sn=4..31 retain their original RTO");
             assertEquals(1, sender.txFastRetransmitSegments());
+        }
+    }
+
+    @Test
+    void weakBatchedAcksPreserveJitterWithoutDelayingRealLoss() {
+        try (AckFlights single = new AckFlights(0); AckFlights batch = new AckFlights(0)) {
+            trainWeakRtt(single, 1);
+            trainWeakRtt(batch, 16);
+            KcpCore sender = batch.sender;
+            int now = sender.current();
+            // Only the tail was lost. The receiver already has all 16 siblings before feedback stalls.
+            long delivered = sender.deliveredBytes();
+            sendFlight(batch, 17, 16);
+            sender.flushNow(now + 220);
+            assertEquals(0, sender.txRetransmitSegments(), "One compressed ACK burst must not erase path jitter");
+            sender.setCurrent(now + 228);
+            batch.peer.flushAcksNow();
+            assertEquals(1, sender.waitSnd());
+            sender.flushNow(now + single.sender.rto());
+            assertEquals(1, sender.txRetransmitSegments(), "Recover the lost tail by the single-ACK deadline");
+            batch.ack(sender.current() + 172, batch.packets.size() - 1);
+            assertEquals(0, sender.waitSnd());
+            assertEquals(delivered + 17L * sender.mss(), sender.deliveredBytes());
+        }
+    }
+
+    private static void trainWeakRtt(AckFlights flights, int segments) {
+        KcpCore sender = flights.sender;
+        KcpProfileParams weak = KcpProfileParams.weak();
+        sender.setRtoHeadroom(weak.ackCoalesceMillis * 4, 0);
+        sender.seedInitialRtt(172);
+        for (int rtt : new int[]{172, 209, 172, 172, 172}) {
+            sendFlight(flights, segments, segments);
+            sender.setCurrent(sender.current() + rtt);
+            flights.peer.flushAcksNow();
+            assertEquals(0, sender.waitSnd());
+        }
+    }
+
+    private static void sendFlight(AckFlights flights, int sent, int received) {
+        KcpCore sender = flights.sender;
+        int first = flights.packets.size();
+        byte[] data = new byte[sent * sender.mss()];
+        assertEquals(data.length, sender.send(data, 0, data.length));
+        sender.flushNow(sender.current());
+        assertEquals(first + sent, flights.packets.size());
+        for (int i = first; i < first + received; i++) {
+            assertEquals(0, flights.peer.input(flights.packets.get(i)));
+        }
+    }
+
+    @Test
+    void mixedTimestampAckBatchSamplesOnlyTheFirstTransmission() {
+        try (AckFlights single = new AckFlights(1); AckFlights mixed = new AckFlights(1)) {
+            single.sender.seedInitialRtt(172);
+            single.ack(200, 0);
+            assertEquals(1, single.sender.send(new byte[1], 0, 1));
+            single.sender.flushNow(220);
+            single.ack(300, 1);
+            KcpCore sender = mixed.sender;
+            sender.seedInitialRtt(172);
+            sender.flushNow(300); // sn=0 was sent at 100 and has already timed out.
+            assertEquals(1, sender.txRetransmitSegments());
+            assertEquals(1, sender.send(new byte[1], 0, 1));
+            sender.flushNow(340);
+            assertEquals(1, sender.send(new byte[1], 0, 1));
+            sender.flushNow(360);
+            mixed.ack(440, 2, 0, 3); // Fresh 100 and 80 ms samples around a late original (340 ms).
+            assertEquals(0, sender.waitSnd());
+            assertEquals(sender.mss() + 2L, sender.deliveredBytes());
+            assertEquals(single.sender.srtt(), sender.srtt());
+            assertEquals(single.sender.rttVar(), sender.rttVar());
+            assertEquals(single.sender.rto(), sender.rto());
         }
     }
 

@@ -25,6 +25,20 @@ public interface FecEngine extends AutoCloseable {
      */
     void encode(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut);
 
+    /** Total prefix to reserve before KCP output, including any outer framing space. */
+    default int kcpHeadroomBytes() {
+        return 0;
+    }
+
+    /**
+     * Like {@link #encode}, but the caller grants exclusive use of the reserved FEC prefix.
+     * Payload indices and ownership stay with the caller. A queued wire view may share its
+     * storage, so the caller must not reuse the bytes after handing off the packet.
+     */
+    default void encodeKcp(ByteBuf payload, boolean bypassFec, Consumer<ByteBuf> wireOut) {
+        encode(payload, bypassFec, wireOut);
+    }
+
     /**
      * Decodes an inbound authenticated wire packet. Input {@code wirePacket} is borrowed.
      * Delivers systematic / recovered payloads to {@code appOut} and optional FEC feedback packets

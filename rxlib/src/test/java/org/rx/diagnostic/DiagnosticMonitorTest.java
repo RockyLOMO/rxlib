@@ -1,6 +1,7 @@
 package org.rx.diagnostic;
 
 import org.junit.jupiter.api.Test;
+import org.rx.core.RxConfig;
 import org.rx.core.RxConfig.DiagnosticConfig;
 import org.rx.io.EntityDatabase;
 import org.rx.io.EntityDatabaseImpl;
@@ -19,6 +20,32 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class DiagnosticMonitorTest {
+    @Test
+    public void optionalStartupSkipsDisabledMonitorAndPreservesExplicitStartup() {
+        DiagnosticConfig original = RxConfig.INSTANCE.getDiagnostic();
+        DiagnosticConfig config = new DiagnosticConfig();
+        config.setH2Enabled(false);
+        config.setDiskScanEnabled(false);
+        config.setEnabled(false);
+        RxConfig.INSTANCE.setDiagnostic(config);
+        try {
+            assertNull(DiagnosticMonitor.startDefaultIfEnabled());
+            config.setEnabled(true);
+            config.setLevel(DiagnosticLevel.OFF);
+            assertNull(DiagnosticMonitor.startDefaultIfEnabled());
+            try (DiagnosticMonitor monitor = DiagnosticMonitor.startDefault()) {
+                assertFalse(monitor.isRunning());
+            }
+            config.setLevel(DiagnosticLevel.LIGHT);
+            try (DiagnosticMonitor monitor = DiagnosticMonitor.startDefaultIfEnabled()) {
+                assertSame(monitor, DiagnosticMonitor.getDefault());
+                assertTrue(monitor.isRunning());
+            }
+        } finally {
+            RxConfig.INSTANCE.setDiagnostic(original);
+        }
+    }
+
     @Test
     public void stackHashIsStable() {
         StackTraceElement[] stack = new StackTraceElement[]{

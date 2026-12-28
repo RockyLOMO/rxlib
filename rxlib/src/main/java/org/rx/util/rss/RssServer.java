@@ -20,6 +20,7 @@ import org.rx.net.socks.SocksProxyServer;
 import org.rx.net.socks.SocksRpcContract;
 import org.rx.net.socks.SocksUser;
 import org.rx.net.transport.core.TransportServer;
+import org.rx.util.Lazy;
 
 import java.util.Map;
 
@@ -27,8 +28,6 @@ import static org.rx.core.Extends.eq;
 
 @Slf4j
 public final class RssServer {
-    static HttpServer httpServer;
-
     private RssServer() {}
 
     public static void launch(Map<String, String> options, int port) {
@@ -157,7 +156,8 @@ public final class RssServer {
             app = new RssRpcApp(outSvr, wowEndpoints);
             outSvr.setFakeEndpointResolver(app::recoverFakeEndpoint);
             rpcServer = Remoting.register(app, rpcConf);
-            serverInit();
+            HttpServer httpServer = HttpServer.getDefault();
+            registerHttpRoutes(httpServer, new Lazy<>(HttpClient::new));
             httpServer.requestAsync("/api/wow/endpoint", wowEndpoints);
         } catch (Throwable e) {
             if (rpcServer != null) {
@@ -350,8 +350,8 @@ public final class RssServer {
         config.setDailyUdpFeatures(63);
     }
 
-    static void serverInit() {
-        httpServer = HttpServer.getDefault().requestMapping("/getPublicIp", (request, response) -> response.jsonBody(request.getRemoteEndpoint().getHostString()))
+    static void registerHttpRoutes(HttpServer server, Lazy<HttpClient> hfClient) {
+        server.requestMapping("/getPublicIp", (request, response) -> response.jsonBody(request.getRemoteEndpoint().getHostString()))
                 .requestAsync("/hf", (request, response) -> {
                     String url = request.getQueryString().getFirst("fu");
                     Integer tm = Reflects.convertQuietly(request.getQueryString().getFirst("tm"), Integer.class);
@@ -359,7 +359,7 @@ public final class RssServer {
                     if (tm != null) {
                         req.timeoutMillis(tm);
                     }
-                    try (HttpClient.Response remote = RssSupport.MAIN_HTTP_CLIENT.execute(req)) {
+                    try (HttpClient.Response remote = hfClient.getValue().execute(req)) {
                         response.jsonBody(remote.bodyAsJson());
                     }
                 });
