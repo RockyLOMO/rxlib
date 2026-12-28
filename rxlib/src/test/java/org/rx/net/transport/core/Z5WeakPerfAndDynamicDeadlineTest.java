@@ -15,6 +15,7 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.rx.core.Reflects;
 import org.rx.net.EgressConfig;
 import org.rx.net.SecurityMode;
 import org.rx.net.rss.profile.RssProfile;
@@ -25,6 +26,7 @@ import org.rx.net.socks.SocksUser;
 import org.rx.net.transport.core.fec.FecEngine;
 import org.rx.net.transport.core.fec.FecEngineFactory;
 import org.rx.net.transport.core.fec.NoopFecEngine;
+import org.rx.net.transport.core.internal.vendor.kcp.KcpCore;
 import org.rx.net.transport.core.multiplex.MultiplexSessionConfig;
 import org.rx.net.transport.core.multiplex.MultiplexSessionPool;
 import org.rx.net.transport.core.multiplex.MultiplexStreamChannel;
@@ -37,6 +39,7 @@ import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
 import org.rx.net.transport.core.path.UdpPacingScheduler;
 import org.rx.net.transport.core.path.UdpPath;
+import org.rx.net.transport.core.stream.KcpEngine;
 import org.rx.net.transport.core.stream.KcpProfileParams;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 import org.rx.net.transport.core.stream.SendBudget;
@@ -52,6 +55,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -212,6 +216,105 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
         // Verify sub-10ms FEC flush deadlines on GAME_FEC (<= 2ms) & WEAK (<= 8ms) in TransportPathManager!
         verifyProfileSub10msDeadline(RssProfile.GAME_FEC, 2L);
         verifyProfileSub10msDeadline(RssProfile.WEAK, 8L);
+    }
+
+    @Test
+    @Timeout(30)
+    void weakAckCopiesUseOnlyImmediatelyAvailableControlCapacity() throws Exception {
+        SocksProxyServer server = startNativeServer();
+        NioEventLoopGroup group = new NioEventLoopGroup(1);
+        Channel echo = startEchoServer(group);
+        MultiplexSessionPool pool = new MultiplexSessionPool(1, new RecoveryMemoryBudget(32 * 1024 * 1024));
+        try {
+            byte[] meta = RssNativeHub.encodeTargetMetadata((InetSocketAddress) echo.localAddress());
+            ChannelFuture open = pool.openStream(group.next(), clientConfig(server, 1L), new SocksConfig(0),
+                    () -> null, null, meta, null, false, null);
+            assertTrue(open.await(8, TimeUnit.SECONDS) && open.isSuccess());
+            MultiplexStreamChannel stream = (MultiplexStreamChannel) open.channel();
+            stream.eventLoop().submit(() -> verifyWeakAckCopies(stream)).sync();
+        } finally {
+            pool.close();
+            echo.close().syncUninterruptibly();
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+            server.close();
+        }
+    }
+
+    private static void verifyWeakAckCopies(MultiplexStreamChannel stream) {
+        MultiplexTransportSession session = stream.session();
+        assertTrue(session.usingUdp());
+        Map<Integer, ?> streams = Reflects.readField(session, "streams");
+        KcpEngine engine = Reflects.readField(streams.get(stream.streamId()), "kcpEngine");
+        KcpCore receiver = engine.kcp();
+        List<ByteBuf> packets = new ArrayList<>();
+        KcpCore peer = new KcpCore(receiver.conv(), (buf, k) -> packets.add(buf), stream.alloc());
+        try {
+            // Keep sn=0 missing. Repeating sn=1 produces a real duplicate observation and one ACK per flush.
+            peer.nodelay(1, 10, 3, 1);
+            byte[] payload = new byte[peer.mss() * 2];
+            assertEquals(payload.length, peer.send(payload, 0, payload.length));
+            peer.update(100);
+            ByteBuf packet = packets.get(1);
+            Runnable ack = () -> {
+                assertEquals(0, receiver.input(packet));
+                receiver.flushAcksNow();
+            };
+            UdpPacingScheduler scheduler = session.pacingScheduler();
+            long sent = scheduler.sentControlPackets();
+            ack.run();
+            assertEquals(sent + 1, scheduler.sentControlPackets(), "No copy on a clean stream");
+            NativeProtocol.SessionPacketAuth auth = Reflects.readField(session, "packetAuth");
+            long sequence = auth.txSeq();
+            ack.run();
+            assertTrue(receiver.rxDupSegments() > 0);
+            assertEquals(sent + 3, scheduler.sentControlPackets(), "Loss enables the extra ACK");
+            assertEquals(sequence + 2, auth.txSeq(), "Independently sealed copies");
+            verifyWeakAckPressure(session, ack);
+        } finally {
+            peer.release();
+            packets.forEach(ByteBuf::release);
+        }
+    }
+
+    private static void verifyWeakAckPressure(MultiplexTransportSession session, Runnable ack) {
+        SendBudget budget = session.sendBudget();
+        UdpPacingScheduler scheduler = session.pacingScheduler();
+        int wire = KcpCore.IKCP_OVERHEAD + NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
+        // Advance beyond the real session clock so only explicit refills add tokens within this loop task.
+        long now = Long.MAX_VALUE / 2;
+        budget.setRateBytesPerSec(SendBudget.MIN_RATE_BYTES_PER_SEC);
+        budget.refill(now);
+        double tokens = Reflects.readField(budget, "controlTokensBytes");
+        budget.chargeControl((int) tokens - (2 * wire - 1), now);
+        long charged = budget.totalControlChargedBytes();
+        ack.run();
+        assertEquals(charged + wire, budget.totalControlChargedBytes(), "A copy must not borrow the last byte");
+        assertTrue(budget.canSendControl(wire, now), "Originals retain their borrowing allowance");
+        assertEquals(0, scheduler.queuedPacketCount());
+
+        budget.chargeControl(wire - 1, now);
+        charged = budget.totalControlChargedBytes();
+        long attempts = session.sendSealedUdpCount();
+        Reflects.invokeMethod(session, "beginEventBatch");
+        try {
+            ack.run();
+            assertEquals(1, scheduler.queuedPacketCount(), "Only the original queues when tokens are exhausted");
+            budget.refill(now + 1000);
+            ByteBuf copy = Unpooled.buffer(wire).writeZero(wire);
+            assertFalse(scheduler.submit(UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL_COPY,
+                    copy, 0, now + 1000), "A late copy must not compete for queue space");
+            assertEquals(0, copy.refCnt());
+            ack.run();
+            assertEquals(2, scheduler.queuedPacketCount(), "Existing originals have priority even after refill");
+            assertEquals(attempts + 2, session.sendSealedUdpCount(), "Skip optional copies before sealing");
+        } finally {
+            Reflects.invokeMethod(session, "endEventBatch");
+        }
+        assertEquals(0, scheduler.queuedPacketCount());
+        assertEquals(charged + 2L * wire, budget.totalControlChargedBytes(), "Both originals drained");
+        long sent = scheduler.sentControlPackets();
+        ack.run();
+        assertEquals(sent + 2, scheduler.sentControlPackets(), "Copy resumes after the queue drains");
     }
 
     private static void verifyProfileSub10msDeadline(RssProfile profile, long maxExpectedDelayMs) {
@@ -400,6 +503,7 @@ public class Z5WeakPerfAndDynamicDeadlineTest {
         UdpPacingScheduler scheduler = new UdpPacingScheduler(pausedUdp, slowBudget, slice);
         try {
             long now = 1000L;
+            assertFalse(scheduler.canSendControlCopy(66, now), "Paused UDP forbids control copies");
             int admitted = 0;
             for (int i = 0; i < 128; i++) {
                 if (!scheduler.canAcceptReliable(1200, now)) {

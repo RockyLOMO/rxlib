@@ -216,6 +216,7 @@ public final class MultiplexTransportSession {
     private static final int MAX_TCP_FRAME = 16512;
     private static final int MAX_SEEN_BIND_CHALLENGES = 16;
     private static final int STREAM_ID_LIMIT = 0x7FFF_FF00;
+    private static final int TAGGED_OVERHEAD = NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
     private static final String TCP_LEN_DEC = "rxNativeTcpLen";
     private static final String TCP_IN_HANDLER = "rxNativeTcpIn";
 
@@ -440,9 +441,8 @@ public final class MultiplexTransportSession {
             this.openId = openId;
             this.openRequest = openRequest;
             this.channel = channel;
-            int nativeOuterOverhead = NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
             this.streamFec = FecEngineFactory.create(profile, false, alloc, clockMillis, false, memoryBudget,
-                    nativeOuterOverhead, null);
+                    TAGGED_OVERHEAD, null);
             int effectiveKcpMtu = configureFecPayloadLimit(streamFec, false);
             this.fecWireOut = buf -> sendStreamFecPacket(this, buf);
             this.fecAppOut = buf -> deliverStreamKcpInput(this, buf);
@@ -477,8 +477,7 @@ public final class MultiplexTransportSession {
                     memoryBudget,
                     clockMillis
             );
-            final int outerOverhead = NativeProtocol.ENVELOPE_OVERHEAD_BYTES
-                    + NativeProtocol.STREAM_PREFIX_BYTES + this.streamFec.maxOverheadBytes();
+            final int outerOverhead = TAGGED_OVERHEAD + this.streamFec.maxOverheadBytes();
             if (sharedCc != null) {
                 int mss = Math.max(1, effectiveKcpMtu - KcpCore.IKCP_OVERHEAD);
                 int maxCwnd = Math.max(16, Math.min(kcpParams.maxSndWnd, kcpParams.maxInflightBytes / mss));
@@ -639,9 +638,8 @@ public final class MultiplexTransportSession {
             this.handle = new DatagramFlowHandle(MultiplexTransportSession.this, flowId, this.activeTtlMillis);
             this.wireAdapter = wireAdapter != null ? wireAdapter
                     : new org.rx.net.transport.core.datagram.CoreDatagramWireAdapter(alloc, sessionBudgetSlice, true);
-            int nativeOuterOverhead = NativeProtocol.ENVELOPE_OVERHEAD_BYTES + NativeProtocol.STREAM_PREFIX_BYTES;
             this.datagramFec = FecEngineFactory.create(profile, true, alloc, clockMillis, false, memoryBudget,
-                    nativeOuterOverhead, null);
+                    TAGGED_OVERHEAD, null);
             this.maxUdpPayload = configureFecPayloadLimit(datagramFec, true);
             this.fecWireOut = buf -> sendFlowFecPacket(this, buf);
             this.fecAppOut = buf -> deliverFlowDatagram(this, buf);
@@ -3185,16 +3183,13 @@ public final class MultiplexTransportSession {
                 return;
             }
             if (isKcpControlOnly(kcpPacket)) {
-                int savedIdx = kcpPacket.readerIndex();
-                sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
+                boolean accepted = sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
                         UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
-                // R4.12 + Factor 4: On weak links with observed loss (forward FEC recovery or reverse-triggered
-                // retransmits/duplicates), send 1 idempotent duplicate of tiny KCP control packets (<=512B) to cut
-                // ACK loss p -> p^2; skip the extra copy when the link is clean (0% observed loss).
-                if (shouldDuplicateWeakControl(entry) && kcpPacket.readableBytes() <= 512) {
-                    kcpPacket.readerIndex(savedIdx);
+                int bytes = kcpPacket.readableBytes();
+                if (accepted && bytes <= 512 && shouldDuplicateWeakControl(entry)
+                        && pacingScheduler.canSendControlCopy(TAGGED_OVERHEAD + bytes, clockMillis.getAsLong())) {
                     sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_CTRL, activeEpoch, entry.streamId, kcpPacket,
-                            UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL, 0, false);
+                            UdpPacingScheduler.Lane.CONTROL, UdpPacingScheduler.WireKind.CONTROL_COPY, 0, false);
                 }
             } else {
                 // P03: Pure KCP retransmissions bypass RS parity (existing FLAG_BYPASS wire format);
@@ -3225,7 +3220,7 @@ public final class MultiplexTransportSession {
                 return;
             }
             boolean parity = entry.streamFec.isParityOrExtraCopy(fecPayload);
-            int wireApprox = 4 + fecPayload.readableBytes() + NativeProtocol.ENVELOPE_OVERHEAD_BYTES;
+            int wireApprox = TAGGED_OVERHEAD + fecPayload.readableBytes();
             entry.tickEmittedBytes += wireApprox;
             sendSealedUdpTagged(NativeProtocol.PKT_STREAM_KCP_DATA, activeEpoch, entry.streamId, fecPayload,
                     UdpPacingScheduler.Lane.BULK,
@@ -5262,8 +5257,7 @@ public final class MultiplexTransportSession {
     }
 
     private int configureFecPayloadLimit(FecEngine fec, boolean datagram) {
-        int available = effectiveWireMtu() - NativeProtocol.ENVELOPE_OVERHEAD_BYTES
-                - NativeProtocol.STREAM_PREFIX_BYTES - fec.maxOverheadBytes();
+        int available = effectiveWireMtu() - TAGGED_OVERHEAD - fec.maxOverheadBytes();
         int limit = datagram ? Math.max(128, available)
                 : Math.max(KcpCore.IKCP_OVERHEAD + 64, Math.min(1380, available));
         fec.updateMaxPayloadBytes(limit);

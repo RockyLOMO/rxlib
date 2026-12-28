@@ -176,8 +176,13 @@ public final class SendBudget {
      * Returns whether the separate rate-bounded control allowance can transmit {@code wireBytes} immediately.
      */
     public boolean canSendControl(int wireBytes, long nowMillis) {
+        return hasControlTokens(wireBytes, nowMillis) || controlTokensBytes > 0.0;
+    }
+
+    /** Optional copies must fit in the control allowance without borrowing from the next refill. */
+    public boolean hasControlTokens(int wireBytes, long nowMillis) {
         refill(nowMillis);
-        return controlTokensBytes >= Math.min(wireBytes, 1500) || controlTokensBytes > 0.0;
+        return controlTokensBytes >= wireBytes;
     }
 
     /**
