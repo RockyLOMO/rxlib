@@ -47,8 +47,6 @@ public final class FecGroupDecoder implements AutoCloseable {
         int receivedData;
         int receivedParity;
         byte[][] shards;
-        int[] shardLens;
-        boolean[] present;
         long memoryBytes;
         /** P03: Set when local memory budget refused buffering a shard; excluded from wire loss feedback. */
         boolean localDegraded;
@@ -57,8 +55,6 @@ public final class FecGroupDecoder implements AutoCloseable {
             this.groupId = groupId;
             this.createdMillis = createdMillis;
             this.shards = new byte[16][];
-            this.shardLens = new int[16];
-            this.present = new boolean[16];
         }
 
         void ensureCapacity(int minSlots) {
@@ -67,8 +63,6 @@ public final class FecGroupDecoder implements AutoCloseable {
             }
             int next = Math.max(minSlots, Math.min(128, shards.length * 2));
             shards = Arrays.copyOf(shards, next);
-            shardLens = Arrays.copyOf(shardLens, next);
-            present = Arrays.copyOf(present, next);
         }
     }
 
@@ -214,28 +208,22 @@ public final class FecGroupDecoder implements AutoCloseable {
             return true;
         }
 
-        long now = clockMillis.getAsLong();
         DecodeGroup group = activeGroups.get(groupId);
-        boolean newlyCreated = false;
         if (group == null) {
-            evictIfAtCapacity(now, controlOut);
-            group = new DecodeGroup(groupId, now);
+            evictIfAtCapacity();
+            group = new DecodeGroup(groupId, clockMillis.getAsLong());
             activeGroups.put(groupId, group);
-            newlyCreated = true;
         }
 
         // Validate against existing group metadata BEFORE copying or allocating.
         if (isParity) {
             if (group.k == 0) {
                 if (group.maxDataShardLen > len) {
-                    if (newlyCreated) {
-                        activeGroups.remove(groupId);
-                    }
                     return false; // Malicious or inconsistent parity length smaller than stored data shard
                 }
                 // Check no already-stored data shard has idx >= k
-                for (int i = k; i < group.present.length; i++) {
-                    if (group.present[i]) {
+                for (int i = k; i < group.shards.length; i++) {
+                    if (group.shards[i] != null) {
                         return false;
                     }
                 }
@@ -245,68 +233,48 @@ public final class FecGroupDecoder implements AutoCloseable {
             } else if (group.k != k || group.m != m || group.shardLen != len) {
                 return false; // Conflicting group header
             }
-        } else {
-            if (group.k > 0) {
-                if (shardIdx >= group.k || 2 + len > group.shardLen) {
-                    if (newlyCreated) {
-                        activeGroups.remove(groupId);
-                    }
-                    return false;
-                }
-            }
+        } else if (group.k > 0 && (shardIdx >= group.k || 2 + len > group.shardLen)) {
+            return false;
         }
 
         group.ensureCapacity(Math.max(shardIdx + 1, group.k + group.m));
-        if (group.present[shardIdx]) {
+        if (group.shards[shardIdx] != null) {
             stats.lateOrDuplicateShards++;
             return true;
         }
 
+        int bodyOffset = pos + FecGroupEncoder.HEADER_BYTES;
         if (!isParity) {
-            // 1. Systematic fast delivery (0ms added latency, zero extra held memory!)
-            deliverDirect(wirePacket, pos + FecGroupEncoder.HEADER_BYTES, len, appOut);
-
-            // 2. Atomically reserve BEFORE allocating shard buffer for RS recovery of missing siblings
-            int storedLen = 2 + len;
-            int allocLen = Math.max(storedLen, group.shardLen);
-            if (memorySlice != null && !memorySlice.tryReserve(allocLen)) {
-                stats.evictedGroups++;
-                if (newlyCreated) {
-                    activeGroups.remove(groupId);
-                } else {
-                    group.localDegraded = true;
-                }
+            // Deliver originals even if buffering for sibling recovery is denied.
+            deliverDirect(wirePacket, bodyOffset, len, appOut);
+            if (group.shards == null || group.shards[shardIdx] != null) {
+                // A reentrant callback released the group or already filled this slot.
                 return true;
             }
-            byte[] buf = borrowShard(allocLen);
-            buf[0] = (byte) ((len >>> 8) & 0xFF);
-            buf[1] = (byte) (len & 0xFF);
-            wirePacket.getBytes(pos + FecGroupEncoder.HEADER_BYTES, buf, 2, len);
-            group.shards[shardIdx] = buf;
-            group.shardLens[shardIdx] = storedLen;
-            group.present[shardIdx] = true;
-            group.receivedData++;
-            if (storedLen > group.maxDataShardLen) {
-                group.maxDataShardLen = storedLen;
+        }
+        int prefix = isParity ? 0 : 2;
+        int allocLen = Math.max(prefix + len, group.shardLen);
+        if (memorySlice != null && !memorySlice.tryReserve(allocLen)) {
+            stats.evictedGroups++;
+            if (group.memoryBytes == 0) {
+                activeGroups.remove(groupId);
+            } else {
+                group.localDegraded = true;
             }
-            recordReservedGroupBytes(group, allocLen);
-        } else {
-            if (memorySlice != null && !memorySlice.tryReserve(len)) {
-                stats.evictedGroups++;
-                if (newlyCreated) {
-                    activeGroups.remove(groupId);
-                } else {
-                    group.localDegraded = true;
-                }
-                return true;
-            }
-            byte[] buf = borrowShard(len);
-            wirePacket.getBytes(pos + FecGroupEncoder.HEADER_BYTES, buf, 0, len);
-            group.shards[shardIdx] = buf;
-            group.shardLens[shardIdx] = len;
-            group.present[shardIdx] = true;
+            return true;
+        }
+        byte[] buf = borrowShard(allocLen);
+        wirePacket.getBytes(bodyOffset, buf, prefix, len);
+        group.shards[shardIdx] = buf;
+        group.memoryBytes += allocLen;
+        bufferedBytes += allocLen;
+        if (isParity) {
             group.receivedParity++;
-            recordReservedGroupBytes(group, len);
+        } else {
+            buf[0] = (byte) (len >>> 8);
+            buf[1] = (byte) len;
+            group.receivedData++;
+            group.maxDataShardLen = Math.max(group.maxDataShardLen, prefix + len);
         }
 
         tryCompleteOrRecover(group, appOut, controlOut);
@@ -316,6 +284,10 @@ public final class FecGroupDecoder implements AutoCloseable {
     private void deliverDirect(ByteBuf wirePacket, int offset, int len, Consumer<ByteBuf> appOut) {
         // R4.11: Zero-copy retainedSlice instead of allocating & copying a fresh ioBuffer per received shard.
         appOut.accept(wirePacket.retainedSlice(offset, len));
+    }
+
+    private static int originalLength(byte[] shard) {
+        return ((shard[0] & 0xFF) << 8) | (shard[1] & 0xFF);
     }
 
     private void tryCompleteOrRecover(DecodeGroup g, Consumer<ByteBuf> appOut, Consumer<ByteBuf> controlOut) {
@@ -345,21 +317,19 @@ public final class FecGroupDecoder implements AutoCloseable {
         boolean[] present = new boolean[total];
         int maxBurst = 0;
         int curBurst = 0;
-        int recovered = 0;
-        int deliveredRecovered = 0;
+        int recovered;
         try {
             for (int i = 0; i < total; i++) {
-                present[i] = i < g.present.length && g.present[i];
-                if (present[i]) {
-                    byte[] existing = g.shards[i];
-                    int existingLen = g.shardLens[i];
+                byte[] existing = g.shards[i];
+                present[i] = existing != null;
+                if (existing != null) {
                     if (existing.length < shardLen) {
                         existing = Arrays.copyOf(existing, shardLen);
-                    } else if (existingLen < shardLen) {
-                        Arrays.fill(existing, existingLen, shardLen, (byte) 0);
                     }
                     rsShards[i] = existing;
                     if (i < k) {
+                        // Reused slabs may contain stale bytes after the length-prefixed payload.
+                        Arrays.fill(existing, 2 + originalLength(existing), shardLen, (byte) 0);
                         curBurst = 0;
                     }
                 } else if (i < k) {
@@ -368,8 +338,6 @@ public final class FecGroupDecoder implements AutoCloseable {
                     if (curBurst > maxBurst) {
                         maxBurst = curBurst;
                     }
-                } else {
-                    rsShards[i] = null; // Not needed by decodeMissingDataOnly!
                 }
             }
 
@@ -380,19 +348,21 @@ public final class FecGroupDecoder implements AutoCloseable {
             for (int i = 0; i < k; i++) {
                 if (!present[i]) {
                     byte[] rec = rsShards[i];
-                    int origLen = ((rec[0] & 0xFF) << 8) | (rec[1] & 0xFF);
+                    int origLen = originalLength(rec);
                     if (origLen > 0 && origLen <= shardLen - 2 && origLen <= maxPayloadBytes) {
                         ByteBuf out = alloc.ioBuffer(origLen);
                         out.writeBytes(rec, 2, origLen);
                         stats.recoveredPackets++;
                         stats.recoveredBytes += origLen;
-                        deliveredRecovered++;
                         appOut.accept(out);
+                        if (g.shards == null) {
+                            return;
+                        }
                     }
                 }
             }
         } finally {
-            for (int i = 0; i < k; i++) {
+            for (int i = 0; g.shards != null && i < k; i++) {
                 if (!present[i] && rsShards[i] != null) {
                     recycleShard(rsShards[i]);
                 }
@@ -400,7 +370,7 @@ public final class FecGroupDecoder implements AutoCloseable {
         }
 
         if (!g.localDegraded) {
-            recordGroupObservation(g.receivedData, k, Math.max(deliveredRecovered, recovered), maxBurst, controlOut);
+            recordGroupObservation(g.receivedData, k, recovered, maxBurst, controlOut);
         }
         finishGroup(g);
     }
@@ -520,7 +490,7 @@ public final class FecGroupDecoder implements AutoCloseable {
         return Math.max(0L, due - nowMillis);
     }
 
-    private void evictIfAtCapacity(long nowMillis, Consumer<ByteBuf> controlOut) {
+    private void evictIfAtCapacity() {
         if (activeGroups.size() < profile.maxDecodeGroups()) {
             return;
         }
@@ -538,25 +508,20 @@ public final class FecGroupDecoder implements AutoCloseable {
     }
 
     private void finishGroup(DecodeGroup g) {
+        if (g.shards == null) {
+            return;
+        }
         completedGroups.acceptSerial(g.groupId);
         activeGroups.remove(g.groupId);
         releaseGroupBytes(g);
     }
 
-    private void recordReservedGroupBytes(DecodeGroup g, long delta) {
-        g.memoryBytes += delta;
-        bufferedBytes += delta;
-    }
-
     private void releaseGroupBytes(DecodeGroup g) {
         if (g.shards != null) {
-            for (int i = 0; i < g.shards.length; i++) {
-                byte[] shard = g.shards[i];
-                if (shard != null) {
-                    g.shards[i] = null;
-                    recycleShard(shard);
-                }
+            for (byte[] shard : g.shards) {
+                recycleShard(shard);
             }
+            g.shards = null;
         }
         if (g.memoryBytes > 0) {
             bufferedBytes = Math.max(0L, bufferedBytes - g.memoryBytes);
@@ -565,8 +530,6 @@ public final class FecGroupDecoder implements AutoCloseable {
             }
             g.memoryBytes = 0;
         }
-        g.shards = null;
-        g.present = null;
     }
 
     public void resetEpoch() {

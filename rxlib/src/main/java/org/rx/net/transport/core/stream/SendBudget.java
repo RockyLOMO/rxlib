@@ -190,8 +190,16 @@ public final class SendBudget {
      * Returns {@code 0} if already available now.
      */
     public long millisUntilBytesAvailable(int requiredBytes, long nowMillis) {
+        return millisUntilBytesAvailable(requiredBytes, nowMillis, 0);
+    }
+
+    /** First-copy datagrams can borrow up to one path MTU from the existing bulk bucket. */
+    public long millisUntilBytesAvailable(int requiredBytes, long nowMillis, int overdraftBytes) {
         refill(nowMillis);
         double need = Math.max(1.0, requiredBytes);
+        if (overdraftBytes > 0) {
+            need -= Math.min(overdraftBytes, maxBurstBytes());
+        }
         if (tokensBytes >= need) {
             return 0L;
         }
@@ -211,21 +219,25 @@ public final class SendBudget {
         return Math.max(1L, (long) Math.ceil((deficit * 1000.0) / Math.max(1L, controlRateBytesPerSec())));
     }
 
+    private boolean chargeWire(int wireBytes, long nowMillis) {
+        if (wireBytes <= 0) {
+            return false;
+        }
+        refill(nowMillis);
+        curWireWindowBytes += wireBytes;
+        tokensBytes = Math.max(-maxBurstBytes(), tokensBytes - wireBytes);
+        return true;
+    }
+
     /**
      * Debits control / ACK wire bytes. Always permitted up to control allowance (zero ACK starvation)
      * and debits bulk tokens so bulk traffic yields cleanly on the next tick.
      */
     public void chargeControl(int wireBytes, long nowMillis) {
-        if (wireBytes <= 0) {
-            return;
+        if (chargeWire(wireBytes, nowMillis)) {
+            totalControlChargedBytes += wireBytes;
+            controlTokensBytes = Math.max(-maxControlBurstBytes(), controlTokensBytes - wireBytes);
         }
-        refill(nowMillis);
-        totalControlChargedBytes += wireBytes;
-        curWireWindowBytes += wireBytes;
-        double floor = -maxBurstBytes();
-        tokensBytes = Math.max(floor, tokensBytes - wireBytes);
-        controlTokensBytes = Math.max(-maxControlBurstBytes(), controlTokensBytes - wireBytes);
-        maybeRotateWindow(nowMillis);
     }
 
     /**
@@ -233,46 +245,28 @@ public final class SendBudget {
      * so interactive traffic does not queue behind bulk bursts while bulk smoothly yields.
      */
     public void chargeInteractive(int wireBytes, long nowMillis) {
-        if (wireBytes <= 0) {
-            return;
+        if (chargeWire(wireBytes, nowMillis)) {
+            totalInteractiveChargedBytes += wireBytes;
         }
-        refill(nowMillis);
-        totalInteractiveChargedBytes += wireBytes;
-        curWireWindowBytes += wireBytes;
-        double floor = -maxBurstBytes();
-        tokensBytes = Math.max(floor, tokensBytes - wireBytes);
-        maybeRotateWindow(nowMillis);
     }
 
     /**
      * Debits FEC parity or replication extra-copy wire bytes.
      */
     public void chargeParityOrCopy(int wireBytes, long nowMillis) {
-        if (wireBytes <= 0) {
-            return;
+        if (chargeWire(wireBytes, nowMillis)) {
+            totalParityChargedBytes += wireBytes;
         }
-        refill(nowMillis);
-        totalParityChargedBytes += wireBytes;
-        curWireWindowBytes += wireBytes;
-        double floor = -maxBurstBytes();
-        tokensBytes = Math.max(floor, tokensBytes - wireBytes);
-        maybeRotateWindow(nowMillis);
     }
 
     /**
      * Debits bulk data / retransmit wire bytes.
      */
     public void chargeBulk(int wireBytes, long nowMillis) {
-        if (wireBytes <= 0) {
-            return;
+        if (chargeWire(wireBytes, nowMillis)) {
+            totalBulkChargedBytes += wireBytes;
+            curBulkWindowBytes += wireBytes;
         }
-        refill(nowMillis);
-        totalBulkChargedBytes += wireBytes;
-        curBulkWindowBytes += wireBytes;
-        curWireWindowBytes += wireBytes;
-        double floor = -maxBurstBytes();
-        tokensBytes = Math.max(floor, tokensBytes - wireBytes);
-        maybeRotateWindow(nowMillis);
     }
 
     /**

@@ -2,9 +2,9 @@ package org.rx.net.transport.core.wire;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import org.rx.net.transport.core.internal.SessionPacketEnvelope;
 import org.rx.net.transport.core.path.UdpCarrierMode;
 import org.rx.net.transport.core.path.UdpFirstProtocol;
-import org.rx.net.udp.UdpSequenceWindow;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -1199,72 +1199,12 @@ public final class NativeProtocol {
 
     // ---- 7. SessionPacketAuth (v4 session-level AEAD/HMAC + 1024-bit per-epoch replay window + wrap guard) ----
 
-    public static final class SessionPacketAuth {
-        public static final long MAX_SAFE_TX_SEQ = Long.MAX_VALUE - 1024L;
-
-        private final long sessionId;
-        private final boolean aead;
-        private final SecretKeySpec txKey;
-        private final SecretKeySpec rxKey;
-        private final int txSalt;
-        private final int rxSalt;
-
-        private Mac txMac;
-        private Mac rxMac;
-        private Cipher txCipher;
-        private Cipher rxCipher;
-
-        private int txEpoch = 1;
-        private long txSeq = 0L;
-
-        private int rxUdpEpoch = 1;
-        private UdpSequenceWindow rxUdpReplay = new UdpSequenceWindow(REPLAY_WINDOW_BITS);
-        private int rxTcpEpoch = 1;
-        private UdpSequenceWindow rxTcpReplay = new UdpSequenceWindow(REPLAY_WINDOW_BITS);
-
-        private final byte[] nonceScratch = new byte[12];
-        private final byte[] aadScratch = new byte[ENVELOPE_HEADER_BYTES];
-        // T09 zero-alloc event-loop-confined crypto scratch buffers (eliminates ~4 heap byte[] allocs/packet!)
-        private byte[] txPlainScratch = new byte[2048];
-        private byte[] txCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
-        private byte[] rxCipherScratch = new byte[2048 + AUTH_TAG_BYTES];
-        private byte[] rxPlainScratch = new byte[2048];
-        private final byte[] rxTagScratch = new byte[AUTH_TAG_BYTES];
-        private byte[] macDigestScratch = new byte[32];
-
-        private static byte[] ensureCap(byte[] buf, int needed) {
-            if (buf.length >= needed) {
-                return buf;
-            }
-            int next = buf.length;
-            while (next < needed) {
-                next = Math.max(needed, next << 1);
-            }
-            return new byte[next];
-        }
+    public static final class SessionPacketAuth extends SessionPacketEnvelope {
+        public static final long MAX_SAFE_TX_SEQ = SEQUENCE_LIMIT;
 
         private SessionPacketAuth(long sessionId, boolean aead, byte[] txKeyBytes, int txSalt,
                                   byte[] rxKeyBytes, int rxSalt) {
-            this.sessionId = sessionId;
-            this.aead = aead;
-            String alg = aead ? "AES" : "HmacSHA256";
-            this.txKey = new SecretKeySpec(txKeyBytes, alg);
-            this.rxKey = new SecretKeySpec(rxKeyBytes, alg);
-            this.txSalt = txSalt;
-            this.rxSalt = rxSalt;
-            try {
-                if (aead) {
-                    this.txCipher = Cipher.getInstance("AES/GCM/NoPadding");
-                    this.rxCipher = Cipher.getInstance("AES/GCM/NoPadding");
-                } else {
-                    this.txMac = Mac.getInstance("HmacSHA256");
-                    this.txMac.init(this.txKey);
-                    this.rxMac = Mac.getInstance("HmacSHA256");
-                    this.rxMac.init(this.rxKey);
-                }
-            } catch (GeneralSecurityException e) {
-                throw new IllegalStateException("SessionPacketAuth crypto init failed", e);
-            }
+            super(VERSION, REPLAY_WINDOW_BITS, sessionId, aead, txKeyBytes, txSalt, rxKeyBytes, rxSalt);
         }
 
         public static SessionPacketAuth derive(byte[] secret, long sessionId, int profileId,
@@ -1308,223 +1248,12 @@ public final class NativeProtocol {
             return mac.doFinal();
         }
 
-        public boolean isAead() {
-            return aead;
-        }
-
-        public long sessionId() {
-            return sessionId;
-        }
-
-        public long txSeq() {
-            return txSeq;
-        }
-
-        public void setTxSeqForTest(long seq) {
-            this.txSeq = seq;
-        }
-
-        public void advanceTxEpoch(int newEpoch) {
-            if (newEpoch > txEpoch) {
-                txEpoch = newEpoch;
-                txSeq = 0L;
-            }
-        }
-
-        public void advanceRxEpoch(int newEpoch) {
-            if (newEpoch > rxUdpEpoch) {
-                rxUdpEpoch = newEpoch;
-                rxUdpReplay = new UdpSequenceWindow(REPLAY_WINDOW_BITS);
-            }
-            if (newEpoch > rxTcpEpoch) {
-                rxTcpEpoch = newEpoch;
-                rxTcpReplay = new UdpSequenceWindow(REPLAY_WINDOW_BITS);
-            }
-        }
-
-        public ByteBuf seal(ByteBufAllocator alloc, int pktType, int epoch, ByteBuf payload) {
-            return sealInternal(alloc, pktType, epoch, false, 0, payload);
-        }
-
         /**
          * P05a: Seals a 4-byte tagged payload ({@code [tag:4B][payload]}) directly into scratch without
          * allocating or copying an intermediate tagged {@link ByteBuf}. Wire-identical to {@link #seal}.
          */
         public ByteBuf sealTagged(ByteBufAllocator alloc, int pktType, int epoch, int tag, ByteBuf payload) {
             return sealInternal(alloc, pktType, epoch, true, tag, payload);
-        }
-
-        private ByteBuf sealInternal(ByteBufAllocator alloc, int pktType, int epoch,
-                                     boolean hasTag, int tag, ByteBuf payload) {
-            if (epoch < 1) {
-                throw new IllegalArgumentException("epoch must be >= 1");
-            }
-            if (epoch > txEpoch) {
-                txEpoch = epoch;
-                txSeq = 0L;
-            }
-            if (txSeq >= MAX_SAFE_TX_SEQ) {
-                throw new IllegalStateException("Native v4 SessionPacketAuth txSeq exhausted (fail-closed)");
-            }
-            long seq = ++txSeq;
-            int bodyLen = payload == null ? 0 : payload.readableBytes();
-            int payloadLen = (hasTag ? 4 : 0) + bodyLen;
-            int verFlags = ((VERSION & 0x0F) << 4) | (aead ? FLAG_AEAD : 0);
-
-            ByteBuf out = alloc.ioBuffer(ENVELOPE_HEADER_BYTES + payloadLen + AUTH_TAG_BYTES);
-            out.writeByte(verFlags);
-            out.writeByte(pktType);
-            out.writeLong(sessionId);
-            out.writeInt(epoch);
-            out.writeLong(seq);
-
-            out.getBytes(out.readerIndex(), aadScratch, 0, ENVELOPE_HEADER_BYTES);
-            if (payloadLen > 0) {
-                txPlainScratch = ensureCap(txPlainScratch, payloadLen);
-                int off = 0;
-                if (hasTag) {
-                    putInt(txPlainScratch, 0, tag);
-                    off = 4;
-                }
-                if (bodyLen > 0) {
-                    payload.getBytes(payload.readerIndex(), txPlainScratch, off, bodyLen);
-                }
-            }
-
-            if (aead) {
-                fillNonce(nonceScratch, epoch ^ txSalt, seq);
-                txCipherScratch = ensureCap(txCipherScratch, payloadLen + AUTH_TAG_BYTES);
-                try {
-                    txCipher.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, nonceScratch));
-                    txCipher.updateAAD(aadScratch);
-                    int written = txCipher.doFinal(txPlainScratch, 0, payloadLen, txCipherScratch, 0);
-                    out.writeBytes(txCipherScratch, 0, written);
-                } catch (GeneralSecurityException e) {
-                    out.release();
-                    throw new IllegalStateException("AEAD seal failed", e);
-                }
-            } else {
-                if (payloadLen > 0) {
-                    out.writeBytes(txPlainScratch, 0, payloadLen);
-                }
-                txMac.reset();
-                txMac.update(aadScratch);
-                if (payloadLen > 0) {
-                    txMac.update(txPlainScratch, 0, payloadLen);
-                }
-                try {
-                    txMac.doFinal(macDigestScratch, 0);
-                } catch (GeneralSecurityException e) {
-                    out.release();
-                    throw new IllegalStateException("HMAC seal failed", e);
-                }
-                out.writeBytes(macDigestScratch, 0, AUTH_TAG_BYTES);
-            }
-            return out;
-        }
-
-        public boolean open(ByteBufAllocator alloc, ByteBuf wire, boolean fromTcp,
-                            UdpFirstProtocol.PacketAuth.DecodedPacket out) {
-            if (wire == null || wire.readableBytes() < ENVELOPE_OVERHEAD_BYTES) {
-                return false;
-            }
-            int pos = wire.readerIndex();
-            int verFlags = wire.getUnsignedByte(pos);
-            int ver = (verFlags >>> 4) & 0x0F;
-            boolean pktAead = (verFlags & FLAG_AEAD) != 0;
-            if (ver != VERSION || pktAead != aead) {
-                return false;
-            }
-            int pktType = wire.getUnsignedByte(pos + 1);
-            long sid = wire.getLong(pos + 2);
-            if (sid != sessionId) {
-                return false;
-            }
-            int epoch = wire.getInt(pos + 10);
-            long seq = wire.getLong(pos + 14);
-            if (epoch < 1 || seq < 1) {
-                return false;
-            }
-
-            int trackedEpoch = fromTcp ? rxTcpEpoch : rxUdpEpoch;
-            if (epoch < trackedEpoch) {
-                return false;
-            }
-            UdpSequenceWindow win = fromTcp ? rxTcpReplay : rxUdpReplay;
-            if (epoch == trackedEpoch && win.isDuplicate(seq)) {
-                return false;
-            }
-
-            wire.getBytes(pos, aadScratch, 0, ENVELOPE_HEADER_BYTES);
-            int bodyAndTagLen = wire.readableBytes() - ENVELOPE_HEADER_BYTES;
-            int payloadLen = bodyAndTagLen - AUTH_TAG_BYTES;
-            int actualPlainLen;
-
-            if (aead) {
-                fillNonce(nonceScratch, epoch ^ rxSalt, seq);
-                rxCipherScratch = ensureCap(rxCipherScratch, bodyAndTagLen);
-                rxPlainScratch = ensureCap(rxPlainScratch, Math.max(1, payloadLen));
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxCipherScratch, 0, bodyAndTagLen);
-                try {
-                    rxCipher.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, nonceScratch));
-                    rxCipher.updateAAD(aadScratch);
-                    actualPlainLen = rxCipher.doFinal(rxCipherScratch, 0, bodyAndTagLen, rxPlainScratch, 0);
-                } catch (GeneralSecurityException e) {
-                    return false;
-                }
-            } else {
-                if (payloadLen > 0) {
-                    rxPlainScratch = ensureCap(rxPlainScratch, payloadLen);
-                    wire.getBytes(pos + ENVELOPE_HEADER_BYTES, rxPlainScratch, 0, payloadLen);
-                }
-                wire.getBytes(pos + ENVELOPE_HEADER_BYTES + payloadLen, rxTagScratch, 0, AUTH_TAG_BYTES);
-                rxMac.reset();
-                rxMac.update(aadScratch);
-                if (payloadLen > 0) {
-                    rxMac.update(rxPlainScratch, 0, payloadLen);
-                }
-                try {
-                    rxMac.doFinal(macDigestScratch, 0);
-                } catch (GeneralSecurityException e) {
-                    return false;
-                }
-                int diff = 0;
-                for (int i = 0; i < AUTH_TAG_BYTES; i++) {
-                    diff |= (macDigestScratch[i] ^ rxTagScratch[i]);
-                }
-                if (diff != 0) {
-                    return false;
-                }
-                actualPlainLen = payloadLen;
-            }
-
-            if (epoch > trackedEpoch) {
-                UdpSequenceWindow fresh = new UdpSequenceWindow(REPLAY_WINDOW_BITS);
-                fresh.mark(seq);
-                if (fromTcp) {
-                    rxTcpEpoch = epoch;
-                    rxTcpReplay = fresh;
-                } else {
-                    rxUdpEpoch = epoch;
-                    rxUdpReplay = fresh;
-                }
-            } else {
-                if (win.isDuplicate(seq)) {
-                    return false;
-                }
-                win.mark(seq);
-            }
-
-            ByteBuf payloadBuf = alloc.ioBuffer(actualPlainLen, Math.max(1, actualPlainLen));
-            if (actualPlainLen > 0) {
-                payloadBuf.writeBytes(rxPlainScratch, 0, actualPlainLen);
-            }
-            out.pktType = pktType;
-            out.sessionId = sid;
-            out.epoch = epoch;
-            out.seq = seq;
-            out.payload = payloadBuf;
-            return true;
         }
     }
 
@@ -1613,11 +1342,6 @@ public final class NativeProtocol {
 
     private static byte[] hmacTag(byte[] secret, byte[] domain, byte[] data, int off, int len, byte[] extra) {
         return UdpFirstProtocol.deriveHandshakeTag(secret, domain, data, off, len, extra);
-    }
-
-    private static void fillNonce(byte[] nonce, int saltWord, long seq) {
-        putInt(nonce, 0, saltWord);
-        putLong(nonce, 4, seq);
     }
 
     private static int putShort(byte[] b, int o, int v) {

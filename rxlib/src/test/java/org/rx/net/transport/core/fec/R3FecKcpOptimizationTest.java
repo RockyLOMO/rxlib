@@ -173,6 +173,47 @@ public class R3FecKcpOptimizationTest {
     }
 
     @Test
+    public void pooledDataLengthsSurviveParityFirstDuplicatesAndReentrantReset() {
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(1024);
+        RsFecProfile profile = RsFecProfile.weak20x10();
+        List<ByteBuf> wire = new ArrayList<>();
+        List<ByteBuf> out = new ArrayList<>();
+        try (ReedSolomonFecEngine enc = new ReedSolomonFecEngine(null, profile, () -> 0, null);
+             ReedSolomonFecEngine dec = new ReedSolomonFecEngine(null, profile, () -> 0, budget)) {
+            for (int size : new int[]{450, 450, 3, 450}) {
+                ByteBuf packet = Unpooled.buffer(size).writeZero(size).setByte(size - 1, size);
+                try {
+                    enc.encode(packet, false, wire::add);
+                } finally {
+                    packet.release();
+                }
+                if (wire.size() == 2 || wire.size() == 5) {
+                    enc.encoder().flushParity(false, wire::add);
+                }
+            }
+            for (int i : new int[]{2, 2, 0, 5, 5, 3}) {
+                dec.decode(wire.get(i), out::add, ByteBuf::release);
+                assertEquals(i == 2 || i == 5 ? 452L : 0L, budget.usedBytes());
+            }
+            assertEquals(4, out.size());
+            assertEquals(2, dec.stats().recoveredPackets);
+            assertEquals(out.get(1), out.get(3));
+            assertEquals(450, out.get(3).readableBytes());
+            assertEquals((byte) 450, out.get(3).getByte(out.get(3).readerIndex() + 449));
+            dec.resetEpoch();
+            dec.decode(wire.get(0), data -> {
+                data.release();
+                dec.resetEpoch();
+            }, ByteBuf::release);
+            assertEquals(0, dec.decoder().activeGroupCount());
+            assertEquals(0L, budget.usedBytes());
+        } finally {
+            out.forEach(ByteBuf::release);
+            wire.forEach(ByteBuf::release);
+        }
+    }
+
+    @Test
     public void p03_localBudgetDegradationAndCapacityEvictionDoNotPoisonFeedback() {
         AtomicLong now = new AtomicLong(1000L);
         // Tiny budget on decoder: allows only ~1 group worth of shards, forcing local budget degradation

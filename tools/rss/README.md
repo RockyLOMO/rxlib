@@ -1,6 +1,6 @@
 # RSS 公网测试入口
 
-`bench30.py` 保留[计划](../../docs/plan/20261227-rss-transport-performance-and-udp-reliability-plan.md)中的文件名。本轮使用单次 600 秒上限，包含启动、停止和 15 秒排空。网络为公网实况，禁止在共享主机注入丢包或修改内核、生产进程和防火墙。
+`bench30.py` 保留[计划](../../docs/plan/20261227-rss-transport-performance-and-udp-reliability-plan.md)中的文件名。常规对照 600 秒，游戏专项 300 秒，均包含启动、停止和排空。网络为公网实况。不得注入丢包或改动生产进程、防火墙。仅在已获授权时验证 RSS 自带的网络调优，记录并恢复原值。
 
 ## 离线检查
 
@@ -9,7 +9,13 @@ python.exe -B -m unittest discover -s tools/rss -p test_bench30.py
 python.exe -B tools/rss/bench30.py --manifest manifest.json --driver lab.py --dry-run
 ```
 
-实跑将 `--dry-run` 替换为 `--max-seconds 600`。仅加载操作者显式提供且摘要匹配的可信实验环境适配器。清单、凭据、主机配置和原始记录留在本机，仓库不提供可直连生产机的配置。
+实跑去掉 `--dry-run`，明确指定对应的 `--max-seconds`。仅加载操作者显式提供且摘要匹配的可信实验环境适配器。清单、凭据、主机配置和原始记录留在本机，仓库不提供可直连生产机的配置。
+
+## 游戏延迟专项
+
+清单使用 `schedule="game"`、`budget=300`，预检和实跑都加 `--max-seconds 300`。使用单个 direct 上游。BASE、H、FIX 分别在第 112、180、292 秒截止，最后 8 秒排空。各槽只运行一版。见 `test_bench30.py` 对超时跳槽和清理的覆盖。
+
+适配器用 `traffic.udp_round(port, encode, decode, 128, count, deadline, interval=.02)` 按目标 50 Hz 采样，保留默认间隔 10 ms 供原场景使用。每轮返回唯一有效回包的毫秒 RTT 及独立的丢失、重复、错序、校验失败和超时信息。分开报告空闲与四流下载、上传负载下的延迟分位数和实际交付数，禁止把未执行的窗口视为零延迟。并发吞吐仍用 `traffic.window` 的接收端校验统计。
 
 - 清单包含 `runId`、`budget`、`isolated`、`ports.client/server`、`reserved`、`artifacts[版本][client|server].path/sha256`、`upstreams[链路]`、`driverSha256`。省略 `schedule` 或选择 `wan` 时沿用 `WAN` 历史时间表，需准备 OLD、BASE、FIX、H 四版与 direct、udp2raw、mixed 三条链路。每个槽位按绝对结束时间截断。
 - 适配器提供 `Driver.preflight(manifest)` 校验双端摘要、监听冲突、健康状态与环境，`slot(index, version, link, deadline, sample)` 仅在剩余预算内运行指定组，`cleanup()` 关闭自有子进程并返回按角色记录的 `busy`、`intact` 和故障。适配器必须给远端设置独立硬截止、失联退出和健康监控。调度器无法中断阻塞中的第三方函数。

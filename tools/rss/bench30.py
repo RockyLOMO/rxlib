@@ -17,6 +17,8 @@ COMPARE = (("BASE", "direct", 205), ("H", "direct", 380),
            ("FIX", "direct", 585), ("drain", "none", 600))
 FOUR = (("OLD", "direct", 165), ("BASE", "direct", 330), ("FIX", "direct", 495),
         ("H", "direct", 585), ("drain", "none", 600))
+GAME = (("BASE", "direct", 112), ("H", "direct", 180),
+        ("FIX", "direct", 292), ("drain", "none", 300))
 
 
 def percentile(values, p):
@@ -43,7 +45,7 @@ def throughput(flows, seconds, cpu, wire):
 
 
 def validate(m, limit):
-    schedule = {"wan": WAN, "compare": COMPARE, "four": FOUR}.get(m.get("schedule", "wan"))
+    schedule = {"wan": WAN, "compare": COMPARE, "four": FOUR, "game": GAME}.get(m.get("schedule", "wan"))
     if schedule is None:
         raise ValueError("unknown schedule")
     if type(limit) is not int or not 1 <= limit <= 1800 or limit > m["budget"]:

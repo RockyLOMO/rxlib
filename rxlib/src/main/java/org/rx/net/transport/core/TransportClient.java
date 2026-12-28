@@ -7,7 +7,6 @@ import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoop;
-import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.local.LocalAddress;
 import io.netty.channel.local.LocalChannel;
 import io.netty.handler.codec.ByteToMessageDecoder;
@@ -49,7 +48,6 @@ import org.slf4j.helpers.MessageFormatter;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -345,9 +343,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                             streamCh.localAddress() instanceof InetSocketAddress ? (InetSocketAddress) streamCh.localAddress() : null,
                             targetTcp,
                             config.getMaxFrameBytes(),
-                            false, // preserve legacy isAdaptiveUdpNegotiated() semantics
-                            null,
-                            null,
+                            null, // Native streams have no legacy adaptive key.
                             true,
                             true,
                             false,
@@ -396,7 +392,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             boolean wasReconnect = currentAttemptReconnect || hasEstablishedSession;
             hasEstablishedSession = true;
             currentAttemptReconnect = false;
-            created.markReady();
+            created.recordValidRx();
             this.session = created;
             created.sendControlFrame(TransportProtocol.FRAME_READY, 0L, false);
             if (!readyFuture.complete(null)) {
@@ -787,7 +783,6 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         private final long proposedSessionId = TransportProtocol.randomSessionId();
         private final byte[] clientNonce = TransportProtocol.randomBytes(TransportProtocol.CLIENT_NONCE_BYTES);
         private final boolean requestAdaptive;
-        private final boolean requestDeferredAdaptive;
         private final boolean requestCompress;
         private final boolean requestAead;
         private ScheduledFuture<?> timeoutTask;
@@ -797,9 +792,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             this.tcpConf = tcpConf;
             this.egressCodec = egressCodec == null ? EgressCodec.NONE : egressCodec;
             this.localCarrier = localCarrier;
-            boolean wantAdaptive = config.isEnableAdaptiveUdp() && tcpConf.getSocksCarrierProxy() == null;
-            this.requestAdaptive = wantAdaptive && !localCarrier;
-            this.requestDeferredAdaptive = wantAdaptive && localCarrier;
+            this.requestAdaptive = config.isEnableAdaptiveUdp() && tcpConf.getSocksCarrierProxy() == null;
             this.requestCompress = config.isEnableCompression();
             this.requestAead = config.isEnableEncryption();
         }
@@ -807,7 +800,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         @Override
         public void channelActive(ChannelHandlerContext ctx) throws Exception {
             int flags = 0;
-            if (requestAdaptive || requestDeferredAdaptive) {
+            if (requestAdaptive) {
                 flags |= TransportProtocol.FLAG_ADAPTIVE_UDP
                         | TransportProtocol.FLAG_UDP_FIRST
                         | TransportProtocol.encodeProfileFlag(org.rx.net.rss.profile.RssProfile.DAILY_ID);
@@ -875,47 +868,26 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             completed = true;
             cancelTimeout();
 
-            boolean adaptive = requestAdaptive
-                    && (ack.flags & TransportProtocol.FLAG_ADAPTIVE_UDP) != 0
-                    && ack.serverUdpPort > 0;
-            boolean deferredAdaptive = requestDeferredAdaptive
-                    && (ack.flags & TransportProtocol.FLAG_ADAPTIVE_UDP) != 0;
+            boolean adaptive = requestAdaptive && (ack.flags & TransportProtocol.FLAG_ADAPTIVE_UDP) != 0
+                    && (localCarrier || ack.serverUdpPort > 0);
             int negotiatedMtu = RssUdpMtuBudget.negotiate(config.getUdpMtu(), ack.udpMtu);
             Channel ch = ctx.channel();
             ChannelPipeline p = ctx.pipeline();
 
             ByteBuf leftover = in.isReadable() ? in.readRetainedSlice(in.readableBytes()) : null;
             byte[] adaptiveKey = null;
-            AdaptiveTcpHandler adaptiveHandler = null;
             if (adaptive) {
                 adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
                         ack.sessionId, clientNonce, ack.serverNonce);
-                int ackProfile = TransportProtocol.decodeProfileFlag(ack.flags);
-                AdaptiveTcpHandler.install(ch, ack.sessionId, adaptiveKey, null,
-                        ack.serverUdpPort, ack.serverUdpPort, ackProfile, false, null, negotiatedMtu);
-                adaptiveHandler = p.get(AdaptiveTcpHandler.class);
-            } else if (deferredAdaptive) {
-                adaptiveKey = TransportProtocol.deriveAdaptiveKey(config.getAuthSecret(),
-                        ack.sessionId, clientNonce, ack.serverNonce);
-                AdaptiveTcpHandler.installDeferred(ch, ack.sessionId, adaptiveKey, false, negotiatedMtu);
-                adaptiveHandler = p.get(AdaptiveTcpHandler.class);
-            }
-
-            if (useAead) {
-                byte[] aeadMaterial = TransportProtocol.deriveAeadKeyMaterial(config.getAuthSecret(),
-                        ack.sessionId, clientNonce, ack.serverNonce);
-                try {
-                    TransportPipeline.installStreamAead(p, null, TransportPipeline.CORE_AEAD, true, aeadMaterial);
-                } finally {
-                    Arrays.fill(aeadMaterial, (byte) 0);
+                if (localCarrier) {
+                    AdaptiveTcpHandler.installDeferred(ch, ack.sessionId, adaptiveKey, false, negotiatedMtu);
+                } else {
+                    AdaptiveTcpHandler.install(ch, ack.sessionId, adaptiveKey, null, ack.serverUdpPort,
+                            ack.serverUdpPort, TransportProtocol.decodeProfileFlag(ack.flags), false, null, negotiatedMtu);
                 }
             }
-            if (useCompress) {
-                int maxInflate = Math.max(config.getMaxFrameBytes() + 64 * 1024, config.getMaxBusinessInflateBytes());
-                TransportPipeline.installStreamCompression(p, null,
-                        TransportPipeline.CORE_ZIP_DECODER, TransportPipeline.CORE_ZIP_ENCODER,
-                        true, true, negotiatedCompLevel, maxInflate, false);
-            }
+            TransportPipeline.installSessionCodecs(p, true, config, ack.sessionId, clientNonce,
+                    ack.serverNonce, useAead, useCompress, negotiatedCompLevel);
 
             boolean wasReconnect = currentAttemptReconnect || hasEstablishedSession;
             hasEstablishedSession = true;
@@ -923,22 +895,17 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
             long gen = sessionGeneration.incrementAndGet();
             DefaultTransportSession created = new DefaultTransportSession(ack.sessionId, localPeerId,
                     ack.peerId, ch, null, config.getOutboundFrameBudget(), null, null,
-                    config.getMaxFrameBytes(), adaptive || deferredAdaptive, adaptiveHandler,
-                    adaptiveKey, requireAuth, useAead, useCompress, egressCodec);
-            created.markReady();
+                    config.getMaxFrameBytes(), adaptiveKey, requireAuth, useAead, useCompress, egressCodec);
+            created.recordValidRx();
             p.addLast("coreFrameDecoder", new CoreFrameDecoder(config.getMaxFrameBytes(), config.getInboundFrameBudget()));
             p.addLast("coreSession", new ClientSessionHandler(created, gen));
 
-            String firstPostHandler = (adaptive || deferredAdaptive) ? "rssAdaptiveLength"
-                    : (useAead ? "coreAead" : (useCompress ? "coreZipDecoder" : "coreFrameDecoder"));
             p.remove(this);
 
             // Tell server our post-handshake stack is installed before server sends business frames.
             created.sendControlFrame(TransportProtocol.FRAME_READY, 0L, false);
 
-            if (leftover != null) {
-                forwardToHandler(p, firstPostHandler, leftover);
-            }
+            created.forwardLeftover(leftover);
 
             session = created;
             CompletableFuture<TransportSession> hs = handshakePromise;
@@ -989,71 +956,22 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
         }
     }
 
-    static void forwardToHandler(ChannelPipeline p, String targetHandlerName, ByteBuf leftover) {
-        String prevName = null;
-        for (String name : p.names()) {
-            if (targetHandlerName.equals(name)) {
-                break;
-            }
-            prevName = name;
-        }
-        ChannelHandlerContext prevCtx = prevName == null ? null : p.context(prevName);
-        if (prevCtx != null) {
-            prevCtx.fireChannelRead(leftover);
-        } else {
-            p.fireChannelRead(leftover);
-        }
-    }
-
-    private final class ClientSessionHandler extends SimpleChannelInboundHandler<ByteBuf> {
-        private final DefaultTransportSession bound;
+    private final class ClientSessionHandler extends DefaultTransportSession.InboundHandler {
         private final long generation;
 
-        ClientSessionHandler(DefaultTransportSession bound, long generation) {
-            super(false);
-            this.bound = bound;
+        ClientSessionHandler(DefaultTransportSession session, long generation) {
+            super(session);
             this.generation = generation;
         }
 
         @Override
-        protected void channelRead0(ChannelHandlerContext ctx, ByteBuf frame) {
-            if (!frame.isReadable()) {
-                frame.release();
-                return;
-            }
-            bound.recordValidRx();
-            byte type = frame.readByte();
-            switch (type) {
-                case TransportProtocol.FRAME_DATA:
-                    bound.dispatchData(frame, receiveHandler);
-                    break;
-                case TransportProtocol.FRAME_PING:
-                    try {
-                        if (frame.readableBytes() >= 8) {
-                            bound.handlePing(frame.readLong());
-                        }
-                    } finally {
-                        frame.release();
-                    }
-                    break;
-                case TransportProtocol.FRAME_PONG:
-                    try {
-                        if (frame.readableBytes() >= 8) {
-                            bound.handlePong(frame.readLong());
-                        }
-                    } finally {
-                        frame.release();
-                    }
-                    break;
-                default:
-                    frame.release();
-                    break;
-            }
+        BiConsumer<TransportSession, ByteBuf> fallbackHandler() {
+            return receiveHandler;
         }
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
-            onChannelClosed(ctx.channel(), bound, generation);
+            onChannelClosed(ctx.channel(), session, generation);
         }
 
         @Override
@@ -1066,7 +984,7 @@ public final class TransportClient extends AbstractTcpReconnectClient implements
                         ctx.close();
                         break;
                     case WRITER_IDLE:
-                        bound.sendPing();
+                        session.sendPing();
                         break;
                     default:
                         break;
