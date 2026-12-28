@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.DoubleSupplier;
 import java.util.zip.Deflater;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -41,6 +42,67 @@ import static org.junit.jupiter.api.Assertions.*;
  * </ol>
  */
 public class R4CongestionCopyAndZlibTest {
+
+    @Test
+    void sharedColdDeliveryAcksCannotCollapsePacingDuringQueueSpike() {
+        AtomicLong now = new AtomicLong(1000);
+        SendBudget budget = new SendBudget(4L << 20, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15);
+        SharedSessionCongestionControl shared = new SharedSessionCongestionControl(
+                budget, 2, 8, 512, false, now::get, () -> 4);
+        assertColdDeliveryAcks(shared.newStreamAdapter(512), shared::deliveryRateBytesPerSec, budget, now);
+    }
+
+    @Test
+    void standaloneColdDeliveryAcksCannotCollapsePacingDuringQueueSpike() {
+        AtomicLong now = new AtomicLong(1000);
+        SendBudget budget = new SendBudget(4L << 20, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 15);
+        BdpPacingCongestionControl cc = new BdpPacingCongestionControl(budget, 2, 8, 512, false, now::get);
+        assertColdDeliveryAcks(cc, cc::deliveryRateBytesPerSec, budget, now);
+    }
+
+    private static void assertColdDeliveryAcks(KcpCongestionControl cc, DoubleSupplier peak,
+                                               SendBudget budget, AtomicLong now) {
+        KcpCore kcp = new KcpCore(31, (buf, core) -> buf.release(), ByteBufAllocator.DEFAULT);
+        try {
+            int mss = kcp.mss();
+            kcp.setCurrent(now.intValue());
+            cc.init(kcp);
+            cc.onRtt(kcp, 160);
+            cc.onAck(kcp, 1, 10, 1);
+            kcp.setCurrent((int) now.addAndGet(400));
+            cc.onRtt(kcp, 300);
+            cc.onAck(kcp, 1, 10, 1);
+            int cwnd = kcp.cwnd();
+            cc.onTimeout(kcp, cwnd);
+            assertEquals(4L << 20, budget.rateBytesPerSec(), "No pacing estimate from two DELIVERY_ACKs");
+            assertEquals(0.0, peak.getAsDouble());
+            assertTrue(kcp.cwnd() < cwnd, "Timeout still reduces the congestion window");
+
+            kcp.setCurrent((int) now.addAndGet(160));
+            cc.onRtt(kcp, 160);
+            cc.onAck(kcp, 4, 4 * mss - 1, 32);
+            assertEquals(0.0, peak.getAsDouble(), "Even a full flight below 4 MSS cannot seed the model");
+            kcp.setCurrent((int) now.addAndGet(320));
+            cc.onAck(kcp, 4, 4 * mss, 32);
+            double initial = 4 * mss * 1000.0 / 320;
+            assertEquals(initial, peak.getAsDouble(), "A normal bulk round seeds the model immediately");
+
+            kcp.setCurrent((int) now.addAndGet(160));
+            cc.onAppLimited(kcp, 3);
+            cc.onAck(kcp, 3, 3 * mss, 3);
+            double higher = 3 * mss * 1000.0 / 160;
+            assertEquals(higher, peak.getAsDouble(), "Faster limited samples can raise an established peak");
+            for (int i = 1; i <= 8; i++) {
+                kcp.setCurrent((int) now.addAndGet(320));
+                cc.onAck(kcp, 4, 4 * mss, 32);
+                assertEquals(i == 8 ? initial : higher, peak.getAsDouble(), "Accepted round " + i);
+            }
+        } finally {
+            kcp.release();
+        }
+    }
 
     @Test
     void sharedTimeoutUsesCongestedAckRateOncePerRttAcrossStreams() {
