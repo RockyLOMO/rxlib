@@ -5,6 +5,7 @@ import io.netty.buffer.ByteBufAllocator;
 import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 
 /**
@@ -55,6 +56,11 @@ public final class ReedSolomonFecEngine implements FecEngine {
     @Override
     public void setWireHeadroom(int wireHeadroom) {
         encoder.setWireHeadroom(wireHeadroom);
+    }
+
+    @Override
+    public void setParityAcceptGate(IntPredicate gate) {
+        encoder.setParityAcceptGate(gate);
     }
 
     @Override
@@ -170,18 +176,21 @@ public final class ReedSolomonFecEngine implements FecEngine {
             }
             return;
         }
-        if (lossRate < 0.02 && maxBurst <= 1) {
-            profile.setTarget(20, 1);
-        } else if (lossRate < 0.04 && maxBurst <= 2) {
-            profile.setTarget(20, 2);
-        } else if (lossRate < 0.11 && maxBurst <= 3) {
-            profile.setTarget(20, 3);
-        } else if (lossRate < 0.17 && maxBurst <= 4) {
-            profile.setTarget(20, 4);
-        } else if (lossRate < 0.22 && maxBurst <= 5) {
-            profile.setTarget(20, 6);
-        } else if (lossRate < 0.28 && maxBurst <= 6) {
-            profile.setTarget(20, 8);
+        // Stream lane has KCP fast-retransmit ARQ underneath: keep low-loss links (<4.5%) from
+        // over-escalating to 20:4..20:10 on rare micro-burst outliers while preserving full RS
+        // recovery capacity at genuine >=5% high-loss links.
+        if (lossRate < 0.02) {
+            profile.setTarget(20, maxBurst <= 2 ? 1 : 2);
+        } else if (lossRate < 0.045) {
+            profile.setTarget(20, maxBurst <= 3 ? 2 : 3);
+        } else if (lossRate < 0.11) {
+            profile.setTarget(20, maxBurst <= 3 ? 3 : 4);
+        } else if (lossRate < 0.17) {
+            profile.setTarget(20, maxBurst <= 4 ? 4 : 6);
+        } else if (lossRate < 0.22) {
+            profile.setTarget(20, maxBurst <= 5 ? 6 : 8);
+        } else if (lossRate < 0.28) {
+            profile.setTarget(20, maxBurst <= 6 ? 8 : 10);
         } else {
             profile.setTarget(profile.maxK(), profile.maxM());
         }

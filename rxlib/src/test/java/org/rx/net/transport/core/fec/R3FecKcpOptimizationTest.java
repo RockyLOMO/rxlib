@@ -467,4 +467,39 @@ public class R3FecKcpOptimizationTest {
         }
         assertEquals(0L, budget.usedBytes());
     }
+
+    @Test
+    public void streamParityAcceptGateSkipsOrScalesBeforeRsEncodeAndLeavesDatagramUntouched() {
+        AtomicLong now = new AtomicLong(1000L);
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(4L * 1024L * 1024L);
+        List<ByteBuf> wire = new ArrayList<>();
+        try (ReedSolomonFecEngine streamReject = new ReedSolomonFecEngine(
+                ByteBufAllocator.DEFAULT, RsFecProfile.weakAdaptive(), now::get, budget);
+             ReedSolomonFecEngine streamOne = new ReedSolomonFecEngine(
+                     ByteBufAllocator.DEFAULT, RsFecProfile.weakAdaptive(), now::get, budget);
+             ReedSolomonFecEngine dg = new ReedSolomonFecEngine(
+                     ByteBufAllocator.DEFAULT, RsFecProfile.weakDatagramAdaptive(), now::get, budget)) {
+            streamReject.setParityAcceptGate(bytes -> false);
+            streamOne.setParityAcceptGate(bytes -> bytes <= 2000);
+            dg.setParityAcceptGate(bytes -> false);
+
+            ByteBuf payload = Unpooled.wrappedBuffer(new byte[1000]);
+            try {
+                for (int i = 0; i < 20; i++) {
+                    streamReject.encode(payload, false, wire::add);
+                    streamOne.encode(payload, false, wire::add);
+                    dg.encode(payload, false, wire::add);
+                }
+            } finally {
+                payload.release();
+            }
+            assertEquals(0L, streamReject.stats().parityPackets, "Rejected stream parity must skip RS encode");
+            assertEquals(0L, streamReject.stats().encodeNanos, "Rejected stream parity must spend 0 RS encode nanos");
+            assertEquals(1L, streamOne.stats().parityPackets, "Partially accepted stream parity must scale down to 1");
+            assertEquals(10L, dg.stats().parityPackets, "Datagram lane must ignore stream-lane parity gate");
+        } finally {
+            wire.forEach(ByteBuf::release);
+        }
+        assertEquals(0L, budget.usedBytes());
+    }
 }

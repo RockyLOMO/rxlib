@@ -103,6 +103,31 @@ public class R1AdmissionAndColdStartTest {
     }
 
     @Test
+    void parityCushionPreservesAcceptedParityBesideReliableDwellCap() {
+        RecoveryMemoryBudget budget = new RecoveryMemoryBudget(4 << 20);
+        RecoveryMemoryBudget.Slice slice = new RecoveryMemoryBudget.Slice(budget, budget.limitBytes());
+        SendBudget sb = new SendBudget(4L << 20, SendBudget.MIN_RATE_BYTES_PER_SEC,
+                SendBudget.DEFAULT_MAX_RATE_BYTES_PER_SEC, 8, 32L * 1024L);
+        TestPath path = new TestPath();
+        try (UdpPacingScheduler scheduler = new UdpPacingScheduler(path, sb, slice)) {
+            // At 4 MiB/s: dwell cap = 83,886 B (~69 pkts of 1200 B); parity cushion = 20,971 B (~17 pkts).
+            for (int i = 0; i < 65; i++) {
+                assertTrue(scheduler.tryReserveReliable(1200, 0));
+                assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(1200).writeZero(1200), 0, 0));
+            }
+            assertTrue(scheduler.canAcceptParity(2400), "2 parity packets must fit in parity cushion");
+            ByteBuf parity = Unpooled.buffer(1200).writeZero(1200);
+            assertTrue(scheduler.submit(BULK, PARITY_OR_COPY, parity, 0, 0));
+            // Adding another reliable packet inside the reliable dwell cap must NOT evict the freshly-enqueued parity!
+            assertTrue(scheduler.tryReserveReliable(1200, 0));
+            assertTrue(scheduler.submit(BULK, BULK_DATA, Unpooled.buffer(1200).writeZero(1200), 0, 0));
+            assertEquals(1, parity.refCnt(), "Fresh parity inside cushion must survive next reliable packet");
+            assertEquals(0L, scheduler.shedParityDrops());
+        }
+        assertEquals(0, budget.usedBytes());
+    }
+
+    @Test
     void pacingTokensAndReservationsAtExactMillisecondBoundaries() {
         TestPath path = new TestPath();
         path.writable = true;

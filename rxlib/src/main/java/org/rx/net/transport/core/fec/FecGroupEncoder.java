@@ -20,6 +20,7 @@ import org.rx.net.transport.core.stream.RecoveryMemoryBudget;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 
 /**
@@ -66,6 +67,7 @@ public final class FecGroupEncoder {
     private long firstPacketMillis = -1L;
     private int maxPayloadBytes = 1400;
     private int wireHeadroom;
+    private IntPredicate parityAcceptGate;
 
     public FecGroupEncoder(ByteBufAllocator alloc, RsFecProfile profile, LongSupplier clockMillis, FecStats stats) {
         this(alloc, profile, clockMillis, stats, null);
@@ -85,6 +87,10 @@ public final class FecGroupEncoder {
 
     public void setWireHeadroom(int wireHeadroom) {
         this.wireHeadroom = Math.max(0, wireHeadroom);
+    }
+
+    public void setParityAcceptGate(IntPredicate gate) {
+        this.parityAcceptGate = gate;
     }
 
     int kcpHeadroomBytes() {
@@ -242,6 +248,18 @@ public final class FecGroupEncoder {
         stats.lastEffectiveM = actualM;
         if (actualM <= 0 || shardLen <= 0) {
             return;
+        }
+        // Stream-lane pre-flight gate: scale down or skip parity BEFORE spending RS matrix-multiply
+        // and AEAD seal CPU if the carrier pacing scheduler would immediately shed it.
+        if (parityAcceptGate != null && !profile.isDatagramLane()) {
+            int perParityWire = wireHeadroom + HEADER_BYTES + shardLen + 42;
+            while (actualM > 0 && !parityAcceptGate.test(actualM * perParityWire)) {
+                actualM--;
+            }
+            stats.lastEffectiveM = actualM;
+            if (actualM <= 0) {
+                return;
+            }
         }
 
         long startNanos = System.nanoTime();
