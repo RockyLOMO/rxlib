@@ -42,33 +42,58 @@ if [[ -d transport ]]; then
     RSS_SHADOW_USER=$(<transport/shadow-user)
 fi
 
+# ==============================================================================
+# 1. 服务端口与进程标识
+# ==============================================================================
 PORT=${PORT:-9900}
 FIXED_UDP_PORT=${FIXED_UDP_PORT:-9910}
-TCP_EGRESS_CODEC=${TCP_EGRESS_CODEC:-auto}
 HTTP_SERVER_PORT=${HTTP_SERVER_PORT:-8082}
 REQUIRED_TCP_PORTS=("${PORT}" "${HTTP_SERVER_PORT}")
+JAVA_PROCESS_KEYWORD="app.jar -port=${PORT}"
+
+# ==============================================================================
+# 2. 发布归档与 stdout 日志轮转
+# ==============================================================================
+BACKUP_PREFIX="app.jar.backup."
+MAX_BACKUP_COUNT=5
+APP_LOG_FILE="${APP_LOG_FILE:-./app.out}"
+# stdout 只收 JVM/Fury 启动噪音；logback 已写 logs/rss-*_*.log。超限就地截断，避免 app.out 无限增长。
+APP_LOG_MAX_BYTES=${APP_LOG_MAX_BYTES:-33554432}
+APP_LOG_KEEP=${APP_LOG_KEEP:-3}
+APP_LOG_DISCARD_BYTES=${APP_LOG_DISCARD_BYTES:-536870912}
+
+# ==============================================================================
+# 3. 协议出口、流控背压与 FakeEndpoint
+# ==============================================================================
+TCP_EGRESS_CODEC=${TCP_EGRESS_CODEC:-auto}
 # 延迟优先：默认关闭 JVM 全局 shaping，避免小文件/尾包进入应用层延迟队列。
 # Linux BBR + fq 负责 pacing/fairness；TCP/UDP 背压仍独立开启。
 GLOBAL_TRAFFIC_ENABLED=${GLOBAL_TRAFFIC_ENABLED:-false}
 GLOBAL_TRAFFIC_UPLOAD_KBPS=${GLOBAL_TRAFFIC_UPLOAD_KBPS:-6592}
 GLOBAL_TRAFFIC_DOWNLOAD_KBPS=${GLOBAL_TRAFFIC_DOWNLOAD_KBPS:-0}
 GLOBAL_TRAFFIC_CHECK_INTERVAL_MILLIS=${GLOBAL_TRAFFIC_CHECK_INTERVAL_MILLIS:-100}
-FAKE_ENDPOINT_RECOVER_WAIT_MILLIS=${FAKE_ENDPOINT_RECOVER_WAIT_MILLIS:-1200}
-FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS=${FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS:-3600}
 GLOBAL_UDP_MAX_PENDING_BYTES=${GLOBAL_UDP_MAX_PENDING_BYTES:-131072}
 GLOBAL_UDP_MAX_PENDING_PACKETS=${GLOBAL_UDP_MAX_PENDING_PACKETS:-256}
-FLOW_DEBUG_FLAGS=${FLOW_DEBUG_FLAGS:-0}
-DNS_CACHE_PREFETCH=${DNS_CACHE_PREFETCH:-false}
+FAKE_ENDPOINT_RECOVER_WAIT_MILLIS=${FAKE_ENDPOINT_RECOVER_WAIT_MILLIS:-1200}
+FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS=${FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS:-3600}
+
+# ==============================================================================
+# 4. 服务端 DNS 缓存
+# ==============================================================================
 DNS_CACHE_ENABLED=${DNS_CACHE_ENABLED:-true}
-DNS_CACHE_SERVE_EXPIRED=${DNS_CACHE_SERVE_EXPIRED:-true}
 DNS_CACHE_STORAGE=${DNS_CACHE_STORAGE:-MEMORY}
 DNS_CACHE_MAXIMUM_SIZE=${DNS_CACHE_MAXIMUM_SIZE:-256}
 DNS_CACHE_MAXIMUM_BYTES=${DNS_CACHE_MAXIMUM_BYTES:-65536}
+DNS_CACHE_SERVE_EXPIRED=${DNS_CACHE_SERVE_EXPIRED:-true}
 DNS_CACHE_SERVE_EXPIRED_TTL_SECONDS=${DNS_CACHE_SERVE_EXPIRED_TTL_SECONDS:-3600}
 DNS_CACHE_SERVE_EXPIRED_REPLY_TTL_SECONDS=${DNS_CACHE_SERVE_EXPIRED_REPLY_TTL_SECONDS:-15}
 DNS_CACHE_SERVE_EXPIRED_CLIENT_TIMEOUT_MILLIS=${DNS_CACHE_SERVE_EXPIRED_CLIENT_TIMEOUT_MILLIS:-300}
+DNS_CACHE_PREFETCH=${DNS_CACHE_PREFETCH:-false}
 DNS_CACHE_PREFETCH_THRESHOLD_PERCENT=${DNS_CACHE_PREFETCH_THRESHOLD_PERCENT:-10}
-# S11: Tuned for 1 vCPU / 896 MiB whole-OS VPS budget (override via env on larger hosts).
+
+# ==============================================================================
+# 5. JVM 资源配额、线程与调试开关（1 vCPU / 896 MiB 基线，可由环境变量覆盖）
+# ==============================================================================
 JVM_XMS=${JVM_XMS:-128m}
 JVM_XMX=${JVM_XMX:-160m}
 JVM_MAX_METASPACE=${JVM_MAX_METASPACE:-80m}
@@ -76,6 +101,11 @@ JVM_CODE_CACHE=${JVM_CODE_CACHE:-64m}
 JVM_MAX_DIRECT=${JVM_MAX_DIRECT:-160m}
 REACTOR_THREADS=${REACTOR_THREADS:-1}
 NETTY_MAX_ORDER=${NETTY_MAX_ORDER:-8}
+FLOW_DEBUG_FLAGS=${FLOW_DEBUG_FLAGS:-0}
+
+# ==============================================================================
+# 6. 派生 JVM 与应用启动参数（依赖上方全部配置项）
+# ==============================================================================
 MEM_OPTIONS="-Xms${JVM_XMS} -Xmx${JVM_XMX} -Xss256k -XX:MaxMetaspaceSize=${JVM_MAX_METASPACE} -XX:ReservedCodeCacheSize=${JVM_CODE_CACHE} -XX:MaxDirectMemorySize=${JVM_MAX_DIRECT} -XX:+UseCompressedClassPointers"
 # S11: SerialGC cuts 1-vCPU 896M GC CPU by ~96% and avoids G1 1MiB Humongous/RSet overhead; override via GC_OPTIONS.
 GC_OPTIONS="${GC_OPTIONS:--XX:+UseSerialGC -XX:-OmitStackTraceInFastThrow}"
@@ -85,14 +115,6 @@ DNS_CACHE_OPTIONS="-Dapp.net.dns.cacheEnabled=${DNS_CACHE_ENABLED} -Dapp.net.dns
 APP_OPTIONS="-Dapp.net.reactorThreadAmount=${REACTOR_THREADS} -Dapp.net.connectTimeoutMillis=8000 -Dapp.net.http.serverPort=${HTTP_SERVER_PORT} -Dapp.net.http.serverTls=true -Dapp.net.socks.fakeEndpointRecoverWaitMillis=${FAKE_ENDPOINT_RECOVER_WAIT_MILLIS} -Dapp.net.socks.fakeEndpointServerExpireSeconds=${FAKE_ENDPOINT_SERVER_EXPIRE_SECONDS} -Dapp.net.globalTraffic.enabled=${GLOBAL_TRAFFIC_ENABLED} -Dapp.net.globalTraffic.uploadKilobytesPerSecond=${GLOBAL_TRAFFIC_UPLOAD_KBPS} -Dapp.net.globalTraffic.downloadKilobytesPerSecond=${GLOBAL_TRAFFIC_DOWNLOAD_KBPS} -Dapp.net.globalTraffic.checkIntervalMillis=${GLOBAL_TRAFFIC_CHECK_INTERVAL_MILLIS} -Dapp.net.globalTraffic.tcpBackpressureEnabled=true -Dapp.net.globalTraffic.udpBackpressureEnabled=true -Dapp.net.globalTraffic.udpMaxPendingBytes=${GLOBAL_UDP_MAX_PENDING_BYTES} -Dapp.net.globalTraffic.udpMaxPendingPackets=${GLOBAL_UDP_MAX_PENDING_PACKETS} ${FLOW_DEBUG_OPTIONS} ${DNS_CACHE_OPTIONS} ${DIAGNOSTIC_OPTIONS} -Dio.netty.allocator.type=pooled -Dio.netty.allocator.maxOrder=${NETTY_MAX_ORDER} -Dio.netty.tryReflectionSetAccessible=true"
 JDK21_MODULE_OPTS="--add-opens java.base/java.io=ALL-UNNAMED --add-opens java.base/java.net=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/java.lang.reflect=ALL-UNNAMED --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.util.concurrent=ALL-UNNAMED --add-opens java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens java.base/java.nio=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED --add-opens java.base/jdk.internal.misc=ALL-UNNAMED"
 DUMP_OPTS="-Xlog:gc*,gc+age=trace,safepoint:file=./gc.log:time,uptime:filecount=10,filesize=10M -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./heapdump-$(date +%Y%m%d_%H%M%S).hprof -XX:ErrorFile=./hs_err_pid%p.log -XX:+CreateCoredumpOnCrash -XX:+ExitOnOutOfMemoryError --add-exports java.base/jdk.internal.ref=ALL-UNNAMED ${JDK21_MODULE_OPTS}"
-BACKUP_PREFIX="app.jar.backup."
-MAX_BACKUP_COUNT=5
-JAVA_PROCESS_KEYWORD="app.jar -port=${PORT}"
-APP_LOG_FILE="${APP_LOG_FILE:-./app.out}"
-# stdout 只收 JVM/Fury 启动噪音；logback 已写 logs/rss-*_*.log。超限就地截断，避免 app.out 无限增长。
-APP_LOG_MAX_BYTES=${APP_LOG_MAX_BYTES:-33554432}
-APP_LOG_KEEP=${APP_LOG_KEEP:-3}
-APP_LOG_DISCARD_BYTES=${APP_LOG_DISCARD_BYTES:-536870912}
 
 # 生成不会冲突的历史 jar 名称。
 next_backup_file() {
