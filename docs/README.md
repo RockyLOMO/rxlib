@@ -6,6 +6,7 @@
 
 - [org.rx.net 整体架构介绍](net-architecture.md)（含高清架构图 [PNG](org-rx-net-architecture.png) / [SVG](org-rx-net-architecture.svg)）
 - [自适应线程池与资源池全景图](rxlib%20自适应线程与资源池全景图.png)，合并版 [rxlib-adaptive-thread-pool-panorama-merged.png](rxlib-adaptive-thread-pool-panorama-merged.png)（对照 [ThreadPool](reference/ThreadPool.md) / [ObjectPool](reference/ObjectPool.md)；图中数字以参考手册和源码为准）
+- [RSS Client / Server 配置参考手册](rss-config.md)（`conf.yml` 分层编排、路由与子集分流、`start.sh` / CLI 参数全量说明）
 - [RSS 内置跳传输与配置说明](rss-transport.md)
 - [WoW 直连端点与 DDNS 运维说明](rss-wow-endpoint.md)
 - 模块参考手册（`reference/`）：
